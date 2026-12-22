@@ -1031,6 +1031,19 @@ impl BrowserService {
                 approval_id,
             )
             .await?;
+        if actor != "human"
+            && is_agent_cursor_action(request.kind)
+            && let Some((x, y)) = self.resolve_agent_cursor_point(session_id, request).await
+        {
+            self.publish(ServerEvent::BrowserAgentCursor {
+                session_id: session_id.to_owned(),
+                x,
+                y,
+                action_kind: Some(request.kind),
+                label: Some(agent_cursor_label(request)),
+                timestamp_ms: audited.finished_at.unwrap_or_else(braid_core::now_ms),
+            });
+        }
         response.action = audited;
         if let Some(final_url) = facts.final_url.clone()
             && !final_url.is_empty()
@@ -2106,6 +2119,84 @@ impl BrowserService {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .retain(|(sid, _, _)| sid != session_id);
+    }
+
+    async fn resolve_agent_cursor_point(
+        &self,
+        session_id: &str,
+        request: &BrowserActRequest,
+    ) -> Option<(f64, f64)> {
+        if let (Some(x), Some(y)) = (request.x, request.y)
+            && x.is_finite()
+            && y.is_finite()
+        {
+            return Some((x, y));
+        }
+        if !request.node_ref.is_empty() {
+            if let Some((x, y)) = self
+                .engine
+                .resolve_ref_point(session_id, &request.node_ref)
+                .await
+                && x.is_finite()
+                && y.is_finite()
+            {
+                return Some((x, y));
+            }
+            let from_snapshot = self
+                .last_snapshots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(session_id)
+                .and_then(|snapshot| {
+                    snapshot
+                        .nodes
+                        .iter()
+                        .find(|node| node.node_ref == request.node_ref)
+                        .map(|node| (node.x, node.y))
+                });
+            if let Some((x, y)) = from_snapshot
+                && x.is_finite()
+                && y.is_finite()
+            {
+                return Some((x, y));
+            }
+        }
+        if request.kind == BrowserActionKind::Scroll {
+            return Some((400.0, 300.0));
+        }
+        None
+    }
+}
+
+fn is_agent_cursor_action(kind: BrowserActionKind) -> bool {
+    matches!(
+        kind,
+        BrowserActionKind::Click
+            | BrowserActionKind::DblClick
+            | BrowserActionKind::Hover
+            | BrowserActionKind::Type
+            | BrowserActionKind::Select
+            | BrowserActionKind::Scroll
+            | BrowserActionKind::Drag
+    )
+}
+
+fn agent_cursor_label(request: &BrowserActRequest) -> String {
+    let verb = match request.kind {
+        BrowserActionKind::Click => "Click",
+        BrowserActionKind::DblClick => "Double-click",
+        BrowserActionKind::Hover => "Hover",
+        BrowserActionKind::Type => "Type",
+        BrowserActionKind::Select => "Select",
+        BrowserActionKind::Scroll => "Scroll",
+        BrowserActionKind::Drag => "Drag",
+        _ => "Act",
+    };
+    let node_ref = request.node_ref.trim();
+    if node_ref.is_empty() {
+        verb.to_owned()
+    } else {
+        format!("{verb} {node_ref}")
     }
 }
 

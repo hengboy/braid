@@ -305,6 +305,7 @@ impl BrowserEngine for FakeBrowserEngine {
 struct Rig {
     _dir: TempDir,
     storage: Storage,
+    bus: braid_core::runtime::EventBus,
     router: Router,
     project_id: String,
 }
@@ -390,10 +391,12 @@ async fn rig() -> Rig {
         ChromiumEngine::new(ChromiumEngineConfig::default()),
         storage.clone(),
     );
+    let bus = (*state.runtime.bus()).clone();
     state.install_browser_gateway(gateway);
     Rig {
         _dir: dir,
         storage,
+        bus,
         router: build_router(state),
         project_id: project.project_id,
     }
@@ -1817,4 +1820,106 @@ async fn browser_screenshot_blob_route_requires_auth_and_serves_png_with_headers
         .expect("read body");
     let expected = braid_browser::engine::chromium::solid_color_png(10, 10, [12, 34, 56]);
     assert_eq!(body.as_ref(), expected.as_slice());
+}
+
+#[tokio::test]
+async fn mcp_browser_act_broadcasts_agent_cursor_on_summary_stream() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let (status, opened) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": format!("{BROWSER_ORIGIN}/cursor")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {opened}");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    let (_, acquired) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": {
+                    "session_id": session_id,
+                    "action": "acquire"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(acquired["result"]["isError"], json!(false), "{acquired}");
+    let fencing_token = acquired["result"]["structuredContent"]["lease"]["fencing_token"]
+        .as_u64()
+        .expect("fencing token");
+
+    let mut global = rig
+        .bus
+        .open_global_subscription(&rig.storage)
+        .await
+        .expect("global subscription");
+
+    let (_, acted) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_act",
+                "arguments": {
+                    "session_id": session_id,
+                    "fencing_token": fencing_token,
+                    "kind": "click",
+                    "x": 222.0,
+                    "y": 333.5
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(acted["result"]["isError"], json!(false), "{acted}");
+
+    let cursor = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let envelope = global.rx.recv().await.expect("summary stream open");
+            if let braid_protocol::domain::ServerEvent::BrowserAgentCursor {
+                session_id: sid,
+                x,
+                y,
+                action_kind,
+                label,
+                timestamp_ms,
+            } = envelope.event
+            {
+                return (sid, x, y, action_kind, label, timestamp_ms);
+            }
+        }
+    })
+    .await
+    .expect("MCP browser_act must emit BrowserAgentCursor on summary stream");
+    assert_eq!(cursor.0, session_id);
+    assert_eq!(cursor.1, 222.0);
+    assert_eq!(cursor.2, 333.5);
+    assert_eq!(
+        cursor.3,
+        Some(braid_protocol::browser::BrowserActionKind::Click)
+    );
+    assert_eq!(cursor.4.as_deref(), Some("Click"));
+    assert!(cursor.5 > 0);
 }

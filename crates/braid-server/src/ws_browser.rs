@@ -194,6 +194,21 @@ async fn host_event_for_session(
         ServerEvent::BrowserRuntimeDownloadProgress { progress } => {
             Some(HostToClient::RuntimeDownloadProgress { progress })
         }
+        ServerEvent::BrowserAgentCursor {
+            session_id: cursor_session_id,
+            x,
+            y,
+            action_kind,
+            label,
+            timestamp_ms,
+        } if cursor_session_id == session_id => Some(HostToClient::AgentCursor {
+            session_id: cursor_session_id,
+            x,
+            y,
+            action_kind,
+            label,
+            timestamp_ms,
+        }),
         _ => None,
     }
 }
@@ -451,4 +466,84 @@ async fn send_json(
 ) -> Result<(), ()> {
     let text = serde_json::to_string(message).map_err(|_| ())?;
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use braid_browser::{
+        BrowserDiscovery, BrowserDiscoveryConfig, BrowserService, BrowserServiceConfig,
+        ChromiumEngine, ChromiumEngineConfig,
+    };
+    use braid_core::storage::{Storage, StorageConfig};
+    use braid_protocol::browser::{BrowserActionKind, HostToClient};
+    use braid_protocol::domain::ServerEvent;
+
+    use super::host_event_for_session;
+    use crate::mcp::BrowserGateway;
+
+    #[tokio::test]
+    async fn host_event_for_session_forwards_matching_agent_cursor_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = Storage::open(StorageConfig {
+            data_dir: dir.path().join("data"),
+            read_timeout: Duration::from_secs(5),
+            receipt_ttl: Duration::from_secs(3600),
+        })
+        .await
+        .expect("storage opens");
+        let engine = ChromiumEngine::new(ChromiumEngineConfig::default());
+        let service = Arc::new(BrowserService::new(
+            storage.clone(),
+            Arc::new(engine.clone()),
+            BrowserDiscovery::new(BrowserDiscoveryConfig {
+                custom_path: None,
+                cft_root: dir.path().join("cft"),
+            }),
+            BrowserServiceConfig::default(),
+        ));
+        let gateway = BrowserGateway::with_service(service, engine, storage);
+
+        let matching = host_event_for_session(
+            &gateway,
+            "session-1",
+            ServerEvent::BrowserAgentCursor {
+                session_id: "session-1".to_owned(),
+                x: 200.0,
+                y: 350.5,
+                action_kind: Some(BrowserActionKind::Click),
+                label: Some("Click e2".to_owned()),
+                timestamp_ms: 1_700_000_000_000,
+            },
+        )
+        .await;
+        assert_eq!(
+            matching,
+            Some(HostToClient::AgentCursor {
+                session_id: "session-1".to_owned(),
+                x: 200.0,
+                y: 350.5,
+                action_kind: Some(BrowserActionKind::Click),
+                label: Some("Click e2".to_owned()),
+                timestamp_ms: 1_700_000_000_000,
+            })
+        );
+
+        let other = host_event_for_session(
+            &gateway,
+            "session-1",
+            ServerEvent::BrowserAgentCursor {
+                session_id: "session-2".to_owned(),
+                x: 10.0,
+                y: 20.0,
+                action_kind: Some(BrowserActionKind::Hover),
+                label: Some("Hover".to_owned()),
+                timestamp_ms: 1_700_000_000_001,
+            },
+        )
+        .await;
+        assert_eq!(other, None);
+    }
 }

@@ -2376,6 +2376,19 @@ impl BrowserEngine for ChromiumEngine {
         })
     }
 
+    async fn resolve_ref_point(&self, session_id: &str, node_ref: &str) -> Option<(f64, f64)> {
+        if node_ref.is_empty() {
+            return None;
+        }
+        let state = self.state.lock().await;
+        state
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.refs.get(node_ref))
+            .map(|stored| (stored.x, stored.y))
+    }
+
     async fn screenshot(
         &self,
         session_id: &str,

@@ -46,6 +46,7 @@ struct FakeEngine {
     viewport_calls: Mutex<Vec<ViewportCall>>,
     stop_loading_calls: Mutex<Vec<String>>,
     act_requests: Mutex<Vec<BrowserActRequest>>,
+    ref_points: Mutex<HashMap<String, (f64, f64)>>,
     screenshot_png: Mutex<Option<Vec<u8>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     counter: AtomicUsize,
@@ -66,6 +67,7 @@ impl Default for FakeEngine {
             viewport_calls: Mutex::new(Vec::new()),
             stop_loading_calls: Mutex::new(Vec::new()),
             act_requests: Mutex::new(Vec::new()),
+            ref_points: Mutex::new(HashMap::new()),
             screenshot_png: Mutex::new(None),
             events_tx,
             counter: AtomicUsize::new(0),
@@ -242,6 +244,14 @@ impl BrowserEngine for FakeEngine {
             },
             snapshot: None,
         })
+    }
+
+    async fn resolve_ref_point(&self, _session_id: &str, node_ref: &str) -> Option<(f64, f64)> {
+        self.ref_points
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(node_ref)
+            .copied()
     }
 
     async fn screenshot(
@@ -1562,5 +1572,157 @@ async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_bl
     assert!(
         matches!(sensitive_eval, Err(BrowserError::HumanHandoffRequired(_))),
         "sensitive host must never allow ScriptEvaluate via session allowlist: {sensitive_eval:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_act_emits_browser_agent_cursor_and_human_input_never_does() {
+    let (_dir, service, engine, _storage, bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+    let lease = service
+        .acquire_control(&session.session_id, "agent-1", false, Some(60_000))
+        .await
+        .expect("lease acquired")
+        .lease
+        .expect("lease present");
+    let mut events = bus.subscribe_raw();
+
+    // 1. Agent act_as with explicit coordinates publishes BrowserAgentCursor.
+    service
+        .act_as(
+            &session.session_id,
+            &BrowserActRequest {
+                fencing_token: lease.fencing_token,
+                kind: BrowserActionKind::Click,
+                x: Some(144.5),
+                y: Some(288.25),
+                ..Default::default()
+            },
+            "agent-1",
+            "mcp.browser_act",
+        )
+        .await
+        .expect("agent click succeeds");
+
+    let click_cursor = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserAgentCursor {
+                session_id,
+                x,
+                y,
+                action_kind,
+                label,
+                timestamp_ms,
+            } = envelope.event
+            {
+                return (session_id, x, y, action_kind, label, timestamp_ms);
+            }
+        }
+    })
+    .await
+    .expect("agent click must broadcast BrowserAgentCursor");
+    assert_eq!(click_cursor.0, session.session_id);
+    assert_eq!(click_cursor.1, 144.5);
+    assert_eq!(click_cursor.2, 288.25);
+    assert_eq!(click_cursor.3, Some(BrowserActionKind::Click));
+    assert_eq!(click_cursor.4.as_deref(), Some("Click"));
+    assert!(click_cursor.5 > 0);
+
+    // 2. Agent act_as targeting node_ref resolves ref center coordinates via engine.resolve_ref_point.
+    engine
+        .ref_points
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert("e7".to_owned(), (310.0, 420.5));
+    service
+        .act_as(
+            &session.session_id,
+            &BrowserActRequest {
+                fencing_token: lease.fencing_token,
+                node_ref: "e7".to_owned(),
+                kind: BrowserActionKind::Type,
+                text: Some("hello".to_owned()),
+                ..Default::default()
+            },
+            "agent-1",
+            "mcp.browser_act",
+        )
+        .await
+        .expect("agent type by ref succeeds");
+
+    let ref_cursor = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserAgentCursor {
+                session_id,
+                x,
+                y,
+                action_kind,
+                label,
+                ..
+            } = envelope.event
+            {
+                return (session_id, x, y, action_kind, label);
+            }
+        }
+    })
+    .await
+    .expect("agent ref action must broadcast BrowserAgentCursor");
+    assert_eq!(ref_cursor.0, session.session_id);
+    assert_eq!(ref_cursor.1, 310.0);
+    assert_eq!(ref_cursor.2, 420.5);
+    assert_eq!(ref_cursor.3, Some(BrowserActionKind::Type));
+    assert_eq!(ref_cursor.4.as_deref(), Some("Type e7"));
+
+    // 3. Human input_event and human act_as must NEVER emit BrowserAgentCursor.
+    service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Click {
+                x: 50.0,
+                y: 60.0,
+                button: Some("left".to_owned()),
+            },
+            "human",
+        )
+        .await
+        .expect("human input click succeeds");
+    service
+        .input_event(
+            &session.session_id,
+            &BrowserInputEvent::Move { x: 80.0, y: 90.0 },
+            "human",
+        )
+        .await
+        .expect("human input move succeeds");
+    service
+        .act_as(
+            &session.session_id,
+            &BrowserActRequest {
+                fencing_token: lease.fencing_token,
+                kind: BrowserActionKind::Click,
+                x: Some(77.0),
+                y: Some(88.0),
+                ..Default::default()
+            },
+            "human",
+            "browser.act",
+        )
+        .await
+        .expect("human act_as succeeds");
+
+    let unexpected = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if matches!(envelope.event, ServerEvent::BrowserAgentCursor { .. }) {
+                return envelope.event;
+            }
+        }
+    })
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "human input_event / human actor must never emit BrowserAgentCursor: {unexpected:?}"
     );
 }

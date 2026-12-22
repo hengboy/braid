@@ -7,8 +7,8 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::browser::{
-    BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession, BrowserSpace,
-    BrowserSubagentRun, BrowserSubagentStep, ControlLease,
+    BrowserActionKind, BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession,
+    BrowserSpace, BrowserSubagentRun, BrowserSubagentStep, ControlLease,
 };
 use crate::host::ProviderSummary;
 use crate::http::{PullRequestRecord, RemoteHostSummary};
@@ -1590,6 +1590,18 @@ pub enum ServerEvent {
         run_id: String,
         step: BrowserSubagentStep,
     },
+    BrowserAgentCursor {
+        session_id: String,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        action_kind: Option<BrowserActionKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        label: Option<String>,
+        timestamp_ms: i64,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1642,6 +1654,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "browser_runtime_download_progress",
     "browser_subagent_updated",
     "browser_subagent_step_recorded",
+    "browser_agent_cursor",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1824,6 +1837,16 @@ enum KnownServerEvent {
     BrowserSubagentStepRecorded {
         run_id: String,
         step: BrowserSubagentStep,
+    },
+    BrowserAgentCursor {
+        session_id: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        action_kind: Option<BrowserActionKind>,
+        #[serde(default)]
+        label: Option<String>,
+        timestamp_ms: i64,
     },
 }
 
@@ -2021,6 +2044,21 @@ impl From<KnownServerEvent> for ServerEvent {
             KnownServerEvent::BrowserSubagentStepRecorded { run_id, step } => {
                 Self::BrowserSubagentStepRecorded { run_id, step }
             }
+            KnownServerEvent::BrowserAgentCursor {
+                session_id,
+                x,
+                y,
+                action_kind,
+                label,
+                timestamp_ms,
+            } => Self::BrowserAgentCursor {
+                session_id,
+                x,
+                y,
+                action_kind,
+                label,
+                timestamp_ms,
+            },
         }
     }
 }

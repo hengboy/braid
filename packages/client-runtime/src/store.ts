@@ -6,6 +6,7 @@ import type {
   AttachmentInfo,
   BackgroundTaskSummary,
   BrowserAction,
+  BrowserActionKind,
   BrowserApproval,
   BrowserDownload,
   BrowserDownloadProgress,
@@ -258,6 +259,15 @@ export type PendingBrowserAgentOpen = {
   projectId: string | null;
 };
 
+/** Last reported viewport cursor position of an agent browser action. */
+export type BrowserAgentCursorState = {
+  x: number;
+  y: number;
+  action_kind: BrowserActionKind | null;
+  label: string | null;
+  timestamp_ms: number;
+};
+
 /**
  * Browser control-plane projection of one host: isolated spaces, live
  * sessions, fencing-token leases, pending approvals, isolated downloads,
@@ -269,6 +279,7 @@ export type BrowserState = {
   /** Agent-opened sessions in arrival order until the workbench consumes them. */
   pendingAgentOpens: PendingBrowserAgentOpen[];
   leasesBySessionId: Record<string, ControlLease | null>;
+  agentCursorBySessionId: Record<string, BrowserAgentCursorState | null>;
   approvalsById: Record<string, BrowserApproval>;
   downloadsBySessionId: Record<string, BrowserDownload[]>;
   auditBySessionId: Record<string, BrowserAction[]>;
@@ -285,6 +296,7 @@ function emptyBrowserState(): BrowserState {
     sessions: [],
     pendingAgentOpens: [],
     leasesBySessionId: {},
+    agentCursorBySessionId: {},
     approvalsById: {},
     downloadsBySessionId: {},
     auditBySessionId: {},
@@ -462,6 +474,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     hostId: HostId,
     sessionId: string,
     lease: ControlLease | null,
+  ): void;
+  /** Records the latest agent cursor position of one session, or clears it. */
+  setBrowserAgentCursor(
+    hostId: HostId,
+    sessionId: string,
+    cursor: BrowserAgentCursorState | null,
   ): void;
   /** Drops the named sessions from the pending agent-open queue. */
   consumeBrowserAgentOpens(hostId: HostId, sessionIds: readonly string[]): void;
@@ -2577,14 +2595,40 @@ function upsertBrowserSession(
   };
 }
 
+function shouldClearAgentCursorForLease(lease: ControlLease | null): boolean {
+  return (
+    lease === null || lease.owner_kind === "human" || lease.status !== "active"
+  );
+}
+
+function withBrowserAgentCursor(
+  state: BrowserState,
+  sessionId: string,
+  cursor: BrowserAgentCursorState | null,
+): BrowserState {
+  return {
+    ...state,
+    agentCursorBySessionId: {
+      ...state.agentCursorBySessionId,
+      [sessionId]: cursor,
+    },
+  };
+}
+
 function withBrowserLease(
   state: BrowserState,
   sessionId: string,
   lease: ControlLease | null,
 ): BrowserState {
+  const clearCursor =
+    shouldClearAgentCursorForLease(lease) &&
+    state.agentCursorBySessionId[sessionId] != null;
   return {
     ...state,
     leasesBySessionId: { ...state.leasesBySessionId, [sessionId]: lease },
+    agentCursorBySessionId: clearCursor
+      ? { ...state.agentCursorBySessionId, [sessionId]: null }
+      : state.agentCursorBySessionId,
   };
 }
 
@@ -3028,6 +3072,17 @@ function reduceEvent(
           event.run_id,
           event.step,
         ),
+      };
+    case "browser_agent_cursor":
+      return {
+        ...applied,
+        browser: withBrowserAgentCursor(applied.browser, event.session_id, {
+          x: event.x,
+          y: event.y,
+          action_kind: event.action_kind ?? null,
+          label: event.label ?? null,
+          timestamp_ms: event.timestamp_ms,
+        }),
       };
     default:
       return applied;
@@ -3790,6 +3845,10 @@ export function createBraidStore(): BraidStoreApi {
         }
         const leasesBySessionId = { ...host.browser.leasesBySessionId };
         delete leasesBySessionId[sessionId];
+        const agentCursorBySessionId = {
+          ...host.browser.agentCursorBySessionId,
+        };
+        delete agentCursorBySessionId[sessionId];
         return {
           ...host,
           browser: {
@@ -3798,6 +3857,7 @@ export function createBraidStore(): BraidStoreApi {
               (item) => item.session_id !== sessionId,
             ),
             leasesBySessionId,
+            agentCursorBySessionId,
           },
         };
       });
@@ -3806,6 +3866,12 @@ export function createBraidStore(): BraidStoreApi {
       updateHost(hostId, (host) => ({
         ...host,
         browser: withBrowserLease(host.browser, sessionId, lease),
+      }));
+    },
+    setBrowserAgentCursor(hostId, sessionId, cursor) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: withBrowserAgentCursor(host.browser, sessionId, cursor),
       }));
     },
     consumeBrowserAgentOpens(hostId, sessionIds) {

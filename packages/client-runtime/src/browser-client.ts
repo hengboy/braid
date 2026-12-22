@@ -1,5 +1,6 @@
 import type {
   BrowserAction,
+  BrowserActionKind,
   BrowserActRequest,
   BrowserActResponse,
   BrowserApproval,
@@ -430,6 +431,30 @@ export function parseBrowserHostMessage(raw: string): HostToClient | null {
         type: "subagent_step_recorded",
         run_id: parsed.run_id,
         step: parsed.step,
+      };
+    case "agent_cursor":
+      if (
+        typeof parsed.session_id !== "string" ||
+        typeof parsed.x !== "number" ||
+        !Number.isFinite(parsed.x) ||
+        typeof parsed.y !== "number" ||
+        !Number.isFinite(parsed.y) ||
+        typeof parsed.timestamp_ms !== "number" ||
+        !Number.isFinite(parsed.timestamp_ms)
+      ) {
+        return null;
+      }
+      return {
+        type: "agent_cursor",
+        session_id: parsed.session_id,
+        x: parsed.x,
+        y: parsed.y,
+        action_kind:
+          typeof parsed.action_kind === "string"
+            ? (parsed.action_kind as BrowserActionKind)
+            : null,
+        label: typeof parsed.label === "string" ? parsed.label : null,
+        timestamp_ms: parsed.timestamp_ms,
       };
     default:
       return { type: "unknown" };

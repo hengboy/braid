@@ -173,6 +173,11 @@ pub trait BrowserEngine: Send + Sync {
         request: &BrowserActRequest,
     ) -> BrowserResult<BrowserActResponse>;
 
+    /// Resolve the viewport center point `(x, y)` of a snapshot node reference, when known.
+    async fn resolve_ref_point(&self, _session_id: &str, _node_ref: &str) -> Option<(f64, f64)> {
+        None
+    }
+
     /// Capture a screenshot artifact of the viewport or an element.
     async fn screenshot(
         &self,

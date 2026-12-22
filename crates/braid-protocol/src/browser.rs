@@ -867,6 +867,18 @@ pub enum HostToClient {
         run_id: String,
         step: BrowserSubagentStep,
     },
+    AgentCursor {
+        session_id: String,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        action_kind: Option<BrowserActionKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        label: Option<String>,
+        timestamp_ms: i64,
+    },
     /// Forward-compatibility fallback for frames introduced by a newer host.
     #[default]
     #[serde(other)]
@@ -1928,6 +1940,59 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn browser_agent_cursor_frames_and_server_events_round_trip() {
+        let minimal_frame: HostToClient = serde_json::from_value(json!({
+            "type": "agent_cursor",
+            "session_id": "s-1",
+            "x": 120.5,
+            "y": 240.25,
+            "timestamp_ms": 1700000000000i64
+        }))
+        .unwrap();
+        assert_eq!(
+            minimal_frame,
+            HostToClient::AgentCursor {
+                session_id: "s-1".to_owned(),
+                x: 120.5,
+                y: 240.25,
+                action_kind: None,
+                label: None,
+                timestamp_ms: 1_700_000_000_000,
+            }
+        );
+        let minimal_json = serde_json::to_value(&minimal_frame).unwrap();
+        assert_eq!(minimal_json["type"], json!("agent_cursor"));
+        assert!(minimal_json.get("action_kind").is_none());
+        assert!(minimal_json.get("label").is_none());
+
+        let full_event: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_agent_cursor",
+            "session_id": "s-1",
+            "x": 320.0,
+            "y": 180.0,
+            "action_kind": "click",
+            "label": "Click e1",
+            "timestamp_ms": 1700000000123i64
+        }))
+        .unwrap();
+        assert_eq!(
+            full_event,
+            ServerEvent::BrowserAgentCursor {
+                session_id: "s-1".to_owned(),
+                x: 320.0,
+                y: 180.0,
+                action_kind: Some(BrowserActionKind::Click),
+                label: Some("Click e1".to_owned()),
+                timestamp_ms: 1_700_000_000_123,
+            }
+        );
+        let full_json = serde_json::to_value(&full_event).unwrap();
+        assert_eq!(full_json["type"], json!("browser_agent_cursor"));
+        assert_eq!(full_json["action_kind"], json!("click"));
+        assert_eq!(full_json["label"], json!("Click e1"));
     }
 
     #[test]

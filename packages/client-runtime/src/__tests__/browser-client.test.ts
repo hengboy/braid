@@ -694,6 +694,85 @@ describe("parseBrowserHostMessage subagent frames", () => {
       step,
     });
   });
+
+  it("parses agent_cursor frames and rejects malformed payloads", () => {
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "agent_cursor",
+          session_id: "session-1",
+          x: 120.5,
+          y: 240.25,
+          action_kind: "click",
+          label: "Click e1",
+          timestamp_ms: 1700000000000,
+        }),
+      ),
+    ).toEqual({
+      type: "agent_cursor",
+      session_id: "session-1",
+      x: 120.5,
+      y: 240.25,
+      action_kind: "click",
+      label: "Click e1",
+      timestamp_ms: 1700000000000,
+    });
+
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "agent_cursor",
+          session_id: "session-1",
+          x: 10,
+          y: 20,
+          timestamp_ms: 42,
+        }),
+      ),
+    ).toEqual({
+      type: "agent_cursor",
+      session_id: "session-1",
+      x: 10,
+      y: 20,
+      action_kind: null,
+      label: null,
+      timestamp_ms: 42,
+    });
+
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "agent_cursor",
+          x: 10,
+          y: 20,
+          timestamp_ms: 42,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "agent_cursor",
+          session_id: "session-1",
+          x: "bad",
+          y: 20,
+          timestamp_ms: 42,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "agent_cursor",
+          session_id: "session-1",
+          x: 10,
+          y: 20,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(JSON.stringify({ type: "future_cursor_v2" })),
+    ).toEqual({ type: "unknown" });
+  });
 });
 
 describe("BrowserClient HTTP surface", () => {
@@ -1473,5 +1552,140 @@ describe("browser store event projection", () => {
     store.consumeBrowserAgentOpens(hostId, ["session-agent-2"]);
     browser = store.getState().hosts[hostId]?.browser;
     expect(browser?.pendingAgentOpens).toEqual([]);
+  });
+
+  it("projects browser_agent_cursor and clears it when lease hands off to human, releases, or session closes", () => {
+    const store = createBraidStore();
+    const hostId = "host-cursor";
+    const apply = (event: EventEnvelope["event"], seq = 0) => {
+      store.applyEvent(hostId, { seq, stream_id: "browser", event });
+    };
+
+    store.setBrowserSessions(hostId, [
+      sessionFixture({ session_id: "session-1" }),
+      sessionFixture({ session_id: "session-2" }),
+    ]);
+
+    apply({
+      type: "browser_agent_cursor",
+      session_id: "session-1",
+      x: 150,
+      y: 260,
+      action_kind: "click",
+      label: "Click e3",
+      timestamp_ms: 1001,
+    });
+    apply({
+      type: "browser_agent_cursor",
+      session_id: "session-2",
+      x: 400,
+      y: 500,
+      action_kind: "hover",
+      label: "Hover e9",
+      timestamp_ms: 1002,
+    });
+
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.agentCursorBySessionId["session-1"]).toEqual({
+      x: 150,
+      y: 260,
+      action_kind: "click",
+      label: "Click e3",
+      timestamp_ms: 1001,
+    });
+    expect(browser?.agentCursorBySessionId["session-2"]).toEqual({
+      x: 400,
+      y: 500,
+      action_kind: "hover",
+      label: "Hover e9",
+      timestamp_ms: 1002,
+    });
+
+    // Active agent lease keeps the cursor intact.
+    apply({
+      type: "browser_lease_changed",
+      session_id: "session-1",
+      lease: leaseFixture({
+        session_id: "session-1",
+        owner_kind: "agent",
+        status: "active",
+      }),
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.agentCursorBySessionId["session-1"]?.x).toBe(150);
+
+    // Human takeover clears session-1 cursor without affecting session-2.
+    apply({
+      type: "browser_lease_changed",
+      session_id: "session-1",
+      lease: leaseFixture({
+        session_id: "session-1",
+        owner_kind: "human",
+        owner_id: "human",
+        status: "active",
+      }),
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.agentCursorBySessionId["session-1"]).toBeNull();
+    expect(browser?.agentCursorBySessionId["session-2"]?.x).toBe(400);
+
+    // Direct setter populates cursor, and released lease clears it.
+    store.setBrowserAgentCursor(hostId, "session-1", {
+      x: 20,
+      y: 30,
+      action_kind: "scroll",
+      label: "Scroll",
+      timestamp_ms: 2000,
+    });
+    expect(
+      store.getState().hosts[hostId]?.browser.agentCursorBySessionId[
+        "session-1"
+      ],
+    ).toEqual({
+      x: 20,
+      y: 30,
+      action_kind: "scroll",
+      label: "Scroll",
+      timestamp_ms: 2000,
+    });
+
+    apply({
+      type: "browser_lease_changed",
+      session_id: "session-1",
+      lease: leaseFixture({
+        session_id: "session-1",
+        owner_kind: "agent",
+        status: "released",
+      }),
+    });
+    expect(
+      store.getState().hosts[hostId]?.browser.agentCursorBySessionId[
+        "session-1"
+      ],
+    ).toBeNull();
+
+    // Null lease also clears cursor.
+    store.setBrowserAgentCursor(hostId, "session-1", {
+      x: 25,
+      y: 35,
+      action_kind: "type",
+      label: "Type e1",
+      timestamp_ms: 2005,
+    });
+    apply({
+      type: "browser_lease_changed",
+      session_id: "session-1",
+      lease: null,
+    });
+    expect(
+      store.getState().hosts[hostId]?.browser.agentCursorBySessionId[
+        "session-1"
+      ],
+    ).toBeNull();
+
+    // Removing a session deletes its cursor entry.
+    store.removeBrowserSession(hostId, "session-2");
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.agentCursorBySessionId["session-2"]).toBeUndefined();
   });
 });
