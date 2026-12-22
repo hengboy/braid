@@ -18,10 +18,16 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   compactQuotaSummary,
+  compactQuotaWindowLabel,
+  compactQuotaWindows,
   formatNextRefreshClock,
   formatQuotaPlan,
   quotaLastUpdatedAge,
+  quotaPickerHasDetails,
+  quotaPickerPlanLabel,
+  quotaPickerStaleInlineNote,
   quotaStaleNote,
+  quotaStaleWarningCopy,
   quotaTone,
   useProviderQuotas,
 } from "../features/provider-quota";
@@ -984,7 +990,7 @@ describe("provider official-plan quota section", () => {
 });
 
 describe("provider quota in the composer model picker", () => {
-  it("shows compact quota lines, dots, plan labels, refreshes, and opens full usage", async () => {
+  it("shows compact quota meters, plan labels, refreshes, and opens full usage", async () => {
     const user = userEvent.setup();
     const now = Date.now();
     const snapshots = baseSnapshots(now).map((snapshot) =>
@@ -994,6 +1000,11 @@ describe("provider quota in the composer model picker", () => {
     );
     const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
     const agents = await openModels(user);
+    const agentsColumn = agents.parentElement;
+    expect(agentsColumn).toHaveClass("w-60", "sm:w-[17rem]");
+    const panel = agentsColumn?.parentElement?.parentElement;
+    expect(panel).toHaveClass("h-96");
+    expect(panel).not.toHaveClass("h-80");
 
     const claude = within(agents).getByRole("option", {
       name: "Claude Code",
@@ -1010,25 +1021,45 @@ describe("provider quota in the composer model picker", () => {
       "title",
       "Claude CLI is configured with an API key",
     );
-    const claudeDot = claude.querySelector('[data-picker-quota-dot="auth"]');
+    const claudeDot = claude.querySelector('[data-picker-quota-dot="warning"]');
     expect(claudeDot).not.toBeNull();
     expect(claudeDot).toHaveClass("bg-warning");
     expect(claude.querySelector("[data-picker-plan-label]")).toBeNull();
 
     const codex = within(agents).getByRole("option", { name: "Codex" });
-    expect(codex).toHaveTextContent("5h 84% · Weekly 78%");
+    const codexSummary = codex.querySelector(
+      '[data-picker-quota-summary="ready"]',
+    );
+    expect(codexSummary).not.toBeNull();
+    expect(codex).toHaveClass("mb-1");
+    expect(codexSummary?.parentElement).toHaveClass("pl-[26px]");
+    const codexWindows = codex.querySelectorAll("[data-picker-quota-window]");
+    expect(codexWindows).toHaveLength(2);
+    expect(codexWindows[0]).toHaveTextContent("5h");
+    expect(codexWindows[0]).toHaveTextContent("84%");
+    expect(codexWindows[0]).toHaveAttribute("data-quota-tone", "ok");
+    expect(codexWindows[1]).toHaveTextContent("Weekly");
+    expect(codexWindows[1]).toHaveTextContent("78%");
+    expect(codexWindows[1]).toHaveAttribute("data-quota-tone", "ok");
     expect(codex).not.toHaveTextContent("Remaining ");
     expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
       "Plus",
     );
-    const codexDot = codex.querySelector('[data-picker-quota-dot="ok"]');
-    expect(codexDot).not.toBeNull();
-    expect(codexDot).toHaveClass("bg-success");
+    expect(codex.querySelector("[data-picker-quota-dot]")).toBeNull();
+    const codexTrigger = within(codex).getByRole("button", {
+      name: "More quota details",
+    });
+    expect(codexTrigger).toHaveAttribute("data-picker-quota-info");
 
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
-    expect(antigravity).toHaveTextContent("Weekly 86%");
+    const agWindows = antigravity.querySelectorAll(
+      "[data-picker-quota-window]",
+    );
+    expect(agWindows).toHaveLength(1);
+    expect(agWindows[0]).toHaveTextContent("Weekly");
+    expect(agWindows[0]).toHaveTextContent("86%");
     expect(antigravity).not.toHaveTextContent("Claude");
     expect(antigravity).not.toHaveTextContent("64%");
 
@@ -1036,9 +1067,7 @@ describe("provider quota in the composer model picker", () => {
       name: "OpenCode",
     });
     expect(opencode).toHaveTextContent("No official plan quota");
-    expect(
-      opencode.querySelector("[data-picker-plan-label]"),
-    ).toHaveTextContent("No official plan");
+    expect(opencode.querySelector("[data-picker-plan-label]")).toBeNull();
     const opencodeLine = opencode.querySelector(
       '[data-picker-quota-summary="unsupported"]',
     );
@@ -1048,13 +1077,11 @@ describe("provider quota in the composer model picker", () => {
     );
     expect(opencodeDot).not.toBeNull();
     expect(opencodeDot).toHaveClass("bg-muted-foreground/40");
+    expect(
+      within(opencode).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
 
-    const codexLine = codex.querySelector(
-      '[data-picker-quota-summary="ready"]',
-    );
-    expect(codexLine).not.toBeNull();
-    expect(codexLine).not.toHaveClass("truncate");
-    expect(codexLine).toHaveClass("whitespace-normal");
+    expect(codexSummary).not.toHaveClass("truncate");
 
     const footer = document.querySelector<HTMLElement>(
       "[data-picker-quota-footer]",
@@ -1117,13 +1144,27 @@ describe("provider quota in the composer model picker", () => {
     const codex = within(agents).getByRole("option", { name: "Codex" });
     const line = codex.querySelector('[data-picker-quota-summary="ready"]');
     expect(line).not.toBeNull();
-    expect(line).toHaveTextContent("5h 14%");
-    expect(line).toHaveAttribute("data-quota-low", "true");
-    expect(line).toHaveAttribute("data-quota-tone", "danger");
-    expect(line).toHaveClass("text-danger");
+    const meter = codex.querySelector<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(meter).not.toBeNull();
+    if (!meter) {
+      return;
+    }
+    expect(meter).toHaveTextContent("5h");
+    expect(meter).toHaveAttribute("data-quota-low", "true");
+    expect(meter).toHaveAttribute("data-quota-tone", "danger");
+    expect(within(meter).getByText("14%")).toHaveClass("text-danger");
+    expect(meter.querySelector('[data-picker-quota-track=""]')).toHaveClass(
+      "h-1",
+      "bg-border",
+    );
+    expect(meter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-danger",
+    );
   });
 
-  it("shows warning and danger ready dots and capitalizes lowercase plans", async () => {
+  it("shows per-window warning and danger tones and capitalizes lowercase plans", async () => {
     const user = userEvent.setup();
     const now = Date.now();
     const snapshots = baseSnapshots(now).map((snapshot) =>
@@ -1173,15 +1214,36 @@ describe("provider quota in the composer model picker", () => {
     expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
       "Plus",
     );
-    const codexDot = codex.querySelector('[data-picker-quota-dot="warning"]');
-    expect(codexDot).not.toBeNull();
-    expect(codexDot).toHaveClass("bg-warning");
+    const codexMeter = codex.querySelector<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(codexMeter).not.toBeNull();
+    if (!codexMeter) {
+      return;
+    }
+    expect(codexMeter).toHaveAttribute("data-quota-tone", "warning");
+    expect(codexMeter).toHaveAttribute("data-quota-warning", "true");
+    expect(codexMeter).not.toHaveAttribute("data-quota-low");
+    expect(within(codexMeter).getByText("20%")).toHaveClass("text-warning");
+    expect(codexMeter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-warning",
+    );
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
-    const agDot = antigravity.querySelector('[data-picker-quota-dot="danger"]');
-    expect(agDot).not.toBeNull();
-    expect(agDot).toHaveClass("bg-danger");
+    const agMeter = antigravity.querySelector<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(agMeter).not.toBeNull();
+    if (!agMeter) {
+      return;
+    }
+    expect(agMeter).toHaveAttribute("data-quota-tone", "danger");
+    expect(agMeter).toHaveAttribute("data-quota-low", "true");
+    expect(within(agMeter).getByText("10%")).toHaveClass("text-danger");
+    expect(agMeter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-danger",
+    );
   });
 
   it("shows error and not-installed picker dots and detail titles", async () => {
@@ -1213,6 +1275,9 @@ describe("provider quota in the composer model picker", () => {
     const claudeDot = claude.querySelector('[data-picker-quota-dot="muted"]');
     expect(claudeDot).not.toBeNull();
     expect(claudeDot).toHaveClass("bg-muted-foreground/40");
+    expect(
+      within(claude).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
     const codex = within(agents).getByRole("option", { name: "Codex" });
     const codexLine = codex.querySelector(
       '[data-picker-quota-summary="error"]',
@@ -1222,6 +1287,9 @@ describe("provider quota in the composer model picker", () => {
     const codexDot = codex.querySelector('[data-picker-quota-dot="danger"]');
     expect(codexDot).not.toBeNull();
     expect(codexDot).toHaveClass("bg-danger");
+    expect(
+      within(codex).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
   });
 
   it("filters the inline Antigravity summary to the Gemini group", async () => {
@@ -1265,7 +1333,12 @@ describe("provider quota in the composer model picker", () => {
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
-    expect(antigravity).toHaveTextContent("5h 20%");
+    const agWindows = antigravity.querySelectorAll(
+      "[data-picker-quota-window]",
+    );
+    expect(agWindows).toHaveLength(1);
+    expect(agWindows[0]).toHaveTextContent("5h");
+    expect(agWindows[0]).toHaveTextContent("20%");
     expect(antigravity).not.toHaveTextContent("Claude");
     expect(antigravity).not.toHaveTextContent("64%");
   });
@@ -1315,9 +1388,13 @@ describe("provider quota in the composer model picker", () => {
     mountApp({ response: quotaResponse(now, snapshots) });
     const agents = await openModels(user);
     const codex = within(agents).getByRole("option", { name: "Codex" });
-    const line = codex.querySelector('[data-picker-quota-summary="ready"]');
-    expect(line?.textContent).toBe("5h 84% · Weekly 78%");
-    expect(line).toHaveAttribute("data-quota-tone", "ok");
+    const windows = codex.querySelectorAll("[data-picker-quota-window]");
+    expect(windows).toHaveLength(2);
+    expect(windows[0]).toHaveTextContent("5h");
+    expect(windows[0]).toHaveTextContent("84%");
+    expect(windows[1]).toHaveTextContent("Weekly");
+    expect(windows[1]).toHaveTextContent("78%");
+    expect(windows[0]).toHaveAttribute("data-quota-tone", "ok");
   });
 
   it("does not fall back to Claude when Antigravity has an unreadable Gemini group", async () => {
@@ -1365,9 +1442,14 @@ describe("provider quota in the composer model picker", () => {
       '[data-picker-quota-summary="ready"]',
     );
     expect(line).toHaveTextContent("Ready");
+    expect(line).toHaveAttribute("data-picker-quota-status");
     expect(line).not.toHaveTextContent("Claude");
     expect(line).not.toHaveTextContent("64%");
     expect(line).not.toHaveTextContent("5h");
+    expect(antigravity.querySelector("[data-picker-quota-window]")).toBeNull();
+    expect(
+      within(antigravity).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
   });
 
   it("marks 15 percent warning and 30 percent ok in the picker", async () => {
@@ -1418,22 +1500,42 @@ describe("provider quota in the composer model picker", () => {
     const codexLine = codex.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
-    expect(codexLine).toHaveTextContent("5h 15%");
-    expect(codexLine).toHaveAttribute("data-quota-tone", "warning");
-    expect(codexLine).toHaveAttribute("data-quota-warning", "true");
-    expect(codexLine).not.toHaveAttribute("data-quota-low");
-    expect(codexLine).toHaveClass("text-warning");
+    expect(codexLine).not.toBeNull();
+    const codexMeter = codex.querySelector<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(codexMeter).not.toBeNull();
+    if (!codexMeter) {
+      return;
+    }
+    expect(codexMeter).toHaveTextContent("15%");
+    expect(codexMeter).toHaveAttribute("data-quota-tone", "warning");
+    expect(codexMeter).toHaveAttribute("data-quota-warning", "true");
+    expect(codexMeter).not.toHaveAttribute("data-quota-low");
+    expect(within(codexMeter).getByText("15%")).toHaveClass("text-warning");
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
     const antigravityLine = antigravity.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
-    expect(antigravityLine).toHaveTextContent("Weekly 30%");
-    expect(antigravityLine).toHaveAttribute("data-quota-tone", "ok");
-    expect(antigravityLine).not.toHaveAttribute("data-quota-warning");
-    expect(antigravityLine).not.toHaveAttribute("data-quota-low");
-    expect(antigravityLine).toHaveClass("text-muted-foreground");
+    expect(antigravityLine).not.toBeNull();
+    const agMeter = antigravity.querySelector<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(agMeter).not.toBeNull();
+    if (!agMeter) {
+      return;
+    }
+    expect(agMeter).toHaveTextContent("Weekly");
+    expect(agMeter).toHaveTextContent("30%");
+    expect(agMeter).toHaveAttribute("data-quota-tone", "ok");
+    expect(agMeter).not.toHaveAttribute("data-quota-warning");
+    expect(agMeter).not.toHaveAttribute("data-quota-low");
+    expect(within(agMeter).getByText("30%")).toHaveClass("text-foreground");
+    expect(agMeter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-success",
+    );
   });
 
   it("shows every group, reset and last updated in the hover and focus tooltip", async () => {
@@ -1446,6 +1548,7 @@ describe("provider quota in the composer model picker", () => {
     const trigger = within(antigravity).getByRole("button", {
       name: "More quota details",
     });
+    expect(trigger).toHaveAttribute("data-picker-quota-info");
     const selectedBefore = antigravity.getAttribute("aria-selected");
     await user.hover(trigger);
     await waitFor(() =>
@@ -1461,25 +1564,37 @@ describe("provider quota in the composer model picker", () => {
       return;
     }
     expect(tooltip).toHaveAttribute("role", "tooltip");
+    expect(within(tooltip).getByText("Antigravity")).toBeInTheDocument();
     expect(
-      within(tooltip).getByText("Remaining quota and reset times"),
+      within(tooltip).getByText("Pro · Official plan · this host"),
     ).toBeInTheDocument();
+    expect(
+      within(tooltip).queryByText("Remaining quota and reset times"),
+    ).toBeNull();
     const claudeHeading = within(tooltip).getByText("Claude");
     const geminiHeading = within(tooltip).getByText("Gemini");
     expect(claudeHeading).toBeInTheDocument();
     expect(geminiHeading).toBeInTheDocument();
     expect(claudeHeading).not.toHaveClass("uppercase");
     expect(geminiHeading).not.toHaveClass("uppercase");
-    expect(
-      within(tooltip).getByText("5-hour window · Used 36%"),
-    ).toBeInTheDocument();
+    expect(within(tooltip).getByText("5-hour window")).toBeInTheDocument();
     expect(within(tooltip).getByText("Remaining 64%")).toBeInTheDocument();
-    expect(
-      within(tooltip).getByText("Weekly window · Used 14%"),
-    ).toBeInTheDocument();
+    expect(within(tooltip).getByText("Weekly window")).toBeInTheDocument();
     expect(within(tooltip).getByText("Remaining 86%")).toBeInTheDocument();
-    expect(within(tooltip).getByText("next week")).toBeInTheDocument();
-    expect(within(tooltip).getByText(/Resets in/)).toBeInTheDocument();
+    expect(
+      within(tooltip).getByText("Used 14% · next week"),
+    ).toBeInTheDocument();
+    expect(
+      within(tooltip).getByText(/^Used 36% · Resets in/),
+    ).toBeInTheDocument();
+    expect(
+      within(tooltip).getByText(
+        "Inline shows Gemini Models; all groups and windows for this account are listed here.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      tooltip.querySelector("[data-picker-quota-stale-warning]"),
+    ).toBeNull();
     expect(
       within(tooltip).getByText("Last updated just now"),
     ).toBeInTheDocument();
@@ -1521,8 +1636,8 @@ describe("provider quota in the composer model picker", () => {
     expect(focusedTooltip).not.toBeNull();
     if (focusedTooltip) {
       expect(
-        within(focusedTooltip).getByText("Remaining quota and reset times"),
-      ).toBeInTheDocument();
+        within(focusedTooltip).queryByText("Remaining quota and reset times"),
+      ).toBeNull();
       expect(within(focusedTooltip).getByText("Claude")).toBeInTheDocument();
       expect(within(focusedTooltip).getByText("Gemini")).toBeInTheDocument();
     }
@@ -1554,19 +1669,209 @@ describe("provider quota in the composer model picker", () => {
     expect(
       within(tooltip).getByText("Remaining quota and reset times"),
     ).toBeInTheDocument();
-    expect(within(tooltip).queryByText("Codex")).toBeNull();
+    expect(within(tooltip).getAllByText("Codex")).toHaveLength(1);
     expect(
-      within(tooltip).getByText("5-hour window · Used 16%"),
+      within(tooltip).getByText("Plus · Official plan · this host"),
     ).toBeInTheDocument();
+    expect(
+      tooltip.querySelectorAll("[data-picker-quota-detail-window]"),
+    ).toHaveLength(2);
+    expect(
+      [...tooltip.querySelectorAll("span")].some(
+        (element) =>
+          element.classList.contains("h-[5px]") &&
+          element.classList.contains("bg-border"),
+      ),
+    ).toBe(true);
+    expect(within(tooltip).getByText("5-hour window")).toBeInTheDocument();
     expect(within(tooltip).getByText("Remaining 84%")).toBeInTheDocument();
-    expect(
-      within(tooltip).getByText("Weekly window · Used 22%"),
-    ).toBeInTheDocument();
+    expect(within(tooltip).getByText("Weekly window")).toBeInTheDocument();
     expect(within(tooltip).getByText("Remaining 78%")).toBeInTheDocument();
-    expect(within(tooltip).getByText("Mon 9:00")).toBeInTheDocument();
+    expect(
+      within(tooltip).getByText("Used 22% · Mon 9:00"),
+    ).toBeInTheDocument();
+    expect(
+      within(tooltip).getByText(/^Used 16% · Resets in/),
+    ).toBeInTheDocument();
+    expect(
+      within(tooltip).queryByText(
+        "Inline shows Gemini Models; all groups and windows for this account are listed here.",
+      ),
+    ).toBeNull();
     expect(
       within(tooltip).getByText("Last updated 2 min ago"),
     ).toBeInTheDocument();
+  });
+
+  it("shows mixed per-window tones independently", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) =>
+      snapshot.provider_id === "codex"
+        ? {
+            ...snapshot,
+            groups: [
+              {
+                id: "codex",
+                name: "Codex",
+                windows: [
+                  windowFixture({
+                    id: "5h",
+                    window_minutes: 300,
+                    remaining_percent: 14,
+                    used_percent: 86,
+                  }),
+                  windowFixture({
+                    id: "weekly",
+                    window_minutes: 10_080,
+                    remaining_percent: 45,
+                    used_percent: 55,
+                  }),
+                ],
+              },
+            ],
+          }
+        : snapshot,
+    );
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const agents = await openModels(user);
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    const meters = codex.querySelectorAll<HTMLElement>(
+      "[data-picker-quota-window]",
+    );
+    expect(meters).toHaveLength(2);
+    expect(meters[0]).toHaveAttribute("data-quota-tone", "danger");
+    expect(meters[0]).toHaveAttribute("data-quota-low", "true");
+    expect(within(meters[0]).getByText("14%")).toHaveClass("text-danger");
+    expect(meters[0].querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-danger",
+    );
+    expect(meters[1]).toHaveAttribute("data-quota-tone", "ok");
+    expect(meters[1]).not.toHaveAttribute("data-quota-low");
+    expect(within(meters[1]).getByText("45%")).toHaveClass("text-foreground");
+    expect(meters[1].querySelector('[data-picker-quota-fill=""]')).toHaveClass(
+      "bg-success",
+    );
+  });
+
+  it("shows stale cached meters, a stale note and a tooltip warning", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) =>
+      snapshot.provider_id === "codex"
+        ? {
+            ...snapshot,
+            status: "error" as const,
+            stale: true,
+            message: "codex timed out",
+            updated_at: now - 120_000,
+          }
+        : snapshot,
+    );
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const agents = await openModels(user);
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    const stale = codex.querySelector<HTMLElement>(
+      '[data-picker-quota-summary="stale"]',
+    );
+    expect(stale).not.toBeNull();
+    if (!stale) {
+      return;
+    }
+    expect(stale.querySelector(".opacity-60")).not.toBeNull();
+    const staleNote = stale.querySelector<HTMLElement>(
+      "[data-picker-quota-stale-note]",
+    );
+    expect(staleNote).not.toBeNull();
+    expect(staleNote).toHaveClass("text-danger/80");
+    expect(
+      staleNote?.parentElement?.querySelector(".bg-danger"),
+    ).not.toBeNull();
+    const meters = stale.querySelectorAll("[data-picker-quota-window]");
+    expect(meters).toHaveLength(2);
+    expect(meters[0]).toHaveTextContent("5h");
+    expect(meters[0]).toHaveTextContent("84%");
+    expect(
+      within(stale).getByText("Read failed · cached 2 min ago"),
+    ).toBeInTheDocument();
+    const trigger = within(codex).getByRole("button", {
+      name: "More quota details",
+    });
+    await user.hover(trigger);
+    await waitFor(() =>
+      expect(
+        document.querySelector("[data-picker-quota-tooltip]"),
+      ).not.toBeNull(),
+    );
+    const tooltip = document.querySelector<HTMLElement>(
+      "[data-picker-quota-tooltip]",
+    );
+    expect(tooltip).not.toBeNull();
+    if (!tooltip) {
+      return;
+    }
+    const warning = tooltip.querySelector<HTMLElement>(
+      "[data-picker-quota-stale-warning]",
+    );
+    expect(warning).not.toBeNull();
+    expect(warning).toHaveClass("text-danger");
+    expect(warning).toHaveTextContent(
+      "Read failed; using the successful result from 2 min ago. Close and click Refresh quota in the footer to retry.",
+    );
+    expect(within(tooltip).getByText("Remaining 84%")).toBeInTheDocument();
+    expect(within(tooltip).getByText("Remaining 78%")).toBeInTheDocument();
+  });
+
+  it("falls back to the error status line when stale has no readable windows", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const snapshots = baseSnapshots(now).map((snapshot) => {
+      if (snapshot.provider_id === "claude") {
+        return {
+          ...snapshot,
+          status: "auth_required" as const,
+          message: null,
+        };
+      }
+      if (snapshot.provider_id === "codex") {
+        return {
+          ...snapshot,
+          status: "error" as const,
+          stale: true,
+          message: null,
+          groups: [],
+        };
+      }
+      return snapshot;
+    });
+    mountApp({ response: quotaResponse(now, snapshots) });
+    const agents = await openModels(user);
+    const claude = within(agents).getByRole("option", {
+      name: "Claude Code",
+    });
+    const claudeLine = claude.querySelector(
+      '[data-picker-quota-summary="auth_required"]',
+    );
+    expect(claudeLine).toHaveTextContent("Not signed in");
+    expect(
+      claude.querySelector('[data-picker-quota-dot="warning"]'),
+    ).not.toBeNull();
+    expect(
+      within(claude).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    const codexLine = codex.querySelector(
+      '[data-picker-quota-summary="error"]',
+    );
+    expect(codexLine).toHaveTextContent("Read failed");
+    expect(codexLine).toHaveAttribute("title", "Read failed");
+    expect(
+      codex.querySelector('[data-picker-quota-dot="danger"]'),
+    ).not.toBeNull();
+    expect(codex.querySelector("[data-picker-quota-window]")).toBeNull();
+    expect(
+      within(codex).queryByRole("button", { name: "More quota details" }),
+    ).toBeNull();
   });
 
   it("keeps the option unselected when Enter or Space activates the info trigger", async () => {
@@ -1580,6 +1885,7 @@ describe("provider quota in the composer model picker", () => {
     const trigger = within(antigravity).getByRole("button", {
       name: "More quota details",
     });
+    expect(trigger).toHaveAttribute("data-picker-quota-info");
     act(() => {
       trigger.focus();
     });
@@ -1596,18 +1902,26 @@ describe("provider quota in the composer model picker", () => {
     expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
   });
 
-  it("shows a loading skeleton with a gray dot while the quota read is pending", async () => {
+  it("shows two loading skeleton cells with no fake percentages while pending", async () => {
     const user = userEvent.setup();
     mountApp({ response: () => new Promise(() => undefined) });
     const agents = await openModels(user);
-    expect(
-      document.querySelectorAll('[data-picker-quota-summary="loading"]').length,
-    ).toBeGreaterThan(0);
-    const loadingDot = document.querySelector(
-      '[data-picker-quota-dot="loading"]',
+    const loading = document.querySelectorAll<HTMLElement>(
+      '[data-picker-quota-summary="loading"]',
     );
-    expect(loadingDot).not.toBeNull();
-    expect(loadingDot).toHaveClass("bg-muted-foreground/40");
+    expect(loading.length).toBeGreaterThan(0);
+    const first = loading[0];
+    expect(
+      first.querySelectorAll("[data-picker-quota-loading-cell]"),
+    ).toHaveLength(2);
+    expect(first.querySelector("[data-picker-quota-window]")).toBeNull();
+    expect(first).not.toHaveTextContent("%");
+    expect(
+      first
+        .closest('[role="option"]')
+        ?.querySelector("[data-picker-quota-dot]"),
+    ).toBeNull();
+    expect(document.querySelector('[data-picker-quota-info=""]')).toBeNull();
     const footer = document.querySelector<HTMLElement>(
       "[data-picker-quota-footer]",
     );
@@ -1714,10 +2028,17 @@ describe("provider quota in the composer model picker", () => {
       response: quotaResponse(Date.now()),
     });
     const agents = await openModels(user);
+    const agentsColumn = agents.parentElement;
+    expect(agentsColumn).toHaveClass("w-48", "sm:w-60");
+    const panel = agentsColumn?.parentElement?.parentElement;
+    expect(panel).toHaveClass("h-80");
+    expect(panel).not.toHaveClass("h-96");
     expect(
       within(agents).getByRole("option", { name: "Codex" }),
     ).toBeInTheDocument();
     expect(document.querySelector("[data-picker-quota-summary]")).toBeNull();
+    expect(document.querySelector("[data-picker-plan-label]")).toBeNull();
+    expect(document.querySelector("[data-picker-quota-info]")).toBeNull();
     expect(document.querySelector("[data-picker-quota-footer]")).toBeNull();
     expect(screen.queryByRole("button", { name: "Full usage →" })).toBeNull();
     expect(fakes.getProviderQuotas).not.toHaveBeenCalled();
@@ -1854,6 +2175,191 @@ describe("quota formatting thresholds and last-updated copy", () => {
       " · 下次自动刷新 13:52",
     );
   });
+
+  it("builds compact window labels and ordered per-window entries", () => {
+    const en: Translate = (source, vars) => translate("en", source, vars);
+    const zh: Translate = (source, vars) => translate("zh", source, vars);
+    expect(compactQuotaWindowLabel(300, en)).toBe("5h");
+    expect(compactQuotaWindowLabel(1440, en)).toBe("Daily");
+    expect(compactQuotaWindowLabel(10_080, en)).toBe("Weekly");
+    expect(compactQuotaWindowLabel(null, en)).toBe("Primary");
+    expect(compactQuotaWindowLabel(120, en)).toBe("2h window");
+    expect(compactQuotaWindowLabel(90, en)).toBe("90m window");
+    expect(compactQuotaWindowLabel(300, zh)).toBe("5 小时");
+    expect(compactQuotaWindowLabel(1440, zh)).toBe("每日");
+    expect(compactQuotaWindowLabel(10_080, zh)).toBe("每周");
+    expect(compactQuotaWindowLabel(null, zh)).toBe("主要");
+    expect(compactQuotaWindowLabel(120, zh)).toBe("2 小时窗口");
+    expect(compactQuotaWindowLabel(90, zh)).toBe("90 分钟窗口");
+    const snapshot = snapshotFixture({
+      provider_id: "codex",
+      display_name: "Codex",
+      status: "ready",
+      groups: [
+        {
+          id: "codex",
+          name: "Codex",
+          windows: [
+            windowFixture({
+              id: "weekly",
+              window_minutes: 10_080,
+              remaining_percent: 78,
+              used_percent: 22,
+            }),
+            windowFixture({
+              id: "5h",
+              window_minutes: 300,
+              remaining_percent: 84,
+              used_percent: 16,
+            }),
+          ],
+        },
+        {
+          id: "other",
+          name: "Other",
+          windows: [
+            windowFixture({
+              id: "other-5h",
+              window_minutes: 300,
+              remaining_percent: 20,
+              used_percent: 80,
+            }),
+          ],
+        },
+      ],
+    });
+    expect(compactQuotaWindows(snapshot)).toEqual([
+      {
+        minutes: 300,
+        remaining: 20,
+        displayPercent: 20,
+        tone: "warning",
+      },
+      {
+        minutes: 10_080,
+        remaining: 78,
+        displayPercent: 78,
+        tone: "ok",
+      },
+    ]);
+    expect(
+      compactQuotaWindows(
+        snapshotFixture({
+          provider_id: "codex",
+          display_name: "Codex",
+          status: "ready",
+          groups: [],
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("filters plan labels and decides detail availability", () => {
+    const t: Translate = (source, vars) => translate("en", source, vars);
+    const ready = (remaining: number | null) =>
+      snapshotFixture({
+        provider_id: "codex",
+        display_name: "Codex",
+        status: "ready",
+        plan: " plus ",
+        groups:
+          remaining === null
+            ? []
+            : [
+                {
+                  id: "codex",
+                  name: "Codex",
+                  windows: [
+                    windowFixture({
+                      id: "5h",
+                      window_minutes: 300,
+                      remaining_percent: remaining,
+                      used_percent: 100 - remaining,
+                    }),
+                  ],
+                },
+              ],
+      });
+    expect(quotaPickerPlanLabel(null)).toBeNull();
+    expect(quotaPickerPlanLabel(undefined)).toBeNull();
+    expect(quotaPickerPlanLabel(ready(80))).toBe("Plus");
+    expect(
+      quotaPickerPlanLabel(
+        snapshotFixture({
+          provider_id: "opencode",
+          display_name: "OpenCode",
+          status: "unsupported",
+          plan: "Ignored",
+        }),
+      ),
+    ).toBeNull();
+    expect(quotaPickerHasDetails(ready(80))).toBe(true);
+    expect(quotaPickerHasDetails(ready(null))).toBe(false);
+    const errorWithCached = { ...ready(80), status: "error" as const };
+    expect(quotaPickerHasDetails(errorWithCached)).toBe(false);
+    expect(quotaPickerHasDetails({ ...errorWithCached, stale: true })).toBe(
+      true,
+    );
+    expect(
+      quotaPickerHasDetails({
+        ...ready(null),
+        status: "error" as const,
+        stale: true,
+      }),
+    ).toBe(false);
+    expect(quotaPickerHasDetails(undefined)).toBe(false);
+    expect(compactQuotaSummary(errorWithCached, t)).toEqual({
+      summary: "5h 80%",
+      tone: "ok",
+      low: false,
+    });
+  });
+
+  it("formats stale inline and warning copy with zh mappings", () => {
+    const now = 1_800_000_000_000;
+    const en: Translate = (source, vars) => translate("en", source, vars);
+    const zh: Translate = (source, vars) => translate("zh", source, vars);
+    expect(quotaPickerStaleInlineNote(now - 120_000, now, en)).toBe(
+      "Read failed · cached 2 min ago",
+    );
+    expect(quotaPickerStaleInlineNote(null, now, en)).toBe("Read failed");
+    expect(quotaPickerStaleInlineNote(now - 120_000, now, zh)).toBe(
+      "读取失败 · 沿用 2 分钟前结果",
+    );
+    expect(quotaStaleWarningCopy(now - 120_000, now, en)).toBe(
+      "Read failed; using the successful result from 2 min ago. Close and click Refresh quota in the footer to retry.",
+    );
+    expect(quotaStaleWarningCopy(null, now, en)).toBe("Read failed");
+    expect(quotaStaleWarningCopy(now - 120_000, now, zh)).toBe(
+      "读取失败，沿用 2 分钟前的成功结果；可关闭后点底栏「刷新额度」重试。",
+    );
+    expect(zh("5h")).toBe("5 小时");
+    expect(zh("Daily")).toBe("每日");
+    expect(zh("Weekly")).toBe("每周");
+    expect(zh("Primary")).toBe("主要");
+    expect(zh("{hours}h window", { hours: 2 })).toBe("2 小时窗口");
+    expect(zh("{minutes}m window", { minutes: 45 })).toBe("45 分钟窗口");
+    expect(zh("Plan · remaining")).toBe("官方套餐 · 剩余");
+    expect(zh("Official plan · this host")).toBe("官方套餐 · 本机账号");
+    expect(zh("Read failed · cached {age}", { age: "2 分钟前" })).toBe(
+      "读取失败 · 沿用 2 分钟前结果",
+    );
+    expect(
+      zh(
+        "Read failed; using the successful result from {age}. Close and click Refresh quota in the footer to retry.",
+        { age: "2 分钟前" },
+      ),
+    ).toBe(
+      "读取失败，沿用 2 分钟前的成功结果；可关闭后点底栏「刷新额度」重试。",
+    );
+    expect(
+      zh(
+        "Inline shows Gemini Models; all groups and windows for this account are listed here.",
+      ),
+    ).toBe("行内仅显示 Gemini Models；此处列出该账号的全部分组与窗口。");
+    expect(zh("{hours}h", { hours: 2 })).toBe("2小时");
+    expect(zh("{minutes}m", { minutes: 5 })).toBe("5分钟");
+  });
 });
 
 describe("startup official-plan quota refresh", () => {
@@ -1880,9 +2386,13 @@ describe("startup official-plan quota refresh", () => {
     expect(fakes.getProviderQuotas).not.toHaveBeenCalled();
 
     const agents = await openModels(user);
-    expect(
-      within(agents).getByRole("option", { name: "Codex" }),
-    ).toHaveTextContent("5h 84% · Weekly 78%");
+    const codex = within(agents).getByRole("option", { name: "Codex" });
+    const windows = codex.querySelectorAll("[data-picker-quota-window]");
+    expect(windows).toHaveLength(2);
+    expect(windows[0]).toHaveTextContent("5h");
+    expect(windows[0]).toHaveTextContent("84%");
+    expect(windows[1]).toHaveTextContent("Weekly");
+    expect(windows[1]).toHaveTextContent("78%");
     expect(fakes.refreshProviderQuotas).toHaveBeenCalledTimes(1);
     expect(fakes.getProviderQuotas).not.toHaveBeenCalled();
 
