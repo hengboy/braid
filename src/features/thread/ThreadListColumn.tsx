@@ -455,12 +455,14 @@ function activeHostRowCount(view: ResolvedHostView): number {
  * for one fixed Pinned section outside the scroll area, above the projects
  * heading, newest pin first. Remaining active conversations are grouped under
  * collapsible project headers (with No Project
- * last only when non-empty); within each group non-done conversations keep
- * newest-creation order and done conversations follow ordered by newest
- * completion, so opening or refreshing a conversation never reshuffles it.
- * In-flight conversations and the conversations a host restart interrupted
- * stay inside their own project group in that same order, so an in-flight run
- * never leaves the project the reader is watching. Grouped cards omit the
+ * last only when non-empty); within each group in-flight (`preparing`,
+ * `working`, `waiting_approval`) and restart-interrupted conversations come
+ * first by newest creation, then the remaining non-done conversations by
+ * newest creation, then done conversations by newest completion, so opening or
+ * refreshing a conversation never reshuffles it. In-flight conversations and
+ * the conversations a host restart interrupted stay inside their own project
+ * group with that same order, so an in-flight run never leaves the project the
+ * reader is watching while still sitting above idle rows. Grouped cards omit the
  * redundant project label while cross-project Pinned cards retain full
  * three-row cards and Archived rows collapse to one
  * compact title row that still carries the in-flight running mark beside the

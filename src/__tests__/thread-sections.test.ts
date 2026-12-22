@@ -165,6 +165,48 @@ describe("project-grouped thread sections", () => {
     ).toEqual([newer.thread_id, older.thread_id, idle.thread_id]);
   });
 
+  it("orders in-flight and restart-interrupted conversations above newer idle rows", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const olderRunning = thread(
+      "018f0b6e-1c00-7000-8000-000000000001",
+      "proj-a",
+      { status: "working", updated_at: 100 },
+    );
+    const middleInterrupted = thread(
+      "018f0b6e-1c01-7000-8000-000000000002",
+      "proj-a",
+      { status: "interrupted", updated_at: 200 },
+    );
+    const newerIdle = thread("018f0b6e-1c02-7000-8000-000000000003", "proj-a", {
+      status: "idle",
+      updated_at: 900,
+    });
+    const newestWaiting = thread(
+      "018f0b6e-1c03-7000-8000-000000000004",
+      "proj-a",
+      { status: "waiting_approval", updated_at: 300 },
+    );
+    const done = thread("018f0b6e-1c04-7000-8000-000000000005", "proj-a", {
+      status: "idle",
+      updated_at: 950,
+    });
+
+    const result = buildProjectGroups(
+      projects,
+      [olderRunning, newerIdle, newestWaiting, done, middleInterrupted],
+      undefined,
+      { [done.thread_id]: 1_000 },
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      newestWaiting.thread_id,
+      middleInterrupted.thread_id,
+      olderRunning.thread_id,
+      newerIdle.thread_id,
+      done.thread_id,
+    ]);
+  });
+
   it("orders done conversations after non-done ones by newest completion time", () => {
     const projects = [project("proj-a", "Alpha")];
     const oldest = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a");
@@ -228,14 +270,15 @@ describe("project-grouped thread sections", () => {
 
     // Pin membership wins over the project group, so a pinned running
     // conversation still sits in Pinned with its run status; unpinned
-    // in-flight conversations stay in their project group in newest order.
+    // in-flight conversations stay in their project group and sort first in
+    // newest-creation order.
     expect(ids(result.pinned)).toEqual([
       "pinned-working",
       "pinned-new",
       "pinned-old",
     ]);
     const alpha = at(result.groups, 0);
-    expect(ids(alpha.threads)).toEqual(["newest", "working", "older"]);
+    expect(ids(alpha.threads)).toEqual(["working", "newest", "older"]);
     expect(alpha.count).toBe(3);
     expect(alpha.statusDot).toBe("accent");
     expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);

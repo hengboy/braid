@@ -1256,8 +1256,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 28,
-        "all twenty-eight migrations must be recorded once"
+        applied, 29,
+        "all twenty-nine migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1293,9 +1293,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "25".to_string(),
             "26".to_string(),
             "27".to_string(),
-            "28".to_string()
+            "28".to_string(),
+            "29".to_string()
         ],
-        "all twenty-eight migrations must be recorded once"
+        "all twenty-nine migrations must be recorded once"
     );
 
     let decoded = second
@@ -1737,8 +1738,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        28,
-        "all twenty-eight migrations must be recorded"
+        29,
+        "all twenty-nine migrations must be recorded"
     );
 }
 
@@ -3043,6 +3044,21 @@ async fn migration_adds_defaulted_hidden_project_and_nullable_archived_thread_co
     assert!(
         thread_columns.iter().any(|name| name == "archived_at"),
         "proj_threads must expose an archived_at column"
+    );
+    assert!(
+        thread_columns.iter().any(|name| name == "completed_at"),
+        "proj_threads must expose a completed_at column"
+    );
+    let completed_notnull = storage
+        .read_string_column(
+            "SELECT \"notnull\" FROM pragma_table_info('proj_threads') WHERE name = 'completed_at'",
+        )
+        .await
+        .expect("completed_at notnull metadata");
+    assert_eq!(
+        completed_notnull,
+        vec!["0"],
+        "completed_at must be nullable for pre-existing rows"
     );
 
     // The new column is defaulted: an ordinary registration stays visible.

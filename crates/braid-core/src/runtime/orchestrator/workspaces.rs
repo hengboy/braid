@@ -2905,9 +2905,10 @@ impl Actor {
                 cancelled_turns.push(cancelled);
             }
             sqlx::query(
-                "UPDATE proj_threads SET status = 'idle', queue_held = 0, updated_at = ? \
-                 WHERE thread_id = ?",
+                "UPDATE proj_threads SET status = 'idle', completed_at = ?, queue_held = 0, \
+                 updated_at = ? WHERE thread_id = ?",
             )
+            .bind(now)
             .bind(now)
             .bind(thread_id)
             .execute(&mut **transaction)

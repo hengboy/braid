@@ -2309,3 +2309,124 @@ async fn failed_overflow_turn_persists_prefix_digest_without_tail() {
     );
     rig.handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn completed_at_tracks_idle_completion_and_clears_while_active_or_failed() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::TextDelta {
+                text: "first answer".to_owned(),
+                segment_id: None,
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let before_first = now_ms();
+    let first = rig.send("completed-at-first", "first run").await;
+    assert_eq!(first.status, CommandStatus::Accepted);
+    let first_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_id, TurnStatus::Completed).await);
+
+    let after_first = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(after_first.status, ThreadStatus::Idle);
+    let first_completed_at = after_first
+        .completed_at
+        .expect("a completed run must persist completed_at");
+    assert!(
+        first_completed_at >= before_first,
+        "completed_at must come from the host clock"
+    );
+
+    // Gate the next turn before it reports TurnStarted so the preparing window is observable.
+    rig.provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: "second answer".to_owned(),
+            segment_id: None,
+        }],
+        ..Default::default()
+    });
+    let second = rig.send("completed-at-second", "second run").await;
+    assert_eq!(second.status, CommandStatus::Accepted);
+    let second_id = second.data["turn_id"].as_str().expect("turn id").to_owned();
+
+    let wait_storage = rig.storage.clone();
+    let wait_tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        thread.status == ThreadStatus::Preparing && thread.completed_at.is_none()
+                    })
+            }
+        })
+        .await,
+        "starting another run must clear completed_at while preparing"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rig.provider.release_start();
+    assert!(rig.status(&second_id, TurnStatus::Completed).await);
+
+    let after_second = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(after_second.status, ThreadStatus::Idle);
+    let second_completed_at = after_second
+        .completed_at
+        .expect("the second completed run must persist completed_at");
+    assert!(
+        second_completed_at > first_completed_at,
+        "a later completion must record a newer host timestamp"
+    );
+
+    rig.provider.queue_turn(MockTurnScript {
+        fail: Some(("provider_error".to_owned(), "boom".to_owned())),
+        ..Default::default()
+    });
+    let failed = rig.send("completed-at-failed", "third run").await;
+    assert_eq!(failed.status, CommandStatus::Accepted);
+    let failed_id = failed.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&failed_id, TurnStatus::Failed).await);
+
+    let wait_storage = rig.storage.clone();
+    let wait_tid = rig.tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        thread.status == ThreadStatus::Error && thread.completed_at.is_none()
+                    })
+            }
+        })
+        .await,
+        "a failed run must clear completed_at"
+    );
+
+    rig.handle.shutdown().await;
+}

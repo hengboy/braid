@@ -248,17 +248,17 @@ describe("Braid workbench app flow — part 1", () => {
       expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(3),
     );
     const cards = sidebar.querySelectorAll("[data-thread-card]");
-    // The in-flight row stays under its own project group in the same
-    // newest-creation order as every other project conversation.
+    // The in-flight row stays under its own project group and sorts above
+    // idle rows in newest-creation order.
     expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
-      "Alpha one",
       "Alpha two",
+      "Alpha one",
       "Beta one",
     ]);
     expect(cards[0]).toHaveAttribute("data-project-id", "proj-1");
     expect(cards[1]).toHaveAttribute("data-project-id", "proj-1");
     expect(cards[2]).toHaveAttribute("data-project-id", "proj-2");
-    expect(cards[1]?.closest('[data-inbox-section="working"]')).toBeNull();
+    expect(cards[0]?.closest('[data-inbox-section="working"]')).toBeNull();
     expect(
       within(sidebar).queryByRole("region", { name: "Working" }),
     ).toBeNull();
