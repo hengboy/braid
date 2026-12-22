@@ -408,9 +408,50 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
     ) -> Result<Outcome, CoreError> {
+        self.delete_thread_rows(transaction, thread_id, None).await
+    }
+    /// Remove an archived thread only while it is still archived and, when a cutoff is supplied,
+    /// archived at or before that cutoff.
+    ///
+    /// The archived state is validated inside the same transaction that deletes the rows, so a
+    /// thread that was unarchived after the caller's pre-check is left untouched.
+    pub(super) async fn plan_thread_cleanup(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        archived_before: Option<i64>,
+    ) -> Result<Outcome, CoreError> {
+        self.delete_thread_rows(transaction, thread_id, Some(archived_before))
+            .await
+    }
+    /// Delete one thread, optionally requiring it to still be archived at or before a cutoff.
+    async fn delete_thread_rows(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        archived_guard: Option<Option<i64>>,
+    ) -> Result<Outcome, CoreError> {
         let Some(thread) = load_thread(transaction, thread_id).await? else {
             return Ok(thread_not_found(thread_id));
         };
+        if let Some(archived_before) = archived_guard {
+            let Some(archived_at) = thread.archived_at else {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "thread is no longer archived",
+                ));
+            };
+            if let Some(cutoff) = archived_before
+                && archived_at > cutoff
+            {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::InvalidState,
+                    "thread is not past the retention period",
+                ));
+            }
+        }
         if thread_has_active_turns(transaction, thread_id).await? {
             return Ok(thread_lifecycle_busy(thread_id, "deleted"));
         }

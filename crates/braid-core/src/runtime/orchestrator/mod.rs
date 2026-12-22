@@ -1855,7 +1855,7 @@ impl Actor {
         // Snapshot provider sessions before the rows disappear; the actual close is dispatched
         // detached only after the delete transaction commits.
         let prepared_thread_close = match &envelope.command {
-            Command::ThreadDelete { thread_id } => {
+            Command::ThreadDelete { thread_id } | Command::ThreadCleanup { thread_id, .. } => {
                 self.prepare_thread_session_close(thread_id).await
             }
             _ => None,
@@ -1980,6 +1980,13 @@ impl Actor {
             }
             Command::ThreadDelete { thread_id } => {
                 self.plan_thread_delete(&mut transaction, &thread_id)
+                    .await?
+            }
+            Command::ThreadCleanup {
+                thread_id,
+                archived_before,
+            } => {
+                self.plan_thread_cleanup(&mut transaction, &thread_id, archived_before)
                     .await?
             }
             Command::ProjectDelete { project_id } => {

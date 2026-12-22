@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
-    TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{ApprovalDecision, PermissionMode};
@@ -22,6 +22,7 @@ use braid_protocol::host::{
 use tokio::sync::mpsc;
 
 use crate::acp::client::{AcpClientEngine, AcpTurnLaunch};
+use crate::agent_session_cleanup;
 use crate::executable;
 use crate::process::WatchdogTimeouts;
 
@@ -364,6 +365,22 @@ impl ProviderAdapter for AntigravityAdapter {
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         self.engine.close_session(session_id).await
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        agent_session_cleanup::validate_session_id(session_id).map_err(AdapterError::Internal)?;
+        let args = vec![
+            "conversations".to_owned(),
+            "clean".to_owned(),
+            "-y".to_owned(),
+            session_id.to_owned(),
+        ];
+        agent_session_cleanup::run_cleanup_command(&self.program, &args, &self.env, home).await?;
+        Ok(ProviderSessionCleanup::Deleted { removed: 1 })
     }
 }
 

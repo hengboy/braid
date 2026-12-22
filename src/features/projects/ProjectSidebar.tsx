@@ -16,7 +16,11 @@ import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { type SidebarHostGroup, ThreadListColumn } from "../thread";
+import {
+  type ArchivedCleanupHttp,
+  type SidebarHostGroup,
+  ThreadListColumn,
+} from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -58,6 +62,8 @@ export type ProjectSidebarProps = {
   noProjectProject?: Project | null;
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
+  /** Optional archived-session cleanup HTTP surface for the active host. */
+  archivedCleanupHttp?: ArchivedCleanupHttp;
   storedArchivedThreads?: Thread[];
   /**
    * Thread ids whose last run finished and whose card has not been opened,
@@ -139,6 +145,7 @@ export function ProjectSidebar({
   noProjectThreads,
   noProjectProject,
   archivedThreads,
+  archivedCleanupHttp,
   storedArchivedThreads,
   doneThreadTimes,
   backgroundRunningThreadIds,
@@ -360,6 +367,7 @@ export function ProjectSidebar({
         noProjectThreads={noProjectThreads}
         noProjectProject={noProjectProject}
         archivedThreads={archivedThreads}
+        archivedCleanupHttp={archivedCleanupHttp}
         storedArchivedThreads={storedArchivedThreads}
         doneThreadTimes={doneThreadTimes}
         backgroundRunningThreadIds={backgroundRunningThreadIds}

@@ -86,6 +86,7 @@ export type ThreadActionsMenuProps = {
   onCopy: (target: ThreadCopyTarget) => void;
   onArchive: () => void;
   onUnarchive: () => void;
+  onCleanupArchived?: () => void;
   onDelete: () => void;
   onOpenChange?: (open: boolean) => void;
 };
@@ -108,6 +109,7 @@ export function ThreadActionsMenu({
   onCopy,
   onArchive,
   onUnarchive,
+  onCleanupArchived,
   onDelete,
   onOpenChange,
 }: ThreadActionsMenuProps) {
@@ -203,6 +205,14 @@ export function ThreadActionsMenu({
       >
         {archived ? t("Unarchive") : t("Archive")}
       </MenuItem>
+      {archived && onCleanupArchived ? (
+        <MenuItem
+          icon={<Trash2 className="size-3.5" />}
+          onClick={onCleanupArchived}
+        >
+          {t("Clean up now")}
+        </MenuItem>
+      ) : null}
       <MenuSeparator />
       <MenuItem icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
         {t("Delete")}

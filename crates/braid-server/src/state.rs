@@ -180,6 +180,9 @@ pub struct ServerState {
     browser_capabilities: OnceLock<BrowserCapabilities>,
     /// Lazily started token-scoped loopback preview listener.
     pub(crate) preview: tokio::sync::OnceCell<Arc<PreviewService>>,
+    /// Serializes archived-session cleanup so manual and scheduled passes never delete one thread
+    /// twice.
+    pub(crate) archived_session_cleanup_lock: tokio::sync::Mutex<()>,
 }
 
 impl ServerState {
@@ -266,6 +269,7 @@ impl ServerState {
             browser_gateway: OnceLock::new(),
             browser_capabilities: OnceLock::new(),
             preview: tokio::sync::OnceCell::new(),
+            archived_session_cleanup_lock: tokio::sync::Mutex::new(()),
         })
     }
 

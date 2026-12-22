@@ -342,6 +342,17 @@ pub enum AdapterError {
     Internal(String),
 }
 
+/// Outcome of deleting a provider's local session records for an archived Braid thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderSessionCleanup {
+    /// Local records were permanently removed; `removed` counts the deleted artifacts.
+    Deleted { removed: u32 },
+    /// No local records were found for the session id.
+    NotFound,
+    /// The adapter does not support removing local session records.
+    Unsupported,
+}
+
 /// Drives one agent provider for a running turn.
 ///
 /// Implementations own their subprocess and stream normalised events through the channel handed to
@@ -516,6 +527,20 @@ pub trait ProviderAdapter: Send + Sync {
             self.close_session(session_id).await?;
         }
         Ok(())
+    }
+
+    /// Permanently delete the provider's local session records for one session, including child
+    /// (subagent) records where the provider keeps them.
+    ///
+    /// The runtime calls this only while cleaning up an archived thread, and a failure here must
+    /// not prevent the Braid thread itself from being deleted. Adapters that keep no local records
+    /// or cannot safely remove them keep the default unsupported answer.
+    async fn delete_session_records(
+        &self,
+        _home: &Path,
+        _session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        Ok(ProviderSessionCleanup::Unsupported)
     }
 
     /// Produce short text such as a thread title with the provider's fastest model.

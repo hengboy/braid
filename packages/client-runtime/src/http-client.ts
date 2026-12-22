@@ -1,5 +1,7 @@
 import type {
   AgentExtensionList,
+  ArchivedSessionCleanupResponse,
+  ArchivedSessionCleanupRules,
   AttachmentInfo,
   AttachmentsResponse,
   AuthTokenInfo,
@@ -49,6 +51,7 @@ import type {
   Thread,
   ThreadSearchResponse,
   Turn,
+  UpdateArchivedSessionCleanupRulesRequest,
   UpdateNetworkProxyRequest,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
@@ -558,6 +561,43 @@ export class HttpClient {
       "/api/archived-threads",
     );
     return response.threads;
+  }
+
+  /** Host-wide automatic archived-session cleanup rule state. */
+  getArchivedSessionCleanupRules(): Promise<ArchivedSessionCleanupRules> {
+    return this.send<ArchivedSessionCleanupRules>(
+      "GET",
+      "/api/archived-session-cleanup-rules",
+    );
+  }
+
+  /** Updates the automatic archived-session cleanup settings. */
+  updateArchivedSessionCleanupRules(
+    rules: UpdateArchivedSessionCleanupRulesRequest,
+  ): Promise<ArchivedSessionCleanupRules> {
+    return this.send<ArchivedSessionCleanupRules>(
+      "PATCH",
+      "/api/archived-session-cleanup-rules",
+      rules,
+    );
+  }
+
+  /** Deletes every archived session past the retention period. */
+  cleanupExpiredArchivedSessions(): Promise<ArchivedSessionCleanupResponse> {
+    return this.send<ArchivedSessionCleanupResponse>(
+      "POST",
+      "/api/archived-sessions/cleanup-expired",
+    );
+  }
+
+  /** Deletes one archived session with its agent state and worktree. */
+  cleanupArchivedSession(
+    threadId: string,
+  ): Promise<ArchivedSessionCleanupResponse> {
+    return this.send<ArchivedSessionCleanupResponse>(
+      "POST",
+      `/api/archived-sessions/${encodeURIComponent(threadId)}/cleanup`,
+    );
   }
 
   /** Background tasks still running across every thread of the host. */

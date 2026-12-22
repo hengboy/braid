@@ -14,15 +14,15 @@
 //! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
-    TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
@@ -39,6 +39,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::acp::browser_mcp::{self, BrowserMcpBinding};
+use crate::agent_session_cleanup;
 use crate::executable;
 use crate::process::{
     self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
@@ -1248,6 +1249,15 @@ impl ProviderAdapter for ClaudeCliAdapter {
             runtime.process.terminate().await;
         }
         Ok(())
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        agent_session_cleanup::delete_claude_session_records(home, session_id)
+            .map_err(AdapterError::Internal)
     }
 
     /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.

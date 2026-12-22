@@ -7,6 +7,7 @@
 //! [`assembly`] additionally owns the startup sequence both entry points share, so neither
 //! restates configuration projection, provider registration, runtime ports or workspace bridging.
 
+mod api_archived_session_cleanup;
 mod api_attachments;
 mod api_auth;
 mod api_blobs;
@@ -40,6 +41,9 @@ mod ws_browser;
 pub mod ws_pty;
 pub mod ws_rpc;
 
+pub use api_archived_session_cleanup::{
+    run_archived_session_cleanup_once, spawn_archived_session_cleanup_scheduler,
+};
 pub use api_worktree_resources::spawn_worktree_cleanup_scheduler;
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};

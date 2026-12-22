@@ -354,6 +354,8 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         providers.catalog_updates,
     );
     let cleanup_scheduler = braid_server::spawn_worktree_cleanup_scheduler(Arc::clone(&state));
+    let archived_session_cleanup_scheduler =
+        braid_server::spawn_archived_session_cleanup_scheduler(Arc::clone(&state));
 
     let server = serve_host(state).await.context("bind the host listener")?;
     let bound = server.addr();
@@ -381,6 +383,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     bridge.abort();
     catalog_forwarder.abort();
     cleanup_scheduler.abort();
+    archived_session_cleanup_scheduler.abort();
     server.shutdown().await;
     pty.shutdown().await;
     runtime.shutdown().await;

@@ -418,6 +418,60 @@ pub struct UpdateWorktreeCleanupRulesRequest {
     pub idle_days: u32,
 }
 
+/// Host-wide automatic archived-session cleanup rule state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ArchivedSessionCleanupRules {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub updated_at: i64,
+}
+
+/// Request body for updating the host-wide archived-session cleanup rules.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateArchivedSessionCleanupRulesRequest {
+    pub enabled: bool,
+    pub retention_days: u32,
+}
+
+/// One archived session inspected or removed by archived-session cleanup.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ArchivedSessionCleanupItem {
+    pub thread_id: String,
+    pub title: String,
+    pub provider: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_session_id: Option<String>,
+    pub provider_status: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_detail: Option<String>,
+    pub worktree_status: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub worktree_detail: Option<String>,
+    pub thread_deleted: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+/// Result of one archived-session cleanup run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ArchivedSessionCleanupResponse {
+    pub items: Vec<ArchivedSessionCleanupItem>,
+    pub deleted_threads: u32,
+    pub failed_threads: u32,
+}
+
 /// Worktree resource rows plus the active automatic cleanup rules.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

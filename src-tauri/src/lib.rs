@@ -519,6 +519,8 @@ async fn start_host(
         },
     );
     let _cleanup_scheduler = braid_server::spawn_worktree_cleanup_scheduler(Arc::clone(&state));
+    let _archived_session_cleanup_scheduler =
+        braid_server::spawn_archived_session_cleanup_scheduler(Arc::clone(&state));
     let browser = assembly::browser_gateway(&state);
     let descriptor = host_descriptor(
         &state.identity,

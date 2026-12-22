@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerAck, SteerInput, TurnContext,
-    TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
@@ -36,6 +36,7 @@ use crate::process::{
 };
 
 use crate::acp::browser_mcp::{self, BrowserMcpBinding};
+use crate::agent_session_cleanup;
 
 use super::protocol;
 
@@ -984,6 +985,46 @@ impl ProviderAdapter for CodexAdapter {
             runtime.process.terminate().await;
         }
         Ok(())
+    }
+
+    async fn delete_session_records(
+        &self,
+        home: &Path,
+        session_id: &str,
+    ) -> Result<ProviderSessionCleanup, AdapterError> {
+        agent_session_cleanup::validate_session_id(session_id).map_err(AdapterError::Internal)?;
+        let mut cli_error = None;
+        if let Some(program) = self.program.as_ref() {
+            let program = program.to_string_lossy().into_owned();
+            let args = vec![
+                "delete".to_owned(),
+                "--force".to_owned(),
+                session_id.to_owned(),
+            ];
+            match agent_session_cleanup::run_cleanup_command(&program, &args, &self.env, home).await
+            {
+                Ok(()) => return Ok(ProviderSessionCleanup::Deleted { removed: 1 }),
+                Err(error) => cli_error = Some(error),
+            }
+        }
+        match agent_session_cleanup::delete_codex_session_records(home, session_id) {
+            Ok(ProviderSessionCleanup::Deleted { removed }) => match cli_error {
+                Some(error) => Err(AdapterError::Protocol(format!(
+                    "codex delete failed after removing {removed} local rollout file(s); \
+                     subagent sessions or provider state may remain: {error}"
+                ))),
+                None => Err(AdapterError::Unsupported(format!(
+                    "codex executable not found; removed {removed} local rollout file(s), \
+                     provider session cleanup is incomplete"
+                ))),
+            },
+            Ok(ProviderSessionCleanup::NotFound) => match cli_error {
+                Some(error) => Err(error),
+                None => Ok(ProviderSessionCleanup::NotFound),
+            },
+            Ok(other) => Ok(other),
+            Err(error) => Err(AdapterError::Internal(error)),
+        }
     }
 
     /// Reap completed idle children on the adapter's configured `idle_process_reap_secs` budget.

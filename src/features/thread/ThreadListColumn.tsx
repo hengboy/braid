@@ -14,6 +14,7 @@ import {
   Laptop,
   Server,
   SquarePen,
+  Trash2,
 } from "lucide-react";
 import {
   createContext,
@@ -29,6 +30,11 @@ import { StatusIcon } from "@/components/agentic/status-icon";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import {
+  ArchivedCleanupDialog,
+  type ArchivedCleanupHttp,
+  ArchivedThreadCleanupDialog,
+} from "./ArchivedCleanupDialog";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ThreadContextMenu } from "./ThreadContextMenu";
 import type { ThreadErrorHint } from "./ThreadErrorPeek";
@@ -202,6 +208,8 @@ export type ThreadListColumnProps = {
   noProjectProject?: Project | null;
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
+  /** Optional cleanup HTTP surface for the active host's archived sessions. */
+  archivedCleanupHttp?: ArchivedCleanupHttp;
   /** Locally committed archived rows when the host has no archive route. */
   storedArchivedThreads?: Thread[];
   /**
@@ -503,6 +511,7 @@ export function ThreadListColumn({
   noProjectThreads,
   noProjectProject,
   archivedThreads,
+  archivedCleanupHttp,
   storedArchivedThreads,
   doneThreadTimes,
   backgroundRunningThreadIds,
@@ -550,8 +559,15 @@ export function ThreadListColumn({
     nonce: number;
   } | null>(null);
   const [projectCopyError, setProjectCopyError] = useState<string | null>(null);
+  const [cleanupTargets, setCleanupTargets] = useState<
+    readonly Thread[] | null
+  >(null);
+  const [cleanupThread, setCleanupThread] = useState<Thread | null>(null);
 
   const groupedMode = hostGroups !== undefined;
+  const canCleanupArchived = (view: ResolvedHostView): boolean =>
+    archivedCleanupHttp !== undefined &&
+    (view.hostId === null || view.hostId === selectedHostId);
 
   const legacyFlatThreads = useMemo(() => {
     const rows = threadsByProject
@@ -808,6 +824,9 @@ export function ThreadListColumn({
         }
         onUnarchive={(threadId) =>
           invokeHost1(view.hostId, onUnarchiveThread, threadId)
+        }
+        onCleanupArchived={
+          canCleanupArchived(view) ? () => setCleanupThread(thread) : undefined
         }
         onRename={(threadId, title) =>
           invokeHost2(view.hostId, onRenameThread, threadId, title)
@@ -1241,37 +1260,57 @@ export function ThreadListColumn({
       </div>
     ) : null;
     const header = (
-      <button
-        type="button"
-        aria-expanded={expanded}
-        data-host-archived={view.hostId ?? undefined}
-        onClick={onToggle}
-        className={cn(
-          "flex w-full items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[13px] font-semibold transition-colors",
-          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-          "text-muted-foreground hover:text-foreground",
-        )}
-      >
-        <span className="min-w-0 truncate">{t("Archived")}</span>
-        <span
-          aria-hidden="true"
-          className="rounded-full bg-foreground/5 px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground/80"
+      <div className="flex w-full items-center gap-1">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-host-archived={view.hostId ?? undefined}
+          onClick={onToggle}
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[13px] font-semibold transition-colors",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            "text-muted-foreground hover:text-foreground",
+          )}
         >
-          {view.archivedList.length}
-        </span>
-        <span className="flex-1" />
-        {expanded ? (
-          <ChevronDown
+          <span className="min-w-0 truncate">{t("Archived")}</span>
+          <span
             aria-hidden="true"
-            className="size-3 shrink-0 text-muted-foreground/80"
-          />
-        ) : (
-          <ChevronRight
-            aria-hidden="true"
-            className="size-3 shrink-0 text-muted-foreground/80"
-          />
-        )}
-      </button>
+            className="rounded-full bg-foreground/5 px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground/80"
+          >
+            {view.archivedList.length}
+          </span>
+          <span className="flex-1" />
+          {expanded ? (
+            <ChevronDown
+              aria-hidden="true"
+              className="size-3 shrink-0 text-muted-foreground/80"
+            />
+          ) : (
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3 shrink-0 text-muted-foreground/80"
+            />
+          )}
+        </button>
+        {canCleanupArchived(view) ? (
+          <button
+            type="button"
+            aria-label={t("Clean up archived sessions")}
+            title={t("Clean up archived sessions")}
+            onClick={(event) => {
+              event.stopPropagation();
+              setCleanupTargets(view.archivedList);
+            }}
+            className={cn(
+              "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors",
+              "hover:bg-surface-muted hover:text-foreground",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            )}
+          >
+            <Trash2 aria-hidden="true" className="size-3.5" />
+          </button>
+        ) : null}
+      </div>
     );
     return (
       <section
@@ -1343,6 +1382,31 @@ export function ThreadListColumn({
       }}
     />
   );
+
+  const cleanupDialogs = archivedCleanupHttp ? (
+    <>
+      <ArchivedCleanupDialog
+        open={cleanupTargets !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCleanupTargets(null);
+          }
+        }}
+        http={archivedCleanupHttp}
+        archivedThreads={cleanupTargets ?? []}
+      />
+      <ArchivedThreadCleanupDialog
+        open={cleanupThread !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCleanupThread(null);
+          }
+        }}
+        http={archivedCleanupHttp}
+        thread={cleanupThread}
+      />
+    </>
+  ) : null;
 
   if (groupedMode) {
     const showHostHeaders = true;
@@ -1499,6 +1563,7 @@ export function ThreadListColumn({
           ) : null}
         </div>
         {contextMenu}
+        {cleanupDialogs}
       </section>
     );
   }
@@ -1530,6 +1595,7 @@ export function ThreadListColumn({
           : null,
       )}
       {contextMenu}
+      {cleanupDialogs}
     </section>
   );
 }

@@ -261,6 +261,7 @@ export type ThreadRowProps = {
   onUnpin?: (threadId: string) => void;
   onArchive?: (threadId: string) => void;
   onUnarchive?: (threadId: string) => void;
+  onCleanupArchived?: (threadId: string) => void;
   onRename?: (threadId: string, title: string) => void;
   onFork?: (threadId: string) => void;
   onDismissMergeConflict?: (threadId: string) => void;
@@ -308,6 +309,7 @@ export function ThreadRow({
   onUnpin,
   onArchive,
   onUnarchive,
+  onCleanupArchived,
   onRename,
   onFork,
   onDismissMergeConflict,
@@ -935,6 +937,11 @@ export function ThreadRow({
               onCopy={(target) => void copyValue(target)}
               onArchive={() => onArchive?.(thread.thread_id)}
               onUnarchive={() => onUnarchive?.(thread.thread_id)}
+              onCleanupArchived={
+                onCleanupArchived
+                  ? () => onCleanupArchived(thread.thread_id)
+                  : undefined
+              }
               onDelete={() => setConfirmingDelete(true)}
               onOpenChange={setMenuOpen}
             />
