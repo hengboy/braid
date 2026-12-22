@@ -29,6 +29,11 @@ export {
 } from "./ThreadSearchDialog";
 export { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
 export {
+  hostScopedKey,
+  type SidebarHostGroup,
+  type SidebarHostStatus,
+} from "./thread-sections";
+export {
   type ThreadSearchHttp,
   type ThreadSearchMode,
   type UseThreadSearchOptions,

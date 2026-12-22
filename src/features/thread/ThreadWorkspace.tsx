@@ -23,7 +23,7 @@ import type {
   Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { FolderOpen, Info } from "lucide-react";
+import { FolderOpen, Info, Lock } from "lucide-react";
 import {
   type ReactNode,
   useCallback,
@@ -113,6 +113,42 @@ function storedDraftInput(
       ? { permissionMode: draft.permissionMode }
       : {}),
   };
+}
+
+/** Non-interactive composer replacement shown while the active host is offline. */
+function OfflineReadOnlyNotice() {
+  const t = useT();
+  return (
+    <div
+      role="status"
+      data-testid="offline-readonly-notice"
+      className="mx-auto flex w-full max-w-3xl items-center gap-2 rounded-card border border-border bg-surface-muted px-3 py-2 text-sm text-muted-foreground"
+    >
+      <Lock aria-hidden="true" className="size-4 shrink-0" />
+      <span>
+        {t(
+          "Host is offline. This conversation is read-only; reconnect to continue.",
+        )}
+      </span>
+    </div>
+  );
+}
+
+/** Banner shown above the workspace body while the active host is offline. */
+function OfflineReadOnlyBanner() {
+  const t = useT();
+  return (
+    <div
+      role="status"
+      data-testid="offline-readonly-banner"
+      className="mx-4 mt-2 flex items-center gap-2 rounded-md border border-warning/60 bg-warning-surface px-3 py-2 text-xs text-foreground"
+    >
+      <Lock aria-hidden="true" className="size-3.5 shrink-0 text-warning" />
+      <p className="min-w-0 flex-1">
+        {t("Host is offline. You are viewing cached conversations read-only.")}
+      </p>
+    </div>
+  );
 }
 
 /** One thread-scoped browser notice rendered above the conversation timeline. */
@@ -241,6 +277,11 @@ export type ThreadWorkspaceProps = {
   hostName?: string;
   /** Connection state of the active host, shown as a read-only status dot. */
   hostStatus?: HostConnectionStatus;
+  /**
+   * Whether the active host is offline; both composer regions become a
+   * non-interactive read-only notice while the timeline stays visible.
+   */
+  offlineReadOnly?: boolean;
   /** First snapshot for the selected thread is still loading. */
   stepsLoading?: boolean;
   /** The selected thread projection may be stale after a sync failure. */
@@ -544,6 +585,7 @@ export function ThreadWorkspace({
   activeHostId,
   hostName,
   hostStatus,
+  offlineReadOnly = false,
   stepsLoading,
   stepsStale,
   onRetrySteps,
@@ -699,6 +741,9 @@ export function ThreadWorkspace({
   const submitAndRevealLatest = (
     draft: ComposerDraft,
   ): ReturnType<typeof onComposerSubmit> => {
+    if (offlineReadOnly) {
+      return false;
+    }
     const targetThreadId = threadId;
     const reveal = (accepted: Awaited<ReturnType<typeof onComposerSubmit>>) => {
       if (accepted !== false) {
@@ -714,6 +759,11 @@ export function ThreadWorkspace({
     const outcome = onComposerSubmit(draft);
     return outcome instanceof Promise ? outcome.then(reveal) : reveal(outcome);
   };
+  /** Draft-composer submit path; offline hosts reject before reaching the host. */
+  const submitComposer = (
+    draft: ComposerDraft,
+  ): ReturnType<typeof onComposerSubmit> =>
+    offlineReadOnly ? false : onComposerSubmit(draft);
   /** Local composer input kept per conversation across workspace switches. */
   const composerInputsRef = useRef(new Map<string, ComposerInputState>());
   /** The threadless New Thread composer owns one cache of its own. */
@@ -1170,6 +1220,7 @@ export function ThreadWorkspace({
               </span>
             </div>
           ) : null}
+          {offlineReadOnly ? <OfflineReadOnlyBanner /> : null}
           {agentSetupBanners}
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6 text-center">
             <img
@@ -1225,57 +1276,61 @@ export function ThreadWorkspace({
                 // The snow cap reaches ~12px above the card, so the effect
                 // widens the gap in front of the card instead of letting the
                 // cap and the snowfall sit on the conversation above it.
-                seasonalEffects !== false && "pt-6",
+                seasonalEffects !== false && !offlineReadOnly && "pt-6",
               )}
             >
-              <Composer
-                // Re-targeting the draft (the New Thread picker) remounts it, so
-                // the new conversation still opens with the caret in the field.
-                key={`draft:${draftThread.project_id}`}
-                thread={draftThread}
-                descriptor={descriptor}
-                running={false}
-                focusOnMount
-                branchName={draftBranch}
-                repositoryAvailable={repositoryAvailable}
-                projectBranches={projectBranches}
-                projectBranchesFetching={projectBranchesFetching}
-                projectBranchesError={projectBranchesError}
-                onRefreshProjectBranches={onRefreshProjectBranches}
-                onSubmit={onComposerSubmit}
-                onUploadAttachment={onUploadAttachment}
-                onGetAttachment={onGetAttachment}
-                hosts={hosts}
-                activeHostId={activeHostId}
-                onSelectHost={onSelectHost}
-                onToggleHosts={onToggleHosts}
-                hostsOpen={hostsOpen}
-                onCloseHosts={onCloseHosts}
-                hostSwitcher={hostSwitcher}
-                pendingApprovals={pendingApprovals}
-                projects={projects}
-                selectedProjectId={selectedProjectId}
-                onSelectProject={onSelectProject}
-                onSelectNoProject={onSelectNoProject}
-                onNewProject={onNewProject}
-                onStartThread={startThreadWithDraft}
-                favoriteModels={favoriteModels}
-                onToggleFavoriteModel={onToggleFavoriteModel}
-                onRefreshProviders={onRefreshProviders}
-                providerQuotaHttp={providerQuotaHttp}
-                providerQuotaLocalOnly={providerQuotaLocalOnly}
-                quotaHostId={hostId}
-                onOpenUsage={onOpenUsage}
-                onLoadAgentExtensions={onLoadAgentExtensions}
-                defaults={resolvedDefaults}
-                adoptDefaultsOnChange
-                restorePosture={false}
-                onDefaultsChange={onComposerDefaultsChange}
-                initialInput={initialComposerInput}
-                onInputChange={rememberComposerInput}
-                seasonalEffects={seasonalEffects}
-                onDisableSeasonalEffects={onDisableSeasonalEffects}
-              />
+              {offlineReadOnly ? (
+                <OfflineReadOnlyNotice />
+              ) : (
+                <Composer
+                  // Re-targeting the draft (the New Thread picker) remounts it, so
+                  // the new conversation still opens with the caret in the field.
+                  key={`draft:${draftThread.project_id}`}
+                  thread={draftThread}
+                  descriptor={descriptor}
+                  running={false}
+                  focusOnMount
+                  branchName={draftBranch}
+                  repositoryAvailable={repositoryAvailable}
+                  projectBranches={projectBranches}
+                  projectBranchesFetching={projectBranchesFetching}
+                  projectBranchesError={projectBranchesError}
+                  onRefreshProjectBranches={onRefreshProjectBranches}
+                  onSubmit={submitComposer}
+                  onUploadAttachment={onUploadAttachment}
+                  onGetAttachment={onGetAttachment}
+                  hosts={hosts}
+                  activeHostId={activeHostId}
+                  onSelectHost={onSelectHost}
+                  onToggleHosts={onToggleHosts}
+                  hostsOpen={hostsOpen}
+                  onCloseHosts={onCloseHosts}
+                  hostSwitcher={hostSwitcher}
+                  pendingApprovals={pendingApprovals}
+                  projects={projects}
+                  selectedProjectId={selectedProjectId}
+                  onSelectProject={onSelectProject}
+                  onSelectNoProject={onSelectNoProject}
+                  onNewProject={onNewProject}
+                  onStartThread={startThreadWithDraft}
+                  favoriteModels={favoriteModels}
+                  onToggleFavoriteModel={onToggleFavoriteModel}
+                  onRefreshProviders={onRefreshProviders}
+                  providerQuotaHttp={providerQuotaHttp}
+                  providerQuotaLocalOnly={providerQuotaLocalOnly}
+                  quotaHostId={hostId}
+                  onOpenUsage={onOpenUsage}
+                  onLoadAgentExtensions={onLoadAgentExtensions}
+                  defaults={resolvedDefaults}
+                  adoptDefaultsOnChange
+                  restorePosture={false}
+                  onDefaultsChange={onComposerDefaultsChange}
+                  initialInput={initialComposerInput}
+                  onInputChange={rememberComposerInput}
+                  seasonalEffects={seasonalEffects}
+                  onDisableSeasonalEffects={onDisableSeasonalEffects}
+                />
+              )}
             </div>
           ) : null}
         </section>
@@ -1333,6 +1388,9 @@ export function ThreadWorkspace({
    * untouched.
    */
   const retryTurn = (turn: Turn) => {
+    if (offlineReadOnly) {
+      return;
+    }
     void submitAndRevealLatest({
       text: turn.user_message.text,
       provider: turn.provider,
@@ -1499,7 +1557,7 @@ export function ThreadWorkspace({
     onCloseTerminal,
     onWatchTail: onWatchSetupTail,
     onOpenFork,
-    onRetryTurn: retryTurn,
+    onRetryTurn: offlineReadOnly ? undefined : retryTurn,
   };
   const timelineContent =
     store && hostId ? (
@@ -1636,6 +1694,7 @@ export function ThreadWorkspace({
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {offlineReadOnly ? <OfflineReadOnlyBanner /> : null}
               {agentSetupBanners}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
@@ -1929,57 +1988,61 @@ export function ThreadWorkspace({
                 <span>{t("Stopped by user")}</span>
               </div>
             ) : null}
-            <Composer
-              key={`${thread.thread_id}:${composerEpoch}`}
-              thread={thread}
-              descriptor={descriptor}
-              running={running}
-              focusOnMount={isUnstartedThread(thread, turns)}
-              onStop={activeTurn ? stopActiveTurn : undefined}
-              stopping={stoppingActiveTurn}
-              onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
-              onSubmit={submitAndRevealLatest}
-              workspace={workspace}
-              hideContextBar={!isFreshThread}
-              repositoryAvailable={repositoryAvailable}
-              onToggleHosts={onToggleHosts}
-              hostsOpen={hostsOpen}
-              onCloseHosts={onCloseHosts}
-              hostSwitcher={hostSwitcher}
-              pendingApprovals={pendingApprovals}
-              onUploadAttachment={onUploadAttachment}
-              onGetAttachment={onGetAttachment}
-              hosts={hosts}
-              activeHostId={activeHostId}
-              onSelectHost={onSelectHost}
-              projects={projects}
-              selectedProjectId={selectedProjectId}
-              onSelectProject={onSelectProject}
-              onSelectNoProject={onSelectNoProject}
-              onNewProject={onNewProject}
-              onStartThread={startThreadWithDraft}
-              favoriteModels={favoriteModels}
-              onToggleFavoriteModel={onToggleFavoriteModel}
-              onRefreshProviders={onRefreshProviders}
-              providerQuotaHttp={providerQuotaHttp}
-              providerQuotaLocalOnly={providerQuotaLocalOnly}
-              quotaHostId={hostId}
-              onOpenUsage={onOpenUsage}
-              onLoadAgentExtensions={onLoadAgentExtensions}
-              onDefaultsChange={onComposerDefaultsChange}
-              initialInput={initialComposerInput}
-              onInputChange={rememberComposerInput}
-              seasonalEffects={seasonalEffects}
-              // The floating dismissal control lives in the same band as the
-              // queue bar and the pending-question panels; withholding it while
-              // either is present keeps it off their rows. The Settings switch
-              // still turns the effect off.
-              onDisableSeasonalEffects={
-                queueVisible || pendingQuestions.length > 0
-                  ? undefined
-                  : onDisableSeasonalEffects
-              }
-            />
+            {offlineReadOnly ? (
+              <OfflineReadOnlyNotice />
+            ) : (
+              <Composer
+                key={`${thread.thread_id}:${composerEpoch}`}
+                thread={thread}
+                descriptor={descriptor}
+                running={running}
+                focusOnMount={isUnstartedThread(thread, turns)}
+                onStop={activeTurn ? stopActiveTurn : undefined}
+                stopping={stoppingActiveTurn}
+                onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
+                onSubmit={submitAndRevealLatest}
+                workspace={workspace}
+                hideContextBar={!isFreshThread}
+                repositoryAvailable={repositoryAvailable}
+                onToggleHosts={onToggleHosts}
+                hostsOpen={hostsOpen}
+                onCloseHosts={onCloseHosts}
+                hostSwitcher={hostSwitcher}
+                pendingApprovals={pendingApprovals}
+                onUploadAttachment={onUploadAttachment}
+                onGetAttachment={onGetAttachment}
+                hosts={hosts}
+                activeHostId={activeHostId}
+                onSelectHost={onSelectHost}
+                projects={projects}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={onSelectProject}
+                onSelectNoProject={onSelectNoProject}
+                onNewProject={onNewProject}
+                onStartThread={startThreadWithDraft}
+                favoriteModels={favoriteModels}
+                onToggleFavoriteModel={onToggleFavoriteModel}
+                onRefreshProviders={onRefreshProviders}
+                providerQuotaHttp={providerQuotaHttp}
+                providerQuotaLocalOnly={providerQuotaLocalOnly}
+                quotaHostId={hostId}
+                onOpenUsage={onOpenUsage}
+                onLoadAgentExtensions={onLoadAgentExtensions}
+                onDefaultsChange={onComposerDefaultsChange}
+                initialInput={initialComposerInput}
+                onInputChange={rememberComposerInput}
+                seasonalEffects={seasonalEffects}
+                // The floating dismissal control lives in the same band as the
+                // queue bar and the pending-question panels; withholding it while
+                // either is present keeps it off their rows. The Settings switch
+                // still turns the effect off.
+                onDisableSeasonalEffects={
+                  queueVisible || pendingQuestions.length > 0
+                    ? undefined
+                    : onDisableSeasonalEffects
+                }
+              />
+            )}
           </div>
         )}
       </section>

@@ -130,7 +130,10 @@ import {
   SidebarFooter,
   type SidebarTool,
 } from "../features/projects/SidebarFooter";
-import { SidebarProjectFilter } from "../features/projects/SidebarProjectFilter";
+import {
+  SidebarProjectFilter,
+  type SidebarProjectFilterHostGroup,
+} from "../features/projects/SidebarProjectFilter";
 import { providerQuotaQueryKey } from "../features/provider-quota";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import {
@@ -146,8 +149,13 @@ import {
   type ThreadWorkspaceProps,
 } from "../features/thread/ThreadWorkspace";
 import { useThreadCompletion } from "../features/thread/thread-completion";
-import { groupThreadsByProject } from "../features/thread/thread-sections";
+import {
+  groupThreadsByProject,
+  hostScopedKey,
+  type SidebarHostGroup,
+} from "../features/thread/thread-sections";
 import { turnErrorReason } from "../features/thread/turn-error";
+import type { ThreadSearchHostSource } from "../features/thread/useThreadSearch";
 import {
   IssuesPanel,
   PullRequestsPanel,
@@ -177,6 +185,7 @@ import {
   isMacPlatform,
   resolvedNewThreadShortcut,
 } from "./keyboard-shortcuts";
+import { MultiHostSidebarHydrator } from "./multi-host-sidebar-hydrator";
 import { planTrayAction } from "./tray-menu";
 import {
   buildApprovalPopoverRows,
@@ -371,6 +380,8 @@ export type AppHostManager = {
   onUpdate: (listener: () => void) => () => void;
   activeHostId?: () => string | undefined;
   selectHost?: (hostId: string) => void;
+  /** Client for one pooled host, active or inactive. */
+  clientForHost?: (hostId: string) => BraidClient | undefined;
   addHost?: (request: CreateRemoteHostRequest) => Promise<unknown>;
   editHost?: (
     hostId: string,
@@ -732,6 +743,123 @@ function sameCompletionHosts(
   return true;
 }
 
+/** Per-host sidebar slices aggregated for grouped multi-host rendering. */
+type HostSidebarSlice = {
+  projects: Project[];
+  threads: Thread[];
+  archivedThreads: Record<string, Thread>;
+  workspacesByProject: Record<string, Workspace[]>;
+  backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
+};
+
+const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
+  projects: EMPTY_PROJECTS,
+  threads: EMPTY_THREADS,
+  archivedThreads: EMPTY_ARCHIVED_THREADS,
+  workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
+  backgroundTasksByThread: EMPTY_BACKGROUND_BY_THREAD,
+};
+
+/** Localized catalog keys for each pooled host status label. */
+const HOST_STATUS_LABEL_KEYS: Record<HostConnectionStatus, string> = {
+  connected: "Connected",
+  connecting: "Connecting",
+  reconnecting: "Reconnecting",
+  incompatible: "Incompatible",
+  offline: "Offline",
+};
+
+/** Picks only each host's sidebar slices; streaming hot deltas leave them be. */
+function selectHostSidebarSlices(
+  state: BraidState,
+  hostIds: readonly string[],
+): Record<string, HostSidebarSlice> {
+  const slices: Record<string, HostSidebarSlice> = {};
+  for (const id of hostIds) {
+    const host = state.hosts[id];
+    slices[id] = host
+      ? {
+          projects: host.projects ?? EMPTY_PROJECTS,
+          threads: host.threads ?? EMPTY_THREADS,
+          archivedThreads: host.archivedThreads ?? EMPTY_ARCHIVED_THREADS,
+          workspacesByProject:
+            host.workspacesByProject ?? EMPTY_WORKSPACES_BY_PROJECT,
+          backgroundTasksByThread:
+            host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
+        }
+      : EMPTY_HOST_SIDEBAR_SLICE;
+  }
+  return slices;
+}
+
+function sameHostSidebarSlices(
+  left: Record<string, HostSidebarSlice>,
+  right: Record<string, HostSidebarSlice>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  for (const key of leftKeys) {
+    const leftSlice = left[key];
+    const rightSlice = right[key];
+    if (leftSlice === rightSlice) {
+      continue;
+    }
+    if (
+      !leftSlice ||
+      !rightSlice ||
+      leftSlice.projects !== rightSlice.projects ||
+      leftSlice.threads !== rightSlice.threads ||
+      leftSlice.archivedThreads !== rightSlice.archivedThreads ||
+      leftSlice.workspacesByProject !== rightSlice.workspacesByProject ||
+      leftSlice.backgroundTasksByThread !== rightSlice.backgroundTasksByThread
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function nonArchivedThreads(rows: readonly Thread[]): Thread[] {
+  return rows.filter(
+    (thread) => thread.archived_at === null || thread.archived_at === undefined,
+  );
+}
+
+function uniqueThreadRows(rows: readonly Thread[]): Thread[] {
+  const byId = new Map<string, Thread>();
+  for (const row of rows) {
+    byId.set(row.thread_id, row);
+  }
+  return [...byId.values()];
+}
+
+function flattenWorkspacesById(
+  workspacesByProject: Readonly<Record<string, Workspace[]>>,
+): Record<string, Workspace> {
+  const byId: Record<string, Workspace> = {};
+  for (const rows of Object.values(workspacesByProject)) {
+    for (const row of rows) {
+      byId[row.workspace_id] = row;
+    }
+  }
+  return byId;
+}
+
+/** Threads whose turn ended with a background task still running. */
+function runningBackgroundThreadIds(
+  backgroundTasksByThread: Readonly<Record<string, BackgroundTaskSummary[]>>,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const [threadId, tasks] of Object.entries(backgroundTasksByThread)) {
+    if (tasks.some((task) => task.status === "running")) {
+      ids.add(threadId);
+    }
+  }
+  return ids;
+}
+
 /**
  * Subscribes to the live hot turn's identity and active tools for the selected
  * thread, not its streaming text. A text delta leaves this summary unchanged,
@@ -963,8 +1091,70 @@ function AppContent({
     }
     return hints;
   }, [turnsByThread, language]);
+  // The multi-host manager owns its rows outside the single-client store, so a
+  // version counter re-reads them whenever the manager reports a change.
+  const [hostVersion, refreshManagedHosts] = useReducer(
+    (version: number) => version + 1,
+    0,
+  );
+  useEffect(() => {
+    if (!manager) return;
+    return manager.onUpdate(() => refreshManagedHosts());
+  }, [manager]);
+  const hostSnapshot = readHostSnapshot(manager, hostVersion);
+  const managedHosts = hostSnapshot.hosts;
+  const totalPendingApprovals = hostSnapshot.total;
+  /** Connection state per managed host, used to refetch reconnected sidebars. */
+  const statusByHostId: Record<string, HostConnectionStatus | undefined> = {};
+  for (const row of managedHosts) {
+    statusByHostId[row.hostId] = row.status;
+  }
+  // Grouped host rendering activates only when the desktop manager exposes
+  // per-host clients and pools more than one host; browser and single-host
+  // managers stay on the legacy single-host path.
+  const multiHostMode =
+    Boolean(manager?.clientForHost) && managedHosts.length > 1;
+  /** Resolved client per pooled host in manager order; unpooled rows are absent. */
+  const multiHostClientByHostId = new Map<string, BraidClient>();
+  if (multiHostMode) {
+    for (const row of managedHosts) {
+      if (multiHostClientByHostId.has(row.hostId)) continue;
+      const hostClient =
+        row.hostId === client.hostId
+          ? client
+          : manager?.clientForHost?.(row.hostId);
+      if (hostClient) {
+        multiHostClientByHostId.set(row.hostId, hostClient);
+      }
+    }
+    if (!multiHostClientByHostId.has(client.hostId)) {
+      multiHostClientByHostId.set(client.hostId, client);
+    }
+  }
+  const sidebarHostIdsKey = multiHostMode
+    ? [...multiHostClientByHostId.keys()].join("\n")
+    : "";
+  const selectSidebarSlices = useCallback(
+    (state: BraidState) =>
+      selectHostSidebarSlices(
+        state,
+        sidebarHostIdsKey === "" ? [] : sidebarHostIdsKey.split("\n"),
+      ),
+    [sidebarHostIdsKey],
+  );
+  // One keyed subscription reads only the sidebar slices of every available
+  // host, so streaming hot deltas never re-render the root workbench.
+  const hostSidebarSlices = useBraidSlice(
+    store,
+    selectSidebarSlices,
+    sameHostSidebarSlices,
+  );
   /** Chosen project ids; an empty list keeps every project in view. */
   const [filterProjectIds, setFilterProjectIds] = useState<string[]>([]);
+  /** Chosen hosts in grouped multi-host mode; empty keeps every host. */
+  const [selectedHostIds, setSelectedHostIds] = useState<string[]>([]);
+  /** Chosen `${hostId}:${projectId}` keys in grouped multi-host mode. */
+  const [selectedProjectKeys, setSelectedProjectKeys] = useState<string[]>([]);
   const archivedRows = useMemo(
     () => Object.values(archivedThreads),
     [archivedThreads],
@@ -976,10 +1166,12 @@ function AppContent({
     [threads, archivedRows],
   );
   // A host switch names different project ids, so the previous host's filter
-  // would hide every row; the filter starts clear on each host.
+  // would hide every row; the filter starts clear on each host. Grouped
+  // multi-host filters belong to the whole sidebar and survive host switches.
   useEffect(() => {
+    if (multiHostMode) return;
     setFilterProjectIds([]);
-  }, [client.hostId]);
+  }, [client.hostId, multiHostMode]);
   // The filter narrows only what the sidebar renders; the workspace keeps its
   // complete project projection so selection and review are unaffected.
   const sidebarThreadsByProject = useMemo(() => {
@@ -991,9 +1183,6 @@ function AppContent({
         : threads,
     );
   }, [filterProjectIds, threads]);
-  const openSearchResult = (result: ThreadSearchResult) => {
-    selectThread(result.thread_id, result.project_id);
-  };
   const noProjectVisible =
     filterProjectIds.length === 0 || filterProjectIds.includes(NO_PROJECT_ID);
   // A fresh draft and a newly created thread both start from the last-used
@@ -1021,20 +1210,6 @@ function AppContent({
   const setSeasonalEffects = (enabled: boolean) => {
     client.store.setPreferences({ appearance: { seasonalEffects: enabled } });
   };
-
-  // The multi-host manager owns its rows outside the single-client store, so a
-  // version counter re-reads them whenever the manager reports a change.
-  const [hostVersion, refreshManagedHosts] = useReducer(
-    (version: number) => version + 1,
-    0,
-  );
-  useEffect(() => {
-    if (!manager) return;
-    return manager.onUpdate(() => refreshManagedHosts());
-  }, [manager]);
-  const hostSnapshot = readHostSnapshot(manager, hostVersion);
-  const managedHosts = hostSnapshot.hosts;
-  const totalPendingApprovals = hostSnapshot.total;
 
   const { macTitlebar } = useDesktopEnvironment(manager, totalPendingApprovals);
   const theme = useTheme();
@@ -1122,40 +1297,53 @@ function AppContent({
     setToolNavTarget(null);
     setAgentSetupOpen({ open: false });
     setAgentSetupSummary(null);
+    if (multiHostMode) {
+      return;
+    }
     if (
       (client.store.getState().preferences.sidebar?.collapsedProjects?.length ??
         0) > 0
     ) {
       client.store.setPreferences({ sidebar: { collapsedProjects: [] } });
     }
-  }, [client.hostId]);
+  }, [client.hostId, multiHostMode]);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
+    const scopedId = multiHostMode
+      ? hostScopedKey(client.hostId, projectId)
+      : projectId;
     const current =
       client.store.getState().preferences.sidebar?.collapsedProjects ?? [];
-    if (!current.includes(projectId)) {
+    if (!current.includes(scopedId)) {
       return;
     }
     client.store.setPreferences({
       sidebar: {
-        collapsedProjects: current.filter((id) => id !== projectId),
+        collapsedProjects: current.filter((id) => id !== scopedId),
       },
     });
   };
 
-  const toggleProjectCollapsed = (projectId: string, collapsed: boolean) => {
+  const toggleProjectCollapsed = (
+    projectId: string,
+    collapsed: boolean,
+    targetHostId?: string,
+  ) => {
+    const scopedId = multiHostMode
+      ? hostScopedKey(targetHostId ?? client.hostId, projectId)
+      : projectId;
     const current =
       client.store.getState().preferences.sidebar?.collapsedProjects ?? [];
-    const hasId = current.includes(projectId);
+    const hasId = current.includes(scopedId);
     if (collapsed && !hasId) {
       client.store.setPreferences({
-        sidebar: { collapsedProjects: [...current, projectId] },
+        sidebar: { collapsedProjects: [...current, scopedId] },
       });
     } else if (!collapsed && hasId) {
       client.store.setPreferences({
         sidebar: {
-          collapsedProjects: current.filter((id) => id !== projectId),
+          collapsedProjects: current.filter((id) => id !== scopedId),
         },
       });
     }
@@ -1486,6 +1674,246 @@ function AppContent({
   const activeHostStatus: HostConnectionStatus | undefined =
     managedHosts.find((row) => row.hostId === client.hostId)?.status ??
     (descriptor ? "connected" : undefined);
+
+  // Grouped host sections follow manager row order. Hosts with a pooled client
+  // read their own store slices; unpooled or credential-failed rows render a
+  // status-only section with the reason and no rows. The active host keeps its
+  // existing per-thread maps while inactive hosts receive only their own
+  // derived sets, so no active-host map leaks across a host boundary.
+  const allHostGroups = useMemo<SidebarHostGroup[]>(() => {
+    if (!multiHostMode) {
+      return [];
+    }
+    const statusLabel = (status: HostConnectionStatus): string =>
+      t(HOST_STATUS_LABEL_KEYS[status]);
+    const unavailableReason = (row: HostSwitcherHost): string => {
+      if (row.credentialError) {
+        return row.credentialError;
+      }
+      if (!row.enabled) {
+        return t("Disabled. Enable this host to use it again.");
+      }
+      if (row.status === "incompatible") {
+        return t("Incompatible");
+      }
+      if (row.status === "offline") {
+        return t("Offline");
+      }
+      if (row.status === "reconnecting") {
+        return t("Reconnecting");
+      }
+      if (row.status === "connecting") {
+        return t("Connecting");
+      }
+      return t("Unavailable");
+    };
+    const buildGroup = (row: HostSwitcherHost): SidebarHostGroup => {
+      const groupHostId = row.hostId;
+      const isActive = groupHostId === client.hostId;
+      const kind = row.kind === "local_embedded" ? "local" : "remote";
+      const displayName =
+        row.displayName.trim() || (isActive ? activeHostName : groupHostId);
+      const hostClient = multiHostClientByHostId.get(groupHostId);
+      if (!hostClient) {
+        return {
+          hostId: groupHostId,
+          displayName,
+          kind,
+          kindLabel: t(kind === "local" ? "Local" : "Remote"),
+          status: row.status,
+          statusLabel: statusLabel(row.status),
+          projects: [],
+          threads: [],
+          archivedThreads: [],
+          unavailableReason: unavailableReason(row),
+        };
+      }
+      const slice = hostSidebarSlices[groupHostId] ?? EMPTY_HOST_SIDEBAR_SLICE;
+      return {
+        hostId: groupHostId,
+        displayName,
+        kind,
+        kindLabel: t(kind === "local" ? "Local" : "Remote"),
+        status: row.status,
+        statusLabel: statusLabel(row.status),
+        projects:
+          isActive && slice.projects.length === 0
+            ? knownProjects
+            : slice.projects,
+        threads: nonArchivedThreads(slice.threads),
+        archivedThreads: Object.values(slice.archivedThreads),
+        noProjectProject: isActive ? noProjectProject : null,
+        workspacesById: isActive
+          ? sidebarWorkspacesById
+          : flattenWorkspacesById(slice.workspacesByProject),
+        activitiesByThread: isActive ? activitiesByThread : undefined,
+        turnsByThread: isActive ? turnsByThread : undefined,
+        doneThreadTimes: isActive
+          ? hostCompletionMarks
+          : marksByHost[groupHostId],
+        backgroundRunningThreadIds: isActive
+          ? backgroundRunningThreadIds
+          : runningBackgroundThreadIds(slice.backgroundTasksByThread),
+        draftThreadIds,
+      };
+    };
+    const seen = new Set<string>();
+    const groups: SidebarHostGroup[] = [];
+    for (const row of managedHosts) {
+      if (seen.has(row.hostId)) {
+        continue;
+      }
+      seen.add(row.hostId);
+      groups.push(buildGroup(row));
+    }
+    // Keep the active client's section even while manager rows still lag.
+    if (!seen.has(client.hostId)) {
+      groups.push(
+        buildGroup({
+          hostId: client.hostId,
+          displayName: activeHostName,
+          kind:
+            descriptor?.kind === "remote_headless"
+              ? "remote_headless"
+              : "local_embedded",
+          status: activeHostStatus ?? "offline",
+          pendingApprovals: 0,
+          enabled: true,
+        }),
+      );
+    }
+    return groups;
+  }, [
+    activitiesByThread,
+    activeHostName,
+    activeHostStatus,
+    backgroundRunningThreadIds,
+    client.hostId,
+    descriptor?.kind,
+    draftThreadIds,
+    hostCompletionMarks,
+    hostSidebarSlices,
+    knownProjects,
+    managedHosts,
+    marksByHost,
+    multiHostClientByHostId,
+    multiHostMode,
+    noProjectProject,
+    sidebarWorkspacesById,
+    t,
+    turnsByThread,
+  ]);
+
+  // Grouped filters intersect the selected hosts with selected
+  // `${hostId}:${projectId}` keys. Hidden project keys stay in state, so
+  // switching host chips never drops a selection the operator made elsewhere.
+  const filteredHostGroups = useMemo<SidebarHostGroup[]>(() => {
+    if (!multiHostMode) {
+      return [];
+    }
+    const allowedHosts =
+      selectedHostIds.length > 0 ? new Set(selectedHostIds) : null;
+    const projectFilterActive = selectedProjectKeys.length > 0;
+    const result: SidebarHostGroup[] = [];
+    for (const group of allHostGroups) {
+      if (allowedHosts && !allowedHosts.has(group.hostId)) {
+        continue;
+      }
+      if (!projectFilterActive) {
+        result.push(group);
+        continue;
+      }
+      if (group.unavailableReason) {
+        continue;
+      }
+      const prefix = `${group.hostId}:`;
+      const selectedProjects = new Set(
+        selectedProjectKeys
+          .filter((key) => key.startsWith(prefix))
+          .map((key) => key.slice(prefix.length)),
+      );
+      const projects = group.projects.filter((project) =>
+        selectedProjects.has(project.project_id),
+      );
+      const threads = group.threads.filter((thread) =>
+        selectedProjects.has(thread.project_id),
+      );
+      const archivedThreads = group.archivedThreads?.filter((thread) =>
+        selectedProjects.has(thread.project_id),
+      );
+      if (
+        projects.length === 0 &&
+        threads.length === 0 &&
+        (archivedThreads?.length ?? 0) === 0
+      ) {
+        continue;
+      }
+      result.push({ ...group, projects, threads, archivedThreads });
+    }
+    return result;
+  }, [allHostGroups, multiHostMode, selectedHostIds, selectedProjectKeys]);
+
+  // Host chips and project rows of the multi-host filter popup mirror every
+  // managed row, including disabled or credential-failed ones.
+  const filterHostGroups = useMemo<SidebarProjectFilterHostGroup[]>(() => {
+    if (!multiHostMode) {
+      return [];
+    }
+    const rowsById = new Map(managedHosts.map((row) => [row.hostId, row]));
+    return allHostGroups.map((group) => {
+      const row = rowsById.get(group.hostId);
+      return {
+        hostId: group.hostId,
+        displayName: group.displayName,
+        status: group.status,
+        enabled: row?.enabled ?? true,
+        credentialError: row?.credentialError ?? null,
+        projects: group.projects,
+      };
+    });
+  }, [allHostGroups, managedHosts, multiHostMode]);
+
+  // Search covers every connected client-backed host; offline and unavailable
+  // hosts are excluded. Loaded rows let a host without the search route still
+  // answer from its cached conversations.
+  const searchHostSources = useMemo<ThreadSearchHostSource[]>(() => {
+    if (!multiHostMode) {
+      return [];
+    }
+    const sources: ThreadSearchHostSource[] = [];
+    for (const group of allHostGroups) {
+      if (group.status !== "connected" || group.unavailableReason) {
+        continue;
+      }
+      const hostClient = multiHostClientByHostId.get(group.hostId);
+      if (!hostClient) {
+        continue;
+      }
+      const isActive = group.hostId === client.hostId;
+      const slice = hostSidebarSlices[group.hostId];
+      const rows = isActive
+        ? knownThreadRows
+        : [
+            ...nonArchivedThreads(slice?.threads ?? EMPTY_THREADS),
+            ...Object.values(slice?.archivedThreads ?? EMPTY_ARCHIVED_THREADS),
+          ];
+      sources.push({
+        hostId: group.hostId,
+        hostLabel: group.displayName,
+        http: hostClient.http,
+        loadedThreads: uniqueThreadRows(rows),
+        projects: group.projects,
+      });
+    }
+    return sources;
+  }, [
+    allHostGroups,
+    client.hostId,
+    hostSidebarSlices,
+    knownThreadRows,
+    multiHostClientByHostId,
+    multiHostMode,
+  ]);
 
   const selectedThreadHasSnapshot = selectedThreadId
     ? Object.hasOwn(turnsByThread, selectedThreadId)
@@ -2857,6 +3285,57 @@ function AppContent({
   };
 
   /**
+   * Opens one conversation on its owning host. A remote host switches the
+   * active host and holds the target as a pending jump until that host's
+   * project and thread rows hydrate; the active host selects directly.
+   */
+  const openHostThread = (
+    targetHostId: string,
+    projectId: string,
+    threadId: string,
+  ) => {
+    if (targetHostId === client.hostId) {
+      selectThread(threadId, projectId);
+      return;
+    }
+    manager?.selectHost?.(targetHostId);
+    setSettingsOpen(false);
+    setHostDialog(null);
+    selectThread(threadId, projectId);
+    setPendingJump({
+      hostId: targetHostId,
+      threadId,
+      workspaceId: null,
+      projectId,
+    });
+  };
+
+  /** Routes a grouped sidebar row to its host, keeping legacy single-host clicks. */
+  const selectSidebarThread = (
+    threadId: string,
+    projectId: string,
+    targetHostId?: string,
+  ) => {
+    if (targetHostId === undefined || targetHostId === client.hostId) {
+      selectThread(threadId, projectId);
+      return;
+    }
+    openHostThread(targetHostId, projectId, threadId);
+  };
+
+  /** Opens one search result on the host that produced it. */
+  const openSearchResult = (
+    result: ThreadSearchResult,
+    targetHostId?: string,
+  ) => {
+    if (!targetHostId || targetHostId === client.hostId) {
+      selectThread(result.thread_id, result.project_id);
+      return;
+    }
+    openHostThread(targetHostId, result.project_id, result.thread_id);
+  };
+
+  /**
    * Opens a recent thread from the tray. The target project and thread are
    * named at once, so a thread this host already lists is shown immediately; a
    * cross-project or cross-host target also holds a pending jump until its
@@ -3134,10 +3613,27 @@ function AppContent({
   );
   const desktopUpdate = useDesktopUpdate({ autoCheck: true });
 
+  /** A grouped sidebar action may target only the active host (or legacy). */
+  const hostActionAllowed = (targetHostId?: string) =>
+    targetHostId === undefined || targetHostId === client.hostId;
+  // The multi-host filter popup lists projects of every host; only rows that
+  // belong to the active host may dispatch project actions.
+  const activeHostProjectIds = new Set(
+    knownProjects.map((project) => project.project_id),
+  );
+
   const projectsHeading = (
     <div className="flex shrink-0 items-center gap-1 px-2.5 pt-2 pb-1">
       <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold text-muted-foreground">
-        {t("Projects")}
+        {multiHostMode ? t("Hosts") : t("Projects")}
+        {multiHostMode ? (
+          <span
+            data-testid="sidebar-host-count"
+            className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground/70"
+          >
+            {filteredHostGroups.length}/{allHostGroups.length}
+          </span>
+        ) : null}
       </h2>
       <SidebarProjectFilter
         projects={knownProjects}
@@ -3148,18 +3644,47 @@ function AppContent({
         noProjectLabel={noProjectProject?.name ?? t("No Project")}
         onSelectionChange={setFilterProjectIds}
         onAddProject={() => setNewProjectOpen(true)}
-        onCreateThread={(projectId) =>
-          void newThreadForProject(projectId, "auto")
-        }
-        onOpenProjectSettings={openProjectSettings}
-        onRevealProject={(project) => void revealProjectInFileManager(project)}
-        onDeleteProject={requestProjectDelete}
+        onCreateThread={(projectId) => {
+          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+            return;
+          }
+          void newThreadForProject(projectId, "auto");
+        }}
+        onOpenProjectSettings={(projectId) => {
+          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+            return;
+          }
+          openProjectSettings(projectId);
+        }}
+        onRevealProject={(project) => {
+          if (multiHostMode && !activeHostProjectIds.has(project.project_id)) {
+            return;
+          }
+          void revealProjectInFileManager(project);
+        }}
+        onDeleteProject={(projectId) => {
+          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+            return;
+          }
+          requestProjectDelete(projectId);
+        }}
         showRevealInFinder={
           platformMode === "tauri" && descriptor?.kind !== "remote_headless"
         }
-        hosts={desktopHosts ? managedHosts : []}
-        activeHostId={desktopHosts?.activeHostId?.() ?? client.hostId}
-        onSelectHost={(hostId) => desktopHosts?.selectHost?.(hostId)}
+        {...(multiHostMode
+          ? {
+              hostGroups: filterHostGroups,
+              selectedHostIds,
+              onHostSelectionChange: setSelectedHostIds,
+              selectedProjectKeys,
+              onProjectSelectionChange: setSelectedProjectKeys,
+            }
+          : {
+              hosts: desktopHosts ? managedHosts : [],
+              activeHostId: desktopHosts?.activeHostId?.() ?? client.hostId,
+              onSelectHost: (selectionHostId: string) =>
+                desktopHosts?.selectHost?.(selectionHostId),
+            })}
       />
       <button
         type="button"
@@ -3225,29 +3750,72 @@ function AppContent({
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>
           <ProjectSidebar
-            // A host switch replaces the pane so drafts and any open
-            // directory browser belong to the host that owns them.
-            key={client.hostId}
+            // A host switch replaces the single-host pane so drafts and any
+            // open directory browser belong to the host that owns them; the
+            // grouped multi-host pane stays mounted so host/archive collapse
+            // survives switching the active host.
+            key={multiHostMode ? "grouped-sidebar" : client.hostId}
             projects={sidebarProjects}
+            hostGroups={multiHostMode ? filteredHostGroups : undefined}
             selectedProjectId={selectedProjectId}
+            selectedHostId={client.hostId}
             selectedThreadId={selectedThreadId}
             threadsByProject={sidebarThreadsByProject}
             turnsByThread={turnsByThread}
-            onSelectProject={(projectId) => {
+            onSelectProject={(projectId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
               // A header click only names the next New Thread and composer
               // target; it never opens, navigates or closes a conversation.
               setNewThreadProjectId(projectId);
             }}
-            onSelectThread={selectThread}
-            onCreateThread={openNewThreadDraft}
-            onOpenProjectSettings={openProjectSettings}
-            onDeleteProject={requestProjectDelete}
-            onRevealProject={(project) =>
-              void revealProjectInFileManager(project)
-            }
+            onSelectThread={selectSidebarThread}
+            onCreateThread={(projectId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              openNewThreadDraft(projectId);
+            }}
+            onOpenProjectSettings={(projectId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              openProjectSettings(projectId);
+            }}
+            onDeleteProject={(projectId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              requestProjectDelete(projectId);
+            }}
+            onRevealProject={(project, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              void revealProjectInFileManager(project);
+            }}
             collapsedProjectIds={collapsedProjectIds}
             onToggleProjectCollapsed={toggleProjectCollapsed}
             projectsHeading={projectsHeading}
+            groupedEmptyState={
+              multiHostMode ? (
+                <div className="flex flex-col items-start gap-2 px-2.5 py-2 text-xs text-muted-foreground">
+                  <p>{t("No conversations match the current filter.")}</p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSelectedHostIds([]);
+                      setSelectedProjectKeys([]);
+                    }}
+                  >
+                    {t("Clear filters")}
+                  </Button>
+                </div>
+              ) : undefined
+            }
             onCreateProject={createProject}
             onAddProject={() => setNewProjectOpen(true)}
             mode={platformMode}
@@ -3269,14 +3837,54 @@ function AppContent({
             doneThreadTimes={hostCompletionMarks}
             backgroundRunningThreadIds={backgroundRunningThreadIds}
             draftThreadIds={draftThreadIds}
-            onDismissMergeConflict={dismissMergeConflict}
-            onArchiveThread={archiveThread}
-            onUnarchiveThread={unarchiveThread}
-            onRenameThread={renameThread}
-            onForkThread={(threadId) => void forkThread(threadId)}
-            onDeleteThread={deleteThread}
-            onPinThread={pinThread}
-            onUnpinThread={unpinThread}
+            onDismissMergeConflict={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              dismissMergeConflict(threadId);
+            }}
+            onArchiveThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              archiveThread(threadId);
+            }}
+            onUnarchiveThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              unarchiveThread(threadId);
+            }}
+            onRenameThread={(threadId, title, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              renameThread(threadId, title);
+            }}
+            onForkThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              void forkThread(threadId);
+            }}
+            onDeleteThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              deleteThread(threadId);
+            }}
+            onPinThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              pinThread(threadId);
+            }}
+            onUnpinThread={(threadId, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              unpinThread(threadId);
+            }}
           />
         </ThreadErrorHintsProvider>
       </div>
@@ -3558,6 +4166,11 @@ function AppContent({
         onComposerDefaultsChange={updateComposerDefaults}
         seasonalEffects={seasonalEffects}
         onDisableSeasonalEffects={() => setSeasonalEffects(false)}
+        offlineReadOnly={
+          multiHostMode &&
+          activeHostStatus !== undefined &&
+          activeHostStatus !== "connected"
+        }
         providersSettled={providerRefreshSettled}
         agentSetupSummary={agentSetupSummary}
         onDismissAgentSetupSummary={() => setAgentSetupSummary(null)}
@@ -3815,6 +4428,13 @@ function AppContent({
       onPointerEnter={preloadLazyPanels}
       onFocusCapture={preloadLazyPanels}
     >
+      {multiHostMode ? (
+        <MultiHostSidebarHydrator
+          clients={[...multiHostClientByHostId.values()]}
+          activeHostId={client.hostId}
+          statusByHostId={statusByHostId}
+        />
+      ) : null}
       {!sidebarVisible ? (
         <div
           className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1.5 py-2 text-muted-foreground shadow-lg"
@@ -4039,6 +4659,7 @@ function AppContent({
         projectIds={filterProjectIds.length > 0 ? filterProjectIds : undefined}
         projects={knownProjects}
         noProjectLabel={noProjectProject?.name ?? t("No Project")}
+        hostSources={multiHostMode ? searchHostSources : undefined}
         onSelect={openSearchResult}
       />
       {settingsOpen ? (

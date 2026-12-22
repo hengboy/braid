@@ -419,16 +419,27 @@ export function useThreadNavigation(input: {
       }
       return;
     }
+    // An explicit thread jump may target an archived row (an archived group or
+    // search result), so it resolves against every known row of the active
+    // host; workspace jumps still resolve against the active list.
+    const jumpRows = pendingJump.threadId ? knownThreadRows : threads;
     const candidates = jumpProjectId
-      ? threads.filter((thread) => thread.project_id === jumpProjectId)
-      : threads;
+      ? jumpRows.filter((thread) => thread.project_id === jumpProjectId)
+      : jumpRows;
     const target = jumpThread(pendingJump, candidates);
     if (!target) {
       return;
     }
     selectThread(target.thread_id, target.project_id);
     setPendingJump(null);
-  }, [client, explicitProjectId, pendingJump, selectedProjectId, threads]);
+  }, [
+    client,
+    explicitProjectId,
+    knownThreadRows,
+    pendingJump,
+    selectedProjectId,
+    threads,
+  ]);
 
   return {
     atHome,
