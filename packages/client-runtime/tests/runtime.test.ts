@@ -3556,6 +3556,44 @@ describe("client runtime extension", () => {
       expect(failureUrl.searchParams.get("path")).toBe("missing.txt");
     }
   });
+
+  it("http_client_gets_external_artifact_blob_by_absolute_path", async () => {
+    type FsFileReader = {
+      getFsFile(path: string): Promise<Blob>;
+    };
+    const calls: FetchCall[] = [];
+    const client = new HttpClient({
+      baseUrl: "https://host.example",
+      token: "device-token",
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, init: (init ?? {}) as Record<string, unknown> });
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (name: string) =>
+              name.toLowerCase() === "content-type"
+                ? "text/plain; charset=utf-8"
+                : null,
+          },
+          blob: async () =>
+            new Blob(["# report"], { type: "text/plain; charset=utf-8" }),
+        } as unknown as Response;
+      }) as typeof fetch,
+    });
+
+    const blob = await (client as unknown as FsFileReader).getFsFile(
+      "/Users/me/报告.md",
+    );
+    const url = new URL(String(calls[0]?.url));
+    expect(url.pathname).toBe("/api/fs/file");
+    expect(url.searchParams.get("path")).toBe("/Users/me/报告.md");
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(headerValue(calls[0]?.init, "Authorization")).toBe(
+      "Bearer device-token",
+    );
+    expect(blob.type).toBe("text/plain; charset=utf-8");
+  });
 });
 
 // --- federation / ecosystem client bindings -------------------------------

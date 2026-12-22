@@ -94,7 +94,8 @@ describe("CodeBlock highlighting", () => {
       <CodeBlock code={"first line\n\nthird line\n"} language="ts" />,
     );
     const pre = container.querySelector("pre");
-    expect(pre).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+    expect(pre).toHaveClass("overscroll-x-contain");
+    expect(pre).not.toHaveClass("overscroll-y-none");
     const rowTexts = () =>
       [...container.querySelectorAll("pre code > span.block")].map(
         (row) => row.textContent,

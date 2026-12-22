@@ -914,21 +914,19 @@ export function ThreadWorkspace({
         : null,
     [projectId, projects],
   );
-  const workspaceRoots = useMemo(() => {
-    const roots = [workspace?.worktree_path, projectRootPath].filter(
-      (root): root is string => typeof root === "string" && root.trim() !== "",
-    );
-    return roots;
+  const sessionWorkingRoot = useMemo(() => {
+    const root = workspace?.worktree_path?.trim() || projectRootPath?.trim();
+    return root || null;
   }, [workspace?.worktree_path, projectRootPath]);
   const sessionArtifacts = useMemo(
     () =>
       latestSessionArtifacts(
         turns,
         hotToolsSnapshot,
-        workspaceRoots,
+        sessionWorkingRoot,
         subagents,
       ),
-    [turns, hotToolsSnapshot, workspaceRoots, subagents],
+    [turns, hotToolsSnapshot, sessionWorkingRoot, subagents],
   );
 
   /** Pending questions answer from the panel above the composer only. */

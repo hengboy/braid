@@ -250,7 +250,10 @@ describe("session context integration", () => {
           tool_call_id: "write-1",
           name: "write_file",
           category: "file_change",
-          metadata: { files: [{ path: "notes.md" }], todos: [] },
+          metadata: {
+            files: [{ path: "/Users/me/Documents/notes.md", is_new: true }],
+            todos: [],
+          },
         }),
       ],
     });
