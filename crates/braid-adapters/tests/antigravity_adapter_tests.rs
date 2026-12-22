@@ -300,34 +300,27 @@ async fn antigravity_form_elicitation_surfaces_question_and_returns_answers() {
                         .iter()
                         .map(|question| question["id"].as_str().expect("question id"))
                         .collect::<Vec<_>>(),
-                    vec!["q1", "q1_other", "q2", "q2_other"]
+                    vec!["q1", "q2"]
                 );
                 assert_eq!(questions[0]["text"], json!("Which architecture?"));
                 assert_eq!(questions[0]["multiSelect"], json!(false));
+                assert_eq!(questions[0]["isOther"], json!(true));
                 assert_eq!(
                     questions[0]["options"][0],
                     json!({ "value": "opt_a", "label": "Option A" })
                 );
-                assert_eq!(questions[2]["multiSelect"], json!(true));
-                assert_eq!(questions[2]["options"][1]["value"], json!("draw"));
-                assert_eq!(questions[1]["required"], json!(false));
-                assert_eq!(questions[3]["required"], json!(false));
+                assert_eq!(questions[1]["multiSelect"], json!(true));
+                assert_eq!(questions[1]["isOther"], json!(true));
+                assert_eq!(questions[1]["options"][1]["value"], json!("draw"));
                 adapter
                     .respond_user_input(
                         &handle,
                         request_id,
                         UserInputAnswers {
-                            answers: vec![
-                                "opt_a".into(),
-                                "custom note".into(),
-                                "grab".into(),
-                                String::new(),
-                            ],
+                            answers: vec!["custom note".into(), "grab".into()],
                             groups: vec![
-                                vec!["opt_a".into()],
                                 vec!["custom note".into()],
                                 vec!["grab".into(), "draw".into()],
-                                vec![String::new()],
                             ],
                         },
                     )
@@ -356,7 +349,7 @@ async fn antigravity_form_elicitation_surfaces_question_and_returns_answers() {
         events.iter().any(|event| matches!(
             event,
             NormalizedAgentEvent::TextDelta { text, .. }
-                if text == "answers:opt_a:custom note:grab+draw"
+                if text == "answers::custom note:grab+draw"
         )),
         "answers must reach the agent: {events:?}"
     );
@@ -380,7 +373,6 @@ async fn antigravity_form_elicitation_surfaces_question_and_returns_answers() {
         &json!({
             "action": "accept",
             "content": {
-                "q1": "opt_a",
                 "q1_other": "custom note",
                 "q2": ["grab", "draw"],
             },

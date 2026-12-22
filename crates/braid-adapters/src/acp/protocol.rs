@@ -376,9 +376,9 @@ pub(crate) fn elicitation_payload(params: &Value) -> Option<Value> {
         .and_then(Value::as_array)
         .map(|required| required.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let questions: Vec<Value> = properties
-        .iter()
-        .map(|(key, property)| {
+    let questions: Vec<Value> = elicitation_questions(properties)
+        .into_iter()
+        .map(|(key, property, other_key)| {
             let options = elicitation_options(property);
             let multiple = property.get("type").and_then(Value::as_str) == Some("array");
             let offered_options = !options.is_empty();
@@ -393,7 +393,7 @@ pub(crate) fn elicitation_payload(params: &Value) -> Option<Value> {
                 "required": required.iter().any(|name| name == key),
                 "multiSelect": multiple,
                 "options": options,
-                "isOther": !offered_options,
+                "isOther": other_key.is_some() || !offered_options,
             })
         })
         .collect();
@@ -401,6 +401,45 @@ pub(crate) fn elicitation_payload(params: &Value) -> Option<Value> {
         "questions": questions,
         "message": params.get("message").cloned().unwrap_or(Value::Null),
     }))
+}
+
+/// Returns the ordered schema properties that become visible questions.
+///
+/// Antigravity pairs every question with a trailing `<key>_other` free-form property for write-in
+/// answers. That companion is folded into its base question's custom-answer row rather than
+/// surfacing as a second question.
+fn elicitation_questions(
+    properties: &serde_json::Map<String, Value>,
+) -> Vec<(&String, &Value, Option<String>)> {
+    properties
+        .iter()
+        .filter_map(|(key, property)| {
+            if let Some(base) = key.strip_suffix("_other")
+                && other_companion_key(properties, base).as_deref() == Some(key.as_str())
+            {
+                return None;
+            }
+            Some((key, property, other_companion_key(properties, key)))
+        })
+        .collect()
+}
+
+/// Finds the free-form companion property beside one offered question, when the schema has one.
+fn other_companion_key(properties: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    let other_key = format!("{key}_other");
+    let other = properties.get(&other_key)?;
+    (other.get("type").and_then(Value::as_str) == Some("string")
+        && elicitation_options(other).is_empty())
+    .then_some(other_key)
+}
+
+/// Whether a submitted answer is a typed write-in rather than one of the question's offered values.
+fn is_write_in(property: &Value, chosen: &str) -> bool {
+    let offered = elicitation_options(property);
+    !offered.is_empty()
+        && !offered
+            .iter()
+            .any(|option| option.get("value").and_then(Value::as_str) == Some(chosen))
 }
 
 /// Reads the offered choices of one elicitation property.
@@ -447,7 +486,9 @@ pub(crate) fn elicitation_accept_result(params: &Value, answers: &UserInputAnswe
         .and_then(|schema| schema.get("properties"))
         .and_then(Value::as_object)
     {
-        for (index, (key, property)) in properties.iter().enumerate() {
+        for (index, (key, property, other_key)) in
+            elicitation_questions(properties).into_iter().enumerate()
+        {
             let group = answers.groups.get(index);
             let selected: Vec<&String> = group
                 .map(|values| {
@@ -465,6 +506,13 @@ pub(crate) fn elicitation_accept_result(params: &Value, answers: &UserInputAnswe
                         .collect()
                 });
             if selected.is_empty() {
+                continue;
+            }
+            if let Some(other_key) = other_key
+                && selected.len() == 1
+                && is_write_in(property, selected[0])
+            {
+                content.insert(other_key, json!(selected[0]));
                 continue;
             }
             content.insert(key.clone(), elicitation_value(property, &selected));
@@ -677,4 +725,103 @@ pub(crate) fn extract_prompt_usage(result: &Value) -> Option<TurnUsage> {
         cost_usd: None,
         generation_ms: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn antigravity_form() -> Value {
+        json!({
+            "mode": "form",
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Which architecture?",
+                        "oneOf": [
+                            { "const": "opt_a", "title": "Option A" },
+                            { "const": "opt_b", "title": "Option B" },
+                        ],
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Optional free-form answer to: Which architecture?",
+                    },
+                    "q2": {
+                        "type": "array",
+                        "title": "Which features?",
+                        "items": { "type": "string", "enum": ["grab", "draw"] },
+                    },
+                    "q2_other": {
+                        "type": "string",
+                        "title": "Optional free-form answer to: Which features?",
+                    },
+                },
+                "required": ["q1", "q2"],
+            },
+        })
+    }
+
+    #[test]
+    fn elicitation_payload_folds_antigravity_other_companions_into_their_questions() {
+        let payload = elicitation_payload(&antigravity_form()).expect("renderable form");
+        let questions = payload["questions"].as_array().expect("questions");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0]["id"], json!("q1"));
+        assert_eq!(questions[0]["multiSelect"], json!(false));
+        assert_eq!(questions[0]["isOther"], json!(true));
+        assert_eq!(questions[1]["id"], json!("q2"));
+        assert_eq!(questions[1]["multiSelect"], json!(true));
+        assert_eq!(questions[1]["isOther"], json!(true));
+    }
+
+    #[test]
+    fn elicitation_accept_result_routes_offered_and_write_in_answers_to_their_schema_keys() {
+        let params = antigravity_form();
+        let offered = elicitation_accept_result(
+            &params,
+            &UserInputAnswers {
+                answers: vec!["opt_b".into(), "grab".into()],
+                groups: vec![vec!["opt_b".into()], vec!["grab".into(), "draw".into()]],
+            },
+        );
+        assert_eq!(
+            offered["content"],
+            json!({ "q1": "opt_b", "q2": ["grab", "draw"] })
+        );
+
+        let write_in = elicitation_accept_result(
+            &params,
+            &UserInputAnswers {
+                answers: vec!["opt_a".into(), "ship it".into()],
+                groups: vec![vec!["opt_a".into()], vec!["ship it".into()]],
+            },
+        );
+        assert_eq!(
+            write_in["content"],
+            json!({ "q1": "opt_a", "q2_other": "ship it" })
+        );
+    }
+
+    #[test]
+    fn elicitation_payload_keeps_the_hidden_custom_row_for_plain_schemas_with_choices() {
+        let params = json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "region": {
+                        "type": "string",
+                        "title": "Which region?",
+                        "enum": ["eu", "us"],
+                    },
+                },
+            },
+        });
+        let payload = elicitation_payload(&params).expect("renderable form");
+        assert_eq!(payload["questions"][0]["isOther"], json!(false));
+    }
 }

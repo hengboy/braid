@@ -182,6 +182,119 @@ describe("questionnaire steps", () => {
       ],
     });
     expect(screen.getByPlaceholderText("Type your answer")).toBeInTheDocument();
+    expect(screen.getByText("Free text")).toBeVisible();
     expect(optionRows()).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "Claude single-select",
+      {
+        question: "Which scope should this use?",
+        multiSelect: false,
+        options: ["Both", "One"],
+      },
+      "Single choice",
+    ],
+    [
+      "Claude multi-select",
+      {
+        question: "Which features?",
+        multiSelect: true,
+        options: ["Grab", "Draw"],
+      },
+      "Multiple choice",
+    ],
+    [
+      "Codex request_user_input",
+      {
+        id: "q0",
+        header: "Scope",
+        question: "Which scope should this use?",
+        isOther: true,
+        options: [{ label: "Both", description: "Run both paths" }],
+      },
+      "Single choice",
+    ],
+    [
+      "Codex MCP elicitation array",
+      {
+        id: "targets",
+        text: "Targets",
+        multiSelect: true,
+        options: ["staging", "production"],
+      },
+      "Multiple choice",
+    ],
+    [
+      "OpenCode single field",
+      {
+        key: "name",
+        type: "string",
+        label: "Name",
+        options: ["Alice", "Bob"],
+      },
+      "Single choice",
+    ],
+    [
+      "OpenCode multiselect field",
+      {
+        key: "scope",
+        type: "multiselect",
+        label: "Scope",
+        options: ["both", "each"],
+      },
+      "Multiple choice",
+    ],
+    [
+      "Antigravity single-select question",
+      {
+        id: "q1",
+        text: "Which architecture?",
+        multiSelect: false,
+        isOther: true,
+        options: [
+          { value: "opt_a", label: "Option A" },
+          { value: "opt_b", label: "Option B" },
+        ],
+      },
+      "Single choice",
+    ],
+    [
+      "Antigravity multi-select question",
+      {
+        id: "q2",
+        text: "Which features?",
+        multiSelect: true,
+        isOther: true,
+        options: [
+          { value: "grab", label: "grab" },
+          { value: "draw", label: "draw" },
+        ],
+      },
+      "Multiple choice",
+    ],
+  ])("labels %s with its selection mode", (_name, field, label) => {
+    renderFields({ questions: [field] });
+    expect(screen.getByText(label)).toBeVisible();
+  });
+
+  it("keeps the custom write-in row on a folded Antigravity question", () => {
+    renderFields({
+      questions: [
+        {
+          id: "q1",
+          text: "Which architecture?",
+          multiSelect: false,
+          isOther: true,
+          options: [
+            { value: "opt_a", label: "Option A" },
+            { value: "opt_b", label: "Option B" },
+          ],
+        },
+      ],
+    });
+    expect(screen.getByText("Single choice")).toBeVisible();
+    expect(screen.getByPlaceholderText("Custom answer")).toBeInTheDocument();
   });
 });

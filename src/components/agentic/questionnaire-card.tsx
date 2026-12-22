@@ -346,8 +346,17 @@ export function QuestionnaireFields({
               {field.header}
             </span>
           ) : null}
-          <span className="text-sm leading-snug text-foreground">
-            {field.text}
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span className="text-sm leading-snug text-foreground">
+              {field.text}
+            </span>
+            <Badge tone={field.multiple ? "info" : "neutral"}>
+              {field.multiple
+                ? t("Multiple choice")
+                : field.options.length > 0
+                  ? t("Single choice")
+                  : t("Free text")}
+            </Badge>
           </span>
         </span>
         {fields.length > 1 ? (
