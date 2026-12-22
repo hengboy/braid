@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserAppearanceMode,
-    BrowserCapabilities, BrowserConsoleEntry, BrowserDisplayMode, BrowserDownload,
-    BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload, BrowserGrabRequest,
-    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPagePrompt,
-    BrowserPolicy, BrowserPromptRespondRequest, BrowserScreenshotRequest,
+    BrowserCapabilities, BrowserConsoleEntry, BrowserCookieInput, BrowserDisplayMode,
+    BrowserDownload, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
+    BrowserGrabRequest, BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry,
+    BrowserPagePrompt, BrowserPolicy, BrowserPromptRespondRequest, BrowserScreenshotRequest,
     BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
     BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
@@ -330,6 +330,25 @@ pub trait BrowserEngine: Send + Sync {
         _session_id: &str,
         _mode: BrowserAppearanceMode,
     ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Override the user agent presented by one session.
+    async fn set_user_agent(&self, _session_id: &str, _user_agent: &str) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Inject validated cookies into one session's browser context.
+    async fn import_cookies(
+        &self,
+        _session_id: &str,
+        _cookies: &[BrowserCookieInput],
+    ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Clear all cookies of one session, optionally filtered by domain.
+    async fn clear_cookies(&self, _session_id: &str, _domain: Option<&str>) -> BrowserResult<()> {
         Ok(())
     }
 

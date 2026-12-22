@@ -90,6 +90,8 @@ fn space_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserSpace, CoreErr
         display_mode: decode_wire_enum(&row.try_get::<String, _>("display_mode")?)?,
         policy: serde_json::from_str(&row.try_get::<String, _>("policy_json")?)?,
         status: decode_wire_enum(&row.try_get::<String, _>("status")?)?,
+        profile_scope: None,
+        user_agent_mode: None,
         browser_version: None,
         pid: None,
         created_at: row.try_get("created_at")?,

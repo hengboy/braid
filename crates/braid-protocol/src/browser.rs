@@ -443,6 +443,14 @@ pub struct BrowserSpace {
     pub display_mode: BrowserDisplayMode,
     pub policy: BrowserPolicy,
     pub status: BrowserSpaceStatus,
+    /// Profile sharing scope persisted in profile metadata; None for legacy spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub profile_scope: Option<BrowserProfileScope>,
+    /// User-agent identity mode persisted in profile metadata; None for legacy spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub user_agent_mode: Option<BrowserUserAgentMode>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub browser_version: Option<String>,
@@ -1973,6 +1981,171 @@ pub struct BrowserGrabResponse {
     pub payload: BrowserGrabPayload,
 }
 
+wire_enum! {
+    /// How many threads share one isolated browser profile.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserProfileScope {
+        Shared => "shared",
+        PerProject => "per_project",
+        PerThread => "per_thread",
+    }
+}
+
+wire_enum! {
+    /// Which user-agent identity a space presents to pages.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserUserAgentMode {
+        Native => "native",
+        Clean => "clean",
+    }
+}
+
+/// Request body for updating a browser space identity and user-agent mode.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserIdentityRequest {
+    pub user_agent_mode: BrowserUserAgentMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub profile_scope: Option<BrowserProfileScope>,
+}
+
+/// One imported cookie entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieInput {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub secure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub http_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub same_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub expires: Option<i64>,
+}
+
+/// Request body for importing cookies into a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieImportRequest {
+    pub cookies: Vec<BrowserCookieInput>,
+}
+
+/// Result of importing cookies into a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieImportResponse {
+    pub imported_count: u32,
+    pub skipped_count: u32,
+    pub warnings: Vec<String>,
+}
+
+/// Request body for clearing browser space cookies, optionally filtered by domain.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserClearCookiesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub domain: Option<String>,
+}
+
+/// One unpacked browser extension managed for a space profile.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserExtensionEntry {
+    pub extension_id: String,
+    pub name: String,
+    pub version: String,
+    pub path: String,
+    pub enabled: bool,
+}
+
+/// Listing of extensions configured for a browser space profile.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserExtensionsResponse {
+    pub extensions: Vec<BrowserExtensionEntry>,
+}
+
+/// Request body for loading an unpacked MV3 extension directory.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct LoadBrowserExtensionRequest {
+    pub path: String,
+}
+
+/// Request body for toggling one extension.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ToggleBrowserExtensionRequest {
+    pub enabled: bool,
+}
+
+/// Redacted saved-password entry returned by list and save operations.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPasswordSummary {
+    pub entry_id: String,
+    pub origin: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Listing of saved-password summaries for one browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPasswordsResponse {
+    pub entries: Vec<BrowserPasswordSummary>,
+}
+
+/// Request body for saving or updating one browser password entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct SaveBrowserPasswordRequest {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
+/// Plaintext password returned only by an explicit human reveal request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct RevealBrowserPasswordResponse {
+    pub entry_id: String,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2894,6 +3067,73 @@ mod tests {
             serde_json::from_value::<BrowserGrabResponse>(serde_json::to_value(&resp).unwrap())
                 .unwrap(),
             resp
+        );
+    }
+
+    #[test]
+    fn browser_identity_cookie_extension_and_password_dtos_are_additive() {
+        let legacy_space: BrowserSpace = serde_json::from_value(json!({
+            "space_id": "space-legacy",
+            "name": "Legacy",
+            "profile_dir_name": "project-legacy",
+            "display_mode": "headless",
+            "status": "idle",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy_space.profile_scope, None);
+        assert_eq!(legacy_space.user_agent_mode, None);
+        let legacy_json = serde_json::to_value(&legacy_space).unwrap();
+        assert!(legacy_json.get("profile_scope").is_none());
+        assert!(legacy_json.get("user_agent_mode").is_none());
+
+        let identity = BrowserIdentityRequest {
+            user_agent_mode: BrowserUserAgentMode::Clean,
+            profile_scope: Some(BrowserProfileScope::PerThread),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserIdentityRequest>(
+                serde_json::to_value(&identity).unwrap()
+            )
+            .unwrap(),
+            identity
+        );
+
+        let cookie: BrowserCookieInput = serde_json::from_value(json!({
+            "name": "SID",
+            "value": "value",
+            "domain": ".example.com"
+        }))
+        .unwrap();
+        assert_eq!(cookie.secure, None);
+        assert_eq!(cookie.http_only, None);
+        assert_eq!(cookie.path, None);
+
+        let summary = BrowserPasswordSummary {
+            entry_id: "entry-1".to_owned(),
+            origin: "https://example.com".to_owned(),
+            username: "alice".to_owned(),
+            note: None,
+            updated_at: 2,
+        };
+        let summary_json = serde_json::to_value(&summary).unwrap();
+        assert!(summary_json.get("password").is_none());
+        assert!(summary_json.get("note").is_none());
+
+        let extension = BrowserExtensionEntry {
+            extension_id: "ext-1".to_owned(),
+            name: "Demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            path: "/tmp/demo".to_owned(),
+            enabled: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserExtensionEntry>(
+                serde_json::to_value(&extension).unwrap()
+            )
+            .unwrap(),
+            extension
         );
     }
 }

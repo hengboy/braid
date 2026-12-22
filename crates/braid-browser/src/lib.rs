@@ -8,11 +8,15 @@
 
 pub mod audit;
 pub mod cdp;
+pub mod cookies;
 pub mod engine;
 pub mod error;
+pub mod extensions;
+pub mod identity;
 pub mod lease;
 pub mod local_servers;
 pub mod memory_saver;
+pub mod passwords;
 pub mod policy;
 pub mod sandbox;
 pub mod service;
@@ -33,10 +37,15 @@ pub use engine::{
     classify_navigation_error, is_loopback_url,
 };
 pub use error::{BrowserError, BrowserResult};
+pub use identity::{
+    DEFAULT_CHROME_USER_AGENT, SpaceIdentityMetadata, build_user_agent, read_identity_metadata,
+    write_identity_metadata,
+};
 pub use lease::{BrowserLeaseManager, LeaseAcquireResult, LeaseConfig};
 pub use memory_saver::{
     MemorySaverCandidate, MemorySaverDecision, MemorySaverPolicy, MemorySaverSkipReason,
 };
+pub use passwords::PasswordVault;
 pub use policy::{PolicyEngine, PolicyEvaluation};
 pub use sandbox::{BrowserSandbox, BrowserSandboxConfig};
 pub use service::{BrowserService, BrowserServiceConfig, detect_auth_notice};

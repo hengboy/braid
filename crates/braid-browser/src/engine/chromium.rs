@@ -18,13 +18,13 @@ use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
     BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
-    BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode, BrowserDownload,
-    BrowserDownloadStatus, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
-    BrowserGrabRequest, BrowserHostFacts, BrowserNavigateResponse, BrowserNavigationError,
-    BrowserNetworkEntry, BrowserPolicy, BrowserPromptRespondRequest, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserConsoleEntry, BrowserConsoleLevel, BrowserCookieInput, BrowserDisplayMode,
+    BrowserDownload, BrowserDownloadStatus, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
+    BrowserGrabPayload, BrowserGrabRequest, BrowserHostFacts, BrowserNavigateResponse,
+    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserPromptRespondRequest,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
     SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
     SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
 };
@@ -3436,6 +3436,96 @@ impl BrowserEngine for ChromiumEngine {
                 Some(&session.cdp_session_id),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn set_user_agent(&self, session_id: &str, user_agent: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": user_agent }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn import_cookies(
+        &self,
+        session_id: &str,
+        cookies: &[BrowserCookieInput],
+    ) -> BrowserResult<()> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let payload: Vec<Value> = cookies
+            .iter()
+            .map(crate::cookies::cookie_to_cdp_params)
+            .collect();
+        space
+            .client
+            .send_command(
+                "Network.setCookies",
+                json!({ "cookies": payload }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_cookies(&self, session_id: &str, domain: Option<&str>) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let Some(domain) = domain.map(str::trim).filter(|value| !value.is_empty()) else {
+            space
+                .client
+                .send_command(
+                    "Network.clearBrowserCookies",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await?;
+            return Ok(());
+        };
+        let result = space
+            .client
+            .send_command(
+                "Network.getCookies",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for cookie in cookies {
+            let Some(cookie_domain) = cookie.get("domain").and_then(Value::as_str) else {
+                continue;
+            };
+            if !crate::cookies::cookie_domain_matches(cookie_domain, domain) {
+                continue;
+            }
+            let Some(name) = cookie.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let path = cookie.get("path").and_then(Value::as_str).unwrap_or("/");
+            space
+                .client
+                .send_command(
+                    "Network.deleteCookies",
+                    json!({
+                        "name": name,
+                        "domain": cookie_domain,
+                        "path": path,
+                    }),
+                    Some(&session.cdp_session_id),
+                )
+                .await?;
+        }
         Ok(())
     }
 

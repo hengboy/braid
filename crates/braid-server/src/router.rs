@@ -292,6 +292,38 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             patch(api_browser::update_policy),
         )
         .route(
+            "/browser/spaces/{space_id}/identity",
+            post(api_browser::update_identity),
+        )
+        .route(
+            "/browser/spaces/{space_id}/cookies/import",
+            post(api_browser::import_cookies),
+        )
+        .route(
+            "/browser/spaces/{space_id}/cookies/clear",
+            post(api_browser::clear_cookies),
+        )
+        .route(
+            "/browser/spaces/{space_id}/extensions",
+            get(api_browser::list_extensions).post(api_browser::load_extension),
+        )
+        .route(
+            "/browser/spaces/{space_id}/extensions/{extension_id}",
+            patch(api_browser::toggle_extension).delete(api_browser::remove_extension),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords",
+            get(api_browser::list_passwords).post(api_browser::save_password),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords/{entry_id}",
+            delete(api_browser::delete_password),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords/{entry_id}/reveal",
+            post(api_browser::reveal_password),
+        )
+        .route(
             "/browser/spaces/{space_id}/local-servers",
             get(api_browser::list_local_servers),
         )

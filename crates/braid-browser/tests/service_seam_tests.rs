@@ -16,23 +16,25 @@ use braid_browser::engine::{
 };
 use braid_browser::{
     BrowserError, BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig,
-    SnapshotRequest,
+    BrowserSpaceManager, SnapshotRequest,
 };
 use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
     BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
-    BrowserCapabilities, BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode,
-    BrowserDownloadStatus, BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
-    BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse,
-    BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPagePrompt,
-    BrowserPolicy, BrowserPromptKind, BrowserPromptRespondRequest, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserViewportRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, HostToClient, NavigateBrowserRequest, OpenBrowserSessionRequest,
-    PolicyDecision, StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    BrowserCapabilities, BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
+    BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode, BrowserDownloadStatus,
+    BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
+    BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse, BrowserHostFacts,
+    BrowserIdentityRequest, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPagePrompt,
+    BrowserPolicy, BrowserProfileScope, BrowserPromptKind, BrowserPromptRespondRequest,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserUserAgentMode, BrowserViewportRequest, BrowserZoomRequest,
+    CreateBrowserSpaceRequest, HostToClient, LoadBrowserExtensionRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, SaveBrowserPasswordRequest,
+    StartBrowserSubagentRequest, ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
@@ -72,6 +74,10 @@ struct FakeEngine {
     prompt_responses: Mutex<Vec<(String, String, BrowserPromptRespondRequest)>>,
     act_final_url: Mutex<Option<String>>,
     console_errors_on_act: Mutex<Vec<String>>,
+    launched_configs: Mutex<Vec<BrowserLaunchConfig>>,
+    user_agent_calls: Mutex<Vec<(String, String)>>,
+    imported_cookies: Mutex<Vec<(String, Vec<BrowserCookieInput>)>>,
+    cleared_cookies: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl Default for FakeEngine {
@@ -108,6 +114,10 @@ impl Default for FakeEngine {
             prompt_responses: Mutex::new(Vec::new()),
             act_final_url: Mutex::new(None),
             console_errors_on_act: Mutex::new(Vec::new()),
+            launched_configs: Mutex::new(Vec::new()),
+            user_agent_calls: Mutex::new(Vec::new()),
+            imported_cookies: Mutex::new(Vec::new()),
+            cleared_cookies: Mutex::new(Vec::new()),
         }
     }
 }
@@ -132,6 +142,10 @@ impl BrowserEngine for FakeEngine {
         space: &braid_protocol::browser::BrowserSpace,
         config: &BrowserLaunchConfig,
     ) -> braid_browser::BrowserResult<BrowserSpaceRuntime> {
+        self.launched_configs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(config.clone());
         Ok(BrowserSpaceRuntime {
             space_id: space.space_id.clone(),
             engine: "fake".to_owned(),
@@ -648,6 +662,42 @@ impl BrowserEngine for FakeEngine {
 
     async fn health(&self, _space_id: &str) -> braid_browser::BrowserResult<bool> {
         Ok(true)
+    }
+
+    async fn set_user_agent(
+        &self,
+        session_id: &str,
+        user_agent: &str,
+    ) -> braid_browser::BrowserResult<()> {
+        self.user_agent_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), user_agent.to_owned()));
+        Ok(())
+    }
+
+    async fn import_cookies(
+        &self,
+        session_id: &str,
+        cookies: &[BrowserCookieInput],
+    ) -> braid_browser::BrowserResult<()> {
+        self.imported_cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), cookies.to_vec()));
+        Ok(())
+    }
+
+    async fn clear_cookies(
+        &self,
+        session_id: &str,
+        domain: Option<&str>,
+    ) -> braid_browser::BrowserResult<()> {
+        self.cleared_cookies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), domain.map(str::to_owned)));
+        Ok(())
     }
 }
 
@@ -3244,4 +3294,366 @@ async fn memory_saver_sweep_discards_only_old_non_last_tab_and_restores() {
         .unwrap_or_else(|poison| poison.into_inner())
         .len();
     assert_eq!(engine_sessions, 2);
+}
+
+#[tokio::test]
+async fn service_space_identity_persists_metadata_applies_ua_and_broadcasts() {
+    let (_dir, service, engine, _storage, bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+    let mut events = bus.subscribe_raw();
+
+    let response = service
+        .update_space_identity(
+            &session.space_id,
+            &BrowserIdentityRequest {
+                user_agent_mode: BrowserUserAgentMode::Clean,
+                profile_scope: Some(BrowserProfileScope::PerProject),
+            },
+        )
+        .await
+        .expect("identity update");
+    assert_eq!(
+        response.space.user_agent_mode,
+        Some(BrowserUserAgentMode::Clean)
+    );
+    assert_eq!(
+        response.space.profile_scope,
+        Some(BrowserProfileScope::PerProject)
+    );
+
+    // Storage does not carry identity columns; hydration must read profile metadata.
+    let reread = service
+        .get_space(&session.space_id)
+        .await
+        .expect("space reread");
+    assert_eq!(reread.user_agent_mode, Some(BrowserUserAgentMode::Clean));
+    assert_eq!(reread.profile_scope, Some(BrowserProfileScope::PerProject));
+    let metadata_path = service
+        .config()
+        .spaces
+        .profiles_root
+        .join(&response.space.profile_dir_name)
+        .join(braid_browser::identity::IDENTITY_METADATA_FILE);
+    assert!(
+        metadata_path.exists(),
+        "profile identity metadata must be persisted"
+    );
+
+    let calls = engine
+        .user_agent_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, session.session_id);
+    assert!(calls[0].1.contains("Chrome/"));
+    assert!(!calls[0].1.contains("HeadlessChrome"));
+    assert!(!calls[0].1.contains("Braid"));
+
+    let mut saw_space_updated = false;
+    while let Ok(envelope) = events.try_recv() {
+        if let ServerEvent::BrowserSpaceUpdated { space } = envelope.event
+            && space.space_id == session.space_id
+            && space.user_agent_mode == Some(BrowserUserAgentMode::Clean)
+        {
+            saw_space_updated = true;
+        }
+    }
+    assert!(
+        saw_space_updated,
+        "identity update must publish BrowserSpaceUpdated"
+    );
+}
+
+#[tokio::test]
+async fn service_cookie_import_validates_filters_device_bound_and_clears() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+
+    let response = service
+        .import_cookies(
+            &session.space_id,
+            &BrowserCookieImportRequest {
+                cookies: vec![
+                    BrowserCookieInput {
+                        name: "SID".to_owned(),
+                        value: "session-value".to_owned(),
+                        domain: ".example.com".to_owned(),
+                        path: Some("/".to_owned()),
+                        secure: Some(true),
+                        http_only: Some(true),
+                        same_site: Some("Lax".to_owned()),
+                        expires: Some(1_900_000_000),
+                    },
+                    BrowserCookieInput {
+                        name: "__Secure-1PSIDTS".to_owned(),
+                        value: "device-bound".to_owned(),
+                        domain: ".google.com".to_owned(),
+                        ..Default::default()
+                    },
+                    BrowserCookieInput {
+                        name: String::new(),
+                        value: "invalid".to_owned(),
+                        domain: "example.com".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("cookie import");
+    assert_eq!(response.imported_count, 1);
+    assert_eq!(response.skipped_count, 2);
+    assert_eq!(response.warnings.len(), 2);
+    let imported = engine
+        .imported_cookies
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].0, session.session_id);
+    assert_eq!(imported[0].1.len(), 1);
+    assert_eq!(imported[0].1[0].name, "SID");
+
+    service
+        .clear_cookies(
+            &session.space_id,
+            &BrowserClearCookiesRequest {
+                domain: Some(".Example.com".to_owned()),
+            },
+        )
+        .await
+        .expect("clear domain cookies");
+    service
+        .clear_cookies(&session.space_id, &BrowserClearCookiesRequest::default())
+        .await
+        .expect("clear all cookies");
+    let cleared = engine
+        .cleared_cookies
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(
+        cleared,
+        vec![
+            (session.session_id.clone(), Some("example.com".to_owned())),
+            (session.session_id.clone(), None),
+        ]
+    );
+
+    let bad_domain = service
+        .clear_cookies(
+            &session.space_id,
+            &BrowserClearCookiesRequest {
+                domain: Some("https://bad.example".to_owned()),
+            },
+        )
+        .await
+        .expect_err("invalid clear filter must fail");
+    assert!(matches!(bad_domain, BrowserError::InvalidRequest(_)));
+}
+
+#[tokio::test]
+async fn service_extensions_lifecycle_and_launch_argument_attachment() {
+    let (dir, service, engine, storage) = service_rig().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-ext".to_owned()),
+            name: "Extensions".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let extension_dir = dir.path().join("extensions").join("mv3-demo");
+    std::fs::create_dir_all(&extension_dir).expect("extension dir");
+    std::fs::write(
+        extension_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "manifest_version": 3,
+            "name": "Demo MV3",
+            "version": "2.0.0"
+        }))
+        .expect("manifest"),
+    )
+    .expect("write manifest");
+    let mv2_dir = dir.path().join("extensions").join("mv2-demo");
+    std::fs::create_dir_all(&mv2_dir).expect("mv2 dir");
+    std::fs::write(
+        mv2_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "manifest_version": 2,
+            "name": "Legacy",
+            "version": "1.0.0"
+        }))
+        .expect("manifest"),
+    )
+    .expect("write manifest");
+
+    let loaded = service
+        .load_extension(
+            &space.space_id,
+            &LoadBrowserExtensionRequest {
+                path: extension_dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .expect("load mv3");
+    assert!(loaded.enabled);
+    assert_eq!(loaded.name, "Demo MV3");
+    assert_eq!(loaded.version, "2.0.0");
+
+    let mv2_error = service
+        .load_extension(
+            &space.space_id,
+            &LoadBrowserExtensionRequest {
+                path: mv2_dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .expect_err("mv2 must be rejected");
+    assert!(mv2_error.to_string().contains("Manifest V2"));
+
+    assert_eq!(
+        service
+            .list_extensions(&space.space_id)
+            .await
+            .expect("list")
+            .extensions
+            .len(),
+        1
+    );
+
+    let manager = BrowserSpaceManager::new(
+        storage.clone(),
+        engine.clone(),
+        service.config().spaces.clone(),
+    );
+    manager.launch_space(&space).await.expect("space launch");
+    let launched = engine
+        .launched_configs
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .last()
+        .cloned()
+        .expect("launch config recorded");
+    let expected_path = extension_dir
+        .canonicalize()
+        .expect("canonical")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        launched
+            .extra_args
+            .iter()
+            .any(|arg| arg == &format!("--load-extension={expected_path}")),
+        "launch args must include enabled extension: {:?}",
+        launched.extra_args
+    );
+
+    let disabled = service
+        .toggle_extension(
+            &space.space_id,
+            &loaded.extension_id,
+            &ToggleBrowserExtensionRequest { enabled: false },
+        )
+        .await
+        .expect("toggle");
+    assert!(!disabled.enabled);
+    service
+        .remove_extension(&space.space_id, &loaded.extension_id)
+        .await
+        .expect("remove");
+    assert!(
+        service
+            .list_extensions(&space.space_id)
+            .await
+            .expect("list after remove")
+            .extensions
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn service_passwords_never_leak_in_list_and_fail_closed_when_tampered() {
+    let (_dir, service, _engine, _storage) = service_rig().await;
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-passwords".to_owned()),
+            name: "Passwords".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+
+    let saved = service
+        .save_password(
+            &space.space_id,
+            &SaveBrowserPasswordRequest {
+                origin: "https://example.com/login".to_owned(),
+                username: "alice".to_owned(),
+                password: "correct-horse-battery".to_owned(),
+                note: Some("demo".to_owned()),
+            },
+        )
+        .await
+        .expect("save password");
+    assert_eq!(saved.origin, "https://example.com");
+
+    let listed = service
+        .list_passwords(&space.space_id)
+        .await
+        .expect("list passwords");
+    assert_eq!(listed.entries.len(), 1);
+    let list_json = serde_json::to_string(&listed).expect("list json");
+    assert!(!list_json.contains("correct-horse-battery"));
+    assert!(!list_json.contains("\"password\""));
+
+    let revealed = service
+        .reveal_password(&space.space_id, &saved.entry_id)
+        .await
+        .expect("reveal");
+    assert_eq!(revealed.password, "correct-horse-battery");
+
+    let vault_path = service
+        .config()
+        .spaces
+        .profiles_root
+        .join(&space.profile_dir_name)
+        .join(braid_browser::passwords::VAULT_FILE);
+    let original = std::fs::read_to_string(&vault_path).expect("vault readable");
+    let mut envelope: serde_json::Value = serde_json::from_str(&original).expect("json");
+    let mut ciphertext =
+        hex::decode(envelope["ciphertext"].as_str().expect("ciphertext hex")).expect("hex");
+    ciphertext[0] ^= 0x01;
+    envelope["ciphertext"] = json!(hex::encode(ciphertext));
+    std::fs::write(&vault_path, serde_json::to_vec(&envelope).expect("json"))
+        .expect("tamper vault");
+    assert!(
+        service.list_passwords(&space.space_id).await.is_err(),
+        "tampered vault must fail closed"
+    );
+    assert!(
+        service
+            .reveal_password(&space.space_id, &saved.entry_id)
+            .await
+            .is_err()
+    );
+
+    std::fs::write(&vault_path, original).expect("restore vault");
+    service
+        .delete_password(&space.space_id, &saved.entry_id)
+        .await
+        .expect("delete password");
+    assert!(
+        service
+            .list_passwords(&space.space_id)
+            .await
+            .expect("list after delete")
+            .entries
+            .is_empty()
+    );
 }

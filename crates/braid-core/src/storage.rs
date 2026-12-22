@@ -4213,6 +4213,8 @@ mod browser_blob_purge_tests {
             status: BrowserSpaceStatus::Active,
             browser_version: None,
             pid: None,
+            profile_scope: None,
+            user_agent_mode: None,
             created_at: now,
             updated_at: now,
         };

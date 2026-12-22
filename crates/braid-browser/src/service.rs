@@ -12,13 +12,15 @@ use braid_protocol::browser::{
     BrowserAppearanceMode, BrowserApproval, BrowserApprovalActionKind,
     BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
     BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
-    BrowserCapabilitiesResponse, BrowserConsoleLevel, BrowserDisplayMode, BrowserDownload,
+    BrowserCapabilitiesResponse, BrowserClearCookiesRequest, BrowserConsoleLevel,
+    BrowserCookieImportRequest, BrowserCookieImportResponse, BrowserDisplayMode, BrowserDownload,
     BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
-    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
-    BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
-    BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry,
-    BrowserLocalServersResponse, BrowserMemorySaverConfig, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPagePrompt, BrowserPrepareRuntimeRequest,
+    BrowserDownloadsResponse, BrowserExtensionEntry, BrowserExtensionsResponse, BrowserFindRequest,
+    BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabRequest,
+    BrowserGrabResponse, BrowserHistoryResponse, BrowserHostFacts, BrowserIdentityRequest,
+    BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry, BrowserLocalServersResponse,
+    BrowserMemorySaverConfig, BrowserNavigateResponse, BrowserNetworkResponse, BrowserPagePrompt,
+    BrowserPasswordSummary, BrowserPasswordsResponse, BrowserPrepareRuntimeRequest,
     BrowserPromptRespondRequest, BrowserPromptsResponse, BrowserReleaseControlRequest,
     BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
     BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
@@ -26,11 +28,12 @@ use braid_protocol::browser::{
     BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
     BrowserSubagentRun, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
     BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
-    BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse,
-    BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse,
-    CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
-    UpdateBrowserPolicyRequest,
+    BrowserUploadsResponse, BrowserUserAgentMode, BrowserViewportRequest, BrowserVisitEntry,
+    BrowserVisitsResponse, BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest,
+    BrowserZoomResponse, CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind,
+    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    RevealBrowserPasswordResponse, SaveBrowserPasswordRequest, StartBrowserSubagentRequest,
+    ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::EventEnvelope;
@@ -40,17 +43,24 @@ use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
 use crate::audit::BrowserAudit;
+use crate::cookies::{sanitize_clear_domain, sanitize_cookies};
 use crate::engine::{
     BrowserDiscovery, BrowserEngine, DownloadEvent, DownloadProgressSink, EngineEvent,
     LocalCertificateTrustController, NativeWindowBounds, ScreencastConfig, site_permission_key,
 };
 use crate::error::{BrowserError, BrowserResult};
+use crate::extensions::{
+    list_extensions as list_profile_extensions, load_unpacked_extension, remove_extension,
+    toggle_extension,
+};
+use crate::identity::{DEFAULT_CHROME_USER_AGENT, build_user_agent};
 use crate::lease::{BrowserLeaseManager, LeaseConfig};
 use crate::local_servers::{
     LOCAL_SERVERS_CACHE_TTL, ProbedLocalServer, candidate_ports, detect_host_listen_ports,
     probe_local_servers, validate_allow_local_server,
 };
 use crate::memory_saver::{MemorySaverCandidate, MemorySaverDecision, MemorySaverPolicy};
+use crate::passwords::PasswordVault;
 use crate::policy::PolicyEngine;
 use crate::sandbox::{BrowserSandbox, BrowserSandboxConfig};
 use crate::session::{BrowserSessionConfig, BrowserSessionManager};
@@ -582,6 +592,178 @@ impl BrowserService {
         Ok(BrowserSpaceResponse { space })
     }
 
+    /// Update a space's profile scope and user-agent mode, persist profile metadata and apply
+    /// the resulting user agent to every live session in the space.
+    pub async fn update_space_identity(
+        &self,
+        space_id: &str,
+        request: &BrowserIdentityRequest,
+    ) -> BrowserResult<BrowserSpaceResponse> {
+        let space = self.spaces.update_identity(space_id, request).await?;
+        let mode = space
+            .user_agent_mode
+            .unwrap_or(BrowserUserAgentMode::Native);
+        let user_agent = build_user_agent(mode, DEFAULT_CHROME_USER_AGENT);
+        for session in self.live_sessions_in_space(space_id).await? {
+            if let Err(error) = self
+                .engine
+                .set_user_agent(&session.session_id, &user_agent)
+                .await
+            {
+                tracing::debug!(
+                    %error,
+                    session_id = %session.session_id,
+                    "applying browser space user agent to active session failed"
+                );
+            }
+        }
+        self.publish(ServerEvent::BrowserSpaceUpdated {
+            space: space.clone(),
+        });
+        Ok(BrowserSpaceResponse { space })
+    }
+
+    async fn live_sessions_in_space(&self, space_id: &str) -> BrowserResult<Vec<BrowserSession>> {
+        let sessions = self.sessions.list_sessions(Some(space_id)).await?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| {
+                !matches!(
+                    session.status,
+                    BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+                )
+            })
+            .collect())
+    }
+
+    /// Validate and inject cookies into every live session of one browser space.
+    pub async fn import_cookies(
+        &self,
+        space_id: &str,
+        request: &BrowserCookieImportRequest,
+    ) -> BrowserResult<BrowserCookieImportResponse> {
+        self.spaces.get_space(space_id).await?;
+        let plan = sanitize_cookies(&request.cookies);
+        let sessions = self.live_sessions_in_space(space_id).await?;
+        for session in &sessions {
+            self.engine
+                .import_cookies(&session.session_id, &plan.cookies)
+                .await?;
+        }
+        Ok(BrowserCookieImportResponse {
+            imported_count: plan.cookies.len() as u32,
+            skipped_count: plan.skipped_count,
+            warnings: plan.warnings,
+        })
+    }
+
+    /// Clear cookies in every live session of one browser space, optionally filtered by domain.
+    pub async fn clear_cookies(
+        &self,
+        space_id: &str,
+        request: &BrowserClearCookiesRequest,
+    ) -> BrowserResult<()> {
+        self.spaces.get_space(space_id).await?;
+        let domain = match request
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(domain) => Some(
+                sanitize_clear_domain(domain)
+                    .map_err(|reason| BrowserError::InvalidRequest(reason))?,
+            ),
+            None => None,
+        };
+        for session in self.live_sessions_in_space(space_id).await? {
+            self.engine
+                .clear_cookies(&session.session_id, domain.as_deref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// List unpacked extensions configured for a space profile.
+    pub async fn list_extensions(
+        &self,
+        space_id: &str,
+    ) -> BrowserResult<BrowserExtensionsResponse> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        Ok(BrowserExtensionsResponse {
+            extensions: list_profile_extensions(&profile_dir)?,
+        })
+    }
+
+    /// Validate and register one unpacked MV3 extension for a space profile.
+    pub async fn load_extension(
+        &self,
+        space_id: &str,
+        request: &LoadBrowserExtensionRequest,
+    ) -> BrowserResult<BrowserExtensionEntry> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        load_unpacked_extension(&profile_dir, &request.path)
+    }
+
+    /// Toggle one configured extension for a space profile.
+    pub async fn toggle_extension(
+        &self,
+        space_id: &str,
+        extension_id: &str,
+        request: &ToggleBrowserExtensionRequest,
+    ) -> BrowserResult<BrowserExtensionEntry> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        toggle_extension(&profile_dir, extension_id, request.enabled)
+    }
+
+    /// Remove one configured extension from a space profile.
+    pub async fn remove_extension(&self, space_id: &str, extension_id: &str) -> BrowserResult<()> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        remove_extension(&profile_dir, extension_id)
+    }
+
+    /// List saved-password summaries of one space without any plaintext password.
+    pub async fn list_passwords(&self, space_id: &str) -> BrowserResult<BrowserPasswordsResponse> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        Ok(BrowserPasswordsResponse {
+            entries: PasswordVault::new(profile_dir).list()?,
+        })
+    }
+
+    /// Save or update one password credential in a space profile vault.
+    pub async fn save_password(
+        &self,
+        space_id: &str,
+        request: &SaveBrowserPasswordRequest,
+    ) -> BrowserResult<BrowserPasswordSummary> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        PasswordVault::new(profile_dir).save(request)
+    }
+
+    /// Reveal one saved password for an explicit human REST call only (never exposed to MCP).
+    pub async fn reveal_password(
+        &self,
+        space_id: &str,
+        entry_id: &str,
+    ) -> BrowserResult<RevealBrowserPasswordResponse> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        PasswordVault::new(profile_dir).reveal(entry_id)
+    }
+
+    /// Delete one saved password from a space profile vault.
+    pub async fn delete_password(&self, space_id: &str, entry_id: &str) -> BrowserResult<()> {
+        let space = self.spaces.get_space(space_id).await?;
+        let profile_dir = self.spaces.ensure_private_profile_dir(&space)?;
+        PasswordVault::new(profile_dir).delete(entry_id)
+    }
+
     /// Delete a browser space.
     pub async fn delete_space(&self, space_id: &str) -> BrowserResult<()> {
         self.spaces.delete_space(space_id).await
@@ -710,6 +892,20 @@ impl BrowserService {
             }
         }
         let session = self.sessions.open_session(request).await?;
+        if let Some(mode) = space.user_agent_mode {
+            let user_agent = build_user_agent(mode, DEFAULT_CHROME_USER_AGENT);
+            if let Err(error) = self
+                .engine
+                .set_user_agent(&session.session_id, &user_agent)
+                .await
+            {
+                tracing::debug!(
+                    %error,
+                    session_id = %session.session_id,
+                    "applying browser space user agent to new session failed"
+                );
+            }
+        }
         let download_dir = self.sandbox.downloads_dir(&session.session_id);
         if let Err(error) = self
             .engine

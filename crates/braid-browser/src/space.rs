@@ -9,14 +9,16 @@ use std::sync::Arc;
 
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
-    BrowserDisplayMode, BrowserPolicy, BrowserSessionStatus, BrowserSpace, BrowserSpaceStatus,
-    CreateBrowserSpaceRequest, UpdateBrowserPolicyRequest,
+    BrowserDisplayMode, BrowserIdentityRequest, BrowserPolicy, BrowserSessionStatus, BrowserSpace,
+    BrowserSpaceStatus, CreateBrowserSpaceRequest, UpdateBrowserPolicyRequest,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::engine::{BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime};
 use crate::error::{BrowserError, BrowserResult};
+use crate::extensions::load_extension_arg;
+use crate::identity::{SpaceIdentityMetadata, read_identity_metadata, write_identity_metadata};
 use crate::sandbox::ensure_private_dir_sync;
 
 /// Limits and filesystem root for browser spaces.
@@ -81,21 +83,67 @@ impl BrowserSpaceManager {
 
     /// Look up one space.
     pub async fn get_space(&self, space_id: &str) -> BrowserResult<BrowserSpace> {
-        self.storage
+        let space = self
+            .storage
             .get_browser_space(space_id)
             .await?
-            .ok_or_else(|| BrowserError::NotFound(format!("browser space `{space_id}`")))
+            .ok_or_else(|| BrowserError::NotFound(format!("browser space `{space_id}`")))?;
+        Ok(self.hydrate_identity(space))
     }
 
     /// List all spaces, optionally filtered to one project.
     pub async fn list_spaces(&self, project_id: Option<&str>) -> BrowserResult<Vec<BrowserSpace>> {
-        match project_id {
-            Some(project_id) => Ok(self
-                .storage
-                .list_browser_spaces_by_project(project_id)
-                .await?),
-            None => Ok(self.storage.list_browser_spaces().await?),
+        let spaces = match project_id {
+            Some(project_id) => {
+                self.storage
+                    .list_browser_spaces_by_project(project_id)
+                    .await?
+            }
+            None => self.storage.list_browser_spaces().await?,
+        };
+        Ok(spaces
+            .into_iter()
+            .map(|space| self.hydrate_identity(space))
+            .collect())
+    }
+
+    fn hydrate_identity(&self, mut space: BrowserSpace) -> BrowserSpace {
+        match read_identity_metadata(&self.profile_dir(&space)) {
+            Ok(Some(metadata)) => {
+                space.profile_scope = metadata.profile_scope;
+                space.user_agent_mode = Some(metadata.user_agent_mode);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    space_id = %space.space_id,
+                    "reading browser space identity metadata failed"
+                );
+            }
         }
+        space
+    }
+
+    /// Update the profile scope and user-agent mode persisted in a space's profile metadata.
+    pub async fn update_identity(
+        &self,
+        space_id: &str,
+        request: &BrowserIdentityRequest,
+    ) -> BrowserResult<BrowserSpace> {
+        let mut space = self.get_space(space_id).await?;
+        let mut metadata = read_identity_metadata(&self.profile_dir(&space))?
+            .unwrap_or_else(|| SpaceIdentityMetadata::from_space(&space));
+        metadata.apply_request(request)?;
+        let profile_dir = self.ensure_private_profile_dir(&space)?;
+        write_identity_metadata(&profile_dir, &metadata)?;
+        space.profile_scope = metadata.profile_scope;
+        space.user_agent_mode = Some(metadata.user_agent_mode);
+        space.updated_at = braid_core::now_ms();
+        let mut persisted = self.storage.upsert_browser_space(&space).await?;
+        persisted.profile_scope = space.profile_scope;
+        persisted.user_agent_mode = space.user_agent_mode;
+        Ok(persisted)
     }
 
     /// Ensure the default project-scoped space exists and return it.
@@ -111,6 +159,7 @@ impl BrowserSpaceManager {
             .list_browser_spaces_by_project(project_id)
             .await?;
         if let Some(space) = existing.into_iter().next() {
+            let space = self.hydrate_identity(space);
             let _ = self.ensure_private_profile_dir(&space)?;
             if space.display_mode == display_mode {
                 return Ok(space);
@@ -122,7 +171,11 @@ impl BrowserSpaceManager {
             updated.status = BrowserSpaceStatus::Closed;
             updated.pid = None;
             updated.updated_at = now;
-            let updated = self.storage.upsert_browser_space(&updated).await?;
+            let profile_scope = updated.profile_scope;
+            let user_agent_mode = updated.user_agent_mode;
+            let mut updated = self.storage.upsert_browser_space(&updated).await?;
+            updated.profile_scope = profile_scope;
+            updated.user_agent_mode = user_agent_mode;
             for mut session in self
                 .storage
                 .list_browser_sessions(Some(&updated.space_id))
@@ -149,6 +202,8 @@ impl BrowserSpaceManager {
             display_mode,
             policy: BrowserPolicy::default(),
             status: BrowserSpaceStatus::Idle,
+            profile_scope: None,
+            user_agent_mode: None,
             browser_version: None,
             pid: None,
             created_at: now,
@@ -173,6 +228,8 @@ impl BrowserSpaceManager {
             display_mode: request.display_mode,
             policy: request.policy.clone().unwrap_or_default(),
             status: BrowserSpaceStatus::Idle,
+            profile_scope: None,
+            user_agent_mode: None,
             browser_version: None,
             pid: None,
             created_at: now,
@@ -193,7 +250,12 @@ impl BrowserSpaceManager {
         space.policy = request.policy.clone();
         space.policy.updated_at = now;
         space.updated_at = now;
-        Ok(self.storage.upsert_browser_space(&space).await?)
+        let profile_scope = space.profile_scope;
+        let user_agent_mode = space.user_agent_mode;
+        let mut persisted = self.storage.upsert_browser_space(&space).await?;
+        persisted.profile_scope = profile_scope;
+        persisted.user_agent_mode = user_agent_mode;
+        Ok(persisted)
     }
 
     /// Delete a space; its sessions and child rows cascade.
@@ -225,19 +287,27 @@ impl BrowserSpaceManager {
     /// Launch the managed browser process for a space.
     pub async fn launch_space(&self, space: &BrowserSpace) -> BrowserResult<BrowserSpaceRuntime> {
         let profile_dir = self.ensure_private_profile_dir(space)?;
+        let mut extra_args = Vec::new();
+        if let Some(extension_arg) = load_extension_arg(&profile_dir)? {
+            extra_args.push(extension_arg);
+        }
         let config = BrowserLaunchConfig {
             profile_dir,
             display_mode: space.display_mode,
             executable_path: None,
-            extra_args: Vec::new(),
+            extra_args,
         };
         let runtime = self.engine.launch_space(space, &config).await?;
-        let mut updated = space.clone();
+        let mut updated = self.hydrate_identity(space.clone());
         updated.status = BrowserSpaceStatus::Active;
         updated.pid = runtime.process_id;
         updated.browser_version = runtime.browser_version.clone();
         updated.updated_at = braid_core::now_ms();
-        let persisted = self.storage.upsert_browser_space(&updated).await?;
+        let profile_scope = updated.profile_scope;
+        let user_agent_mode = updated.user_agent_mode;
+        let mut persisted = self.storage.upsert_browser_space(&updated).await?;
+        persisted.profile_scope = profile_scope;
+        persisted.user_agent_mode = user_agent_mode;
         tracing::debug!(
             space_id = %persisted.space_id,
             engine = %runtime.engine,

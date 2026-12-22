@@ -12,9 +12,15 @@ import type {
   BrowserApprovalsResponse,
   BrowserAuditResponse,
   BrowserCapabilitiesResponse,
+  BrowserClearCookiesRequest,
+  BrowserCookieImportRequest,
+  BrowserCookieImportResponse,
+  BrowserCookieInput,
   BrowserDownload,
   BrowserDownloadResponse,
   BrowserDownloadsResponse,
+  BrowserExtensionEntry,
+  BrowserExtensionsResponse,
   BrowserFindRequest,
   BrowserFindResponse,
   BrowserGrabHoverRequest,
@@ -22,6 +28,7 @@ import type {
   BrowserGrabRequest,
   BrowserGrabResponse,
   BrowserHistoryResponse,
+  BrowserIdentityRequest,
   BrowserInputEvent,
   BrowserLeaseResponse,
   BrowserLocalServerEntry,
@@ -30,6 +37,8 @@ import type {
   BrowserNavigateResponse,
   BrowserNetworkResponse,
   BrowserPagePrompt,
+  BrowserPasswordSummary,
+  BrowserPasswordsResponse,
   BrowserPrepareRuntimeRequest,
   BrowserPromptRespondRequest,
   BrowserPromptsResponse,
@@ -69,11 +78,15 @@ import type {
   ErrorBody,
   ErrorCode,
   HostToClient,
+  LoadBrowserExtensionRequest,
   NavigateBrowserRequest,
   OpenBrowserSessionRequest,
   ReloadBrowserRequest,
   RestoreBrowserVisitsRequest,
+  RevealBrowserPasswordResponse,
+  SaveBrowserPasswordRequest,
   StartBrowserSubagentRequest,
+  ToggleBrowserExtensionRequest,
   TrustLocalCertificateRequest,
   UpdateBrowserPolicyRequest,
 } from "@braid/protocol-ts";
@@ -921,6 +934,119 @@ export class BrowserClient {
       request,
     );
     return response.space;
+  }
+
+  async updateSpaceIdentity(
+    spaceId: string,
+    request: BrowserIdentityRequest,
+  ): Promise<BrowserSpace> {
+    const response = await this.send<BrowserSpaceResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/identity`,
+      request,
+    );
+    return response.space;
+  }
+
+  importCookies(
+    spaceId: string,
+    request: BrowserCookieImportRequest | BrowserCookieInput[],
+  ): Promise<BrowserCookieImportResponse> {
+    const body: BrowserCookieImportRequest = Array.isArray(request)
+      ? { cookies: request }
+      : request;
+    return this.send<BrowserCookieImportResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/cookies/import`,
+      body,
+    );
+  }
+
+  async clearCookies(spaceId: string, domain?: string | null): Promise<void> {
+    const body: BrowserClearCookiesRequest = domain ? { domain } : {};
+    await this.send<void>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/cookies/clear`,
+      body,
+    );
+  }
+
+  async listExtensions(spaceId: string): Promise<BrowserExtensionEntry[]> {
+    const response = await this.send<BrowserExtensionsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions`,
+    );
+    return response.extensions;
+  }
+
+  loadExtension(
+    spaceId: string,
+    request: LoadBrowserExtensionRequest | string,
+  ): Promise<BrowserExtensionEntry> {
+    const body: LoadBrowserExtensionRequest =
+      typeof request === "string" ? { path: request } : request;
+    return this.send<BrowserExtensionEntry>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions`,
+      body,
+    );
+  }
+
+  toggleExtension(
+    spaceId: string,
+    extensionId: string,
+    request: ToggleBrowserExtensionRequest | boolean,
+  ): Promise<BrowserExtensionEntry> {
+    const body: ToggleBrowserExtensionRequest =
+      typeof request === "boolean" ? { enabled: request } : request;
+    return this.send<BrowserExtensionEntry>(
+      "PATCH",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions/${encodeURIComponent(extensionId)}`,
+      body,
+    );
+  }
+
+  async removeExtension(spaceId: string, extensionId: string): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions/${encodeURIComponent(extensionId)}`,
+    );
+  }
+
+  async listPasswords(spaceId: string): Promise<BrowserPasswordSummary[]> {
+    const response = await this.send<BrowserPasswordsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords`,
+    );
+    return response.entries;
+  }
+
+  savePassword(
+    spaceId: string,
+    request: SaveBrowserPasswordRequest,
+  ): Promise<BrowserPasswordSummary> {
+    return this.send<BrowserPasswordSummary>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords`,
+      request,
+    );
+  }
+
+  revealPassword(
+    spaceId: string,
+    entryId: string,
+  ): Promise<RevealBrowserPasswordResponse> {
+    return this.send<RevealBrowserPasswordResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords/${encodeURIComponent(entryId)}/reveal`,
+    );
+  }
+
+  async deletePassword(spaceId: string, entryId: string): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords/${encodeURIComponent(entryId)}`,
+    );
   }
 
   async listSessions(spaceId?: string | null): Promise<BrowserSession[]> {

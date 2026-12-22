@@ -19,22 +19,26 @@ use braid_core::error::CoreError;
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserAppearanceRequest,
     BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalsResponse,
-    BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse, BrowserDownloadResponse,
-    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
-    BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
+    BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse, BrowserClearCookiesRequest,
+    BrowserCookieImportRequest, BrowserCookieImportResponse, BrowserDownloadResponse,
+    BrowserDownloadsResponse, BrowserExtensionEntry, BrowserExtensionsResponse, BrowserFindRequest,
+    BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabRequest,
+    BrowserGrabResponse, BrowserHistoryResponse, BrowserIdentityRequest,
     BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest,
-    BrowserPromptsResponse, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
-    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
+    BrowserNetworkResponse, BrowserPasswordSummary, BrowserPasswordsResponse,
+    BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest, BrowserPromptsResponse,
+    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSessionResponse, BrowserSessionsResponse, BrowserSnapshotRequest,
+    BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
     BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
     BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
     BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
     BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse, BrowserZoomRequest,
     BrowserZoomResponse, ClearBrowserVisitsRequest, CreateBrowserSpaceRequest,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, ReloadBrowserRequest,
-    RestoreBrowserVisitsRequest, StartBrowserSubagentRequest, TrustLocalCertificateRequest,
-    UpdateBrowserPolicyRequest,
+    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest,
+    ReloadBrowserRequest, RestoreBrowserVisitsRequest, RevealBrowserPasswordResponse,
+    SaveBrowserPasswordRequest, StartBrowserSubagentRequest, ToggleBrowserExtensionRequest,
+    TrustLocalCertificateRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::error::ErrorCode;
 use serde::Deserialize;
@@ -224,6 +228,137 @@ pub(crate) async fn delete_space(
     Path(space_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     gateway.service().delete_space(&space_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn update_identity(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<BrowserIdentityRequest>, JsonRejection>,
+) -> Result<Json<BrowserSpaceResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .update_space_identity(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn import_cookies(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<BrowserCookieImportRequest>, JsonRejection>,
+) -> Result<Json<BrowserCookieImportResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .import_cookies(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn clear_cookies(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let request: BrowserClearCookiesRequest = if body.is_empty() {
+        BrowserClearCookiesRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request(ErrorCode::ValidationFailed, "invalid clear cookies body")
+        })?
+    };
+    gateway.service().clear_cookies(&space_id, &request).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_extensions(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserExtensionsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_extensions(&space_id).await?))
+}
+
+pub(crate) async fn load_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<LoadBrowserExtensionRequest>, JsonRejection>,
+) -> Result<Json<BrowserExtensionEntry>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .load_extension(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn toggle_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, extension_id)): Path<(String, String)>,
+    body: Result<Json<ToggleBrowserExtensionRequest>, JsonRejection>,
+) -> Result<Json<BrowserExtensionEntry>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .toggle_extension(&space_id, &extension_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn remove_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, extension_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    gateway
+        .service()
+        .remove_extension(&space_id, &extension_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_passwords(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserPasswordsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_passwords(&space_id).await?))
+}
+
+pub(crate) async fn save_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<SaveBrowserPasswordRequest>, JsonRejection>,
+) -> Result<Json<BrowserPasswordSummary>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway.service().save_password(&space_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn reveal_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, entry_id)): Path<(String, String)>,
+) -> Result<Json<RevealBrowserPasswordResponse>, ApiError> {
+    Ok(Json(
+        gateway
+            .service()
+            .reveal_password(&space_id, &entry_id)
+            .await?,
+    ))
+}
+
+pub(crate) async fn delete_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, entry_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    gateway
+        .service()
+        .delete_password(&space_id, &entry_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

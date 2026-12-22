@@ -106,6 +106,11 @@ export type BrowserCapabilities = { supports_browser: boolean, browser_engine: s
 export type BrowserCapabilitiesResponse = { capabilities: BrowserCapabilities, };
 
 /**
+ * Request body for clearing browser space cookies, optionally filtered by domain.
+ */
+export type BrowserClearCookiesRequest = { domain?: string | null, };
+
+/**
  * One console message captured from a browser session.
  */
 export type BrowserConsoleEntry = { entry_id: string, session_id: string, level: BrowserConsoleLevel, text: string, url?: string | null, line?: number | null, column?: number | null, timestamp: number, };
@@ -114,6 +119,21 @@ export type BrowserConsoleEntry = { entry_id: string, session_id: string, level:
  * Severity of one browser console entry.
  */
 export type BrowserConsoleLevel = "debug" | "info" | "warning" | "error" | "unknown";
+
+/**
+ * Request body for importing cookies into a browser space.
+ */
+export type BrowserCookieImportRequest = { cookies: Array<BrowserCookieInput>, };
+
+/**
+ * Result of importing cookies into a browser space.
+ */
+export type BrowserCookieImportResponse = { imported_count: number, skipped_count: number, warnings: Array<string>, };
+
+/**
+ * One imported cookie entry.
+ */
+export type BrowserCookieInput = { name: string, value: string, domain: string, path?: string | null, secure?: boolean | null, http_only?: boolean | null, same_site?: string | null, expires?: number | null, };
 
 /**
  * Whether a browser space renders a visible window or runs headless.
@@ -149,6 +169,16 @@ export type BrowserDownloadsResponse = { downloads: Array<BrowserDownload>, };
  * Stable machine-readable browser error identifiers shared with clients.
  */
 export type BrowserErrorCode = "control_revoked" | "stale_snapshot" | "policy_denied" | "human_handoff_required" | "approval_required" | "session_closed" | "upload_cleared_on_cross_domain" | "resource_limit_exceeded" | "browser_not_installed" | "invalid_request" | "not_found" | "lease_expired" | "internal" | "unknown";
+
+/**
+ * One unpacked browser extension managed for a space profile.
+ */
+export type BrowserExtensionEntry = { extension_id: string, name: string, version: string, path: string, enabled: boolean, };
+
+/**
+ * Listing of extensions configured for a browser space profile.
+ */
+export type BrowserExtensionsResponse = { extensions: Array<BrowserExtensionEntry>, };
 
 /**
  * Request body for searching text on the current page of a browser session.
@@ -203,6 +233,11 @@ export type BrowserHostFacts = { facts: Array<string>, final_url?: string | null
  * Whether the host masked sensitive page pixels or snapshot content for this action.
  */
 masked: boolean, download_path?: string | null, screenshot_blob_sha256?: string | null, };
+
+/**
+ * Request body for updating a browser space identity and user-agent mode.
+ */
+export type BrowserIdentityRequest = { user_agent_mode: BrowserUserAgentMode, profile_scope?: BrowserProfileScope | null, };
 
 /**
  * Pointer or keyboard input forwarded to a browser session window.
@@ -265,6 +300,16 @@ export type BrowserNetworkResponse = { entries: Array<BrowserNetworkEntry>, cons
 export type BrowserPagePrompt = { prompt_id: string, session_id: string, kind: BrowserPromptKind, message: string, default_value?: string | null, origin?: string | null, permission?: string | null, created_at: number, };
 
 /**
+ * Redacted saved-password entry returned by list and save operations.
+ */
+export type BrowserPasswordSummary = { entry_id: string, origin: string, username: string, note?: string | null, updated_at: number, };
+
+/**
+ * Listing of saved-password summaries for one browser space.
+ */
+export type BrowserPasswordsResponse = { entries: Array<BrowserPasswordSummary>, };
+
+/**
  * URL policy applied to operations inside one browser space.
  */
 export type BrowserPolicy = { default_read: PolicyDecision, default_execute: PolicyDecision, default_download: PolicyDecision, default_upload: PolicyDecision, allow_script_evaluation: boolean, trusted_dev_origins: Array<string>, allowed_origins: Array<string>, blocked_origins: Array<string>, allowed_localhost_ports: Array<number>, rules: Array<UrlPolicyRule>, updated_at: number, };
@@ -273,6 +318,11 @@ export type BrowserPolicy = { default_read: PolicyDecision, default_execute: Pol
  * Request body for preparing the managed browser runtime.
  */
 export type BrowserPrepareRuntimeRequest = { version?: string | null, force: boolean, };
+
+/**
+ * How many threads share one isolated browser profile.
+ */
+export type BrowserProfileScope = "shared" | "per_project" | "per_thread" | "unknown";
 
 /**
  * Kind of one page-level prompt awaiting a human or agent decision.
@@ -372,7 +422,15 @@ export type BrowserSnapshotResponse = { snapshot: BrowserSnapshot, };
 /**
  * One isolated browser profile bound to a project.
  */
-export type BrowserSpace = { space_id: string, project_id?: string | null, name: string, profile_dir_name: string, display_mode: BrowserDisplayMode, policy: BrowserPolicy, status: BrowserSpaceStatus, browser_version?: string | null, pid?: number | null, created_at: number, updated_at: number, };
+export type BrowserSpace = { space_id: string, project_id?: string | null, name: string, profile_dir_name: string, display_mode: BrowserDisplayMode, policy: BrowserPolicy, status: BrowserSpaceStatus, 
+/**
+ * Profile sharing scope persisted in profile metadata; None for legacy spaces.
+ */
+profile_scope?: BrowserProfileScope | null, 
+/**
+ * User-agent identity mode persisted in profile metadata; None for legacy spaces.
+ */
+user_agent_mode?: BrowserUserAgentMode | null, browser_version?: string | null, pid?: number | null, created_at: number, updated_at: number, };
 
 /**
  * One browser space response.
@@ -465,6 +523,11 @@ export type BrowserUploadSubmitResponse = { action: BrowserAction, approval_id?:
 export type BrowserUploadsResponse = { files: Array<BrowserUploadStagedFile>, };
 
 /**
+ * Which user-agent identity a space presents to pages.
+ */
+export type BrowserUserAgentMode = "native" | "clean" | "unknown";
+
+/**
  * Request body for overriding or resetting the emulated viewport of a browser session.
  */
 export type BrowserViewportRequest = { width: number, height: number, dpr_x100?: number | null, mobile: boolean, touch: boolean, reset: boolean, };
@@ -539,6 +602,11 @@ export type LeaseOwnerKind = "human" | "agent" | "unknown";
 export type LeaseStatus = "active" | "released" | "expired" | "revoked" | "unknown";
 
 /**
+ * Request body for loading an unpacked MV3 extension directory.
+ */
+export type LoadBrowserExtensionRequest = { path: string, };
+
+/**
  * Request body for navigating a browser session.
  */
 export type NavigateBrowserRequest = { url: string, };
@@ -564,9 +632,24 @@ export type ReloadBrowserRequest = { ignore_cache: boolean, };
 export type RestoreBrowserVisitsRequest = { visits: Array<BrowserVisitEntry>, };
 
 /**
+ * Plaintext password returned only by an explicit human reveal request.
+ */
+export type RevealBrowserPasswordResponse = { entry_id: string, origin: string, username: string, password: string, };
+
+/**
+ * Request body for saving or updating one browser password entry.
+ */
+export type SaveBrowserPasswordRequest = { origin: string, username: string, password: string, note?: string | null, };
+
+/**
  * Request body for starting one browser subagent run.
  */
 export type StartBrowserSubagentRequest = { project_id?: string | null, space_id?: string | null, thread_id?: string | null, parent_turn_id?: string | null, task: string, url?: string | null, max_steps?: number | null, steps?: Array<BrowserSubagentAction> | null, actions?: Array<BrowserSubagentAction> | null, };
+
+/**
+ * Request body for toggling one extension.
+ */
+export type ToggleBrowserExtensionRequest = { enabled: boolean, };
 
 /**
  * Request body for temporarily approving a local loopback self-signed certificate challenge.

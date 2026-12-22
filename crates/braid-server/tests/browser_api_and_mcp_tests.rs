@@ -3079,3 +3079,345 @@ async fn rest_browser_prompts_memory_saver_and_restore_routes() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn rest_browser_identity_cookies_extensions_and_passwords_routes_and_mcp_isolation() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-1").await;
+
+    // Unauthenticated access to a new route is rejected.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/passwords")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Identity update persists profile metadata and hydrates subsequent GETs.
+    let (status, updated) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/identity"),
+            json!({ "user_agent_mode": "clean", "profile_scope": "per_thread" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "identity update: {updated}");
+    assert_eq!(updated["space"]["user_agent_mode"], json!("clean"));
+    assert_eq!(updated["space"]["profile_scope"], json!("per_thread"));
+    let (status, reread) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "space reread: {reread}");
+    assert_eq!(reread["space"]["user_agent_mode"], json!("clean"));
+    assert_eq!(reread["space"]["profile_scope"], json!("per_thread"));
+
+    let (status, bad_identity) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/identity"),
+            json!({ "user_agent_mode": "unknown" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_identity}");
+
+    // Cookie import counts device-bound and invalid entries as skipped with warnings.
+    let (status, imported) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/cookies/import"),
+            json!({
+                "cookies": [
+                    {
+                        "name": "SID",
+                        "value": "session-value",
+                        "domain": ".example.com",
+                        "path": "/",
+                        "secure": true,
+                        "http_only": true,
+                        "same_site": "Lax",
+                        "expires": 1900000000
+                    },
+                    {
+                        "name": "__Secure-1PSIDTS",
+                        "value": "device-bound",
+                        "domain": ".google.com"
+                    },
+                    {
+                        "name": "",
+                        "value": "invalid",
+                        "domain": "example.com"
+                    }
+                ]
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cookie import: {imported}");
+    assert_eq!(imported["imported_count"], json!(1));
+    assert_eq!(imported["skipped_count"], json!(2));
+    assert_eq!(imported["warnings"].as_array().expect("warnings").len(), 2);
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/cookies/clear"),
+            json!({ "domain": ".example.com" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post_empty(&format!("/api/browser/spaces/{space_id}/cookies/clear"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // MV3 extension lifecycle: load, list, toggle, remove; MV2 is rejected.
+    let ext_root = rig._dir.path().join("extensions");
+    let mv3_dir = ext_root.join("mv3");
+    std::fs::create_dir_all(&mv3_dir).expect("mv3 dir");
+    std::fs::write(
+        mv3_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "manifest_version": 3,
+            "name": "REST MV3",
+            "version": "1.0.0"
+        }))
+        .expect("manifest"),
+    )
+    .expect("write manifest");
+    let mv2_dir = ext_root.join("mv2");
+    std::fs::create_dir_all(&mv2_dir).expect("mv2 dir");
+    std::fs::write(
+        mv2_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "manifest_version": 2,
+            "name": "REST MV2",
+            "version": "1.0.0"
+        }))
+        .expect("manifest"),
+    )
+    .expect("write manifest");
+
+    let (status, loaded) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/extensions"),
+            json!({ "path": mv3_dir.to_string_lossy() }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "load extension: {loaded}");
+    assert_eq!(loaded["enabled"], json!(true));
+    assert_eq!(loaded["name"], json!("REST MV3"));
+    let extension_id = loaded["extension_id"]
+        .as_str()
+        .expect("extension id")
+        .to_owned();
+
+    let (status, listed) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/extensions"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed["extensions"].as_array().expect("extensions").len(),
+        1
+    );
+
+    let (status, toggled) = send(
+        &rig,
+        RequestSpec {
+            method: "PATCH",
+            path: &format!("/api/browser/spaces/{space_id}/extensions/{extension_id}"),
+            bearer: Some(DEVICE_TOKEN),
+            cookie: None,
+            origin: None,
+            host: None,
+            body: Some(json!({ "enabled": false })),
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "toggle extension: {toggled}");
+    assert_eq!(toggled["enabled"], json!(false));
+
+    let (status, rejected) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/extensions"),
+            json!({ "path": mv2_dir.to_string_lossy() }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    let rejected_message = rejected["message"].as_str().unwrap_or_default();
+    assert!(
+        rejected_message.contains("Manifest V2"),
+        "{rejected_message}"
+    );
+    assert!(
+        rejected_message.contains("Manifest V3"),
+        "{rejected_message}"
+    );
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::delete(&format!(
+            "/api/browser/spaces/{space_id}/extensions/{extension_id}"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, empty) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/extensions"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert!(
+        empty["extensions"]
+            .as_array()
+            .expect("extensions")
+            .is_empty()
+    );
+
+    // Password vault REST surface never leaks plaintext in save/list responses.
+    let secret = "super-secret-password-value";
+    let (status, saved) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/passwords"),
+            json!({
+                "origin": "https://accounts.example.com/login",
+                "username": "alice",
+                "password": secret,
+                "note": "work account"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save password: {saved}");
+    assert!(saved.get("entry_id").is_some());
+    assert!(saved.get("password").is_none());
+    assert!(!saved.to_string().contains(secret));
+    let entry_id = saved["entry_id"].as_str().expect("entry id").to_owned();
+
+    let (status, listed_passwords) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/passwords")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed_passwords}");
+    assert_eq!(
+        listed_passwords["entries"]
+            .as_array()
+            .expect("entries")
+            .len(),
+        1
+    );
+    assert!(!listed_passwords.to_string().contains(secret));
+    assert!(
+        listed_passwords["entries"][0].get("password").is_none(),
+        "list response must never contain a password field"
+    );
+
+    let (status, revealed) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/passwords/{entry_id}/reveal"),
+            json!({}),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reveal password: {revealed}");
+    assert_eq!(revealed["password"], json!(secret));
+
+    // MCP exposes no password tools and calls to guessed password tool names fail.
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+    let (_, tools_response) = mcp_call(
+        &rig,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tool_names: Vec<&str> = tools_response["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 18);
+    assert!(
+        tool_names.iter().all(|name| !name.contains("password")),
+        "MCP must not expose password tools: {tool_names:?}"
+    );
+    for (index, name) in [
+        "browser_passwords_list",
+        "browser_password_reveal",
+        "browser_reveal_password",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, attempt) = mcp_call(
+            &rig,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10 + index,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": { "space_id": space_id, "entry_id": entry_id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            attempt["result"]["isError"],
+            json!(true),
+            "MCP must reject password tool `{name}`: {attempt}"
+        );
+    }
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::delete(&format!(
+            "/api/browser/spaces/{space_id}/passwords/{entry_id}"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, empty_passwords) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/passwords")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_passwords}");
+    assert!(
+        empty_passwords["entries"]
+            .as_array()
+            .expect("entries")
+            .is_empty()
+    );
+}

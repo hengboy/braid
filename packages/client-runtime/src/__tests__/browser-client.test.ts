@@ -2256,3 +2256,272 @@ describe("page prompts, memory saver and restore client surface", () => {
     ).toEqual([prompt]);
   });
 });
+
+describe("BrowserClient identity, cookies, extensions and passwords surface", () => {
+  it("serializes identity, cookie, extension and password endpoints", async () => {
+    const updatedSpace = spaceFixture({
+      profile_scope: "per_project",
+      user_agent_mode: "clean",
+    });
+    const extension = {
+      extension_id: "ext/1",
+      name: "Demo MV3",
+      version: "1.0.0",
+      path: "/tmp/extensions/demo",
+      enabled: true,
+    };
+    const passwordSummary = {
+      entry_id: "entry/1",
+      origin: "https://example.com",
+      username: "alice",
+      note: "work",
+      updated_at: 1700000000000,
+    };
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/identity")) {
+        return jsonResponse({ space: updatedSpace });
+      }
+      if (request.url.endsWith("/cookies/import")) {
+        return jsonResponse({
+          imported_count: 1,
+          skipped_count: 1,
+          warnings: ["device-bound cookie skipped"],
+        });
+      }
+      if (request.url.endsWith("/cookies/clear")) {
+        return jsonResponse(null, 204);
+      }
+      if (request.url.endsWith("/extensions")) {
+        if (request.method === "POST") {
+          return jsonResponse(extension);
+        }
+        return jsonResponse({ extensions: [extension] });
+      }
+      if (request.url.includes("/extensions/")) {
+        if (request.method === "DELETE") {
+          return jsonResponse(null, 204);
+        }
+        return jsonResponse({ ...extension, enabled: false });
+      }
+      if (request.url.endsWith("/reveal")) {
+        return jsonResponse({
+          entry_id: "entry/1",
+          origin: "https://example.com",
+          username: "alice",
+          password: "s3cret",
+        });
+      }
+      if (request.url.endsWith("/passwords")) {
+        if (request.method === "POST") {
+          return jsonResponse(passwordSummary);
+        }
+        return jsonResponse({ entries: [passwordSummary] });
+      }
+      if (request.url.includes("/passwords/")) {
+        return jsonResponse(null, 204);
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "tok",
+      fetchImpl,
+    });
+
+    const space = await client.updateSpaceIdentity("space/1", {
+      user_agent_mode: "clean",
+      profile_scope: "per_project",
+    });
+    expect(space.profile_scope).toBe("per_project");
+    expect(space.user_agent_mode).toBe("clean");
+
+    const imported = await client.importCookies("space/1", [
+      { name: "SID", value: "value", domain: ".example.com" },
+    ]);
+    expect(imported.imported_count).toBe(1);
+    expect(imported.skipped_count).toBe(1);
+
+    await client.clearCookies("space/1", ".example.com");
+    await client.clearCookies("space/1");
+
+    expect(await client.listExtensions("space/1")).toEqual([extension]);
+    expect(
+      await client.loadExtension("space/1", "/tmp/extensions/demo"),
+    ).toEqual(extension);
+    expect(
+      await client.toggleExtension("space/1", "ext/1", false),
+    ).toMatchObject({ extension_id: "ext/1", enabled: false });
+    await client.removeExtension("space/1", "ext/1");
+
+    expect(await client.listPasswords("space/1")).toEqual([passwordSummary]);
+    const saved = await client.savePassword("space/1", {
+      origin: "https://example.com",
+      username: "alice",
+      password: "s3cret",
+      note: "work",
+    });
+    expect(saved).toEqual(passwordSummary);
+    const revealed = await client.revealPassword("space/1", "entry/1");
+    expect(revealed.password).toBe("s3cret");
+    await client.deletePassword("space/1", "entry/1");
+
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/identity",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/cookies/import",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/cookies/clear",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/cookies/clear",
+      "GET http://127.0.0.1:9000/api/browser/spaces/space%2F1/extensions",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/extensions",
+      "PATCH http://127.0.0.1:9000/api/browser/spaces/space%2F1/extensions/ext%2F1",
+      "DELETE http://127.0.0.1:9000/api/browser/spaces/space%2F1/extensions/ext%2F1",
+      "GET http://127.0.0.1:9000/api/browser/spaces/space%2F1/passwords",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/passwords",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/passwords/entry%2F1/reveal",
+      "DELETE http://127.0.0.1:9000/api/browser/spaces/space%2F1/passwords/entry%2F1",
+    ]);
+    expect(calls[0]?.body).toEqual({
+      user_agent_mode: "clean",
+      profile_scope: "per_project",
+    });
+    expect(calls[1]?.body).toEqual({
+      cookies: [{ name: "SID", value: "value", domain: ".example.com" }],
+    });
+    expect(calls[2]?.body).toEqual({ domain: ".example.com" });
+    expect(calls[3]?.body).toEqual({});
+    expect(calls[5]?.body).toEqual({ path: "/tmp/extensions/demo" });
+    expect(calls[6]?.body).toEqual({ enabled: false });
+    expect(calls[9]?.body).toEqual({
+      origin: "https://example.com",
+      username: "alice",
+      password: "s3cret",
+      note: "work",
+    });
+    expect(calls[10]?.body).toBeUndefined();
+  });
+
+  it("connects a remote multi-host client over /ws/browser and proxies REST with its own token", async () => {
+    const remoteSockets: FakeSocket[] = [];
+    const localSockets: FakeSocket[] = [];
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/identity")) {
+        return jsonResponse({
+          space: spaceFixture({
+            profile_scope: "shared",
+            user_agent_mode: "clean",
+          }),
+        });
+      }
+      if (request.url.endsWith("/passwords")) {
+        return jsonResponse({
+          entries: [
+            {
+              entry_id: "entry-1",
+              origin: "https://example.com",
+              username: "alice",
+              note: null,
+              updated_at: 1,
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const remote = new BrowserClient({
+      baseUrl: "https://remote-host.example:9443/",
+      wsUrl: "wss://remote-host.example:9443/ws/rpc",
+      token: "remote-device-token",
+      fetchImpl,
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        remoteSockets.push(socket);
+        return socket;
+      },
+    });
+    const local = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "local-device-token",
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        localSockets.push(socket);
+        return socket;
+      },
+    });
+
+    const entries = await remote.listPasswords("space 1");
+    expect(entries).toHaveLength(1);
+    expect(calls[0]?.url).toBe(
+      "https://remote-host.example:9443/api/browser/spaces/space%201/passwords",
+    );
+    expect(calls[0]?.headers.authorization).toBe("Bearer remote-device-token");
+    expect(calls[0]?.credentials).toBe("omit");
+
+    const updated = await remote.updateSpaceIdentity("space 1", {
+      user_agent_mode: "clean",
+      profile_scope: "shared",
+    });
+    expect(updated.profile_scope).toBe("shared");
+    expect(calls[1]?.url).toBe(
+      "https://remote-host.example:9443/api/browser/spaces/space%201/identity",
+    );
+    expect(calls[1]?.headers.authorization).toBe("Bearer remote-device-token");
+
+    const frames: number[] = [];
+    const messages: unknown[] = [];
+    const remoteStream = remote.connectSession("session 7", {
+      onFrame: (frame) => frames.push(frame.seq),
+      onMessage: (message) => messages.push(message),
+    });
+    local.connectSession("session-local");
+    expect(localSockets[0]?.url).toBe(
+      "ws://127.0.0.1:9000/ws/browser/session-local",
+    );
+    expect(localSockets[0]?.protocols).toEqual([
+      "braid.v1",
+      "auth.local-device-token",
+    ]);
+
+    const socket = remoteSockets[0];
+    expect(socket?.url).toBe(
+      "wss://remote-host.example:9443/ws/browser/session%207",
+    );
+    expect(socket?.protocols).toEqual(["braid.v1", "auth.remote-device-token"]);
+    socket?.open();
+    expect(remoteStream.getStatus()).toBe("open");
+    expect(JSON.parse(socket?.sent[0] ?? "{}")).toEqual({
+      type: "subscribe",
+      session_id: "session 7",
+    });
+
+    socket?.pushJson({ type: "pong", server_time: 4242 });
+    socket?.pushJson({
+      type: "lease_changed",
+      session_id: "session 7",
+      lease: leaseFixture({ session_id: "session 7", fencing_token: 9 }),
+    });
+    const frame = encodeScreencastFrame(
+      {
+        version: 1,
+        flags: SCREENCAST_FRAME_FLAG_KEYFRAME,
+        seq: 7,
+        width: 1280,
+        height: 720,
+        dprX100: 200,
+        format: SCREENCAST_FRAME_FORMAT_JPEG,
+        payloadLen: 3,
+      },
+      new Uint8Array([1, 2, 3]),
+    );
+    socket?.pushBinary(frame);
+    expect(messages).toEqual([
+      { type: "pong", server_time: 4242 },
+      {
+        type: "lease_changed",
+        session_id: "session 7",
+        lease: leaseFixture({ session_id: "session 7", fencing_token: 9 }),
+      },
+    ]);
+    expect(frames).toEqual([7]);
+    remoteStream.close();
+    expect(socket?.closed).toBe(true);
+  });
+});
