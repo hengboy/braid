@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import {
+  canHighlightSource,
   codeLanguageLabel,
   HIGHLIGHT_DEBOUNCE_MS,
   type HighlightHandle,
@@ -110,7 +111,7 @@ export function HighlightedCode({
   const blockKey = useId();
 
   useEffect(() => {
-    if (!language.trim() || !source) {
+    if (!language.trim() || !source || !canHighlightSource(source)) {
       return;
     }
     let cancelled = false;
@@ -171,10 +172,11 @@ export function CodeBlock({
   const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
   const blockKey = useId();
-  const [tokens, setTokens] = useState<HighlightToken[][] | null>(
-    () =>
-      readCachedHighlight(highlightCacheKey(language, source, resolved)) ??
-      null,
+  const [tokens, setTokens] = useState<HighlightToken[][] | null>(() =>
+    language.trim() && canHighlightSource(source)
+      ? (readCachedHighlight(highlightCacheKey(language, source, resolved)) ??
+        null)
+      : null,
   );
   const label =
     title?.trim() ||
@@ -189,7 +191,7 @@ export function CodeBlock({
   }, []);
 
   useEffect(() => {
-    if (!language.trim() || !source) {
+    if (!language.trim() || !source || !canHighlightSource(source)) {
       return;
     }
     const key = highlightCacheKey(language, source, resolved);

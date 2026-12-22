@@ -38,6 +38,32 @@ export type HighlightHandle = {
 /** Debounce applied to rapidly changing streaming code before asking the worker. */
 export const HIGHLIGHT_DEBOUNCE_MS = 150;
 
+/**
+ * Upper bounds for syntax highlighting a single code block. Past this size the
+ * block stays plain monospace: a large block expands into thousands of token
+ * spans, and mounting or updating that DOM while the timeline scrolls stalls
+ * the main thread long enough to freeze every status animation in the webview.
+ */
+export const HIGHLIGHT_MAX_LINES = 120;
+export const HIGHLIGHT_MAX_CHARS = 12_000;
+
+/** Whether a code block is small enough to be tokenized without blocking scroll. */
+export function canHighlightSource(source: string): boolean {
+  if (source.length > HIGHLIGHT_MAX_CHARS) {
+    return false;
+  }
+  let lines = 1;
+  for (let index = 0; index < source.length; index += 1) {
+    if (source.charCodeAt(index) === 10) {
+      lines += 1;
+      if (lines > HIGHLIGHT_MAX_LINES) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 let worker: Worker | null = null;
 let workerUnavailable = false;
 let nextRequestId = 1;

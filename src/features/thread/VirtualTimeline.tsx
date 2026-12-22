@@ -917,7 +917,10 @@ export function VirtualTimeline({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE,
     getItemKey,
-    overscan: 6,
+    // Three rows of overscan keeps fast flings covered without mounting a
+    // dozen offscreen Markdown rows; each heavy row is expensive to build and
+    // measure while scrolling.
+    overscan: 3,
     initialRect: { width: 800, height: 600 },
     // The virtualizer is the only scroll authority. While the reader is within
     // the end threshold, a growing last row or an appended turn keeps the
@@ -929,6 +932,11 @@ export function VirtualTimeline({
     followOnAppend: "auto",
     scrollEndThreshold: FOLLOW_END_THRESHOLD,
     useAnimationFrameWithResizeObserver: true,
+    // Keep scroll events non-blocking: a synchronous flushSync render while
+    // mounting a large Markdown row stalls the main thread for 100ms+ and
+    // freezes every animation in the webview. React still renders the new
+    // range immediately, just outside the scroll event callback.
+    useFlushSync: false,
   });
 
   // Before the scroll element reports a height (first paint and test
@@ -1008,10 +1016,11 @@ export function VirtualTimeline({
 
   /**
    * Records where the reader leaves each thread so the restore above can put
-   * them back. It only listens once this mount restored the thread, so the
-   * reveal's own scroll is never mistaken for the reader's position, and it
-   * writes the ref-held map alone — a scroll handler that set state would
-   * re-render the conversation on every frame of a drag.
+   * them back. It runs once on thread switch instead of subscribing to every
+   * scroll event: calling `virtualizer.isAtEnd` per frame rebuilt measurements
+   * and stalled the main thread while large rows were on screen. Reading the
+   * scroller's own height and offset at leave time is equivalent to the end
+   * band check and costs nothing during scrolling.
    */
   useEffect(() => {
     const element = scrollRef.current;
@@ -1019,22 +1028,21 @@ export function VirtualTimeline({
       return;
     }
     const key = threadId ?? "";
-    const remember = () => {
+    return () => {
       if (restoredThreadRef.current !== key) {
         return;
       }
+      const offset = element.scrollTop;
+      const distanceFromEnd =
+        element.scrollHeight - element.clientHeight - offset;
       scrollMemoriesRef.current.set(
         key,
-        virtualizer.isAtEnd(FOLLOW_END_THRESHOLD)
+        distanceFromEnd <= FOLLOW_END_THRESHOLD
           ? { kind: "end" }
-          : { kind: "offset", offset: virtualizer.scrollOffset ?? 0 },
+          : { kind: "offset", offset },
       );
     };
-    element.addEventListener("scroll", remember, { passive: true });
-    return () => {
-      element.removeEventListener("scroll", remember);
-    };
-  }, [threadId, virtualizer]);
+  }, [threadId]);
 
   /**
    * Requests the previous page as the reader approaches the top. The

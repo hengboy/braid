@@ -176,4 +176,27 @@ describe("CodeBlock highlighting", () => {
     const { container } = render(<CodeBlock code={""} />);
     expect(container.querySelectorAll("pre code > span.block")).toHaveLength(0);
   });
+
+  it("keeps oversized code blocks plain instead of tokenizing every line", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", ControlledWorker);
+    ControlledWorker.instances.length = 0;
+    const { CodeBlock } = await import("../components/agentic/code-block");
+    const code = Array.from(
+      { length: 200 },
+      (_, index) => `const value${index} = ${index};`,
+    ).join("\n");
+    const { container } = render(
+      <CodeBlock code={`${code}\n`} language="ts" />,
+    );
+    expect(container.querySelectorAll("pre code > span.block")).toHaveLength(
+      200,
+    );
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(ControlledWorker.instances).toHaveLength(0);
+    expect(container.querySelector("pre code > span > span")).toBeNull();
+  });
 });

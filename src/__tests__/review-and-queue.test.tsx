@@ -1034,6 +1034,21 @@ describe("review workbench, queue and attachments", () => {
     ).toContain("[overflow-anchor:none]");
   });
 
+  it("keeps the virtualizer's scroll path non-blocking", () => {
+    const sources = import.meta.glob("../features/thread/VirtualTimeline.tsx", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const source = Object.values(sources)[0] ?? "";
+    expect(source).toContain("useFlushSync: false");
+    expect(source).toContain("overscan: 3");
+    expect(
+      source,
+      "scroll memory must not call the measurement-backed end check on every scroll event",
+    ).not.toMatch(/virtualizer\.isAtEnd\s*\(/);
+  });
+
   it("disables native scroll anchoring on both virtualized scroll containers", () => {
     const timelineSources = import.meta.glob(
       "../features/thread/VirtualTimeline.tsx",
