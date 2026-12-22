@@ -507,7 +507,9 @@ export default defineSuite({
               projectId,
               { timeout: DEFAULT_TIMEOUT },
             );
-            await settings.getByRole("button", { name: "Done" }).click();
+            await settings
+              .getByRole("button", { name: "Close settings" })
+              .click();
             await settings.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,
@@ -538,7 +540,9 @@ export default defineSuite({
               await checkbox.isChecked(),
               "Auto worktree did not stay checked after reload.",
             );
-            await settings.getByRole("button", { name: "Done" }).click();
+            await settings
+              .getByRole("button", { name: "Close settings" })
+              .click();
             await settings.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,

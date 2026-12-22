@@ -2147,7 +2147,9 @@ describe("desktop remote host administration", () => {
     expect(h.refreshHosts).toHaveBeenCalled();
 
     // The switcher picks up the repaired peer once Settings closes.
-    fireEvent.click(within(settings).getByRole("button", { name: "Done" }));
+    fireEvent.click(
+      within(settings).getByRole("button", { name: "Close settings" }),
+    );
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull(),
     );
@@ -2650,7 +2652,7 @@ describe("REQ-007 scoped device settings and diagnostics download", () => {
     );
 
     select("host-b");
-    fireEvent.click(screen.getByRole("button", { name: /^done$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
     fireEvent.click(screen.getByRole("button", { name: /settings/i }));
     const settings = await screen.findByRole("dialog", { name: "Settings" });
     fireEvent.click(within(settings).getByRole("button", { name: "Devices" }));
