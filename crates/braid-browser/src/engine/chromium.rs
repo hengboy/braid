@@ -3935,17 +3935,36 @@ impl BrowserEngine for ChromiumEngine {
                 json!({}),
                 Some(&session.cdp_session_id),
             )
-            .await?;
-        let index = history
-            .get("currentIndex")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let entry_count = history
-            .get("entries")
-            .and_then(Value::as_array)
-            .map_or(0, |entries| entries.len() as i64);
-        Ok((index > 0, index + 1 < entry_count, session.zoom_percent))
+            .await;
+        navigation_state_from_cdp(history, session.zoom_percent)
     }
+}
+
+/// Derive back/forward availability from a CDP navigation history response.
+///
+/// Chromium's error page (for example `ERR_CONNECTION_REFUSED`) leaves the target detached from
+/// an active page, so `Page.getNavigationHistory` fails with `-32000 Not attached to an active
+/// page`. Treat that state as empty history instead of surfacing an HTTP 500 to the workbench.
+fn navigation_state_from_cdp(
+    history: BrowserResult<Value>,
+    zoom_percent: u32,
+) -> BrowserResult<(bool, bool, u32)> {
+    let history = match history {
+        Ok(history) => history,
+        Err(BrowserError::Cdp(message)) if message.contains("Not attached to an active page") => {
+            return Ok((false, false, zoom_percent));
+        }
+        Err(error) => return Err(error),
+    };
+    let index = history
+        .get("currentIndex")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let entry_count = history
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| entries.len() as i64);
+    Ok((index > 0, index + 1 < entry_count, zoom_percent))
 }
 
 impl ChromiumEngine {
@@ -5131,6 +5150,41 @@ mod pipe_fd_tests {
         assert_blocking_inheritable(63);
         roundtrip(w_in, 62, b"swapped-to-chrome");
         roundtrip(63, r_out, b"swapped-from-chrome");
+    }
+}
+
+#[cfg(test)]
+mod navigation_state_tests {
+    use super::*;
+
+    #[test]
+    fn navigation_state_from_cdp_tolerates_detached_error_page() {
+        assert_eq!(
+            navigation_state_from_cdp(
+                Err(BrowserError::Cdp(
+                    "Page.getNavigationHistory failed (-32000): Not attached to an active page"
+                        .to_owned(),
+                )),
+                125,
+            )
+            .expect("detached error page yields empty history"),
+            (false, false, 125)
+        );
+        assert_eq!(
+            navigation_state_from_cdp(
+                Ok(json!({
+                    "currentIndex": 1,
+                    "entries": [{ "id": 1 }, { "id": 2 }, { "id": 3 }],
+                })),
+                150,
+            )
+            .expect("history derived"),
+            (true, true, 150)
+        );
+        assert!(matches!(
+            navigation_state_from_cdp(Err(BrowserError::Cdp("other".to_owned())), 100),
+            Err(BrowserError::Cdp(_))
+        ));
     }
 }
 

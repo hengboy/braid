@@ -996,7 +996,8 @@ export function BrowserPanel({
           }
           setLocalHumanSessionId((current) =>
             current === message.session_id &&
-            message.lease?.owner_kind !== "human"
+            (message.lease?.owner_kind !== "human" ||
+              message.lease?.status !== "active")
               ? null
               : current,
           );

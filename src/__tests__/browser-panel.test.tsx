@@ -1782,6 +1782,60 @@ describe("BrowserPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("clears optimistic human control when the lease is released out of band", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await screen.findByTestId("browser-agent-banner");
+    fireEvent.click(
+      within(screen.getByTestId("browser-agent-banner")).getByRole("button", {
+        name: "Pause agent",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "human"),
+    );
+
+    const socket = view.sockets[0];
+    expect(socket).toBeDefined();
+    act(() => {
+      socket?.pushJson({
+        type: "lease_changed",
+        session_id: "session-1",
+        lease: leaseFixture({
+          owner_kind: "human",
+          owner_id: "human",
+          status: "released",
+          fencing_token: 8,
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "idle"),
+    );
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+  });
+
   it("shows the agent activity banner and live cursor overlay, and pauses instantly via the Pause button", async () => {
     const host = createHostFixture();
     const store = createBraidStore();

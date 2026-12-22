@@ -46,6 +46,7 @@ const BROWSER_TOOLS = [
   "browser_wait",
   "browser_screenshot",
   "browser_network",
+  "browser_upload_stage",
   "browser_upload",
   "browser_download_list",
   "browser_control",
@@ -1160,8 +1161,19 @@ export default defineSuite({
                 "The address bar did not reflect the navigated URL.",
               );
               check(
-                (await panel.locator('[aria-label="Not secure"]').count()) > 0,
-                "An HTTP page did not render the not-secure origin indicator.",
+                (await panel.locator('[aria-label="Not secure"]').count()) ===
+                  0,
+                "A loopback HTTP page must render the neutral origin indicator instead of a warning.",
+              );
+              const omniboxDisplay = (
+                (await panel
+                  .locator('[data-testid="browser-omnibox-display"]')
+                  .first()
+                  .textContent()) ?? ""
+              ).trim();
+              check(
+                omniboxDisplay === `127.0.0.1:${local.port}`,
+                `The unfocused omnibox did not collapse the loopback origin (received ${JSON.stringify(omniboxDisplay)}).`,
               );
               check(
                 local.hits.includes("/"),
@@ -2381,7 +2393,9 @@ export default defineSuite({
                       node.role === "button" &&
                       node.name.includes("Probe Action"),
                   ) &&
-                  snapshot.nodes.some((node) => node.role === "input"),
+                  snapshot.nodes.some(
+                    (node) => node.role === "textbox" || node.role === "input",
+                  ),
                 "Snapshot did not include the probe page's interactive nodes.",
               );
               check(
