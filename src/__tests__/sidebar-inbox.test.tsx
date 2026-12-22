@@ -1595,11 +1595,12 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(scratchBadge?.tagName.toLowerCase()).toBe("svg");
     expect(scratchBadge).toHaveAttribute("data-scratch", "true");
-    expect(
-      headers[0]
-        ?.querySelector('[data-project-badge="proj-a"]')
-        ?.tagName.toLowerCase(),
-    ).toBe("span");
+    // Real project rows now use the Orca folder icon plus the project name.
+    const projectIcon = headers[0]?.querySelector(
+      '[data-project-badge="proj-a"]',
+    );
+    expect(projectIcon?.tagName.toLowerCase()).toBe("svg");
+    expect(projectIcon?.getAttribute("class")).toContain("lucide-folder");
 
     // The old Active arrangement heading is gone.
     expect(screen.queryByRole("region", { name: "Active" })).toBeNull();
@@ -1615,14 +1616,23 @@ describe("project groups, sections and row interactions", () => {
     // The footer starts collapsed, so its rows stay unrendered until opened.
     expect(archivedHeader).toHaveAttribute("aria-expanded", "false");
     expect(within(archivedRegion()).queryAllByRole("article")).toHaveLength(0);
-    expect(
-      list.querySelectorAll(".lucide-chevron-down, .lucide-chevron-right"),
-    ).toHaveLength(0);
+    // Every project header carries its own disclosure chevron, while the
+    // Archived toggle keeps the only chevron outside the list header rows.
+    const folderHeaders = [...list.querySelectorAll("[data-folder-header]")];
+    expect(folderHeaders.length).toBeGreaterThan(0);
+    for (const header of folderHeaders) {
+      expect(header.querySelector(".lucide-chevron-right")).not.toBeNull();
+    }
     expect(
       archivedRegion().querySelectorAll(
         ".lucide-chevron-down, .lucide-chevron-right",
       ),
     ).toHaveLength(1);
+    expect(
+      listScroller().querySelectorAll(
+        "[data-inbox-section] .lucide-chevron-down, [data-inbox-section] .lucide-chevron-right",
+      ),
+    ).toHaveLength(0);
 
     const user = userEvent.setup();
     await user.click(archivedHeader);
@@ -2751,15 +2761,28 @@ describe("project groups, sections and row interactions", () => {
     const header = listScroller().querySelector(
       '[data-folder-header][data-project-id="proj-tu"]',
     ) as HTMLElement;
-    expect(
-      header.querySelector('[data-project-badge="proj-tu"]'),
-    ).toHaveTextContent("TU");
+    const projectHeaderIcon = header.querySelector(
+      '[data-project-badge="proj-tu"]',
+    );
+    expect(projectHeaderIcon).not.toBeNull();
+    expect(projectHeaderIcon?.getAttribute("class")).toContain("lucide-folder");
     // An in-flight row sits in the cross-project Working section, so it keeps
     // its own project badge.
     expect(row.querySelector('[data-project-badge="proj-tu"]')).not.toBeNull();
     expect(row.querySelector("[data-thread-host]")).toBeNull();
     expect(row).not.toHaveTextContent("于起宇 的MacBook Pro");
-    expect(row.querySelectorAll("[data-agent-logo]")).toHaveLength(2);
+    // Multi-agent sessions show overlapping title avatars plus one agent line
+    // per involved real provider (handoff origin first, current last).
+    expect(row.querySelectorAll("[data-multi-avatar]")).toHaveLength(2);
+    expect(row.querySelectorAll("[data-agent-line]")).toHaveLength(2);
+    expect(
+      row.querySelector(
+        '[data-agent-line="claude"] [data-agent-logo="claude"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      row.querySelector('[data-agent-line="codex"] [data-agent-logo="codex"]'),
+    ).not.toBeNull();
 
     const trigger = row.parentElement as HTMLElement;
     fireEvent.mouseMove(trigger);
@@ -2794,6 +2817,12 @@ describe("project groups, sections and row interactions", () => {
       popup.querySelector('[data-preview-field="reasoning-effort"]'),
     ).toHaveTextContent("High");
     expect(popup).toHaveTextContent("Handed off from Claude");
+    expect(
+      popup.querySelector('[data-preview-field="agents"]'),
+    ).toHaveTextContent("Claude");
+    expect(
+      popup.querySelector('[data-preview-field="agents"]'),
+    ).toHaveTextContent("Codex");
     expect(popup).toHaveTextContent("Working");
 
     fireEvent.keyDown(document, { key: "Escape" });
@@ -2863,6 +2892,123 @@ describe("project groups, sections and row interactions", () => {
     expect(
       popup.querySelector('[data-preview-field="reasoning-effort"]'),
     ).toHaveTextContent("Xhigh");
+  });
+
+  it("derives involved agents from loaded turns and copies the branch with error feedback", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string): Promise<void> => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const { client } = createFakeClient();
+      client.store.setHostDescriptor(HOST_ID, descriptor());
+      client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+      client.http.listWorkspaces.mockResolvedValue([
+        {
+          workspace_id: "ws-1",
+          project_id: "proj-a",
+          kind: "main",
+          status: "active",
+          branch_name: "feat/card-branch",
+          worktree_path: "/work/proj-a",
+          created_at: 1,
+          updated_at: 1,
+          base_branch: "main",
+        },
+      ]);
+      const row = arranged({
+        thread_id: "multi-turn",
+        project_id: "proj-a",
+        workspace_id: "ws-1",
+        title: "Multi turn",
+        provider: "codex",
+        model: "gpt-5",
+      });
+      seedThread(client, row, [
+        {
+          ...persistedTurn("multi-turn"),
+          turn_id: "turn-1",
+          ordinal: 1,
+          provider: "claude",
+          model: "claude-sonnet-4",
+        },
+        {
+          ...persistedTurn("multi-turn"),
+          turn_id: "turn-2",
+          ordinal: 2,
+          provider: "codex",
+          model: "codex-model",
+        },
+      ]);
+
+      renderApp(client);
+      await waitFor(() => expect(card("multi-turn")).not.toBeNull());
+      const cardEl = card("multi-turn");
+      // Distinct providers observed in loaded turns drive the multi-agent card;
+      // the current provider is listed last and nothing is invented.
+      const lines = [...cardEl.querySelectorAll("[data-agent-line]")].map(
+        (line) => line.getAttribute("data-agent-line"),
+      );
+      expect(lines).toEqual(["claude", "codex"]);
+      expect(cardEl.querySelectorAll("[data-multi-avatar]")).toHaveLength(2);
+      expect(
+        cardEl.querySelector('[data-agent-line="claude"]')?.textContent,
+      ).toContain("claude-sonnet-4");
+      expect(
+        cardEl.querySelector('[data-agent-line="codex"]')?.textContent,
+      ).toContain("gpt-5");
+
+      await user.hover(cardEl);
+      await user.click(
+        within(cardEl).getByRole("button", { name: "Copy branch name" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("feat/card-branch");
+
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      await user.click(
+        within(cardEl).getByRole("button", { name: "Copy branch name" }),
+      );
+      expect(await within(cardEl).findByRole("alert")).toHaveTextContent(
+        "Could not copy the thread details to the clipboard.",
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("does not fabricate a branch or copy control when no branch is known", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      { ...project("proj-a", "Alpha"), default_branch: "" },
+    ]);
+    client.http.listWorkspaces.mockResolvedValue([]);
+    const row = arranged({
+      thread_id: "no-branch",
+      project_id: "proj-a",
+      workspace_id: "ws-missing",
+      title: "No branch row",
+    });
+    seedThread(client, row);
+
+    renderApp(client);
+    await waitFor(() => expect(card("no-branch")).not.toBeNull());
+    const cardEl = card("no-branch");
+    expect(cardEl).toHaveTextContent("No branch");
+    expect(cardEl).not.toHaveTextContent(/\bmain\b/);
+    expect(
+      within(cardEl).queryByRole("button", { name: "Copy branch name" }),
+    ).toBeNull();
   });
 
   it("persists collapsed project groups across reloads and auto-expands on thread selection", async () => {

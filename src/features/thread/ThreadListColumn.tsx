@@ -4,9 +4,10 @@ import type {
   Project,
   ProviderSummary,
   Thread,
+  Turn,
   Workspace,
 } from "@braid/protocol-ts";
-import { ChevronDown, ChevronRight, SquarePen } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, SquarePen } from "lucide-react";
 import {
   createContext,
   type DragEvent,
@@ -29,8 +30,8 @@ import {
   extractHandoffFromProvider,
   formatThreadModelName,
   formatThreadReasoningEffort,
-  ProjectBadge,
   providerDisplayName,
+  ScratchProjectIcon,
 } from "./thread-card-meta";
 import {
   hasThreadDrag,
@@ -97,6 +98,8 @@ export type ThreadListColumnProps = {
   workspacesById?: Readonly<Record<string, Workspace>>;
   /** Observed thread activities keyed by thread id, used for handoff origin badges. */
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
+  /** Loaded turns keyed by thread id, used to derive involved agents. */
+  turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
   onSelectProject?: (projectId: string) => void;
   onSelectThread?: (threadId: string, projectId: string) => void;
   onNewThread?: (mode: NewThreadWorkspaceMode) => void;
@@ -193,10 +196,14 @@ type SectionHeaderProps = {
 /** A section's quiet caption line with its row count and trailing status dot. */
 function SectionHeader({ title, count, dot }: SectionHeaderProps) {
   return (
-    <div className="flex items-center gap-1.5 px-2 pt-1.5 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
-      <span data-section-title className="min-w-0 flex-1 truncate">
-        {title} <span className="tabular-nums">{count}</span>
+    <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[13px] font-semibold text-muted-foreground">
+      <span data-section-title className="min-w-0 truncate">
+        {title}
       </span>
+      <span className="rounded-full bg-foreground/5 px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground/80">
+        {count}
+      </span>
+      <span className="flex-1" />
       {dot === undefined ? null : <StatusSignal dot={dot} />}
     </div>
   );
@@ -229,6 +236,7 @@ export function ThreadListColumn({
   providers,
   workspacesById,
   activitiesByThread,
+  turnsByThread,
   onSelectProject,
   onSelectThread,
   onCreateThread,
@@ -437,6 +445,41 @@ export function ThreadListColumn({
     const forkSourceTitle = thread.forked_from_thread_id
       ? (titlesById.get(thread.forked_from_thread_id) ?? null)
       : null;
+    const threadTurns = turnsByThread?.[thread.thread_id] ?? [];
+    const providerOrder: string[] = [];
+    const addProvider = (providerId: string | null | undefined) => {
+      const trimmed = providerId?.trim();
+      if (trimmed && !providerOrder.includes(trimmed)) {
+        providerOrder.push(trimmed);
+      }
+    };
+    for (const turn of threadTurns) {
+      addProvider(turn.provider);
+    }
+    addProvider(handedOffFromProvider);
+    const otherProviders = providerOrder.filter(
+      (providerId) => providerId !== thread.provider,
+    );
+    const involvedAgents = [...otherProviders, thread.provider].map(
+      (providerId) => {
+        const current = providerId === thread.provider;
+        const latestTurn = [...threadTurns]
+          .reverse()
+          .find((turn) => turn.provider === providerId);
+        const displayName = providerDisplayName(providerId, providers);
+        const providerModelLabel = current
+          ? modelLabel
+          : latestTurn?.model?.trim()
+            ? formatThreadModelName(providerId, latestTurn.model, providers, t)
+            : displayName;
+        return {
+          providerId,
+          modelLabel: providerModelLabel || displayName,
+          displayName,
+          current,
+        };
+      },
+    );
 
     return (
       <ThreadRow
@@ -453,6 +496,7 @@ export function ThreadListColumn({
         compact={options?.compact ?? false}
         handedOffFromProvider={handedOffFromProvider}
         handedOffFromLabel={handedOffFromLabel}
+        involvedAgents={involvedAgents}
         forkSourceTitle={forkSourceTitle}
         previewDisabled={context !== null}
         selected={thread.thread_id === selectedThreadId}
@@ -615,12 +659,12 @@ export function ThreadListColumn({
       <div
         data-testid="thread-list-scroll"
         data-scroll="true"
-        className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5"
+        className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overscroll-y-none pr-0.5"
       >
         {projectsCollapsed ? null : (
-          <div id="sidebar-threads-list" className="flex flex-col gap-2">
+          <div id="sidebar-threads-list" className="flex flex-col gap-1">
             {projectGroups.groups.length === 0 ? (
-              <p className="px-2 py-1 text-xs text-muted-foreground">
+              <p className="px-2.5 py-1 text-xs text-muted-foreground">
                 {t("No projects yet.")}
               </p>
             ) : (
@@ -642,6 +686,7 @@ export function ThreadListColumn({
                   const hasHeaderActions =
                     Boolean(onCreateThread) || showProjectMenu;
                   const controlsId = `project-threads-${group.projectId}`;
+                  const countId = `project-count-${group.projectId}`;
 
                   return (
                     <li key={group.projectId} className="flex flex-col">
@@ -654,6 +699,7 @@ export function ThreadListColumn({
                           aria-label={group.name}
                           aria-expanded={!collapsed}
                           aria-controls={controlsId}
+                          aria-describedby={countId}
                           title={project.root_path || undefined}
                           onClick={() => {
                             if (collapsed) {
@@ -667,20 +713,43 @@ export function ThreadListColumn({
                             }
                           }}
                           className={cn(
-                            "flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left transition-colors",
-                            "hover:bg-surface-muted/60",
+                            "flex h-[33px] w-full items-center gap-1.5 rounded-lg px-2 text-left transition-colors",
+                            "hover:bg-foreground/[0.045]",
                             "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                             group.projectId === selectedProjectId && !collapsed
                               ? "text-foreground"
                               : "text-foreground/90",
                           )}
                         >
-                          <ProjectBadge
-                            projectId={group.projectId}
-                            projectName={group.name}
-                          />
-                          <span className="min-w-0 truncate text-xs font-medium leading-none">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "inline-flex size-4 shrink-0 items-center justify-center",
+                              isScratch
+                                ? "text-muted-foreground"
+                                : "text-warning",
+                            )}
+                          >
+                            {isScratch ? (
+                              <ScratchProjectIcon
+                                data-project-badge={group.projectId}
+                                className="size-4"
+                              />
+                            ) : (
+                              <Folder
+                                data-project-badge={group.projectId}
+                                strokeWidth={1.7}
+                                className="size-4"
+                              />
+                            )}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-none">
                             {group.name}
+                          </span>
+                          <span id={countId} className="sr-only">
+                            {t("{count} conversations", {
+                              count: group.threads.length,
+                            })}
                           </span>
                           {disambiguator ? (
                             <span
@@ -692,23 +761,24 @@ export function ThreadListColumn({
                           ) : null}
                           <span
                             className={cn(
-                              "ml-auto flex shrink-0 items-center gap-1.5 transition-opacity",
+                              "flex shrink-0 items-center gap-1.5 transition-opacity",
                               hasHeaderActions
                                 ? "group-hover/project:opacity-0 group-focus-within/project:opacity-0"
                                 : null,
                             )}
                           >
                             <StatusSignal dot={group.statusDot} />
-                            <span
+                            <ChevronRight
                               aria-hidden="true"
-                              className="text-[11px] leading-none tabular-nums text-muted-foreground/75"
-                            >
-                              {group.count}
-                            </span>
+                              className={cn(
+                                "size-3 text-muted-foreground/60 transition-transform",
+                                collapsed ? "" : "rotate-90",
+                              )}
+                            />
                           </span>
                         </button>
                         {hasHeaderActions ? (
-                          <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-surface-muted/95 px-0.5 opacity-0 transition-opacity group-hover/project:pointer-events-auto group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:opacity-100">
+                          <div className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border bg-surface-raised/95 px-0.5 opacity-0 transition-opacity group-hover/project:pointer-events-auto group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:opacity-100">
                             {onCreateThread ? (
                               <button
                                 type="button"
@@ -724,7 +794,7 @@ export function ThreadListColumn({
                                 }}
                                 className={cn(
                                   "inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-                                  "hover:bg-surface-raised hover:text-foreground",
+                                  "hover:bg-surface-muted hover:text-foreground",
                                   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                                 )}
                               >
@@ -755,10 +825,10 @@ export function ThreadListColumn({
                       {collapsed ? null : (
                         <div
                           id={controlsId}
-                          className="mt-1 ml-2 flex flex-col gap-1.5 border-l border-border/60 pl-2"
+                          className="mt-0.5 flex flex-col gap-0.5"
                         >
                           {group.threads.length === 0 ? (
-                            <p className="px-2 py-1 text-xs text-muted-foreground">
+                            <p className="px-2.5 py-1 text-xs text-muted-foreground">
                               {t("No conversations yet.")}
                             </p>
                           ) : (
@@ -808,12 +878,12 @@ export function ThreadListColumn({
           }
         }}
         onDrop={archiveDropHandler}
-        className="flex shrink-0 flex-col gap-1 border-t border-border/70 pt-1"
+        className="mt-1 flex shrink-0 flex-col gap-1"
       >
         {archivedCollapsed ? null : (
-          <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
+          <div className="flex max-h-[45vh] flex-col gap-1 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
             {archivedList.length === 0 ? (
-              <p className="px-2 py-1 text-xs text-muted-foreground">
+              <p className="px-2.5 py-1 text-xs text-muted-foreground">
                 {t("No archived threads.")}
               </p>
             ) : (
@@ -846,29 +916,28 @@ export function ThreadListColumn({
           aria-expanded={!archivedCollapsed}
           onClick={() => setArchivedCollapsed((collapsed) => !collapsed)}
           className={cn(
-            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors",
+            "flex w-full items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[13px] font-semibold transition-colors",
             "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+            "text-muted-foreground hover:text-foreground",
           )}
         >
-          <span className="min-w-0 flex-1 truncate uppercase">
-            {t("Archived")}
-          </span>
+          <span className="min-w-0 truncate">{t("Archived")}</span>
           <span
             aria-hidden="true"
-            className="shrink-0 text-xs tabular-nums text-muted-foreground/80"
+            className="rounded-full bg-foreground/5 px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground/80"
           >
             {archivedList.length}
           </span>
+          <span className="flex-1" />
           {archivedCollapsed ? (
             <ChevronRight
               aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground/80"
+              className="size-3 shrink-0 text-muted-foreground/80"
             />
           ) : (
             <ChevronDown
               aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground/80"
+              className="size-3 shrink-0 text-muted-foreground/80"
             />
           )}
         </button>

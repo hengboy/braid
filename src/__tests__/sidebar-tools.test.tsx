@@ -583,11 +583,26 @@ describe("sidebar tool pages", () => {
     expect(actionGroups).toHaveLength(1);
     const actionGroup = actionGroups[0];
     const actionButtons = within(actionGroup).getAllByRole("button");
-    expect(actionButtons).toHaveLength(5);
+    expect(actionButtons).toHaveLength(7);
     expect(
       actionButtons.map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Pull requests", "Issues", "Usage", "Updates", "Settings"]);
-    for (const name of ["Settings", "Pull requests", "Issues", "Usage"]) {
+    ).toEqual([
+      "Back",
+      "Forward",
+      "Pull requests",
+      "Issues",
+      "Usage",
+      "Updates",
+      "Settings",
+    ]);
+    for (const name of [
+      "Back",
+      "Forward",
+      "Settings",
+      "Pull requests",
+      "Issues",
+      "Usage",
+    ]) {
       const button = within(actionGroup).getByRole("button", { name });
       expect(button).toHaveAttribute("title", name);
     }
@@ -640,9 +655,21 @@ describe("sidebar tool pages", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByPlaceholderText(/Ask anything/)).toBeNull();
+    // A tool page owns the single workspace Back control; the sidebar history
+    // arrows step aside rather than offering a second Back into thread history.
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Back" }),
+    ).toBeNull();
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Forward" }),
+    ).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Back" })).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
+    expect(
+      within(rootSidebar).getByRole("button", { name: "Back" }),
+    ).toBeInTheDocument();
     expect(
       await screen.findByPlaceholderText(/Ask anything/),
     ).toBeInTheDocument();

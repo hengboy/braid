@@ -927,12 +927,13 @@ describe("review workbench, queue and attachments", () => {
       sidebar,
     );
     expect(sidebar.querySelectorAll("[data-thread-card]")).toHaveLength(1);
-    const sidebarHeader = within(sidebar)
-      .getByRole("button", { name: "Search threads" })
-      .closest("header");
+    const sidebarHeader = sidebar.querySelector("header");
     if (!(sidebarHeader instanceof HTMLElement)) {
       throw new Error("sidebar header is missing");
     }
+    expect(
+      within(sidebar).getByRole("button", { name: "Search threads" }),
+    ).toBeInTheDocument();
     expect(within(sidebarHeader).queryByText("Local")).not.toBeInTheDocument();
     expect(
       within(sidebarHeader).queryByTestId("host-readiness-dot"),

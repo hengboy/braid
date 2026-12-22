@@ -7,6 +7,7 @@ import {
   Check,
   CirclePause,
   Clock,
+  Copy,
   GitBranch,
   GitFork,
   GitMerge,
@@ -36,7 +37,11 @@ import {
   threadCopyValue,
 } from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
-import { ProjectBadge, threadStatusLabel } from "./thread-card-meta";
+import {
+  ProjectBadge,
+  providerDisplayName,
+  threadStatusLabel,
+} from "./thread-card-meta";
 import { type StatusDot, threadDisplayTitle } from "./thread-sections";
 
 const MONTHS = [
@@ -112,7 +117,8 @@ function cardMarkLabel(
  * Compact card mark: a red merge conflict, an orange clock while the host waits
  * for an approval, an accent queue count, a neutral unsent draft, a green check
  * once a finished run has not been opened yet, and a muted pause mark for a run
- * a host restart ended.
+ * a host restart ended. The visual is a single icon; the label stays available
+ * to assistive tech and the hover title.
  */
 function CardMarkChip({
   mark,
@@ -155,12 +161,12 @@ function CardMarkChip({
       data-thread-run-state={mark}
       title={title}
       className={cn(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 py-0.5 text-[10px] font-medium leading-none",
+        "inline-flex size-4 shrink-0 items-center justify-center rounded-full leading-none",
         MARK_TONES[mark],
       )}
     >
       <Icon aria-hidden="true" className="size-3" />
-      <span>{cardMarkLabel(mark, queuedCount, t)}</span>
+      <span className="sr-only">{cardMarkLabel(mark, queuedCount, t)}</span>
     </span>
   );
 }
@@ -203,6 +209,17 @@ export function formatRelativeActivity(
     : `${label}, ${updated.getFullYear()}`;
 }
 
+/** One agent participating in a conversation, derived from real host data. */
+export type ThreadRowAgent = {
+  providerId: string;
+  /** Model label shown on this agent's line. */
+  modelLabel: string;
+  /** Human-readable agent name for multi-agent rows and the preview. */
+  displayName: string;
+  /** Whether this agent is the conversation's current provider. */
+  current: boolean;
+};
+
 export type ThreadRowProps = {
   thread: Thread;
   /** Project the thread belongs to; supplies its badge, label and copy values. */
@@ -211,20 +228,22 @@ export type ThreadRowProps = {
   projectPath: string;
   /** Host name displayed in the hover detail card. */
   hostName?: string;
-  /** Workspace or project branch shown in the hover detail card. */
+  /** Workspace or project branch shown on the card and in the hover detail card. */
   branchName?: string | null;
-  /** Human-readable model label shown in the hover detail card. */
+  /** Human-readable model label shown on the card and in the hover detail card. */
   modelLabel?: string;
   /** Human-readable reasoning effort shown on its own row in the hover detail card. */
   reasoningEffortLabel?: string;
   /** Hides the redundant top project row when rendered under a project header. */
   hideProjectBadge?: boolean;
-  /** Renders the archived one-row card: title, running mark and agent marks. */
+  /** Renders the archived compact card: no project row, same card structure. */
   compact?: boolean;
   /** Previous provider id when a handoff activity has been observed. */
   handedOffFromProvider?: string | null;
   /** Human-readable previous provider name for the hover detail card. */
   handedOffFromLabel?: string | null;
+  /** Agents involved in this conversation, current provider last. */
+  involvedAgents?: readonly ThreadRowAgent[];
   /** Title of the source thread when this thread was forked. */
   forkSourceTitle?: string | null;
   /** Suppresses the hover detail card while another overlay owns the row. */
@@ -265,11 +284,11 @@ export type ThreadRowProps = {
 };
 
 /**
- * One sidebar conversation card. Two rows frame the project identity and quick
- * actions, then the conversation subject with provider marks; the compact
- * archived variant keeps only the subject, an in-flight running mark and the
- * agent marks. Hovering reveals a floating detail card to the right with full
- * metadata, including the host.
+ * One sidebar conversation card in the Orca workspace style: a status icon and
+ * title row, a branch row with a copy control, then one agent line per
+ * participating provider (current provider last) with the activity time.
+ * Hovering reveals a floating detail card with full metadata, including the
+ * host.
  */
 export function ThreadRow({
   thread,
@@ -284,6 +303,7 @@ export function ThreadRow({
   compact = false,
   handedOffFromProvider,
   handedOffFromLabel,
+  involvedAgents,
   forkSourceTitle,
   previewDisabled = false,
   selected,
@@ -359,10 +379,8 @@ export function ThreadRow({
       ? ""
       : formatRelativeActivity(thread.updated_at, nowMs, t);
   const hostLabel = hostName?.trim() || t("This host");
-  const effectiveBranch = branchName?.trim() || null;
+  const effectiveBranchRaw = branchName?.trim() || null;
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
-  const showHandoffMark =
-    Boolean(handedOffFromProvider) && handedOffFromProvider !== thread.provider;
   const queuedCount = thread.queued_count ?? 0;
   // A turn that went idle while its background tasks keep running stays
   // presented as working on the card, without changing its host status or
@@ -419,6 +437,25 @@ export function ThreadRow({
   // inside the card's select button.
   const inlineStatusSignal = canPeekError ? null : statusSignal;
 
+  const agents: readonly ThreadRowAgent[] =
+    involvedAgents && involvedAgents.length > 0
+      ? involvedAgents
+      : [
+          ...(handedOffFromProvider && handedOffFromProvider !== thread.provider
+            ? [handedOffFromProvider]
+            : []),
+          thread.provider,
+        ].map((providerId) => ({
+          providerId,
+          modelLabel:
+            providerId === thread.provider
+              ? (modelLabel?.trim() ?? "")
+              : providerDisplayName(providerId),
+          displayName: providerDisplayName(providerId),
+          current: providerId === thread.provider,
+        }));
+  const multiAgent = agents.length > 1;
+
   const beginRename = () => {
     setDraft(thread.title.trim() || t("New thread"));
     setEditing(true);
@@ -439,7 +476,7 @@ export function ThreadRow({
       target,
       title,
       threadId: thread.thread_id,
-      branchName: effectiveBranch,
+      branchName: effectiveBranchRaw,
       projectName,
       projectPath,
     });
@@ -470,11 +507,11 @@ export function ThreadRow({
           <Laptop aria-hidden="true" className="size-3.5 shrink-0" />
           <dd className="min-w-0 truncate">{hostLabel}</dd>
         </div>
-        {effectiveBranch ? (
+        {effectiveBranchRaw ? (
           <div data-preview-field="branch" className="flex items-center gap-2">
             <dt className="sr-only">{t("Branch")}</dt>
             <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
-            <dd className="min-w-0 truncate">{effectiveBranch}</dd>
+            <dd className="min-w-0 truncate">{effectiveBranchRaw}</dd>
           </div>
         ) : null}
         {modelLabel ? (
@@ -485,6 +522,24 @@ export function ThreadRow({
               className="size-3.5 shrink-0"
             />
             <dd className="min-w-0 truncate">{modelLabel}</dd>
+          </div>
+        ) : null}
+        {multiAgent ? (
+          <div data-preview-field="agents" className="flex flex-col gap-1">
+            <dt className="sr-only">{t("Agents")}</dt>
+            {agents.map((agent) => (
+              <div
+                key={agent.providerId}
+                data-preview-agent={agent.providerId}
+                className="flex items-center gap-2"
+              >
+                <AgentLogo
+                  providerId={agent.providerId}
+                  className="size-3.5 shrink-0"
+                />
+                <dd className="min-w-0 truncate">{agent.displayName}</dd>
+              </div>
+            ))}
           </div>
         ) : null}
         {effectiveReasoningEffort ? (
@@ -542,78 +597,59 @@ export function ThreadRow({
     </div>
   );
 
-  const trailingMeta = (
-    <div
-      className={cn(
-        "flex shrink-0 items-center gap-1.5 transition-opacity",
-        menuOpen
-          ? "opacity-0"
-          : "group-hover:opacity-0 group-focus-within:opacity-0",
-      )}
+  // The leading status slot keeps the same width in every run state so titles
+  // align, and holds the mark icon (conflict/waiting/done/interrupted), the
+  // breathing run signal, or a quiet check for idle rows.
+  const leadingStatus = canPeekError ? null : mark !== null &&
+    !showsLeadingStatusDot ? (
+    <CardMarkChip
+      mark={mark}
+      queuedCount={queuedCount}
+      targetBranch={mergeConflict?.target_branch ?? ""}
+    />
+  ) : showsLeadingStatusDot ? (
+    (inlineStatusSignal ??
+    (effectiveStatusDot === "none" ? (
+      <Check
+        aria-hidden="true"
+        data-idle-mark
+        className="size-3 shrink-0 text-success/70"
+      />
+    ) : null))
+  ) : null;
+
+  const headerMetaRow =
+    hideProjectBadge || compact ? null : (
+      <span className="flex h-5 w-full items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ProjectBadge projectId={projectId} projectName={projectName} />
+          <span className="min-w-0 truncate text-[11px] leading-none text-muted-foreground">
+            {projectName}
+          </span>
+        </span>
+      </span>
+    );
+
+  const multiAvatars = multiAgent ? (
+    <span
+      data-multi-avatars
+      className="inline-flex shrink-0 items-center"
+      title={t("Involves {count} agents: {agents}", {
+        count: agents.length,
+        agents: agents.map((agent) => agent.displayName).join(" + "),
+      })}
     >
-      {pinned ? (
-        <Pin
-          aria-hidden="true"
-          data-thread-marker="pinned"
-          className="size-3 shrink-0 text-muted-foreground/75"
-        />
-      ) : null}
-      {mark === null ? null : (
-        <CardMarkChip
-          mark={mark}
-          queuedCount={queuedCount}
-          targetBranch={mergeConflict?.target_branch ?? ""}
-        />
-      )}
-      {mark === null && activity ? (
+      {agents.map((agent) => (
         <span
-          className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground/80"
-          title={new Date(thread.updated_at).toLocaleString()}
+          key={agent.providerId}
+          data-multi-avatar={agent.providerId}
+          className="-ml-1.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-raised ring-2 ring-surface first:ml-0"
         >
-          {activity}
+          <AgentLogo providerId={agent.providerId} className="size-3" />
         </span>
-      ) : null}
-    </div>
-  );
-
-  // Cards that show a project row keep a leading status slot so the marker
-  // aligns with the project badge and titles never shift between run states.
-  const leadingStatusSlot = hideProjectBadge ? null : (
-    <span
-      aria-hidden="true"
-      className="flex w-2 shrink-0 items-center justify-center"
-    >
-      {showsLeadingStatusDot ? inlineStatusSignal : null}
+      ))}
     </span>
-  );
-
-  const headerMetaRow = hideProjectBadge ? null : (
-    <div className="flex h-5 w-full items-center justify-between gap-2">
-      <div className="flex min-w-0 items-center gap-1.5">
-        <ProjectBadge projectId={projectId} projectName={projectName} />
-        <span className="min-w-0 truncate text-[11px] leading-none text-muted-foreground">
-          {projectName}
-        </span>
-      </div>
-      {trailingMeta}
-    </div>
-  );
-
-  const agentMarks = (
-    <span
-      className={cn(
-        "flex shrink-0 items-center gap-1 text-foreground/70 transition-opacity",
-        menuOpen
-          ? "opacity-0"
-          : "group-hover:opacity-0 group-focus-within:opacity-0",
-      )}
-    >
-      {showHandoffMark && handedOffFromProvider ? (
-        <AgentLogo providerId={handedOffFromProvider} className="size-3.5" />
-      ) : null}
-      <AgentLogo providerId={thread.provider} className="size-3.5" />
-    </span>
-  );
+  ) : null;
 
   return (
     <PreviewCard
@@ -644,6 +680,15 @@ export function ThreadRow({
           }
           if (event.metaKey || event.ctrlKey || event.shiftKey) {
             onRowClick?.(thread, event);
+            return;
+          }
+          // Secondary rows of the card keep the whole surface selectable while
+          // leaving the copy and overlay controls to their own handlers.
+          if (
+            event.target instanceof Element &&
+            !event.target.closest("button, a, input, [role='menuitem']")
+          ) {
+            onSelect?.(thread.thread_id, projectId);
           }
         }}
         onKeyDown={(event) => {
@@ -657,12 +702,12 @@ export function ThreadRow({
         }}
         onContextMenu={(event) => onContextMenu?.(thread, event)}
         className={cn(
-          "group relative rounded-lg transition-colors",
+          "group relative mx-1 rounded-xl border border-transparent transition-colors",
           multiSelected
             ? "bg-accent/15 ring-1 ring-inset ring-accent/40"
             : selected
-              ? "bg-surface-raised ring-1 ring-inset ring-border-strong"
-              : "hover:bg-surface-muted/55",
+              ? "border-foreground/10 bg-foreground/[0.075]"
+              : "hover:bg-foreground/[0.035]",
         )}
       >
         {editing ? (
@@ -688,59 +733,122 @@ export function ThreadRow({
             </form>
           </div>
         ) : (
-          <button
-            type="button"
-            aria-label={title}
-            onClick={() => onSelect?.(thread.thread_id, projectId)}
-            className={cn(
-              "flex w-full rounded-lg text-left",
-              compact
-                ? "items-center gap-2 px-2.5 py-1.5"
-                : "flex-col gap-1.5 px-2.5 py-2",
-              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-            )}
-          >
-            {compact ? (
-              <>
+          <>
+            <button
+              type="button"
+              aria-label={title}
+              onClick={() => onSelect?.(thread.thread_id, projectId)}
+              className={cn(
+                "flex w-full flex-col rounded-xl px-2.5 text-left",
+                compact ? "pt-2 pb-1" : "pt-2",
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+              )}
+            >
+              {headerMetaRow}
+              <span className="flex w-full items-center gap-1.5">
+                <span className="flex w-2 shrink-0 items-center justify-center">
+                  {leadingStatus}
+                </span>
                 <span
                   className={cn(
-                    "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
-                    selected ? "text-foreground" : "text-foreground/90",
+                    "min-w-0 flex-1 truncate text-[12.5px] font-medium leading-snug",
+                    selected
+                      ? "font-semibold text-foreground"
+                      : "text-foreground/90",
                   )}
                 >
                   {title}
                 </span>
-                {/* An archived conversation keeps running, so its compact card
-                    still marks the in-flight run instead of hiding it. */}
-                {effectiveStatusDot === "accent" ? <RunningActivity /> : null}
-                {agentMarks}
-              </>
-            ) : (
-              <>
-                {headerMetaRow}
-                <div className="relative flex w-full items-center gap-1.5">
-                  {hideProjectBadge &&
-                  showsLeadingStatusDot &&
-                  inlineStatusSignal ? (
-                    <span className="absolute top-1/2 -left-2.5 flex w-2 -translate-y-1/2 justify-center">
-                      {inlineStatusSignal}
-                    </span>
-                  ) : null}
-                  {leadingStatusSlot}
+                {mark !== null && showsLeadingStatusDot ? (
+                  <CardMarkChip
+                    mark={mark}
+                    queuedCount={queuedCount}
+                    targetBranch={mergeConflict?.target_branch ?? ""}
+                  />
+                ) : null}
+                {multiAvatars}
+                {pinned ? (
+                  <Pin
+                    aria-hidden="true"
+                    data-thread-marker="pinned"
+                    className="size-3 shrink-0 text-muted-foreground/75"
+                  />
+                ) : null}
+              </span>
+            </button>
+            <div className="flex items-center gap-1 pr-2.5 pl-[31px] text-[11px] leading-snug text-muted-foreground">
+              {effectiveBranchRaw ? (
+                <>
                   <span
-                    className={cn(
-                      "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
-                      selected ? "text-foreground" : "text-foreground/90",
-                    )}
+                    className="min-w-0 flex-1 truncate"
+                    title={effectiveBranchRaw}
                   >
-                    {title}
+                    {effectiveBranchRaw}
                   </span>
-                  {hideProjectBadge ? trailingMeta : null}
-                  {agentMarks}
-                </div>
-              </>
-            )}
-          </button>
+                  <button
+                    type="button"
+                    aria-label={t("Copy branch name")}
+                    title={t("Copy branch name")}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void copyValue("branch_name");
+                    }}
+                    className="inline-flex size-[18px] shrink-0 items-center justify-center rounded text-muted-foreground/60 opacity-0 transition-opacity group-hover:opacity-90 focus-visible:opacity-100 group-focus-within:opacity-90 hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    <Copy aria-hidden="true" className="size-3" />
+                  </button>
+                </>
+              ) : (
+                <span className="min-w-0 flex-1 truncate italic text-muted-foreground/60">
+                  {t("No branch")}
+                </span>
+              )}
+            </div>
+            <div
+              data-agent-lines
+              className="flex flex-col gap-1 px-2.5 pt-1 pb-2 pl-[31px]"
+            >
+              {agents.map((agent, index) => {
+                const last = index === agents.length - 1;
+                const showTime = last && activity;
+                return (
+                  <span
+                    key={agent.providerId}
+                    data-agent-line={agent.providerId}
+                    className="flex min-h-[18px] w-full items-center gap-1.5 text-[10.5px] leading-snug text-muted-foreground"
+                  >
+                    <AgentLogo
+                      providerId={agent.providerId}
+                      className="size-3.5 shrink-0 text-foreground/75"
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {agent.modelLabel || agent.displayName}
+                    </span>
+                    {multiAgent ? (
+                      <span className="shrink-0 text-[9.5px] font-medium text-muted-foreground/70">
+                        {agent.displayName}
+                        {showTime ? (
+                          <span
+                            title={new Date(thread.updated_at).toLocaleString()}
+                          >
+                            {" · "}
+                            {activity}
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : showTime ? (
+                      <span
+                        className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums"
+                        title={new Date(thread.updated_at).toLocaleString()}
+                      >
+                        {activity}
+                      </span>
+                    ) : null}
+                  </span>
+                );
+              })}
+            </div>
+          </>
         )}
 
         {canPeekError && errorHint ? (
@@ -758,9 +866,8 @@ export function ThreadRow({
             }}
             className={cn(
               "absolute z-10 flex size-2 items-center justify-center rounded-full",
-              hideProjectBadge
-                ? "top-1/2 left-0 -translate-y-1/2"
-                : "bottom-[13px] left-2.5",
+              "left-2.5",
+              hideProjectBadge || compact ? "top-3" : "top-[38px]",
               "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             )}
           >
@@ -835,7 +942,7 @@ export function ThreadRow({
             <ThreadActionsMenu
               archived={archived}
               pinned={pinned}
-              branchName={effectiveBranch}
+              branchName={effectiveBranchRaw}
               mergeConflict={mergeConflict !== null}
               onPin={() => onPin?.(thread.thread_id)}
               onUnpin={() => onUnpin?.(thread.thread_id)}

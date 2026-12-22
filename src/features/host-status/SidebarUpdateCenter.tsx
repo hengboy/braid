@@ -454,7 +454,7 @@ export function SidebarUpdateCenter({
         title={triggerTitle}
         onClick={() => setOpen((current) => !current)}
         className={cn(
-          "relative inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors",
+          "relative inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors",
           "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
           "hover:bg-surface-muted hover:text-foreground",
           open ? "bg-surface-muted text-foreground" : "text-muted-foreground",

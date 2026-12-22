@@ -1000,10 +1000,11 @@ describe("provider quota in the composer model picker", () => {
     );
     const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
     const agents = await openModels(user);
-    const agentsColumn = agents.parentElement;
-    expect(agentsColumn).toHaveClass("w-60", "sm:w-[17rem]");
-    const panel = agentsColumn?.parentElement?.parentElement;
-    expect(panel).toHaveClass("h-96");
+    // The merged Orca picker keeps the icon rail narrow; quota detail lives
+    // in each agent's hover/focus popover and the active agent header.
+    expect(agents).toHaveClass("w-[54px]");
+    const panel = agents.parentElement?.parentElement;
+    expect(panel).toHaveClass("w-[640px]");
     expect(panel).not.toHaveClass("h-80");
 
     const claude = within(agents).getByRole("option", {
@@ -1031,7 +1032,6 @@ describe("provider quota in the composer model picker", () => {
       '[data-picker-quota-summary="ready"]',
     );
     expect(codexSummary).not.toBeNull();
-    expect(codex).toHaveClass("mb-1");
     expect(codexSummary?.parentElement).toHaveClass("pl-[26px]");
     const codexWindows = codex.querySelectorAll("[data-picker-quota-window]");
     expect(codexWindows).toHaveLength(2);
@@ -2028,10 +2028,9 @@ describe("provider quota in the composer model picker", () => {
       response: quotaResponse(Date.now()),
     });
     const agents = await openModels(user);
-    const agentsColumn = agents.parentElement;
-    expect(agentsColumn).toHaveClass("w-48", "sm:w-60");
-    const panel = agentsColumn?.parentElement?.parentElement;
-    expect(panel).toHaveClass("h-80");
+    expect(agents).toHaveClass("w-[54px]");
+    const panel = agents.parentElement?.parentElement;
+    expect(panel).toHaveClass("w-[640px]");
     expect(panel).not.toHaveClass("h-96");
     expect(
       within(agents).getByRole("option", { name: "Codex" }),
