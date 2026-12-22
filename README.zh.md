@@ -487,7 +487,7 @@ cargo tauri build                                # 需要 Tauri CLI
   显示顺序为每个可见项目返回一个 `ProjectGroup`，并附带全局的置顶列表、进行中列表与归档列表。置顶
   会话离开其所属项目，统一进入滚动区顶部的固定 Pinned 分组并按最新置顶优先；未归档、未置顶且未进行中
   的线程出现在其所属项目下，按最新活动优先；
-  No Project 仅在其拥有已列出会话时排在最后，没有已列出会话的项目仍保留标题与一行空状态。每个项目
+  No Project 仅在其拥有已列出会话时排在最后，没有未归档会话的项目会被隐藏。每个项目
   表头无前置折叠箭头，显示 `ProjectBadge`（No Project 为虚线文件夹）、计数、最高优先级状态点、
   同名不同路径的最短父目录消歧，以及悬浮/聚焦时的 `New thread` 与 `Project actions` 操作；折叠状态
   持久化到 `braid.preferences.sidebar.collapsedProjects` 并在切换宿主时重置。点击已折叠的表头会

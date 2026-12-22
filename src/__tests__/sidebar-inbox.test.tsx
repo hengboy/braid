@@ -2631,7 +2631,44 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
-  it("shows empty conversation state under each empty project group", async () => {
+  it("hides projects without unarchived conversations", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+      project("proj-c", "Gamma"),
+    ]);
+    client.http.listThreads.mockResolvedValue([]);
+    seedRows(client, [
+      arranged({
+        thread_id: "alpha-live",
+        project_id: "proj-a",
+        title: "Alpha live",
+      }),
+      arranged({
+        thread_id: "beta-archived",
+        project_id: "proj-b",
+        title: "Beta archived",
+        archived_at: BASE,
+      }),
+    ]);
+    renderApp(client);
+    const list = listScroller();
+    await waitFor(() => expect(card("alpha-live")).not.toBeNull());
+    expect(list.querySelectorAll("[data-folder-header]")).toHaveLength(1);
+    expect(
+      list.querySelector('[data-folder-header][data-project-id="proj-a"]'),
+    ).not.toBeNull();
+    expect(
+      list.querySelector('[data-folder-header][data-project-id="proj-b"]'),
+    ).toBeNull();
+    expect(
+      list.querySelector('[data-folder-header][data-project-id="proj-c"]'),
+    ).toBeNull();
+  });
+
+  it("hides empty projects and shows one empty state when none has conversations", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([
@@ -2642,11 +2679,11 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     const list = listScroller();
     await waitFor(() =>
-      expect(within(list).getAllByText("No conversations yet.")).toHaveLength(
-        2,
-      ),
+      expect(
+        within(list).getByText("No conversations yet."),
+      ).toBeInTheDocument(),
     );
-    expect(list.querySelectorAll("[data-folder-header]")).toHaveLength(2);
+    expect(list.querySelectorAll("[data-folder-header]")).toHaveLength(0);
     expect(list.querySelectorAll("[data-thread-card]")).toHaveLength(0);
   });
 

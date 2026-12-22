@@ -1066,7 +1066,9 @@ describe("home and thread shell", () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([]);
+    const active = thread();
+    client.http.listThreads.mockResolvedValue([active]);
+    seedThread(client, active);
 
     renderApp(client);
     // Collapsing the only project group through its header names that project

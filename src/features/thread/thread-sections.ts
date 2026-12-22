@@ -393,12 +393,13 @@ function projectGroup(
 }
 
 /**
- * Groups every visible project in display order, including projects with no
- * listed conversations. Archived rows leave their project for one global
- * archived list, pinned rows leave their project for one top-most pinned list,
- * in-flight and restart-interrupted rows stay under their own project, and No
- * Project sorts last. Each project keeps its non-done threads newest-creation
- * first and its done threads newest-completion first.
+ * Groups visible projects in display order, omitting projects with no
+ * unarchived conversations. Archived rows leave their project for one global
+ * archived list, pinned rows leave their project for one top-most pinned list
+ * (but still keep their project visible), in-flight and restart-interrupted
+ * rows stay under their own project, and No Project sorts last. Each project
+ * keeps its non-done threads newest-creation first and its done threads
+ * newest-completion first.
  */
 export function buildProjectGroups(
   projects: Project[],
@@ -407,6 +408,7 @@ export function buildProjectGroups(
   doneThreadTimes?: Readonly<Record<string, number>>,
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
+  const unarchivedProjectIds = new Set<string>();
   const pinned: Thread[] = [];
   const archived: Thread[] = [];
 
@@ -415,6 +417,7 @@ export function buildProjectGroups(
       archived.push(thread);
       continue;
     }
+    unarchivedProjectIds.add(thread.project_id);
     if (thread.pinned_at !== null && thread.pinned_at !== undefined) {
       pinned.push(thread);
       continue;
@@ -427,6 +430,9 @@ export function buildProjectGroups(
   const groups: ProjectGroup[] = [];
   for (const project of projects) {
     if (project.project_id === NO_PROJECT_ID) {
+      continue;
+    }
+    if (!unarchivedProjectIds.has(project.project_id)) {
       continue;
     }
     groups.push(

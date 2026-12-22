@@ -455,7 +455,8 @@ function activeHostRowCount(view: ResolvedHostView): number {
  * for one fixed Pinned section outside the scroll area, above the projects
  * heading, newest pin first. Remaining active conversations are grouped under
  * collapsible project headers (with No Project
- * last only when non-empty); within each group non-done conversations keep
+ * last only when non-empty), while projects without any unarchived
+ * conversation are hidden; within each group non-done conversations keep
  * newest-creation order and done conversations follow ordered by newest
  * completion, so opening or refreshing a conversation never reshuffles it.
  * In-flight conversations and the conversations a host restart interrupted
@@ -994,7 +995,9 @@ export function ThreadListColumn({
     >
       {view.projectGroups.groups.length === 0 ? (
         <p className="px-2.5 py-1 text-xs text-muted-foreground">
-          {t("No projects yet.")}
+          {view.displayProjects.length === 0
+            ? t("No projects yet.")
+            : t("No conversations yet.")}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">

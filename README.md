@@ -568,8 +568,8 @@ Archived section above the footer.
   pinned list, a working list and an archived list. Pinned conversations leave their project for one
   top-most Pinned section, newest pin first; every thread that is neither archived, pinned nor in
   flight appears under its project, newest first; No Project
-  appears last only while it owns a listed conversation, and a project with no listed conversation
-  keeps its header and an empty-state line. Each header toggles collapse without a leading chevron
+  appears last only while it owns a listed conversation, and a project with no unarchived
+  conversation is hidden. Each header toggles collapse without a leading chevron
   and carries its `ProjectBadge` (or dashed folder for No Project), count, highest-priority status
   dot, shortest parent-path disambiguator when project names collide, and hover/focus `New thread`
   and `Project actions` controls; collapsed project ids persist in

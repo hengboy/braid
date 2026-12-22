@@ -71,34 +71,40 @@ function at<T>(items: readonly T[], index: number): T {
 }
 
 describe("project-grouped thread sections", () => {
-  it("creates exactly one group per visible project in display order, including empty projects", () => {
+  it("includes only projects with an unarchived conversation in display order", () => {
     const projects = [
       project("proj-one", "One"),
       project("proj-two", "Two"),
-      project("proj-three", "Three"),
+      project("proj-three", "Archived"),
+      project("proj-four", "Four"),
     ];
     const result = buildProjectGroups(projects, [
       thread("t-one", "proj-one", { updated_at: 500 }),
-      thread("t-three", "proj-three", { updated_at: 300 }),
+      thread("t-archived", "proj-three", {
+        archived_at: 100,
+        updated_at: 300,
+      }),
+      thread("t-four", "proj-four", { updated_at: 300 }),
     ]);
 
     expect(result.groups.map((group) => group.projectId)).toEqual([
       "proj-one",
-      "proj-two",
-      "proj-three",
+      "proj-four",
     ]);
-    expect(result.groups.map((group) => group.name)).toEqual([
-      "One",
-      "Two",
-      "Three",
-    ]);
-    expect(result.groups).toHaveLength(3);
+    expect(result.groups.map((group) => group.name)).toEqual(["One", "Four"]);
+    expect(result.groups).toHaveLength(2);
+    expect(ids(result.archived)).toEqual(["t-archived"]);
+  });
 
-    const empty = at(result.groups, 1);
-    expect(empty.threads).toEqual([]);
-    expect(empty.count).toBe(0);
-    expect(empty.statusDot).toBe("none");
-    expect(result.archived).toEqual([]);
+  it("keeps a project visible when its only unarchived conversation is pinned", () => {
+    const result = buildProjectGroups(
+      [project("proj-a", "Alpha")],
+      [thread("pinned", "proj-a", { pinned_at: 100 })],
+    );
+
+    expect(result.groups.map((group) => group.projectId)).toEqual(["proj-a"]);
+    expect(ids(at(result.groups, 0).threads)).toEqual([]);
+    expect(ids(result.pinned)).toEqual(["pinned"]);
   });
 
   it("keeps in-flight and restart-interrupted conversations under their project", () => {
@@ -203,7 +209,7 @@ describe("project-grouped thread sections", () => {
       ],
     );
 
-    expect(ids(at(result.groups, 0).threads)).toEqual([]);
+    expect(result.groups).toEqual([]);
     expect(ids(result.archived)).toEqual(["archived"]);
   });
 
@@ -263,7 +269,7 @@ describe("project-grouped thread sections", () => {
 
     expect(result.pinned).toEqual([]);
     expect(ids(result.archived)).toEqual(["archived-pinned"]);
-    expect(at(result.groups, 0).threads).toEqual([]);
+    expect(result.groups).toEqual([]);
   });
 
   it("disambiguates duplicate project names with the shortest distinct parent path", () => {

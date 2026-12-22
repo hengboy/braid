@@ -79,7 +79,7 @@ describe("App new thread shortcut", () => {
     client.http.listThreads.mockResolvedValue([]);
     renderApp(client);
     await screen.findByRole("region", { name: /thread workspace/i });
-    await screen.findByRole("button", { name: "braid" });
+    await screen.findByText("No conversations yet.");
 
     act(() => pressChord("n", { meta: true }));
 
