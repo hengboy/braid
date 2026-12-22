@@ -283,6 +283,11 @@ changed_files?: Array<ToolFileChange>, browser_session_id?: string | null, brows
  */
 export type Thread = { thread_id: string, project_id: string, workspace_id: string, title: string, status: ThreadStatus, provider: string, provider_session_id: string | null, model: string, reasoning_effort: string | null, permission_mode: PermissionMode, interaction_mode: InteractionMode, queue_held: boolean, last_event_seq: number, updated_at: number, archived_at?: number | null, pinned_at?: number | null, 
 /**
+ * Host commit time (epoch ms) when the most recent run returned this thread to idle; cleared
+ * while a run is active or after a failure/interruption.
+ */
+completed_at?: number | null, 
+/**
  * Thread this conversation was forked from, when it was created by a fork.
  */
 forked_from_thread_id?: string | null, 

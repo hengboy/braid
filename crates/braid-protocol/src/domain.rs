@@ -443,6 +443,11 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pinned_at: Option<i64>,
+    /// Host commit time (epoch ms) when the most recent run returned this thread to idle; cleared
+    /// while a run is active or after a failure/interruption.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub completed_at: Option<i64>,
     /// Thread this conversation was forked from, when it was created by a fork.
     #[serde(default)]
     #[ts(optional = nullable)]

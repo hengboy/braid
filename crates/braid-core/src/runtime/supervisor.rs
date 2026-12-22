@@ -1681,7 +1681,7 @@ async fn mark_thread_interrupted(
     now: i64,
 ) -> Result<EventEnvelope, CoreError> {
     sqlx::query(
-        "UPDATE proj_threads SET status = 'interrupted', queue_held = 1, \
+        "UPDATE proj_threads SET status = 'interrupted', completed_at = NULL, queue_held = 1, \
          last_event_seq = ?, updated_at = ? WHERE thread_id = ?",
     )
     .bind(seq)

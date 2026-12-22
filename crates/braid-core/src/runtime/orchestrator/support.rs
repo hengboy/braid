@@ -556,11 +556,14 @@ pub(super) async fn plan_resume_interrupted_turn(
         return Ok(None);
     }
     // Queue heldness is deliberate recovery state; resuming one turn must not release the queue.
-    sqlx::query("UPDATE proj_threads SET status = 'preparing', updated_at = ? WHERE thread_id = ?")
-        .bind(now)
-        .bind(thread_id)
-        .execute(&mut **transaction)
-        .await?;
+    sqlx::query(
+        "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+         WHERE thread_id = ?",
+    )
+    .bind(now)
+    .bind(thread_id)
+    .execute(&mut **transaction)
+    .await?;
 
     let Some(thread_after) = load_thread(transaction, thread_id).await? else {
         return Ok(None);
@@ -857,8 +860,8 @@ pub(super) async fn insert_thread(
         "INSERT INTO proj_threads \
          (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model, \
           reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, \
-          updated_at, forked_from_thread_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, forked_from_thread_id, completed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&thread.thread_id)
     .bind(&thread.project_id)
@@ -875,6 +878,7 @@ pub(super) async fn insert_thread(
     .bind(thread.last_event_seq)
     .bind(thread.updated_at)
     .bind(&thread.forked_from_thread_id)
+    .bind(thread.completed_at)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1271,11 +1275,14 @@ pub(super) async fn auto_dequeue(
     .bind(&next.turn_id)
     .execute(&mut **transaction)
     .await?;
-    sqlx::query("UPDATE proj_threads SET status = 'preparing', updated_at = ? WHERE thread_id = ?")
-        .bind(now)
-        .bind(thread_id)
-        .execute(&mut **transaction)
-        .await?;
+    sqlx::query(
+        "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+         WHERE thread_id = ?",
+    )
+    .bind(now)
+    .bind(thread_id)
+    .execute(&mut **transaction)
+    .await?;
     next.status = TurnStatus::Preparing;
     next.queue_position = None;
     let Some(thread) = load_thread(transaction, thread_id).await? else {

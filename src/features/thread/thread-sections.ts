@@ -22,7 +22,8 @@ export type ProjectGroup = {
   projectId: string;
   name: string;
   /**
-   * Every non-archived, non-pinned thread of the project: non-done rows by
+   * Every non-archived, non-pinned thread of the project: in-flight and
+   * interrupted rows by newest creation first, then remaining non-done rows by
    * newest creation first, then done rows by newest completion first.
    */
   threads: Thread[];
@@ -230,19 +231,26 @@ export function newestCreatedFirst(threads: Thread[]): Thread[] {
 }
 
 /**
- * Orders one project group: conversations without a completion mark keep
- * newest-creation order, followed by done conversations ordered by newest
- * completion time.
+ * Orders one project group: in-flight (`preparing`, `working`,
+ * `waiting_approval`) and restart-interrupted conversations first, then the
+ * remaining conversations without a completion mark, both in newest-creation
+ * order, followed by done conversations ordered by newest completion time.
  */
 export function orderProjectThreads(
   threads: Thread[],
   doneThreadTimes?: Readonly<Record<string, number>>,
 ): Thread[] {
+  const live: Thread[] = [];
   const active: Thread[] = [];
   const done: Thread[] = [];
   for (const thread of threads) {
     if (doneThreadTimes?.[thread.thread_id] !== undefined) {
       done.push(thread);
+    } else if (
+      isRunInFlight(thread.status) ||
+      isRestartInterrupted(thread.status)
+    ) {
+      live.push(thread);
     } else {
       active.push(thread);
     }
@@ -252,7 +260,7 @@ export function orderProjectThreads(
       (doneThreadTimes?.[right.thread_id] ?? 0) -
       (doneThreadTimes?.[left.thread_id] ?? 0),
   );
-  return [...newestCreatedFirst(active), ...done];
+  return [...newestCreatedFirst(live), ...newestCreatedFirst(active), ...done];
 }
 
 /**

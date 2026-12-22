@@ -105,7 +105,8 @@ impl Actor {
         .execute(&mut **transaction)
         .await?;
         sqlx::query(
-            "UPDATE proj_threads SET status = 'working', updated_at = ? WHERE thread_id = ?",
+            "UPDATE proj_threads SET status = 'working', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
         )
         .bind(now)
         .bind(&approval.thread_id)

@@ -401,7 +401,7 @@ impl Actor {
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
-            "UPDATE proj_threads SET status = 'working', \
+            "UPDATE proj_threads SET status = 'working', completed_at = NULL, \
              provider_session_id = COALESCE(?, provider_session_id), updated_at = ? \
              WHERE thread_id = ?",
         )
@@ -921,8 +921,8 @@ impl Actor {
             .execute(&mut *transaction)
             .await?;
         sqlx::query(
-            "UPDATE proj_threads SET status = 'waiting_approval', updated_at = ? \
-             WHERE thread_id = ?",
+            "UPDATE proj_threads SET status = 'waiting_approval', completed_at = NULL, \
+             updated_at = ? WHERE thread_id = ?",
         )
         .bind(now)
         .bind(thread_id)
@@ -1424,7 +1424,8 @@ impl Actor {
             .execute(&mut *transaction)
             .await?;
             sqlx::query(
-                "UPDATE proj_threads SET status = 'preparing', updated_at = ? WHERE thread_id = ?",
+                "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                 updated_at = ? WHERE thread_id = ?",
             )
             .bind(now)
             .bind(&thread_id)
@@ -1500,8 +1501,10 @@ impl Actor {
                 });
             } else {
                 sqlx::query(
-                    "UPDATE proj_threads SET status = 'idle', updated_at = ? WHERE thread_id = ?",
+                    "UPDATE proj_threads SET status = 'idle', completed_at = ?, updated_at = ? \
+                     WHERE thread_id = ?",
                 )
+                .bind(now)
                 .bind(now)
                 .bind(&thread_id)
                 .execute(&mut *transaction)
@@ -1518,8 +1521,10 @@ impl Actor {
             }
         } else {
             sqlx::query(
-                "UPDATE proj_threads SET status = 'idle', updated_at = ? WHERE thread_id = ?",
+                "UPDATE proj_threads SET status = 'idle', completed_at = ?, updated_at = ? \
+                 WHERE thread_id = ?",
             )
+            .bind(now)
             .bind(now)
             .bind(&thread_id)
             .execute(&mut *transaction)
@@ -1727,8 +1732,8 @@ impl Actor {
             removed = Some(cleanup);
         } else {
             sqlx::query(
-                "UPDATE proj_threads SET status = 'error', queue_held = 1, updated_at = ? \
-                 WHERE thread_id = ?",
+                "UPDATE proj_threads SET status = 'error', completed_at = NULL, queue_held = 1, \
+                 updated_at = ? WHERE thread_id = ?",
             )
             .bind(now)
             .bind(&thread_id)
@@ -1847,8 +1852,8 @@ impl Actor {
         )
         .await?;
         sqlx::query(
-            "UPDATE proj_threads SET status = 'auth_required', queue_held = 1, updated_at = ? \
-             WHERE thread_id = ?",
+            "UPDATE proj_threads SET status = 'auth_required', completed_at = NULL, queue_held = 1, \
+             updated_at = ? WHERE thread_id = ?",
         )
         .bind(now)
         .bind(&thread_id)

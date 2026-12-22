@@ -51,7 +51,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 /// must select `FROM proj_threads` unaliased for `proj_threads.thread_id` to resolve.
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
-     queue_held, last_event_seq, updated_at, archived_at, pinned_at, \
+     queue_held, last_event_seq, updated_at, archived_at, pinned_at, completed_at, \
      forked_from_thread_id, \
      (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
      AND qt.status = 'queued') AS queued_count";
@@ -3648,6 +3648,7 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         updated_at: row.try_get("updated_at")?,
         archived_at: row.try_get("archived_at")?,
         pinned_at: row.try_get("pinned_at")?,
+        completed_at: row.try_get("completed_at")?,
         forked_from_thread_id: row.try_get("forked_from_thread_id")?,
         queued_count: u32::try_from(row.try_get::<i64, _>("queued_count")?).map_err(|_| {
             CoreError::Internal("queued turn count must not be negative".to_owned())

@@ -230,6 +230,7 @@ impl Actor {
             updated_at: now,
             archived_at: None,
             pinned_at: None,
+            completed_at: None,
             forked_from_thread_id: Some(current.thread_id.clone()),
             queued_count: 0,
         };

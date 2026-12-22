@@ -882,7 +882,8 @@ impl Actor {
                 );
                 insert_turn(transaction, &turn).await?;
                 sqlx::query(
-                    "UPDATE proj_threads SET status = 'preparing', queue_held = 0, provider = ?, \
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     queue_held = 0, provider = ?, \
                      model = ?, reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
                 )
                 .bind(&provider)
@@ -894,6 +895,7 @@ impl Actor {
                 .await?;
 
                 thread_after.status = ThreadStatus::Preparing;
+                thread_after.completed_at = None;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
                 thread_after.model = model;
@@ -1109,7 +1111,8 @@ impl Actor {
                 );
                 insert_turn(transaction, &turn).await?;
                 sqlx::query(
-                    "UPDATE proj_threads SET status = 'preparing', queue_held = 0, provider = ?, \
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     queue_held = 0, provider = ?, \
                      model = ?, reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
                 )
                 .bind(&provider)
@@ -1121,6 +1124,7 @@ impl Actor {
                 .await?;
 
                 thread_after.status = ThreadStatus::Preparing;
+                thread_after.completed_at = None;
                 thread_after.queue_held = false;
                 thread_after.provider = provider;
                 thread_after.model = model;
@@ -1217,9 +1221,10 @@ impl Actor {
 
             let held = hold_queue || thread.queue_held;
             sqlx::query(
-                "UPDATE proj_threads SET status = 'idle', queue_held = ?, updated_at = ? \
-                 WHERE thread_id = ?",
+                "UPDATE proj_threads SET status = 'idle', completed_at = ?, queue_held = ?, \
+                 updated_at = ? WHERE thread_id = ?",
             )
+            .bind(now)
             .bind(if held { 1i64 } else { 0 })
             .bind(now)
             .bind(thread_id)
@@ -1887,7 +1892,8 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
                 sqlx::query(
-                    "UPDATE proj_threads SET status = 'preparing', provider = ?, model = ?, \
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     provider = ?, model = ?, \
                      reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
                 )
                 .bind(&turn.provider)
@@ -1945,7 +1951,8 @@ impl Actor {
                 .execute(&mut **transaction)
                 .await?;
                 sqlx::query(
-                    "UPDATE proj_threads SET status = 'preparing', queue_held = 0, provider = ?, \
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     queue_held = 0, provider = ?, \
                      model = ?, reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
                 )
                 .bind(&turn.provider)

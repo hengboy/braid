@@ -2600,6 +2600,263 @@ describe("project groups, sections and row interactions", () => {
     ).toEqual([activeNewer, activeOlder, doneLate, doneEarly]);
   });
 
+  it("marks offline-completed threads Done and orders them by host completion time", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const activeOlder = "018f0b6e-1c00-7000-8000-000000000001";
+    const activeNewer = "018f0b6e-1c01-7000-8000-000000000002";
+    const doneEarly = "018f0b6e-1c02-7000-8000-000000000003";
+    const doneLate = "018f0b6e-1c03-7000-8000-000000000004";
+    seedRows(client, [
+      arranged({
+        thread_id: doneEarly,
+        project_id: "proj-a",
+        title: "Done early",
+        completed_at: BASE + 100,
+      }),
+      arranged({
+        thread_id: activeOlder,
+        project_id: "proj-a",
+        title: "Active older",
+      }),
+      arranged({
+        thread_id: doneLate,
+        project_id: "proj-a",
+        title: "Done late",
+        completed_at: BASE + 500,
+      }),
+      arranged({
+        thread_id: activeNewer,
+        project_id: "proj-a",
+        title: "Active newer",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card(activeOlder)).not.toBeNull();
+      expect(card(activeNewer)).not.toBeNull();
+      expect(card(doneEarly)).not.toBeNull();
+      expect(card(doneLate)).not.toBeNull();
+    });
+
+    expect(
+      card(doneEarly).querySelector('[data-thread-run-state="done"]'),
+    ).not.toBeNull();
+    expect(
+      card(doneLate).querySelector('[data-thread-run-state="done"]'),
+    ).not.toBeNull();
+    expect(
+      card(activeNewer).querySelector("[data-thread-run-state]"),
+    ).toBeNull();
+    expect(
+      card(activeOlder).querySelector("[data-thread-run-state]"),
+    ).toBeNull();
+    expect(
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual([activeNewer, activeOlder, doneLate, doneEarly]);
+  });
+
+  it("clears a host-completed thread's Done mark and remembers the seen timestamp across remounts", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const threadId = "completed-row";
+    seedRows(client, [
+      arranged({
+        thread_id: threadId,
+        project_id: "proj-a",
+        title: "Completed row",
+        status: "idle",
+        completed_at: BASE + 300,
+      }),
+    ]);
+    const first = renderApp(client);
+    await waitFor(() =>
+      expect(
+        card(threadId).querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+
+    await user.click(card(threadId).querySelector("button") as HTMLElement);
+    await waitFor(() =>
+      expect(
+        card(threadId).querySelector("[data-thread-run-state]"),
+      ).toBeNull(),
+    );
+    expect(
+      JSON.parse(
+        localStorage.getItem("braid.thread-run-completions-seen") ?? "null",
+      ),
+    ).toEqual({ [HOST_ID]: { [threadId]: BASE + 300 } });
+    expect(localStorage.getItem("braid.thread-run-completions")).toBeNull();
+
+    first.unmount();
+    renderApp(client);
+    await waitFor(() => expect(card(threadId)).not.toBeNull());
+    expect(
+      card(threadId).querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+
+    act(() => {
+      client.store.applyEvent(HOST_ID, {
+        seq: 810,
+        stream_id: `thread:${threadId}`,
+        event: {
+          type: "thread_updated",
+          thread: arranged({
+            thread_id: threadId,
+            project_id: "proj-a",
+            title: "Completed row",
+            status: "idle",
+            completed_at: BASE + 600,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        card(threadId).querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("does not evict an older seen completion behind many newer seen entries", async () => {
+    const user = userEvent.setup();
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const threadId = "older-completed-row";
+    const seen: Record<string, number> = {};
+    for (let index = 0; index < 520; index += 1) {
+      seen[`newer-${index}`] = BASE + 10_000 + index;
+    }
+    localStorage.setItem(
+      "braid.thread-run-completions-seen",
+      JSON.stringify({ [HOST_ID]: seen }),
+    );
+    seedRows(client, [
+      arranged({
+        thread_id: threadId,
+        project_id: "proj-a",
+        title: "Older completed row",
+        status: "idle",
+        completed_at: BASE + 100,
+      }),
+    ]);
+    const first = renderApp(client);
+    await waitFor(() =>
+      expect(
+        card(threadId).querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
+
+    await user.click(card(threadId).querySelector("button") as HTMLElement);
+    await waitFor(() =>
+      expect(
+        card(threadId).querySelector("[data-thread-run-state]"),
+      ).toBeNull(),
+    );
+    const storedSeen = JSON.parse(
+      localStorage.getItem("braid.thread-run-completions-seen") ?? "null",
+    ) as Record<string, Record<string, number>>;
+    expect(storedSeen[HOST_ID]?.[threadId]).toBe(BASE + 100);
+    expect(Object.keys(storedSeen[HOST_ID] ?? {})).toHaveLength(521);
+
+    first.unmount();
+    renderApp(client);
+    await waitFor(() => expect(card(threadId)).not.toBeNull());
+    expect(
+      card(threadId).querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+  });
+
+  it("clears local completion marks when a thread fails or requires authentication", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const errorRow = "error-row";
+    const authRow = "auth-row";
+    seedRows(client, [
+      arranged({
+        thread_id: errorRow,
+        project_id: "proj-a",
+        title: "Error row",
+        status: "working",
+      }),
+      arranged({
+        thread_id: authRow,
+        project_id: "proj-a",
+        title: "Auth row",
+        status: "working",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card(errorRow)).not.toBeNull();
+      expect(card(authRow)).not.toBeNull();
+    });
+
+    let seq = 900;
+    const update = (threadId: string, status: Thread["status"]) => {
+      seq += 1;
+      act(() => {
+        client.store.applyEvent(HOST_ID, {
+          seq,
+          stream_id: `thread:${threadId}`,
+          event: {
+            type: "thread_updated",
+            thread: arranged({
+              thread_id: threadId,
+              project_id: "proj-a",
+              title: threadId === errorRow ? "Error row" : "Auth row",
+              status,
+            }),
+          },
+        });
+      });
+    };
+
+    update(errorRow, "idle");
+    update(authRow, "idle");
+    await waitFor(() => {
+      expect(
+        card(errorRow).querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull();
+      expect(
+        card(authRow).querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull();
+    });
+
+    update(errorRow, "error");
+    update(authRow, "auth_required");
+    await waitFor(() => {
+      const stored = JSON.parse(
+        localStorage.getItem("braid.thread-run-completions") ?? "{}",
+      ) as Record<string, Record<string, number>>;
+      expect(stored[HOST_ID]?.[errorRow]).toBeUndefined();
+      expect(stored[HOST_ID]?.[authRow]).toBeUndefined();
+    });
+
+    update(errorRow, "idle");
+    update(authRow, "idle");
+    await waitFor(() => {
+      expect(card(errorRow)).not.toBeNull();
+      expect(card(authRow)).not.toBeNull();
+    });
+    expect(
+      card(errorRow).querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+    expect(
+      card(authRow).querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+  });
+
   it("keeps brand colors on the card agent marks", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
