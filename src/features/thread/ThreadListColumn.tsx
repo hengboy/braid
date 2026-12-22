@@ -756,7 +756,9 @@ export function ThreadListColumn({
                                 : null,
                             )}
                           >
-                            <StatusSignal dot={group.statusDot} />
+                            {group.statusDot === "accent" ? null : (
+                              <StatusSignal dot={group.statusDot} />
+                            )}
                             <ChevronRight
                               aria-hidden="true"
                               className={cn(

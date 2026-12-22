@@ -2080,6 +2080,12 @@ describe("project groups, sections and row interactions", () => {
     ]);
     renderApp(client);
     await waitFor(() => expect(card("run")).not.toBeNull());
+    const header = listScroller().querySelector(
+      '[data-folder-header][data-project-id="proj-a"]',
+    );
+    expect(header).not.toBeNull();
+    expect(header?.querySelector("[data-running-marker]")).toBeNull();
+    expect(header?.querySelector("[data-status-signal]")).toBeNull();
 
     const task = (
       status: BackgroundTaskSummary["status"],

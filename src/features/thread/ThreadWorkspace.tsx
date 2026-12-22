@@ -68,7 +68,7 @@ import {
   type ThreadCopyTarget,
   threadCopyValue,
 } from "./ThreadActionsMenu";
-import { ProjectBadge, ScratchProjectIcon } from "./thread-card-meta";
+import { ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
@@ -423,11 +423,9 @@ export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
 }
 
 /**
- * Project identity of the workspace top bar. It reuses the sidebar's
- * `ProjectBadge`, so a real project shows the same monogram square and the
- * hidden No Project space shows the same dashed folder outline as the sidebar
- * header. A project with a known id and a click handler becomes the sidebar
- * `New Thread` entry point for that project.
+ * Project identity of the workspace top bar as a text breadcrumb: the project
+ * name alone (no directory badge). A project with a known id and a click handler
+ * becomes the sidebar `New Thread` entry point for that project.
  */
 function HeaderProjectEntry({
   projectId,
@@ -439,12 +437,6 @@ function HeaderProjectEntry({
   onNewThreadInProject?: (projectId: string) => void;
 }) {
   const t = useT();
-  const badge = (
-    <ProjectBadge
-      projectId={projectId ?? projectName}
-      projectName={projectName}
-    />
-  );
   const label = "text-sm text-muted-foreground";
   return (
     <>
@@ -455,22 +447,17 @@ function HeaderProjectEntry({
           title={t("New thread in {project}", { project: projectName })}
           onClick={() => onNewThreadInProject(projectId)}
           className={cn(
-            "inline-flex min-w-0 max-w-40 items-center gap-1.5 rounded-sm transition-colors",
+            "inline-flex min-w-0 max-w-40 items-center rounded-sm transition-colors",
             "hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             label,
           )}
         >
-          {badge}
           <span className="min-w-0 truncate">{projectName}</span>
         </button>
       ) : (
         <span
-          className={cn(
-            "inline-flex min-w-0 max-w-40 items-center gap-1.5",
-            label,
-          )}
+          className={cn("inline-flex min-w-0 max-w-40 items-center", label)}
         >
-          {badge}
           <span className="min-w-0 truncate">{projectName}</span>
         </span>
       )}

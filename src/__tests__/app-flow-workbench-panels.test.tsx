@@ -924,16 +924,11 @@ describe("home and thread shell", () => {
     expect(within(workspace).queryByTestId("thread-branch")).toBeNull();
     expect(within(workspace).queryByTestId("thread-worktree")).toBeNull();
 
-    // The project entry reuses the sidebar's badge: the monogram square for a
-    // real project and the dashed folder for the hidden No Project space.
+    // The project entry shows the project name without a directory badge.
     const projectEntry = within(workspace).getByRole("button", {
       name: "New thread in braid",
     });
-    expect(
-      projectEntry
-        .querySelector('[data-project-badge="proj-1"]')
-        ?.tagName.toLowerCase(),
-    ).toBe("span");
+    expect(projectEntry.querySelector("[data-project-badge]")).toBeNull();
     expect(projectEntry.className.split(/\s+/)).toEqual(
       expect.arrayContaining(["text-sm", "text-muted-foreground"]),
     );
@@ -1053,8 +1048,8 @@ describe("home and thread shell", () => {
 
     // A startup draft targets No Project even though the navigation selection
     // falls back to the first known project; the bar must agree with the
-    // composer's own project control and show the scratch space's dashed
-    // folder, not a real project's monogram.
+    // composer's own project control and name the scratch space without a
+    // directory badge.
     const projectEntry = await within(workspace).findByRole("button", {
       name: "New thread in No Project",
     });
@@ -1063,9 +1058,7 @@ describe("home and thread shell", () => {
         name: "New thread in braid",
       }),
     ).toBeNull();
-    expect(
-      projectEntry.querySelector(`[data-project-badge="${NO_PROJECT_ID}"]`),
-    ).toHaveAttribute("data-scratch", "true");
+    expect(projectEntry.querySelector("[data-project-badge]")).toBeNull();
   });
 
   it("AC-014: a sidebar project header click moves the draft top bar to that project", async () => {
@@ -1100,7 +1093,7 @@ describe("home and thread shell", () => {
     );
   });
 
-  it("AC-014: the hidden No Project space shows the dashed folder in the header and the project name starts a new thread there", async () => {
+  it("AC-014: the hidden No Project space names the project without a folder icon in the header and the project name starts a new thread there", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -1125,11 +1118,8 @@ describe("home and thread shell", () => {
     const projectEntry = within(workspace).getByRole("button", {
       name: "New thread in No Project",
     });
-    const badge = projectEntry.querySelector(
-      `[data-project-badge="${NO_PROJECT_ID}"]`,
-    );
-    expect(badge?.tagName.toLowerCase()).toBe("svg");
-    expect(badge).toHaveAttribute("data-scratch", "true");
+    expect(projectEntry).toHaveTextContent("No Project");
+    expect(projectEntry.querySelector("[data-project-badge]")).toBeNull();
 
     // The project name is the sidebar project-group New Thread action.
     await user.click(projectEntry);
