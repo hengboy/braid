@@ -344,13 +344,13 @@ impl ProviderAdapter for AntigravityAdapter {
 
     async fn respond_user_input(
         &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _answers: UserInputAnswers,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(format!(
-            "{PROVIDER_ID} has no structured user-input request"
-        )))
+        self.engine
+            .respond_user_input(handle, request_id, answers)
+            .await
     }
 
     async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {

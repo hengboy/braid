@@ -55,6 +55,7 @@ let currentModel = "gemini-4-neon";
 let currentThought = "high";
 let currentMode = "default";
 let permissionId = null;
+let questionId = null;
 let pendingPromptId = null;
 let firstPromptId = null;
 
@@ -193,6 +194,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "initialize") {
+    log({ initialize_params: msg.params ?? null });
     reply(msg.id, {
       protocolVersion: 1,
       agentCapabilities: {
@@ -313,6 +315,58 @@ rl.on("line", (line) => {
     }
 
     pendingPromptId = msg.id;
+    if (process.env.FAKE_AGY_QUESTION === "1") {
+      const questions = {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Which architecture?",
+            oneOf: [
+              { const: "opt_a", title: "Option A" },
+              { const: "opt_b", title: "Option B" },
+            ],
+          },
+          q1_other: {
+            type: "string",
+            title: "Optional free-form answer to: Which architecture?",
+          },
+          q2: {
+            type: "array",
+            title: "Which features?",
+            items: { type: "string", enum: ["grab", "draw"] },
+          },
+          q2_other: {
+            type: "string",
+            title: "Optional free-form answer to: Which features?",
+          },
+        },
+        required: ["q1", "q2"],
+      };
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-q1",
+        name: "ask_question",
+        title: "Ask question",
+        kind: "other",
+        status: "pending",
+        rawInput: { questions: [] },
+      });
+      questionId = "question-1";
+      emit({
+        jsonrpc: "2.0",
+        id: questionId,
+        method: "elicitation/create",
+        params: {
+          sessionId: activeSession,
+          toolCallId: "call-q1",
+          mode: "form",
+          message: "The agent has 2 questions.",
+          requestedSchema: questions,
+        },
+      });
+      return;
+    }
     update({
       sessionUpdate: "agent_thought_chunk",
       content: { type: "text", text: "planning edits" },
@@ -354,6 +408,39 @@ rl.on("line", (line) => {
         ],
       },
     });
+    return;
+  }
+
+  if (msg.id !== undefined && msg.id === questionId) {
+    log({ elicitation_result: msg.result ?? null });
+    if (msg.result?.action === "accept") {
+      const content = msg.result.content ?? {};
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-q1",
+        status: "completed",
+        rawOutput: "answered",
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: `answers:${content.q1 ?? ""}:${content.q1_other ?? ""}:${(content.q2 ?? []).join("+")}`,
+        },
+      });
+      reply(pendingPromptId, {
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      });
+    } else {
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-q1",
+        status: "failed",
+        rawOutput: "question declined",
+      });
+      reply(pendingPromptId, { stopReason: "end_turn" });
+    }
     return;
   }
 

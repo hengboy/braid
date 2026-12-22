@@ -8,15 +8,16 @@ use std::path::Path;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ClientSessionCapabilities, ContentBlock, Diff, ImageContent,
-    Implementation, InitializeRequest, InitializeResponse, PermissionOption, PermissionOptionKind,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionResponse, ResourceLink,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    ClientCapabilities, ClientSessionCapabilities, ContentBlock, Diff, ElicitationCapabilities,
+    ElicitationFormCapabilities, ImageContent, Implementation, InitializeRequest,
+    InitializeResponse, PermissionOption, PermissionOptionKind, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionModeState, SessionNotification, SessionUpdate, TextContent,
     ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{JsonRpcMessage, JsonRpcNotification};
-use braid_core::ports::{AdapterError, NormalizedAgentEvent, ResolvedAttachment};
+use braid_core::ports::{AdapterError, NormalizedAgentEvent, ResolvedAttachment, UserInputAnswers};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalOutcome, InteractionMode, PermissionMode, ToolCallMetadata,
     ToolFileChange, TurnUsage,
@@ -33,14 +34,18 @@ pub(crate) const ELICITATION_CREATE: &str = "elicitation/create";
 /// JSON-RPC error code returned by ACP agents when credentials are missing or expired.
 const ACP_AUTH_REQUIRED_CODE: i64 = -32000;
 
-/// Builds the ACP v1 `initialize` request with client metadata and config-option capability.
+/// Builds the ACP v1 `initialize` request with client metadata, config-option capability and
+/// form-based elicitation (structured user questions).
 ///
-/// Filesystem, terminal and elicitation client capabilities stay unset because Braid does not
+/// Filesystem, terminal and URL elicitation client capabilities stay unset because Braid does not
 /// implement those reverse-RPC handlers, so conforming agents keep using their own tools.
 pub(crate) fn build_initialize_request() -> InitializeRequest {
     let session_caps = ClientSessionCapabilities::new()
         .config_options(agent_client_protocol::v1::schema::SessionConfigOptionsCapabilities::new());
-    let capabilities = ClientCapabilities::new().session(session_caps);
+    let elicitation = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
+    let capabilities = ClientCapabilities::new()
+        .session(session_caps)
+        .elicitation(elicitation);
     InitializeRequest::new(ProtocolVersion::V1)
         .client_info(Implementation::new("braid", env!("CARGO_PKG_VERSION")))
         .client_capabilities(capabilities)
@@ -347,6 +352,153 @@ pub(crate) fn select_permission_option_id(
             }
         }
         _ => "reject_once".to_owned(),
+    }
+}
+
+/// Builds the question payload of an ACP form elicitation, or nothing when the request uses a
+/// mode or schema this host cannot render.
+///
+/// ACP form elicitation uses the same JSON Schema object as MCP forms: each property becomes one
+/// ordered question with the field's own title/description and `enum`/`oneOf` choices, and an
+/// array-typed enum becomes a multi-select field. An empty form carries nothing to ask and is
+/// treated as unrenderable so the agent can fall back instead of blocking on a blank dialog.
+pub(crate) fn elicitation_payload(params: &Value) -> Option<Value> {
+    if params.get("mode").and_then(Value::as_str) != Some("form") {
+        return None;
+    }
+    let schema = params.get("requestedSchema")?;
+    let properties = schema.get("properties")?.as_object()?;
+    if properties.is_empty() {
+        return None;
+    }
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|required| required.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let questions: Vec<Value> = properties
+        .iter()
+        .map(|(key, property)| {
+            let options = elicitation_options(property);
+            let multiple = property.get("type").and_then(Value::as_str) == Some("array");
+            let offered_options = !options.is_empty();
+            json!({
+                "id": key,
+                "text": property
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.trim().is_empty())
+                    .or_else(|| property.get("description").and_then(Value::as_str))
+                    .unwrap_or(key),
+                "required": required.iter().any(|name| name == key),
+                "multiSelect": multiple,
+                "options": options,
+                "isOther": !offered_options,
+            })
+        })
+        .collect();
+    Some(json!({
+        "questions": questions,
+        "message": params.get("message").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Reads the offered choices of one elicitation property.
+///
+/// A single-select enum uses `enum` or `oneOf[{const,title}]`; a multi-select enum keeps the same
+/// shape under `items`, and the optional titled `anyOf` spelling is read as well.
+fn elicitation_options(property: &Value) -> Vec<Value> {
+    let schema = if property.get("type").and_then(Value::as_str) == Some("array") {
+        property.get("items").unwrap_or(property)
+    } else {
+        property
+    };
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|value| json!({ "value": value, "label": value }))
+            .collect();
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(items) = schema.get(key).and_then(Value::as_array) {
+            return items
+                .iter()
+                .filter_map(|item| {
+                    let value = item.get("const").and_then(Value::as_str)?;
+                    let label = item.get("title").and_then(Value::as_str).unwrap_or(value);
+                    Some(json!({ "value": value, "label": label }))
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Builds the accepted result of an ACP form elicitation from the ordered answers.
+///
+/// ACP `elicitation/create` replies flatten `action` into the JSON-RPC result; content keys stay
+/// the schema property names in the same order the question payload exposed them, and each value
+/// is coerced to its declared schema type.
+pub(crate) fn elicitation_accept_result(params: &Value, answers: &UserInputAnswers) -> Value {
+    let mut content = serde_json::Map::new();
+    if let Some(properties) = params
+        .get("requestedSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for (index, (key, property)) in properties.iter().enumerate() {
+            let group = answers.groups.get(index);
+            let selected: Vec<&String> = group
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter(|value| !value.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    answers
+                        .answers
+                        .get(index)
+                        .filter(|value| !value.trim().is_empty())
+                        .into_iter()
+                        .collect()
+                });
+            if selected.is_empty() {
+                continue;
+            }
+            content.insert(key.clone(), elicitation_value(property, &selected));
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+    })
+}
+
+/// Coerces the selected strings of one elicitation field to the type its schema declares.
+fn elicitation_value(property: &Value, selected: &[&String]) -> Value {
+    match property.get("type").and_then(Value::as_str) {
+        Some("array") => Value::Array(
+            selected
+                .iter()
+                .map(|value| Value::String((*value).clone()))
+                .collect(),
+        ),
+        Some("boolean") => Value::Bool(selected[0].trim().eq_ignore_ascii_case("true")),
+        Some("integer") => selected[0]
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| json!(selected[0])),
+        Some("number") => selected[0]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| json!(selected[0])),
+        _ => json!(selected[0]),
     }
 }
 

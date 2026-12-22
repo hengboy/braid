@@ -159,14 +159,13 @@ impl ProviderAdapter for AcpAdapter {
 
     async fn respond_user_input(
         &self,
-        _handle: &TurnHandle,
-        _request_id: &str,
-        _answers: UserInputAnswers,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
     ) -> Result<(), AdapterError> {
-        Err(AdapterError::Unsupported(format!(
-            "{} has no structured user-input request",
-            self.provider_id
-        )))
+        self.engine
+            .respond_user_input(handle, request_id, answers)
+            .await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
