@@ -1,5 +1,6 @@
 import { HttpError } from "@braid/client-runtime";
 import type {
+  Project,
   Thread,
   ThreadSearchResponse,
   ThreadSearchResult,
@@ -13,6 +14,22 @@ export type ThreadSearchMode =
   | "results"
   | "fallback"
   | "error";
+
+/** One search row tagged with the host source that produced it. */
+export type HostThreadSearchResult = ThreadSearchResult & {
+  hostId?: string;
+  hostLabel?: string;
+};
+
+/** One host the dialog searches in parallel with its loaded rows and projects. */
+export type ThreadSearchHostSource = {
+  hostId: string;
+  hostLabel: string;
+  http: ThreadSearchHttp;
+  loadedThreads: Thread[];
+  projects: Project[];
+  projectIds?: string[];
+};
 
 export type ThreadSearchHttp = {
   searchThreads?: (
@@ -33,6 +50,8 @@ export type UseThreadSearchOptions = {
   limit?: number;
   /** Delay that collapses rapid keystrokes into one host query. */
   debounceMs?: number;
+  /** When supplied, searches every source in parallel and tags rows by host. */
+  hostSources?: readonly ThreadSearchHostSource[];
 };
 
 const DEFAULT_LIMIT = 50;
@@ -64,6 +83,14 @@ function localMatches(
     }));
 }
 
+/** Tags one search row with the host source that produced it. */
+function tagResult(
+  source: ThreadSearchHostSource,
+  row: ThreadSearchResult,
+): HostThreadSearchResult {
+  return { ...row, hostId: source.hostId, hostLabel: source.hostLabel };
+}
+
 /**
  * One debounced, race-safe host search. The trimmed query alone decides whether
  * a request exists, a bracketed sequence drops an older answer, and a host
@@ -75,23 +102,32 @@ export function useThreadSearch({
   projectIds,
   limit = DEFAULT_LIMIT,
   debounceMs = DEFAULT_DEBOUNCE_MS,
+  hostSources,
 }: UseThreadSearchOptions) {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<ThreadSearchMode>("idle");
-  const [results, setResults] = useState<ThreadSearchResult[]>([]);
+  const [results, setResults] = useState<HostThreadSearchResult[]>([]);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const requestRef = useRef(0);
   const httpRef = useRef(http);
   const threadsRef = useRef(loadedThreads);
   const projectRef = useRef(projectIds);
+  const hostSourcesRef = useRef(hostSources);
 
   useEffect(() => {
     httpRef.current = http;
     threadsRef.current = loadedThreads;
     projectRef.current = projectIds;
+    hostSourcesRef.current = hostSources;
   });
 
   const projectKey = projectIds?.join(",") ?? "";
+  const hostKey = (hostSources ?? [])
+    .map((source) => `${source.hostId}:${source.projectIds?.join(",") ?? ""}`)
+    .join("|");
+  // An empty source list still means multi-host mode with zero connected hosts;
+  // only an omitted prop opts into the legacy active-host search.
+  const multiHost = hostSources !== undefined;
   const trimmed = query.trim();
 
   useEffect(() => {
@@ -108,21 +144,104 @@ export function useThreadSearch({
     setResults([]);
     setHighlightedIndex(0);
 
-    const settleLocally = () => {
+    const finish = (
+      rows: HostThreadSearchResult[],
+      nextMode: ThreadSearchMode,
+    ) => {
       if (requestRef.current !== requestId) {
         return;
       }
-      const rows = localMatches(
-        threadsRef.current,
-        trimmed,
-        projectRef.current,
-      ).slice(0, limit);
       setResults(rows);
-      setMode("fallback");
+      setMode(nextMode);
       setHighlightedIndex(rows.length > 0 ? 0 : -1);
     };
 
     const timer = setTimeout(() => {
+      if (multiHost) {
+        const sources = hostSourcesRef.current ?? [];
+        const localRowsFor = (source: ThreadSearchHostSource) =>
+          localMatches(source.loadedThreads, trimmed, source.projectIds)
+            .slice(0, limit)
+            .map((row) => tagResult(source, row));
+        const runSource = async (source: ThreadSearchHostSource) => {
+          const searchHttp = source.http;
+          if (!searchHttp.searchThreads) {
+            return {
+              rows: localRowsFor(source),
+              outcome: "fallback" as const,
+            };
+          }
+          try {
+            const response = await searchHttp.searchThreads(
+              trimmed,
+              source.projectIds,
+              limit,
+            );
+            const rows = Array.isArray(response?.results)
+              ? response.results
+              : [];
+            return {
+              rows: rows.slice(0, limit).map((row) => tagResult(source, row)),
+              outcome: "results" as const,
+            };
+          } catch (error: unknown) {
+            if (error instanceof HttpError && error.status === 404) {
+              return {
+                rows: localRowsFor(source),
+                outcome: "fallback" as const,
+              };
+            }
+            return {
+              rows: [] as HostThreadSearchResult[],
+              outcome: "error" as const,
+            };
+          }
+        };
+        void Promise.all(sources.map(runSource)).then((outcomes) => {
+          if (requestRef.current !== requestId) {
+            return;
+          }
+          const merged: HostThreadSearchResult[] = [];
+          let anyRoute = false;
+          let anyFallback = false;
+          for (const outcome of outcomes) {
+            if (outcome.outcome === "results") {
+              anyRoute = true;
+            } else if (outcome.outcome === "fallback") {
+              anyFallback = true;
+            }
+            for (const row of outcome.rows) {
+              if (merged.length >= limit) {
+                break;
+              }
+              merged.push(row);
+            }
+          }
+          const nextMode: ThreadSearchMode =
+            outcomes.length === 0
+              ? "fallback"
+              : anyRoute
+                ? "results"
+                : anyFallback
+                  ? "fallback"
+                  : "error";
+          finish(merged, nextMode);
+        });
+        return;
+      }
+
+      const settleLocally = () => {
+        if (requestRef.current !== requestId) {
+          return;
+        }
+        const rows = localMatches(
+          threadsRef.current,
+          trimmed,
+          projectRef.current,
+        ).slice(0, limit);
+        finish(rows, "fallback");
+      };
+
       const searchHttp = httpRef.current;
       if (!searchHttp.searchThreads) {
         settleLocally();
@@ -137,9 +256,7 @@ export function useThreadSearch({
           const rows = Array.isArray(response?.results)
             ? response.results.slice(0, limit)
             : [];
-          setResults(rows);
-          setMode("results");
-          setHighlightedIndex(rows.length > 0 ? 0 : -1);
+          finish(rows, "results");
         })
         .catch((error: unknown) => {
           if (requestRef.current !== requestId) {
@@ -151,14 +268,12 @@ export function useThreadSearch({
           }
           // A rejected search leaves the regular list in charge rather than
           // rendering an earlier query's rows.
-          setResults([]);
-          setMode("error");
-          setHighlightedIndex(-1);
+          finish([], "error");
         });
     }, debounceMs);
 
     return () => clearTimeout(timer);
-  }, [debounceMs, limit, projectKey, trimmed]);
+  }, [debounceMs, hostKey, limit, multiHost, projectKey, trimmed]);
 
   const clear = useCallback(() => {
     setQuery("");

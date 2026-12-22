@@ -10,7 +10,12 @@ import { cn } from "@/lib/utils";
 import { formatRelativeActivity } from "./ThreadRow";
 import { ScratchProjectIcon } from "./thread-card-meta";
 import { threadDisplayTitle } from "./thread-sections";
-import { type ThreadSearchHttp, useThreadSearch } from "./useThreadSearch";
+import {
+  type HostThreadSearchResult,
+  type ThreadSearchHostSource,
+  type ThreadSearchHttp,
+  useThreadSearch,
+} from "./useThreadSearch";
 
 const RECENT_LIMIT = 50;
 
@@ -27,12 +32,14 @@ export type ThreadSearchDialogProps = {
   projects: Project[];
   /** Label of the hidden No Project space. */
   noProjectLabel?: string;
+  /** Connected hosts to search in parallel, each tagged with its host label. */
+  hostSources?: readonly ThreadSearchHostSource[];
   /** Opens the chosen thread; the dialog closes before this runs. */
-  onSelect: (result: ThreadSearchResult) => void;
+  onSelect: (result: ThreadSearchResult, hostId?: string) => void;
 };
 
 /** One search row in the shape the host search and the recent list share. */
-function recentResult(thread: Thread): ThreadSearchResult {
+function recentResult(thread: Thread): HostThreadSearchResult {
   return {
     thread_id: thread.thread_id,
     project_id: thread.project_id,
@@ -57,10 +64,17 @@ export function ThreadSearchDialog({
   projectIds,
   projects,
   noProjectLabel,
+  hostSources,
   onSelect,
 }: ThreadSearchDialogProps) {
   const t = useT();
-  const search = useThreadSearch({ http, loadedThreads, projectIds });
+  const multiHost = hostSources !== undefined;
+  const search = useThreadSearch({
+    http,
+    loadedThreads,
+    projectIds,
+    hostSources,
+  });
   const { clear, query, setQuery, setHighlightedIndex } = search;
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -86,8 +100,38 @@ export function ThreadSearchDialog({
   const trimmed = query.trim();
   const active = trimmed.length > 0;
 
-  const recent = useMemo(() => {
-    const byId = new Map<string, ThreadSearchResult>();
+  const recent = useMemo<HostThreadSearchResult[]>(() => {
+    if (hostSources !== undefined) {
+      const rows: HostThreadSearchResult[] = [];
+      for (const source of hostSources) {
+        const seen = new Set<string>();
+        for (const thread of source.loadedThreads) {
+          if (thread.archived_at !== null && thread.archived_at !== undefined) {
+            continue;
+          }
+          if (
+            source.projectIds &&
+            source.projectIds.length > 0 &&
+            !source.projectIds.includes(thread.project_id)
+          ) {
+            continue;
+          }
+          if (seen.has(thread.thread_id)) {
+            continue;
+          }
+          seen.add(thread.thread_id);
+          rows.push({
+            ...recentResult(thread),
+            hostId: source.hostId,
+            hostLabel: source.hostLabel,
+          });
+        }
+      }
+      return rows
+        .sort((left, right) => right.updated_at - left.updated_at)
+        .slice(0, RECENT_LIMIT);
+    }
+    const byId = new Map<string, HostThreadSearchResult>();
     for (const thread of loadedThreads) {
       if (thread.archived_at !== null && thread.archived_at !== undefined) {
         continue;
@@ -106,18 +150,31 @@ export function ThreadSearchDialog({
     return [...byId.values()]
       .sort((left, right) => right.updated_at - left.updated_at)
       .slice(0, RECENT_LIMIT);
-  }, [loadedThreads, projectIds]);
+  }, [hostSources, loadedThreads, projectIds]);
 
-  const rows = active ? search.results : recent;
+  const projectsByHost = useMemo(() => {
+    if (hostSources === undefined) {
+      return null;
+    }
+    return new Map(
+      hostSources.map((source) => [source.hostId, source.projects] as const),
+    );
+  }, [hostSources]);
+
+  const rows: HostThreadSearchResult[] = active ? search.results : recent;
   const highlighted = active ? search.highlightedIndex : 0;
   const listLabel = active ? t("Search results") : t("Recent conversations");
 
-  const submit = (row: ThreadSearchResult | undefined) => {
+  const submit = (row: HostThreadSearchResult | undefined) => {
     if (!row) {
       return;
     }
     onOpenChange(false);
-    onSelect(row);
+    if (multiHost) {
+      onSelect(row, row.hostId);
+    } else {
+      onSelect(row);
+    }
   };
 
   return (
@@ -200,12 +257,17 @@ export function ThreadSearchDialog({
             const archived =
               row.archived_at !== null && row.archived_at !== undefined;
             const relative = formatRelativeActivity(row.updated_at, nowMs, t);
+            const rowProjects =
+              multiHost && row.hostId && projectsByHost
+                ? (projectsByHost.get(row.hostId) ?? projects)
+                : projects;
             return (
               <div
-                key={row.thread_id}
+                key={`${row.hostId ?? ""}:${row.thread_id}`}
                 role="option"
                 tabIndex={0}
                 data-thread-id={row.thread_id}
+                data-host-id={row.hostId}
                 data-match-kind={row.match_kind}
                 data-archived={archived ? "true" : "false"}
                 data-project-id={row.project_id}
@@ -240,8 +302,13 @@ export function ThreadSearchDialog({
                     <Folder aria-hidden="true" className="size-3.5 shrink-0" />
                   )}
                   <span className="truncate">
-                    {projectLabel(row.project_id, projects, noProjectLabel)}
+                    {projectLabel(row.project_id, rowProjects, noProjectLabel)}
                   </span>
+                  {multiHost && row.hostLabel ? (
+                    <span className="max-w-28 shrink-0 truncate rounded-full border border-border bg-surface-muted px-1.5 text-[10px] leading-4 text-muted-foreground">
+                      {row.hostLabel}
+                    </span>
+                  ) : null}
                   {archived ? (
                     <span className="shrink-0">· {t("Archived")}</span>
                   ) : null}

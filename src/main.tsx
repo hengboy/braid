@@ -511,6 +511,10 @@ async function bootstrap(): Promise<void> {
     selectHost: (hostId) => {
       manager.select(hostId);
     },
+    clientForHost: (hostId) => {
+      const connection = manager.get(hostId);
+      return connection ? clientFor(connection) : undefined;
+    },
     addHost: (request: CreateRemoteHostRequest) => {
       const http = localHttp();
       if (!http) {

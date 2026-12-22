@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { getPlatform, type PlatformMode } from "@/platform";
-import { ThreadListColumn } from "../thread";
+import { type SidebarHostGroup, ThreadListColumn } from "../thread";
 import {
   RemoteDirectoryBrowser,
   type RemoteFsListing,
@@ -24,7 +24,7 @@ import {
 
 export type ProjectSidebarProps = {
   projects: Project[];
-  onSelectProject?: (projectId: string) => void;
+  onSelectProject?: (projectId: string, hostId?: string) => void;
   onCreateProject: (request: CreateProjectRequest) => Promise<void>;
   /**
    * Opens the registration dialog instead of the inline form. When supplied,
@@ -69,32 +69,49 @@ export type ProjectSidebarProps = {
   /** Thread ids carrying browser-local unsent composer text. */
   draftThreadIds?: ReadonlySet<string>;
   /** Clears a recorded workspace merge conflict from its thread's card. */
-  onDismissMergeConflict?: (threadId: string) => void;
+  onDismissMergeConflict?: (threadId: string, hostId?: string) => void;
   /** Flat thread list used when `threadsByProject` is not supplied. */
   threads?: Thread[];
+  /** Host sections for grouped multi-host sidebar mode. */
+  hostGroups?: readonly SidebarHostGroup[];
   selectedProjectId: string | null;
+  /** Host whose row is currently selected in grouped mode. */
+  selectedHostId?: string | null;
   selectedThreadId?: string | null;
-  onSelectThread?: (threadId: string, projectId: string) => void;
+  onSelectThread?: (
+    threadId: string,
+    projectId: string,
+    hostId?: string,
+  ) => void;
   onNewThread?: (mode: "auto" | "worktree" | "main") => void;
   /** Opens a thread in the named project instead of the selected one. */
-  onCreateThread?: (projectId: string) => void;
+  onCreateThread?: (projectId: string, hostId?: string) => void;
   /** Opens the settings dialog focused on the named project. */
-  onOpenProjectSettings?: (projectId: string) => void;
+  onOpenProjectSettings?: (projectId: string, hostId?: string) => void;
   /** Deletes the named project; a rejection keeps the row in place. */
-  onDeleteProject?: (projectId: string) => Promise<void> | void;
+  onDeleteProject?: (
+    projectId: string,
+    hostId?: string,
+  ) => Promise<void> | void;
   /** Reveals the named project's checkout in the file manager. */
-  onRevealProject?: (project: Project) => void;
+  onRevealProject?: (project: Project, hostId?: string) => void;
   collapsedProjectIds?: Record<string, boolean>;
-  onToggleProjectCollapsed?: (projectId: string, collapsed: boolean) => void;
+  onToggleProjectCollapsed?: (
+    projectId: string,
+    collapsed: boolean,
+    hostId?: string,
+  ) => void;
   /** Heading row placed between the Pinned block and the project list. */
   projectsHeading?: ReactNode;
-  onArchiveThread?: (threadId: string) => void;
-  onUnarchiveThread?: (threadId: string) => void;
-  onRenameThread?: (threadId: string, title: string) => void;
-  onForkThread?: (threadId: string) => void;
-  onDeleteThread?: (threadId: string) => void;
-  onPinThread?: (threadId: string) => void;
-  onUnpinThread?: (threadId: string) => void;
+  /** Empty state rendered inside the grouped scroll area when no host group shows. */
+  groupedEmptyState?: ReactNode;
+  onArchiveThread?: (threadId: string, hostId?: string) => void;
+  onUnarchiveThread?: (threadId: string, hostId?: string) => void;
+  onRenameThread?: (threadId: string, title: string, hostId?: string) => void;
+  onForkThread?: (threadId: string, hostId?: string) => void;
+  onDeleteThread?: (threadId: string, hostId?: string) => void;
+  onPinThread?: (threadId: string, hostId?: string) => void;
+  onUnpinThread?: (threadId: string, hostId?: string) => void;
 };
 
 /**
@@ -127,7 +144,9 @@ export function ProjectSidebar({
   backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
+  hostGroups,
   selectedProjectId,
+  selectedHostId,
   selectedThreadId,
   onSelectThread,
   onNewThread,
@@ -138,6 +157,7 @@ export function ProjectSidebar({
   collapsedProjectIds,
   onToggleProjectCollapsed,
   projectsHeading,
+  groupedEmptyState,
   onArchiveThread,
   onUnarchiveThread,
   onRenameThread,
@@ -314,7 +334,9 @@ export function ProjectSidebar({
         projects={projects}
         threadsByProject={threadsByProject}
         threads={threads}
+        hostGroups={hostGroups}
         selectedProjectId={selectedProjectId}
+        selectedHostId={selectedHostId}
         selectedThreadId={selectedThreadId}
         hostName={hostName}
         providers={providers}
@@ -334,6 +356,7 @@ export function ProjectSidebar({
         collapsedProjectIds={collapsedProjectIds}
         onToggleProjectCollapsed={onToggleProjectCollapsed}
         projectsHeading={projectsHeading}
+        groupedEmptyState={groupedEmptyState}
         noProjectThreads={noProjectThreads}
         noProjectProject={noProjectProject}
         archivedThreads={archivedThreads}

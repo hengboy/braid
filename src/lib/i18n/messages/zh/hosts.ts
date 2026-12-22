@@ -140,6 +140,10 @@ export const zhHosts: Record<string, string> = {
   "Host kind": "主机类型",
   "Host version": "主机版本",
   Hosts: "主机",
+  "Host is offline. This conversation is read-only; reconnect to continue.":
+    "主机离线。当前会话为只读，重连后可继续对话。",
+  "Host is offline. You are viewing cached conversations read-only.":
+    "主机离线。你正在以只读方式查看缓存会话。",
   Incompatible: "不兼容",
   "Install update": "安装更新",
   "Installed {installed} · Latest {latest}":

@@ -1,5 +1,11 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { Project, Thread, Turn } from "@braid/protocol-ts";
+import type {
+  Activity,
+  Project,
+  Thread,
+  Turn,
+  Workspace,
+} from "@braid/protocol-ts";
 import type { Translate } from "@/lib/i18n";
 
 /** Highest-signal status color shared by rows and project headers. */
@@ -24,6 +30,52 @@ export type ProjectGroup = {
   count: number;
   statusDot: StatusDot;
 };
+
+/** Connection state of one host in the grouped sidebar. */
+export type SidebarHostStatus =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "incompatible"
+  | "offline";
+
+/** One host section rendered by the grouped multi-host sidebar. */
+export type SidebarHostGroup = {
+  hostId: string;
+  displayName: string;
+  /** Already localized "Local"/"Remote" label shown beside the host name. */
+  kindLabel: string;
+  /** Optional host kind; when omitted the icon is derived from `kindLabel`. */
+  kind?: "local" | "remote";
+  status: SidebarHostStatus;
+  /** Already localized status label shown beside the status dot. */
+  statusLabel: string;
+  projects: Project[];
+  /** Active (non-archived) threads including pinned and No Project rows. */
+  threads: Thread[];
+  /**
+   * Host archive projection; undefined lets `buildProjectGroups` classify
+   * archived rows from `threads`.
+   */
+  archivedThreads?: Thread[];
+  noProjectProject?: Project | null;
+  workspacesById?: Readonly<Record<string, Workspace>>;
+  activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
+  turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
+  doneThreadTimes?: Readonly<Record<string, number>>;
+  backgroundRunningThreadIds?: ReadonlySet<string>;
+  draftThreadIds?: ReadonlySet<string>;
+  /**
+   * Present for a host that cannot be read (credential-failed/disabled/
+   * unavailable): renders the reason in place of rows.
+   */
+  unavailableReason?: string | null;
+};
+
+/** Composite key for a host-scoped sidebar item in grouped mode. */
+export function hostScopedKey(hostId: string, id: string): string {
+  return `${hostId}:${id}`;
+}
 
 /** Project groups plus the global pinned and archived lists. */
 export type ProjectGroups = {
