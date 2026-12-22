@@ -9,11 +9,13 @@ import {
 import type {
   AllowLocalServerRequest,
   BrowserApproval,
+  BrowserDownload,
   BrowserLocalServerEntry,
   BrowserNavigationError,
   BrowserSession,
   BrowserSpace,
   BrowserSubagentRun,
+  BrowserUploadStagedFile,
   BrowserVisitEntry,
   HostToClient,
 } from "@braid/protocol-ts";
@@ -31,7 +33,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
-import { getPlatform } from "@/platform";
+import { useT } from "@/lib/i18n";
+import { getPlatform, platformMode } from "@/platform";
 import {
   BrowserApprovalCard,
   type BrowserApprovalDecision,
@@ -49,7 +52,13 @@ import {
   type BrowserFindResult,
   type BrowserTabScope,
   BrowserToolbar,
+  ZOOM_PRESETS,
 } from "./BrowserToolbar";
+import {
+  BrowserContextMenu,
+  type BrowserContextMenuPosition,
+} from "./context-menu/BrowserContextMenu";
+import { BrowserDownloadShelf } from "./downloads/BrowserDownloadShelf";
 import { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
 import { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 import {
@@ -58,6 +67,16 @@ import {
 } from "./human-session";
 import { browserSessionLabel } from "./tabs/BrowserTabStrip";
 import { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
+import {
+  extractBrowserHostname,
+  formatViewportDimensions,
+  getSiteDisplayPrefs,
+  getViewportPreset,
+  type SiteAppearanceMode,
+  toViewportRequest,
+  updateSiteDisplayPrefs,
+  type ViewportPresetId,
+} from "./viewport/viewport-presets";
 
 export type BrowserPanelClient = {
   hostId: string;
@@ -96,10 +115,11 @@ export type BrowserPanelProps = {
   visible?: boolean;
 };
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message
-    ? error.message
-    : "浏览器请求失败";
+function errorMessage(
+  error: unknown,
+  fallback = "Browser request failed",
+): string {
+  return error instanceof Error && error.message ? error.message : fallback;
 }
 
 function isBlankBrowserUrl(url: string | null | undefined): boolean {
@@ -124,6 +144,7 @@ type ClosedBrowserTab = {
 };
 
 const MAX_CLOSED_TABS = 10;
+const FEEDBACK_BADGE_TTL_MS = 1400;
 
 const DEFAULT_HISTORY: SessionHistoryCache = {
   canGoBack: false,
@@ -151,6 +172,7 @@ export function BrowserPanel({
   visible = true,
 }: BrowserPanelProps) {
   const { hostId, store } = client;
+  const t = useT();
 
   const browserState = useSyncExternalStore(
     store.subscribe,
@@ -232,8 +254,43 @@ export function BrowserPanel({
   ] = useState<Record<string, number>>({});
   const [certTrustBusy, setCertTrustBusy] = useState(false);
   const [certTrustError, setCertTrustError] = useState<string | null>(null);
+  const [viewportPresetBySessionId, setViewportPresetBySessionId] = useState<
+    Record<string, ViewportPresetId>
+  >({});
+  const [fitWidth, setFitWidth] = useState(false);
+  const [appearance, setAppearance] = useState<SiteAppearanceMode>("system");
+  const [feedbackBadge, setFeedbackBadge] = useState<{
+    id: number;
+    text: string;
+  } | null>(null);
+  const [contextMenu, setContextMenu] =
+    useState<BrowserContextMenuPosition | null>(null);
+  const [shelfDismissed, setShelfDismissed] = useState(false);
+  const [liveDownloadIds, setLiveDownloadIds] = useState<string[]>([]);
+  const [dismissedDownloadAtById, setDismissedDownloadAtById] = useState<
+    Record<string, number>
+  >({});
+  const [cancellingDownloadIds, setCancellingDownloadIds] = useState<string[]>(
+    [],
+  );
+  const [stagedUploadsBySessionId, setStagedUploadsBySessionId] = useState<
+    Record<string, BrowserUploadStagedFile[]>
+  >({});
+  const [uploadStagingBusy, setUploadStagingBusy] = useState(false);
+  const [uploadStagingError, setUploadStagingError] = useState<string | null>(
+    null,
+  );
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const feedbackSeqRef = useRef(0);
+  const lastAppliedSiteKeyRef = useRef<string | null>(null);
+  const lastAppliedAppearanceRef = useRef<Record<string, SiteAppearanceMode>>(
+    {},
+  );
+  const lastAppliedSavedZoomRef = useRef<Record<string, number | undefined>>(
+    {},
+  );
   const historySeqRef = useRef<Record<string, number>>({});
   const findSeqRef = useRef(0);
   const previousFindSessionRef = useRef<string | null>(null);
@@ -289,7 +346,26 @@ export function BrowserPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
     };
+  }, []);
+
+  const showFeedback = useCallback((text: string) => {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    const id = ++feedbackSeqRef.current;
+    setFeedbackBadge({ id, text });
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = null;
+      if (mountedRef.current) {
+        setFeedbackBadge((current) => (current?.id === id ? null : current));
+      }
+    }, FEEDBACK_BADGE_TTL_MS);
   }, []);
 
   const reportActiveSession = useCallback(
@@ -825,6 +901,20 @@ export function BrowserPanel({
           break;
         case "download_updated":
           store.upsertBrowserDownload(hostId, message.download);
+          setLiveDownloadIds((current) =>
+            current.includes(message.download.download_id)
+              ? current
+              : [...current, message.download.download_id],
+          );
+          setShelfDismissed(false);
+          setDismissedDownloadAtById((current) => {
+            if (!(message.download.download_id in current)) {
+              return current;
+            }
+            const { [message.download.download_id]: _removed, ...rest } =
+              current;
+            return rest;
+          });
           break;
         case "runtime_download_progress":
           store.setBrowserRuntimeProgress(hostId, message.progress);
@@ -886,6 +976,27 @@ export function BrowserPanel({
     }
   }, [browser, effectiveSessionId, hostId, store]);
 
+  const refreshUploads = useCallback(async () => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      typeof browser.listUploads !== "function"
+    ) {
+      return;
+    }
+    try {
+      const response = await browser.listUploads(effectiveSessionId);
+      if (mountedRef.current) {
+        setStagedUploadsBySessionId((current) => ({
+          ...current,
+          [effectiveSessionId]: response.files,
+        }));
+      }
+    } catch {
+      // Keep the last staged-uploads projection if the host cannot answer.
+    }
+  }, [browser, effectiveSessionId]);
+
   const refreshAudit = useCallback(async () => {
     if (!browser || !effectiveSessionId) {
       return;
@@ -913,8 +1024,9 @@ export function BrowserPanel({
   useEffect(() => {
     if (downloadsOpen) {
       void refreshDownloads();
+      void refreshUploads();
     }
-  }, [downloadsOpen, refreshDownloads]);
+  }, [downloadsOpen, refreshDownloads, refreshUploads]);
 
   useEffect(() => {
     if (auditOpen) {
@@ -1396,6 +1508,85 @@ export function BrowserPanel({
     }
   };
 
+  const cancelDownload = async (downloadId: string) => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      typeof browser.cancelDownload !== "function"
+    ) {
+      return;
+    }
+    setCancellingDownloadIds((current) =>
+      current.includes(downloadId) ? current : [...current, downloadId],
+    );
+    setActionError(null);
+    try {
+      const updated = await browser.cancelDownload(
+        effectiveSessionId,
+        downloadId,
+      );
+      store.upsertBrowserDownload(hostId, updated);
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCancellingDownloadIds((current) =>
+          current.filter((id) => id !== downloadId),
+        );
+      }
+    }
+  };
+
+  const stageUpload = async (sourcePath: string) => {
+    const trimmed = sourcePath.trim();
+    if (
+      !trimmed ||
+      !browser ||
+      !effectiveSessionId ||
+      typeof browser.stageUpload !== "function"
+    ) {
+      return;
+    }
+    setUploadStagingBusy(true);
+    setUploadStagingError(null);
+    try {
+      const response = await browser.stageUpload(effectiveSessionId, trimmed);
+      if (mountedRef.current) {
+        setStagedUploadsBySessionId((current) => ({
+          ...current,
+          [effectiveSessionId]: response.files,
+        }));
+        showFeedback(t("Upload staged"));
+      }
+    } catch (error) {
+      const message = errorMessage(error);
+      if (mountedRef.current) {
+        setUploadStagingError(message);
+      }
+      throw error instanceof Error ? error : new Error(message);
+    } finally {
+      if (mountedRef.current) {
+        setUploadStagingBusy(false);
+      }
+    }
+  };
+
+  const pickUploadFile = async () => {
+    try {
+      const platform = await getPlatform();
+      const picked = await platform.pickExternalPath("file");
+      if (picked) {
+        await stageUpload(picked);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setUploadStagingError(errorMessage(error));
+      }
+    }
+  };
+
   const enqueueOpenUrl = useCallback((url: string) => {
     linkOpsPendingRef.current += 1;
     const queued = linkOpenChainRef.current
@@ -1596,6 +1787,86 @@ export function BrowserPanel({
     requestFind(effectiveSessionId, findQuery, false, true);
   };
 
+  const activeHostname = extractBrowserHostname(activeSession?.url);
+
+  // Restore persisted per-site zoom, appearance, and fit-to-width whenever the
+  // active session or its hostname changes.
+  useEffect(() => {
+    if (!effectiveSessionId) {
+      return;
+    }
+    const siteKey = `${effectiveSessionId}\u0000${activeHostname ?? ""}`;
+    if (lastAppliedSiteKeyRef.current === siteKey) {
+      return;
+    }
+    lastAppliedSiteKeyRef.current = siteKey;
+
+    const saved = getSiteDisplayPrefs(activeHostname);
+    const nextFitWidth = Boolean(saved?.fitWidth);
+    const nextAppearance: SiteAppearanceMode = saved?.appearance ?? "system";
+    setFitWidth(nextFitWidth);
+    setAppearance(nextAppearance);
+
+    if (!browser || controlMode === "agent") {
+      return;
+    }
+
+    const previousAppearance =
+      lastAppliedAppearanceRef.current[effectiveSessionId];
+    if (
+      typeof browser.setAppearance === "function" &&
+      (saved?.appearance !== undefined ||
+        (previousAppearance !== undefined &&
+          previousAppearance !== nextAppearance))
+    ) {
+      lastAppliedAppearanceRef.current[effectiveSessionId] = nextAppearance;
+      void browser
+        .setAppearance(effectiveSessionId, nextAppearance)
+        .catch(() => {});
+    }
+
+    const previousSavedZoom =
+      lastAppliedSavedZoomRef.current[effectiveSessionId];
+    const targetZoom = saved?.zoomPercent;
+    if (typeof browser.setZoom === "function") {
+      if (targetZoom !== undefined) {
+        lastAppliedSavedZoomRef.current[effectiveSessionId] = targetZoom;
+        void browser
+          .setZoom(effectiveSessionId, targetZoom)
+          .then((response) => {
+            if (!mountedRef.current) {
+              return;
+            }
+            setHistoryBySessionId((current) => ({
+              ...current,
+              [effectiveSessionId]: {
+                ...(current[effectiveSessionId] ?? DEFAULT_HISTORY),
+                zoomPercent: response.percent,
+              },
+            }));
+          })
+          .catch(() => {});
+      } else if (previousSavedZoom !== undefined && previousSavedZoom !== 100) {
+        lastAppliedSavedZoomRef.current[effectiveSessionId] = undefined;
+        void browser
+          .setZoom(effectiveSessionId, 100)
+          .then((response) => {
+            if (!mountedRef.current) {
+              return;
+            }
+            setHistoryBySessionId((current) => ({
+              ...current,
+              [effectiveSessionId]: {
+                ...(current[effectiveSessionId] ?? DEFAULT_HISTORY),
+                zoomPercent: response.percent,
+              },
+            }));
+          })
+          .catch(() => {});
+      }
+    }
+  }, [activeHostname, browser, controlMode, effectiveSessionId]);
+
   const applyZoom = async (percent: number) => {
     if (
       !browser ||
@@ -1619,6 +1890,123 @@ export function BrowserPanel({
           zoomPercent: response.percent,
         },
       }));
+      updateSiteDisplayPrefs(activeHostname, {
+        zoomPercent: response.percent,
+      });
+      lastAppliedSavedZoomRef.current[sessionId] =
+        response.percent === 100 ? undefined : response.percent;
+      showFeedback(t("Zoom {percent}%", { percent: response.percent }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const stepZoom = (direction: 1 | -1) => {
+    const currentZoom = activeHistory.zoomPercent;
+    if (direction > 0) {
+      const next =
+        ZOOM_PRESETS.find((preset) => preset > currentZoom) ??
+        ZOOM_PRESETS[ZOOM_PRESETS.length - 1];
+      void applyZoom(next);
+      return;
+    }
+    const smaller = [...ZOOM_PRESETS]
+      .reverse()
+      .find((preset) => preset < currentZoom);
+    void applyZoom(smaller ?? ZOOM_PRESETS[0]);
+  };
+
+  const applyViewportPreset = async (presetId: ViewportPresetId) => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      controlMode === "agent" ||
+      typeof browser.setViewport !== "function"
+    ) {
+      return;
+    }
+    const sessionId = effectiveSessionId;
+    const preset = getViewportPreset(presetId);
+    setActionError(null);
+    try {
+      await browser.setViewport(sessionId, toViewportRequest(preset));
+      if (!mountedRef.current) {
+        return;
+      }
+      setViewportPresetBySessionId((current) => ({
+        ...current,
+        [sessionId]: preset.id,
+      }));
+      const dims = formatViewportDimensions(preset);
+      showFeedback(
+        preset.reset
+          ? t("Viewport: Responsive")
+          : `${t(preset.label)} · ${dims}`,
+      );
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const toggleFitWidth = () => {
+    const next = !fitWidth;
+    setFitWidth(next);
+    updateSiteDisplayPrefs(activeHostname, { fitWidth: next });
+    showFeedback(next ? t("Fit to width: On") : t("Fit to width: Off"));
+  };
+
+  const applyAppearance = async (mode: SiteAppearanceMode) => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      controlMode === "agent" ||
+      typeof browser.setAppearance !== "function"
+    ) {
+      return;
+    }
+    const sessionId = effectiveSessionId;
+    setActionError(null);
+    try {
+      await browser.setAppearance(sessionId, mode);
+      if (!mountedRef.current) {
+        return;
+      }
+      setAppearance(mode);
+      lastAppliedAppearanceRef.current[sessionId] = mode;
+      updateSiteDisplayPrefs(activeHostname, { appearance: mode });
+      const label =
+        mode === "light"
+          ? t("Light")
+          : mode === "dark"
+            ? t("Dark")
+            : t("System");
+      showFeedback(t("Appearance: {mode}", { mode: label }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const copyPageUrl = async () => {
+    const url = activeSession?.url?.trim();
+    if (!url) {
+      return;
+    }
+    try {
+      if (
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(url);
+      }
+      if (mountedRef.current) {
+        showFeedback(t("URL copied"));
+      }
     } catch (error) {
       if (mountedRef.current) {
         setActionError(errorMessage(error));
@@ -1843,6 +2231,33 @@ export function BrowserPanel({
       event.preventDefault();
       event.stopPropagation();
       void reopenClosedTab();
+      return;
+    }
+    if (event.key === "=" || event.key === "+") {
+      if (!effectiveSessionId || controlMode === "agent") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      stepZoom(1);
+      return;
+    }
+    if (!event.shiftKey && (event.key === "-" || event.key === "_")) {
+      if (!effectiveSessionId || controlMode === "agent") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      stepZoom(-1);
+      return;
+    }
+    if (!event.shiftKey && event.key === "0") {
+      if (!effectiveSessionId || controlMode === "agent") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void applyZoom(100);
     }
   };
 
@@ -1864,6 +2279,60 @@ export function BrowserPanel({
   const downloads = effectiveSessionId
     ? (browserState.downloadsBySessionId[effectiveSessionId] ?? [])
     : [];
+  const liveDownloadIdSet = useMemo(
+    () => new Set(liveDownloadIds),
+    [liveDownloadIds],
+  );
+  const cancellingDownloadIdSet = useMemo(
+    () => new Set(cancellingDownloadIds),
+    [cancellingDownloadIds],
+  );
+  const shelfDownloads = useMemo(() => {
+    const visible = downloads.filter((download) => {
+      if (
+        dismissedDownloadAtById[download.download_id] === download.updated_at
+      ) {
+        return false;
+      }
+      return (
+        download.status === "downloading" ||
+        download.status === "pending" ||
+        download.status === "pending_approval" ||
+        download.status === "denied" ||
+        download.status === "failed" ||
+        liveDownloadIdSet.has(download.download_id)
+      );
+    });
+    return visible.sort(
+      (left, right) =>
+        (right.updated_at ?? right.created_at) -
+        (left.updated_at ?? left.created_at),
+    );
+  }, [dismissedDownloadAtById, downloads, liveDownloadIdSet]);
+  const stagedUploads = effectiveSessionId
+    ? (stagedUploadsBySessionId[effectiveSessionId] ?? [])
+    : [];
+  const activeViewportPresetId: ViewportPresetId = effectiveSessionId
+    ? (viewportPresetBySessionId[effectiveSessionId] ?? "responsive")
+    : "responsive";
+  const activeViewportPreset = getViewportPreset(activeViewportPresetId);
+  const emulatedViewport = activeViewportPreset.reset
+    ? null
+    : {
+        width: activeViewportPreset.width,
+        height: activeViewportPreset.height,
+      };
+  const showDownloadShelf = Boolean(
+    activeSpace &&
+      activeSession &&
+      !shelfDismissed &&
+      shelfDownloads.length > 0,
+  );
+  useEffect(() => {
+    if (showDownloadShelf) {
+      void refreshUploads();
+    }
+  }, [refreshUploads, showDownloadShelf]);
   const pendingApprovals = Object.values(browserState.approvalsById)
     .filter(
       (approval) =>
@@ -2024,6 +2493,17 @@ export function BrowserPanel({
           zoomPercent={activeHistory.zoomPercent}
           zoomDisabled={controlMode === "agent"}
           onZoomChange={(percent) => void applyZoom(percent)}
+          onResetZoom={() => void applyZoom(100)}
+          viewportPresetId={activeViewportPresetId}
+          viewportDisabled={controlMode === "agent"}
+          onViewportPresetChange={(presetId) =>
+            void applyViewportPreset(presetId)
+          }
+          fitWidth={fitWidth}
+          onToggleFitWidth={toggleFitWidth}
+          appearance={appearance}
+          appearanceDisabled={controlMode === "agent"}
+          onAppearanceChange={(mode) => void applyAppearance(mode)}
           findOpen={findOpen}
           findQuery={findQuery}
           findResult={findResult}
@@ -2033,6 +2513,29 @@ export function BrowserPanel({
           onFindQueryChange={handleFindQueryChange}
           onFindNext={handleFindNext}
           onFindPrevious={handleFindPrevious}
+        />
+      ) : null}
+
+      {showDownloadShelf ? (
+        <BrowserDownloadShelf
+          downloads={shelfDownloads}
+          stagedUploads={stagedUploads}
+          cancellingIds={cancellingDownloadIdSet}
+          uploadBusy={uploadStagingBusy}
+          uploadError={uploadStagingError}
+          canPickUploadFile={platformMode === "tauri"}
+          onCancelDownload={(downloadId) => void cancelDownload(downloadId)}
+          onReveal={(path) => void revealDownload(path)}
+          onDismissItem={(download: BrowserDownload) => {
+            setDismissedDownloadAtById((current) => ({
+              ...current,
+              [download.download_id]: download.updated_at,
+            }));
+          }}
+          onCloseShelf={() => setShelfDismissed(true)}
+          onOpenDrawer={() => setDownloadsOpen(true)}
+          onStageUpload={stageUpload}
+          onPickUploadFile={pickUploadFile}
         />
       ) : null}
 
@@ -2106,11 +2609,13 @@ export function BrowserPanel({
                   <span className="flex size-8 items-center justify-center rounded-lg bg-surface-muted text-muted-foreground">
                     <Globe aria-hidden="true" className="size-4" />
                   </span>
-                  <CardTitle>浏览器不可用</CardTitle>
+                  <CardTitle>{t("Browser unavailable")}</CardTitle>
                 </div>
               </CardHeader>
               <CardContent className="text-xs text-muted-foreground">
-                当前宿主未提供浏览器连接地址，无法打开隔离浏览器工作台。
+                {t(
+                  "This host did not provide a browser endpoint, so the isolated browser workbench cannot open.",
+                )}
               </CardContent>
             </Card>
           </div>
@@ -2122,7 +2627,9 @@ export function BrowserPanel({
                   <span className="flex size-8 items-center justify-center rounded-lg bg-danger-surface text-danger">
                     <AlertTriangle aria-hidden="true" className="size-4" />
                   </span>
-                  <CardTitle>浏览器工作台启动失败</CardTitle>
+                  <CardTitle>
+                    {t("Browser workbench failed to start")}
+                  </CardTitle>
                 </div>
               </CardHeader>
               <CardContent className="flex flex-col gap-2">
@@ -2149,7 +2656,7 @@ export function BrowserPanel({
           <div className="flex flex-1 items-center justify-center">
             <div className="flex items-center gap-2 rounded-full border border-border/70 bg-surface-raised/85 px-3 py-1.5 text-xs text-muted-foreground shadow-lg">
               <Spinner size="md" className="text-accent" />
-              正在准备隔离浏览器空间…
+              {t("Preparing isolated browser space…")}
             </div>
           </div>
         ) : runtime && !runtimeReady && !activeSession ? (
@@ -2188,9 +2695,23 @@ export function BrowserPanel({
                   : undefined
               }
               agentCursor={agentCursor}
+              fitWidth={fitWidth}
+              emulatedViewport={emulatedViewport}
+              onContextMenu={(position) => setContextMenu(position)}
               visible={visible}
               error={null}
             />
+            {feedbackBadge ? (
+              <div
+                key={feedbackBadge.id}
+                role="status"
+                aria-live="polite"
+                data-testid="browser-feedback-badge"
+                className="pointer-events-none absolute top-3 right-3 z-30 rounded-full border border-border-strong bg-surface-raised/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg backdrop-blur"
+              >
+                {feedbackBadge.text}
+              </div>
+            ) : null}
             {startPageVisible ? (
               <BrowserStartPage
                 key={effectiveSessionId ?? "start-page"}
@@ -2356,8 +2877,50 @@ export function BrowserPanel({
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}
           downloads={downloads}
-          onRefresh={() => void refreshDownloads()}
+          stagedUploads={stagedUploads}
+          cancellingIds={cancellingDownloadIdSet}
+          uploadBusy={uploadStagingBusy}
+          uploadError={uploadStagingError}
+          canPickUploadFile={platformMode === "tauri"}
+          onRefresh={() => {
+            void refreshDownloads();
+            void refreshUploads();
+          }}
           onReveal={(path) => void revealDownload(path)}
+          onCancelDownload={(downloadId) => void cancelDownload(downloadId)}
+          onStageUpload={stageUpload}
+          onPickUploadFile={pickUploadFile}
+        />
+        <BrowserContextMenu
+          open={contextMenu !== null}
+          position={contextMenu}
+          onClose={() => setContextMenu(null)}
+          canGoBack={activeHistory.canGoBack}
+          canGoForward={activeHistory.canGoForward}
+          canCopyUrl={Boolean(activeSession?.url?.trim())}
+          canOpenExternal={isHttpUrl(activeSession?.url)}
+          onBack={() =>
+            void navigateHistory((id) => {
+              if (!browser) {
+                return Promise.reject(new Error("browser unavailable"));
+              }
+              return browser.back(id);
+            })
+          }
+          onForward={() =>
+            void navigateHistory((id) => {
+              if (!browser) {
+                return Promise.reject(new Error("browser unavailable"));
+              }
+              return browser.forward(id);
+            })
+          }
+          onReload={() => reloadSession(false)}
+          onHardReload={() => reloadSession(true)}
+          onCopyUrl={() => void copyPageUrl()}
+          onOpenExternal={() => void openSessionInSystemBrowser()}
+          onFindInPage={openFind}
+          onOpenDownloads={() => setDownloadsOpen(true)}
         />
         <BrowserAuditDrawer
           open={auditOpen}

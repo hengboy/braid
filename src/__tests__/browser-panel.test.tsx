@@ -19,6 +19,7 @@ import type {
   BrowserSubagentHostFacts,
   BrowserSubagentRun,
   BrowserSubagentStep,
+  BrowserUploadStagedFile,
   BrowserVisitEntry,
   ControlLease,
   ProjectIssues,
@@ -39,6 +40,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const platformMock = vi.hoisted(() => ({
   openExternalUrl: vi.fn(async (_url: string) => {}),
+  revealInFileManager: vi.fn(async (_path: string) => {}),
+  pickExternalPath: vi.fn(async (_kind: "file" | "directory") => null),
 }));
 
 vi.mock("@/platform", () => ({
@@ -46,6 +49,8 @@ vi.mock("@/platform", () => ({
   getPlatform: async () => ({
     mode: "web",
     openExternalUrl: platformMock.openExternalUrl,
+    revealInFileManager: platformMock.revealInFileManager,
+    pickExternalPath: platformMock.pickExternalPath,
   }),
 }));
 
@@ -56,6 +61,7 @@ import {
   formatUnfocusedUrl,
   normalizeBrowserAddress,
   pickHumanBrowserSession,
+  SITE_DISPLAY_STORAGE_KEY,
   splitBrowserUrl,
 } from "../features/browser";
 import { WorkbenchPanel, type WorkbenchTab } from "../features/review";
@@ -321,6 +327,7 @@ type HostFixture = {
   leases?: Record<string, ControlLease | null>;
   approvals: BrowserApproval[];
   downloads: BrowserDownload[];
+  uploads?: BrowserUploadStagedFile[];
   audit: BrowserAction[];
   network: BrowserNetworkResponse;
   subagents: BrowserSubagentRun[];
@@ -696,6 +703,17 @@ function installFetch(host: HostFixture): {
       };
       return jsonResponse({ percent });
     }
+    const viewportMatch = /^\/api\/browser\/sessions\/([^/]+)\/viewport$/.exec(
+      path,
+    );
+    if (method === "POST" && viewportMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const appearanceMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/appearance$/.exec(path);
+    if (method === "POST" && appearanceMatch) {
+      return jsonResponse(undefined, 204);
+    }
     const findMatch = /^\/api\/browser\/sessions\/([^/]+)\/find$/.exec(path);
     if (method === "POST" && findMatch) {
       const sessionId = decodeURIComponent(findMatch[1] ?? "");
@@ -762,6 +780,86 @@ function installFetch(host: HostFixture): {
       /^\/api\/browser\/sessions\/([^/]+)\/downloads$/.exec(path);
     if (method === "GET" && downloadsMatch) {
       return jsonResponse({ downloads: host.downloads });
+    }
+    const cancelDownloadMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/downloads\/([^/]+)\/cancel$/.exec(
+        path,
+      );
+    if (method === "POST" && cancelDownloadMatch) {
+      const sessionId = decodeURIComponent(cancelDownloadMatch[1] ?? "");
+      const downloadId = decodeURIComponent(cancelDownloadMatch[2] ?? "");
+      const existing = host.downloads.find(
+        (download) => download.download_id === downloadId,
+      );
+      const updated: BrowserDownload = existing
+        ? {
+            ...existing,
+            status: "cancelled",
+            updated_at: existing.updated_at + 1,
+          }
+        : {
+            download_id: downloadId,
+            session_id: sessionId,
+            url: "https://example.com/file.bin",
+            redirect_origin: null,
+            filename: "file.bin",
+            mime: "application/octet-stream",
+            size_bytes: 0,
+            total_bytes: null,
+            received_bytes: null,
+            guid: null,
+            sandbox_path: "",
+            status: "cancelled",
+            approval_id: null,
+            created_at: 1,
+            updated_at: 2,
+          };
+      host.downloads = existing
+        ? host.downloads.map((download) =>
+            download.download_id === downloadId ? updated : download,
+          )
+        : [...host.downloads, updated];
+      return jsonResponse({ download: updated });
+    }
+    const uploadsListMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/uploads$/.exec(path);
+    if (method === "GET" && uploadsListMatch) {
+      const sessionId = decodeURIComponent(uploadsListMatch[1] ?? "");
+      return jsonResponse({
+        files: (host.uploads ?? []).filter(
+          (file) => file.session_id === sessionId,
+        ),
+      });
+    }
+    const uploadsStageMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/uploads\/stage$/.exec(path);
+    if (method === "POST" && uploadsStageMatch) {
+      const sessionId = decodeURIComponent(uploadsStageMatch[1] ?? "");
+      const request = (body ?? {}) as {
+        filename?: string;
+        mime?: string;
+        source_path?: string;
+      };
+      const sourcePath = request.source_path ?? "";
+      const derivedName =
+        request.filename && request.filename.length > 0
+          ? request.filename
+          : (sourcePath.split(/[/\\]/).pop() ?? "upload.bin");
+      const nextIndex = (host.uploads ?? []).length + 1;
+      const staged: BrowserUploadStagedFile = {
+        staged_file_id: `staged-${nextIndex}`,
+        session_id: sessionId,
+        filename: derivedName,
+        mime: request.mime || "application/octet-stream",
+        size_bytes: 4096,
+        sandbox_path: `/sandbox/${sessionId}/uploads/${derivedName}`,
+        sha256: "deadbeef",
+        staged_at: 100 + nextIndex,
+      };
+      host.uploads = [...(host.uploads ?? []), staged];
+      return jsonResponse({
+        files: host.uploads.filter((file) => file.session_id === sessionId),
+      });
     }
     const auditMatch = /^\/api\/browser\/sessions\/([^/]+)\/audit$/.exec(path);
     if (method === "GET" && auditMatch) {
@@ -1196,6 +1294,7 @@ describe("pickHumanBrowserSession", () => {
 describe("BrowserPanel", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.removeItem(SITE_DISPLAY_STORAGE_KEY);
   });
 
   it("boots the project space, shows the origin-highlighted address bar and navigates on Enter", async () => {
@@ -4470,6 +4569,360 @@ describe("BrowserPanel", () => {
     expect(
       within(refusedOverlay).getByText("Auto-retry paused"),
     ).toBeInTheDocument();
+  });
+
+  it("applies Mobile M viewport preset, shows reset chip and feedback badge, resets with reset=true, and supports zoom shortcuts", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByTestId("browser-viewport-preset-mobile-m"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/viewport" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                width: 375,
+                height: 667,
+                dpr_x100: 200,
+                mobile: true,
+                touch: true,
+                reset: false,
+              }),
+        ),
+      ).toBe(true),
+    );
+
+    const viewportChip = await screen.findByTestId("browser-viewport-chip");
+    expect(viewportChip).toHaveTextContent("375×667");
+    const badge = await screen.findByTestId("browser-feedback-badge");
+    expect(badge).toHaveTextContent("Mobile M · 375×667");
+
+    // Toggle Fit to Width -> shows Fit chip and marks canvas data-fit-width
+    await user.click(screen.getByTestId("browser-fit-width-toggle"));
+    const fitChip = await screen.findByTestId("browser-fit-width-chip");
+    expect(fitChip).toHaveTextContent("Fit");
+    expect(
+      view.container.querySelector("[data-browser-canvas-root]"),
+    ).toHaveAttribute("data-fit-width", "true");
+
+    // Click viewport chip -> resets viewport with reset: true
+    await user.click(viewportChip);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/viewport" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                width: 0,
+                height: 0,
+                dpr_x100: null,
+                mobile: false,
+                touch: false,
+                reset: true,
+              }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-viewport-chip"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Click Fit chip -> disables fit-to-width
+    await user.click(fitChip);
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-fit-width-chip"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Zoom keyboard shortcuts: Cmd/Ctrl+= zooms in, Cmd/Ctrl+- zooms out, Cmd/Ctrl+0 resets
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "=", metaKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/zoom" &&
+            JSON.stringify(call.body) === JSON.stringify({ percent: 110 }),
+        ),
+      ).toBe(true),
+    );
+    fireEvent.keyDown(panel, { key: "0", metaKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/zoom" &&
+            JSON.stringify(call.body) === JSON.stringify({ percent: 100 }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("changes site appearance via /appearance, persists display memory in localStorage, and restores it on revisit", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByTestId("browser-appearance-dark"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/appearance" &&
+            JSON.stringify(call.body) === JSON.stringify({ mode: "dark" }),
+        ),
+      ).toBe(true),
+    );
+
+    const stored = JSON.parse(
+      window.localStorage.getItem(SITE_DISPLAY_STORAGE_KEY) ?? "{}",
+    ) as Record<string, { appearance?: string }>;
+    expect(stored["example.com"]?.appearance).toBe("dark");
+    expect(
+      await screen.findByTestId("browser-feedback-badge"),
+    ).toHaveTextContent("Appearance: Dark");
+
+    // Unmount and remount on the same hostname -> automatically restores dark appearance
+    view.unmount();
+    const remounted = renderPanel(createHostFixture());
+    await waitFor(() =>
+      expect(
+        remounted.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/appearance" &&
+            JSON.stringify(call.body) === JSON.stringify({ mode: "dark" }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("opens a custom context menu on canvas right-click and supports Hard reload, Copy page URL, and Escape dismissal", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.contextMenu(canvas, { clientX: 200, clientY: 160 });
+
+    const menu = await screen.findByTestId("browser-context-menu");
+    expect(within(menu).getByRole("menuitem", { name: "Back" })).toBeDisabled();
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Hard reload" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-context-menu"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Reopen and click Copy page URL
+    fireEvent.contextMenu(canvas, { clientX: 220, clientY: 180 });
+    const copyMenu = await screen.findByTestId("browser-context-menu");
+    await user.click(
+      within(copyMenu).getByRole("menuitem", { name: "Copy page URL" }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("https://example.com"),
+    );
+    expect(
+      await screen.findByTestId("browser-feedback-badge"),
+    ).toHaveTextContent("URL copied");
+
+    // Reopen and close via Escape (shared escape-layer)
+    fireEvent.contextMenu(canvas, { clientX: 240, clientY: 180 });
+    await screen.findByTestId("browser-context-menu");
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-context-menu"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows Download Shelf on download_updated, cancels active downloads, reveals completed ones, and stages uploads", async () => {
+    const user = userEvent.setup();
+    platformMock.revealInFileManager.mockReset();
+    platformMock.revealInFileManager.mockResolvedValue(undefined);
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const socket = view.sockets[0];
+    expect(socket).toBeDefined();
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "download_updated",
+        download: {
+          download_id: "dl-live-1",
+          session_id: "session-1",
+          url: "https://example.com/archive.tar.gz",
+          redirect_origin: null,
+          filename: "archive.tar.gz",
+          mime: "application/gzip",
+          size_bytes: 1024 * 1024,
+          total_bytes: 1024 * 1024,
+          received_bytes: 512 * 1024,
+          guid: "guid-1",
+          sandbox_path: "",
+          status: "downloading",
+          approval_id: null,
+          created_at: 10,
+          updated_at: 11,
+        },
+      });
+    });
+
+    const shelf = await screen.findByTestId("browser-download-shelf");
+    const activeItem = within(shelf).getByTestId(
+      "browser-download-item-dl-live-1",
+    );
+    expect(activeItem).toHaveTextContent("archive.tar.gz");
+    expect(activeItem).toHaveTextContent("50%");
+
+    // Clicking Cancel calls POST /downloads/:id/cancel
+    await user.click(
+      within(activeItem).getByTestId("browser-download-cancel-dl-live-1"),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path ===
+              "/api/browser/sessions/session-1/downloads/dl-live-1/cancel",
+        ),
+      ).toBe(true),
+    );
+
+    // A second download transitions downloading -> completed -> shows Show in folder
+    act(() => {
+      socket?.pushJson({
+        type: "download_updated",
+        download: {
+          download_id: "dl-live-2",
+          session_id: "session-1",
+          url: "https://example.com/summary.pdf",
+          redirect_origin: null,
+          filename: "summary.pdf",
+          mime: "application/pdf",
+          size_bytes: 4096,
+          total_bytes: 4096,
+          received_bytes: 4096,
+          guid: "guid-2",
+          sandbox_path: "/sandbox/session-1/downloads/summary.pdf",
+          status: "completed",
+          approval_id: null,
+          created_at: 20,
+          updated_at: 21,
+        },
+      });
+    });
+
+    const completedItem = await within(shelf).findByTestId(
+      "browser-download-item-dl-live-2",
+    );
+    expect(completedItem).toHaveTextContent("summary.pdf");
+    expect(completedItem).toHaveTextContent("Completed");
+    await user.click(
+      within(completedItem).getByRole("button", { name: "Show in folder" }),
+    );
+    await waitFor(() =>
+      expect(platformMock.revealInFileManager).toHaveBeenCalledWith(
+        "/sandbox/session-1/downloads/summary.pdf",
+      ),
+    );
+
+    // Stage upload from the Download Shelf quick entry -> calls POST /uploads/stage
+    await user.click(
+      within(shelf).getByTestId("browser-shelf-stage-upload-btn"),
+    );
+    const uploadInput = await within(shelf).findByTestId(
+      "browser-shelf-upload-input",
+    );
+    await user.type(uploadInput, "/tmp/demo-upload.csv");
+    await user.click(within(shelf).getByTestId("browser-shelf-upload-submit"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/uploads/stage" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                filename: "",
+                mime: "",
+                source_path: "/tmp/demo-upload.csv",
+              }),
+        ),
+      ).toBe(true),
+    );
+    expect(
+      await within(shelf).findByTestId("browser-staged-upload-staged-1"),
+    ).toHaveTextContent("demo-upload.csv");
   });
 });
 

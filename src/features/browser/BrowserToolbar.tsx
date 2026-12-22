@@ -7,18 +7,23 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
   Download,
   Ellipsis,
   ExternalLink,
+  Maximize2,
+  Monitor,
   MonitorUp,
+  Moon,
   RefreshCw,
   RotateCcw,
   ScrollText,
   Search,
   Square,
+  Sun,
   X,
 } from "lucide-react";
 import {
@@ -40,6 +45,14 @@ import {
   normalizeBrowserAddress,
 } from "./omnibox/BrowserOmnibox";
 import { BrowserTabStrip, browserSessionLabel } from "./tabs/BrowserTabStrip";
+import {
+  APPEARANCE_MODES,
+  formatViewportDimensions,
+  getViewportPreset,
+  type SiteAppearanceMode,
+  VIEWPORT_PRESETS,
+  type ViewportPresetId,
+} from "./viewport/viewport-presets";
 
 export type { FormattedUnfocusedUrl };
 export {
@@ -105,6 +118,15 @@ export type BrowserToolbarProps = {
   zoomPercent: number;
   zoomDisabled?: boolean;
   onZoomChange: (percent: number) => void;
+  onResetZoom?: () => void;
+  viewportPresetId?: ViewportPresetId;
+  viewportDisabled?: boolean;
+  onViewportPresetChange?: (presetId: ViewportPresetId) => void;
+  fitWidth?: boolean;
+  onToggleFitWidth?: () => void;
+  appearance?: SiteAppearanceMode;
+  appearanceDisabled?: boolean;
+  onAppearanceChange?: (mode: SiteAppearanceMode) => void;
   findOpen: boolean;
   findQuery: string;
   findResult: BrowserFindResult | null;
@@ -208,6 +230,15 @@ export function BrowserToolbar({
   zoomPercent,
   zoomDisabled = false,
   onZoomChange,
+  onResetZoom,
+  viewportPresetId = "responsive",
+  viewportDisabled = false,
+  onViewportPresetChange,
+  fitWidth = false,
+  onToggleFitWidth,
+  appearance = "system",
+  appearanceDisabled = false,
+  onAppearanceChange,
   findOpen,
   findQuery,
   findResult,
@@ -255,6 +286,14 @@ export function BrowserToolbar({
       download.status === "pending_approval",
   ).length;
   const showZoomChip = zoomPercent !== 100;
+  const activeViewportPreset = getViewportPreset(viewportPresetId);
+  const showViewportChip = !activeViewportPreset.reset;
+  const viewportDimensions = formatViewportDimensions(activeViewportPreset);
+  const appearanceLabels: Record<SiteAppearanceMode, string> = {
+    system: t("System"),
+    light: t("Light"),
+    dark: t("Dark"),
+  };
   const findSummary =
     findQuery.length === 0
       ? ""
@@ -384,17 +423,63 @@ export function BrowserToolbar({
           onDeleteVisit={onDeleteVisit}
         />
 
-        {showZoomChip ? (
+        {showViewportChip ? (
           <button
             type="button"
-            data-testid="browser-zoom-chip"
-            aria-label={t("Zoom {percent}%", { percent: zoomPercent })}
-            title={t("Zoom {percent}%", { percent: zoomPercent })}
-            onClick={() => setOverflowOpen(true)}
-            className="inline-flex h-6 shrink-0 items-center rounded-full border border-border bg-surface-raised/80 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            data-testid="browser-viewport-chip"
+            aria-label={t("Reset viewport ({dimensions})", {
+              dimensions: viewportDimensions,
+            })}
+            title={t("Reset viewport ({dimensions})", {
+              dimensions: viewportDimensions,
+            })}
+            disabled={viewportDisabled}
+            onClick={() => onViewportPresetChange?.("responsive")}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-1.5 font-mono text-[10px] text-accent transition-colors hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
           >
-            {zoomPercent}%
+            <span>{viewportDimensions}</span>
+            <X aria-hidden="true" className="size-2.5 shrink-0" />
           </button>
+        ) : null}
+
+        {fitWidth ? (
+          <button
+            type="button"
+            data-testid="browser-fit-width-chip"
+            aria-label={t("Disable fit to width")}
+            title={t("Disable fit to width")}
+            onClick={() => onToggleFitWidth?.()}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-1.5 font-mono text-[10px] text-accent transition-colors hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <span>{t("Fit")}</span>
+            <X aria-hidden="true" className="size-2.5 shrink-0" />
+          </button>
+        ) : null}
+
+        {showZoomChip ? (
+          <span className="inline-flex h-6 shrink-0 items-center rounded-full border border-border bg-surface-raised/80 font-mono text-[10px] text-muted-foreground">
+            <button
+              type="button"
+              data-testid="browser-zoom-chip"
+              aria-label={t("Zoom {percent}%", { percent: zoomPercent })}
+              title={t("Zoom {percent}%", { percent: zoomPercent })}
+              onClick={() => setOverflowOpen(true)}
+              className="inline-flex h-full items-center rounded-l-full pl-1.5 pr-1 transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              {zoomPercent}%
+            </button>
+            <button
+              type="button"
+              data-testid="browser-zoom-reset"
+              aria-label={t("Reset zoom")}
+              title={t("Reset zoom")}
+              disabled={zoomDisabled}
+              onClick={() => (onResetZoom ? onResetZoom() : onZoomChange(100))}
+              className="inline-flex h-full items-center rounded-r-full pr-1.5 pl-0.5 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
+            >
+              <X aria-hidden="true" className="size-2.5" />
+            </button>
+          </span>
         ) : null}
 
         <div className="relative shrink-0">
@@ -427,7 +512,7 @@ export function BrowserToolbar({
             <div
               role="menu"
               aria-label={t("More browser actions")}
-              className="absolute top-full right-0 z-50 mt-1 flex w-64 flex-col gap-0.5 rounded-card border border-border-strong bg-surface-raised p-1 text-xs text-foreground shadow-2xl"
+              className="chat-code-scroll absolute top-full right-0 z-50 mt-1 flex max-h-[75vh] w-72 flex-col gap-0.5 overflow-y-auto rounded-card border border-border-strong bg-surface-raised p-1 text-xs text-foreground shadow-2xl"
             >
               <button
                 type="button"
@@ -516,6 +601,116 @@ export function BrowserToolbar({
                 </div>
               </fieldset>
 
+              {onViewportPresetChange ? (
+                <fieldset
+                  aria-label={t("Viewport size")}
+                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+                >
+                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                    {t("Viewport size")}
+                  </legend>
+                  <div className="grid grid-cols-2 gap-1">
+                    {VIEWPORT_PRESETS.map((preset) => {
+                      const dims = formatViewportDimensions(preset);
+                      const selected = viewportPresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`browser-viewport-preset-${preset.id}`}
+                          aria-pressed={selected}
+                          disabled={viewportDisabled}
+                          onClick={() => {
+                            onViewportPresetChange(preset.id);
+                          }}
+                          className={cn(
+                            "flex items-center justify-between gap-1 rounded-sm border px-1.5 py-1 text-left text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
+                            selected
+                              ? "border-accent/60 bg-accent/15 text-accent"
+                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                          )}
+                        >
+                          <span className="truncate">{t(preset.label)}</span>
+                          {dims ? (
+                            <span className="shrink-0 font-mono text-[9px] opacity-80">
+                              {dims}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              ) : null}
+
+              {onToggleFitWidth ? (
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={fitWidth}
+                  data-testid="browser-fit-width-toggle"
+                  className={cn(
+                    menuItemClass,
+                    fitWidth && "bg-accent/10 text-accent",
+                  )}
+                  onClick={() => onToggleFitWidth()}
+                >
+                  <Maximize2 aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("Fit to width")}
+                  </span>
+                  {fitWidth ? (
+                    <Check aria-hidden="true" className="size-3.5 shrink-0" />
+                  ) : null}
+                </button>
+              ) : null}
+
+              {onAppearanceChange ? (
+                <fieldset
+                  aria-label={t("Appearance")}
+                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+                >
+                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                    {t("Appearance")}
+                  </legend>
+                  <div className="grid grid-cols-3 gap-1">
+                    {APPEARANCE_MODES.map((mode) => {
+                      const selected = appearance === mode;
+                      const Icon =
+                        mode === "light"
+                          ? Sun
+                          : mode === "dark"
+                            ? Moon
+                            : Monitor;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          data-testid={`browser-appearance-${mode}`}
+                          aria-pressed={selected}
+                          disabled={appearanceDisabled}
+                          onClick={() => onAppearanceChange(mode)}
+                          className={cn(
+                            "flex items-center justify-center gap-1 rounded-sm border px-1.5 py-1 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
+                            selected
+                              ? "border-accent/60 bg-accent/15 text-accent"
+                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                          )}
+                        >
+                          <Icon
+                            aria-hidden="true"
+                            className="size-3 shrink-0"
+                          />
+                          <span className="truncate">
+                            {appearanceLabels[mode]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              ) : null}
+
               <div className="my-0.5 h-px bg-border" />
 
               <button
@@ -526,7 +721,7 @@ export function BrowserToolbar({
                 title={
                   nativeWindowSupported
                     ? t("Native window")
-                    : "当前宿主不支持原生浏览器窗口"
+                    : t("Native browser window is not supported on this host")
                 }
                 className={menuItemClass}
                 onClick={() => {

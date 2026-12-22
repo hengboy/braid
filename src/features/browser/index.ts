@@ -43,6 +43,16 @@ export {
   normalizeBrowserAddress,
   splitBrowserUrl,
 } from "./BrowserToolbar";
+export type {
+  BrowserContextMenuPosition,
+  BrowserContextMenuProps,
+} from "./context-menu/BrowserContextMenu";
+export { BrowserContextMenu } from "./context-menu/BrowserContextMenu";
+export type { BrowserDownloadShelfProps } from "./downloads/BrowserDownloadShelf";
+export {
+  BrowserDownloadShelf,
+  formatByteSize,
+} from "./downloads/BrowserDownloadShelf";
 export type { BrowserErrorOverlayProps } from "./errors/BrowserErrorOverlay";
 export { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
 export type { BrowserHistoryDialogProps } from "./history/BrowserHistoryDialog";
@@ -57,3 +67,21 @@ export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";
 export { BrowserTabStrip } from "./tabs/BrowserTabStrip";
 export type { BrowserActivityBannerProps } from "./viewport/BrowserActivityBanner";
 export { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
+export type {
+  SiteAppearanceMode,
+  SiteDisplayPrefs,
+  ViewportPreset,
+  ViewportPresetId,
+} from "./viewport/viewport-presets";
+export {
+  APPEARANCE_MODES,
+  extractBrowserHostname,
+  formatViewportDimensions,
+  getSiteDisplayPrefs,
+  getViewportPreset,
+  readAllSiteDisplayPrefs,
+  SITE_DISPLAY_STORAGE_KEY,
+  toViewportRequest,
+  updateSiteDisplayPrefs,
+  VIEWPORT_PRESETS,
+} from "./viewport/viewport-presets";

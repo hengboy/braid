@@ -34,8 +34,10 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { BrowserControlMode } from "./BrowserToolbar";
+import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
 export type BrowserCanvasProps = {
   stream: BrowserSessionStream | null;
@@ -52,6 +54,9 @@ export type BrowserCanvasProps = {
   onReturnControl: () => void;
   onImplicitTakeover?: () => void;
   agentCursor?: BrowserAgentCursorState | null;
+  fitWidth?: boolean;
+  emulatedViewport?: { width: number; height: number } | null;
+  onContextMenu?: (position: { x: number; y: number }) => void;
   visible?: boolean;
   error?: string | null;
 };
@@ -92,22 +97,6 @@ function cancelAnimationFrameHandle(handle: number): void {
     return;
   }
   window.clearTimeout(handle);
-}
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value < 0) {
-    return "0 B";
-  }
-  if (value >= 1024 * 1024 * 1024) {
-    return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-  if (value >= 1024 * 1024) {
-    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (value >= 1024) {
-    return `${(value / 1024).toFixed(0)} KB`;
-  }
-  return `${Math.round(value)} B`;
 }
 
 function runtimeStageLabel(
@@ -182,9 +171,13 @@ export function BrowserCanvas({
   onReturnControl,
   onImplicitTakeover,
   agentCursor = null,
+  fitWidth = false,
+  emulatedViewport = null,
+  onContextMenu,
   visible = true,
   error = null,
 }: BrowserCanvasProps) {
+  const t = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<BrowserSessionStream | null>(stream);
@@ -221,6 +214,11 @@ export function BrowserCanvas({
 
   const controlModeRef = useRef(controlMode);
   controlModeRef.current = controlMode;
+  const fitWidthRef = useRef(fitWidth);
+  fitWidthRef.current = fitWidth;
+  const emulatedViewportRef = useRef(emulatedViewport);
+  emulatedViewportRef.current = emulatedViewport;
+  const prevEmulatedViewportRef = useRef(emulatedViewport);
   const onImplicitTakeoverRef = useRef(onImplicitTakeover);
   onImplicitTakeoverRef.current = onImplicitTakeover;
   const implicitTakeoverFiredRef = useRef(false);
@@ -288,12 +286,13 @@ export function BrowserCanvas({
     const aspect = bitmap.width / bitmap.height;
     let drawW = cssW;
     let drawH = cssW / aspect;
-    if (drawH > cssH) {
+    if (!fitWidthRef.current && drawH > cssH) {
       drawH = cssH;
       drawW = cssH * aspect;
     }
-    const offsetX = (cssW - drawW) / 2;
-    const offsetY = (cssH - drawH) / 2;
+    const offsetX = fitWidthRef.current ? 0 : (cssW - drawW) / 2;
+    const offsetY =
+      fitWidthRef.current && drawH > cssH ? 0 : (cssH - drawH) / 2;
     const previousFit = fitRef.current;
     fitRef.current = { offsetX, offsetY, width: drawW, height: drawH };
     if (
@@ -438,7 +437,9 @@ export function BrowserCanvas({
         maxHeight: Math.round(cssH * dpr),
         maxFps: 30,
       });
-      currentStream.resize(cssW, cssH);
+      if (!emulatedViewportRef.current) {
+        currentStream.resize(cssW, cssH);
+      }
     };
 
     const syncSize = (force = false) => {
@@ -512,6 +513,14 @@ export function BrowserCanvas({
   }, [visible]);
 
   useEffect(() => {
+    const previous = prevEmulatedViewportRef.current;
+    prevEmulatedViewportRef.current = emulatedViewport;
+    if (previous !== null && emulatedViewport === null) {
+      syncSizeRef.current?.(true);
+    }
+  }, [emulatedViewport]);
+
+  useEffect(() => {
     setWaitingCardDismissed(false);
     setImeBannerVisible(false);
   }, [sessionStatus]);
@@ -555,6 +564,9 @@ export function BrowserCanvas({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.focus();
+    if (event.button === 2 && onContextMenu) {
+      return;
+    }
     if (controlModeRef.current === "agent") {
       triggerImplicitTakeover();
     }
@@ -652,7 +664,13 @@ export function BrowserCanvas({
       const isToolbarShortcut =
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
-        (lower === "f" || lower === "l");
+        (lower === "f" ||
+          lower === "l" ||
+          event.key === "=" ||
+          event.key === "+" ||
+          event.key === "-" ||
+          event.key === "_" ||
+          event.key === "0");
       if (MODIFIER_KEYS.has(event.key) || isToolbarShortcut) {
         return;
       }
@@ -762,6 +780,7 @@ export function BrowserCanvas({
       ref={containerRef}
       className="relative flex min-h-0 flex-1 overflow-hidden bg-background"
       data-browser-canvas-root=""
+      data-fit-width={fitWidth ? "true" : "false"}
     >
       <canvas
         ref={canvasRef}
@@ -786,7 +805,10 @@ export function BrowserCanvas({
             });
           }
         }}
-        onContextMenu={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onContextMenu?.({ x: event.clientX, y: event.clientY });
+        }}
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
@@ -807,8 +829,8 @@ export function BrowserCanvas({
           <div className="flex items-center gap-2 rounded-full border border-border/70 bg-surface-raised/85 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur">
             <Spinner size="md" className="text-accent" />
             {streamStatus === "error"
-              ? "画面连接出错，正在重试…"
-              : "正在连接浏览器画面…"}
+              ? t("Stream connection error, retrying…")
+              : t("Connecting to browser view…")}
           </div>
         </div>
       ) : null}
@@ -991,10 +1013,10 @@ export function BrowserCanvas({
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span>
-                      {formatBytes(progress.bytes_downloaded)}
+                      {formatByteSize(progress.bytes_downloaded)}
                       {typeof progress.total_bytes === "number" &&
                       progress.total_bytes > 0
-                        ? ` / ${formatBytes(progress.total_bytes)}`
+                        ? ` / ${formatByteSize(progress.total_bytes)}`
                         : ""}
                     </span>
                     <span className="truncate">
