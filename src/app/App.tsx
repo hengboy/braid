@@ -1596,7 +1596,6 @@ function AppContent({
     projectThreads,
     threadsByProject,
     newThreadProjectTarget,
-    historyAvailability,
     selectThread,
     openNewThreadDraft,
     goToHome,
@@ -4025,10 +4024,6 @@ function AppContent({
         capabilities={descriptor?.capabilities}
         activeTool={toolPage}
         onOpenTool={openToolFromSidebar}
-        canGoBack={historyAvailability.canBack}
-        canGoForward={historyAvailability.canForward}
-        onBack={navigateBack}
-        onForward={navigateForward}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
         updateControl={

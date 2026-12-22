@@ -690,7 +690,7 @@ describe("Braid workbench app flow — part 1", () => {
     });
   });
 
-  it("drives Back, Forward, New Thread and Alt arrows over thread selections", async () => {
+  it("drives Alt arrow history and New Thread without footer history buttons", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const other: Project = {
@@ -720,8 +720,6 @@ describe("Braid workbench app flow — part 1", () => {
       name: /projects/i,
     });
     await useFolderView(user, sidebar);
-    const back = screen.getByRole("button", { name: "Back" });
-    const forward = screen.getByRole("button", { name: "Forward" });
     const newThread = screen.getByRole("button", { name: "New Thread" });
     const projectContext = async (name: string) => {
       const pane = await screen.findByRole("region", {
@@ -729,8 +727,10 @@ describe("Braid workbench app flow — part 1", () => {
       });
       expect(within(pane).getAllByText(name).length).toBeGreaterThan(0);
     };
-    expect(back).toBeDisabled();
-    expect(forward).toBeDisabled();
+    expect(within(sidebar).queryByRole("button", { name: "Back" })).toBeNull();
+    expect(
+      within(sidebar).queryByRole("button", { name: "Forward" }),
+    ).toBeNull();
     expect(newThread).toBeInTheDocument();
     expect(
       await within(sidebar).findByText("Alpha thread"),
@@ -748,15 +748,13 @@ describe("Braid workbench app flow — part 1", () => {
       await within(await threadPane()).findByText("Beta thread"),
     ).toBeInTheDocument();
     await projectContext("other");
-    expect(back).toBeEnabled();
 
-    await user.click(back);
+    await user.keyboard("{Alt>}{ArrowLeft}{/Alt}");
     expect(
       await within(await threadPane()).findByText("Alpha thread"),
     ).toBeInTheDocument();
     await projectContext("braid");
     expect(client.subscribeThread).toHaveBeenCalledWith("thread-a");
-    expect(forward).toBeEnabled();
 
     await user.keyboard("{Alt>}{ArrowRight}{/Alt}");
     expect(
@@ -782,7 +780,6 @@ describe("Braid workbench app flow — part 1", () => {
       screen.getByText("Hey, what should we build today?"),
     ).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveFocus();
-    expect(back).toBeEnabled();
   });
 
   it("keeps Settings in the sidebar footer and leaves approvals to the host switcher", async () => {

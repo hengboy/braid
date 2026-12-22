@@ -1,8 +1,6 @@
 import type { HostCapabilities } from "@braid/protocol-ts";
 import {
   ChartNoAxesColumn,
-  ChevronLeft,
-  ChevronRight,
   CircleDot,
   GitPullRequest,
   HardDrive,
@@ -25,12 +23,6 @@ export type SidebarFooterProps = {
   /** Tool page currently replacing the workspace, if any. */
   activeTool?: SidebarTool | null;
   onOpenTool?: (tool: SidebarTool) => void;
-  /** Whether an earlier thread history entry still exists. */
-  canGoBack?: boolean;
-  /** Whether a later thread history entry still exists. */
-  canGoForward?: boolean;
-  onBack?: () => void;
-  onForward?: () => void;
   /** An accepted arrangement that can still be reversed. */
   undoNotice?: SidebarUndoNotice | null;
   onUndo?: () => void;
@@ -40,19 +32,15 @@ export type SidebarFooterProps = {
 };
 
 /**
- * Fixed footer of the sidebar navigation. The left group holds bounded thread
- * history followed by the work tool pages (Worktrees, Pull requests, Issues,
- * Usage); the right group holds system entries: the fixed updates slot supplied
- * by the caller and Settings. A transient undo notice sits above the row.
+ * Fixed footer of the sidebar navigation. The left group holds the work tool
+ * pages (Worktrees, Pull requests, Issues, Usage); the right group holds system
+ * entries: the fixed updates slot supplied by the caller and Settings. A
+ * transient undo notice sits above the row.
  */
 export function SidebarFooter({
   capabilities,
   activeTool = null,
   onOpenTool,
-  canGoBack = false,
-  canGoForward = false,
-  onBack,
-  onForward,
   undoNotice = null,
   onUndo,
   updateControl,
@@ -84,34 +72,6 @@ export function SidebarFooter({
         className="m-0 flex min-w-0 items-center justify-between gap-0.5 border-0 p-0"
       >
         <div className="flex min-w-0 items-center gap-0.5">
-          {activeTool === null ? (
-            <>
-              <button
-                type="button"
-                aria-label={t("Back")}
-                title={t("Back")}
-                disabled={!canGoBack}
-                onClick={onBack}
-                className={controlClass}
-              >
-                <ChevronLeft aria-hidden="true" className="size-4" />
-              </button>
-              <button
-                type="button"
-                aria-label={t("Forward")}
-                title={t("Forward")}
-                disabled={!canGoForward}
-                onClick={onForward}
-                className={controlClass}
-              >
-                <ChevronRight aria-hidden="true" className="size-4" />
-              </button>
-              <span
-                aria-hidden="true"
-                className="mx-0.5 h-4 w-px shrink-0 bg-border"
-              />
-            </>
-          ) : null}
           {capabilities?.supports_worktree_resources === true ? (
             <button
               type="button"
@@ -159,7 +119,7 @@ export function SidebarFooter({
             <ChartNoAxesColumn aria-hidden="true" className="size-4" />
           </button>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5 border-l border-border pl-1.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           {updateControl}
           <button
             type="button"

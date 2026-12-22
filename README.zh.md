@@ -463,7 +463,7 @@ cargo tauri build                                # 需要 Tauri CLI
 
 侧边栏是主要的导航界面：一份按项目分组的会话列表，归档区固定在页脚上方。
 
-- **顶栏、宿主切换与启动。** 侧边栏顶栏由后退、前进与折叠侧边栏组成一行统一的操作控件；其下始终
+- **顶栏、宿主切换与启动。** 侧边栏顶栏由 Braid 标题与折叠侧边栏控件组成；其下始终
   显示的 `New Thread` 工具栏按钮返回 No Project 草稿。宿主状态与切换位于撰写器上下文栏的
   `Switch host: <显示名>` 触发器，桌面模式下它打开
   向上锚定的宿主切换面板，浏览器模式则以静态文本显示宿主名与就绪状态点，独立调用的撰写器仍保留旧的
@@ -511,8 +511,8 @@ cargo tauri build                                # 需要 Tauri CLI
 - **搜索、筛选与历史。** 固定工具栏通过 `GET /api/threads/search` 搜索线程标题与已持久化的轮次文本，
   上限 50 行，标题匹配优先、线程去重，对早于该路由的宿主回退到本地标题搜索。方向键移动高亮，Enter
   打开结果，激活的搜索会替换滚动列表，而固定的 Archived 标题保持原位。项目筛选收窄项目分组与实时的
-  归档投影，并仅在该空间有线程时显示 No Project 选项；标题栏后退/前进、
-  `Alt+ArrowLeft`/`Alt+ArrowRight` 与 `New Thread` 在至多 50 条的线程历史中移动。`Mod+B` 与桌面折叠控件
+  归档投影，并仅在该空间有线程时显示 No Project 选项；
+  `Alt+ArrowLeft`/`Alt+ArrowRight` 在至多 50 条的线程历史中移动（不提供后退/前进按钮）。`Mod+B` 与桌面折叠控件
   持久化 `layout.sidebarCollapsed`，八秒撤销提示可反向最近一次被接受的排列，也支持 `Mod+Z`。侧边栏
   没有视图切换或 Working 层架偏好：`sidebar.mode`、`sidebar.workingShelf` 与 `SidebarPreferences` 已
   移除，旧的 `sidebar` 组会被忽略并在下一次偏好写入时丢弃，而其他分组全部保留。
@@ -522,8 +522,9 @@ cargo tauri build                                # 需要 Tauri CLI
   相对条形与占比的分布卡片；每个分组只有在所有包含回合都上报成本时才显示完整成本，否则显示已上报
   的部分合计与缺失数量，Token 数字使用缩写；旧宿主响应缺少成本覆盖或趋势桶时仍能渲染摘要与卡片。Pull requests 与 Issues 按项目读取实时代码托管数据，分别以
   `supports_pr_sync` 与 `supports_issue_sync` 为门控；缺少对应能力位的旧对等宿主隐藏该入口，而缺失或
-  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把 Settings、
-  Pull requests、Issues 与 Usage 工作工具组成左对齐的纯图标按钮组，右侧是 Updates 入口；工作工具与
+  未登录的 `gh`、非 GitHub 远端或超时都会显示明确的不可用状态，而不是页面失败。页脚把
+  Worktrees（受支持时）、Pull requests、Issues 与 Usage 工作工具组成左对齐的纯图标按钮组，
+  右侧是 Updates 入口与 Settings，两组之间没有分隔线；工作工具与
   Settings 各有无障碍名称与匹配的 title，Updates 的无障碍名称为 `Updates` 并带有动态状态 title；
   审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，左栏按
   顺序列出九个分组 —— Appearance、Composer、Shortcuts、Notifications、Projects、Providers、Hosts、

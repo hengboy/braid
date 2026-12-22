@@ -534,8 +534,8 @@ endpoint or a credential.
 The sidebar is the primary navigation surface: one project-grouped conversation list with a fixed
 Archived section above the footer.
 
-- **Header, host switching and startup.** The sidebar top bar pairs Back, Forward and Collapse
-  sidebar controls; the always-visible `New Thread` toolbar button below it returns to the No
+- **Header, host switching and startup.** The sidebar top bar pairs the Braid title with the Collapse
+  sidebar control; the always-visible `New Thread` toolbar button below it returns to the No
   Project draft. Host status and switching live in the composer context bar's `Switch host: <display
   name>` trigger, which opens the upward-anchored host switcher panel in desktop mode, shows the
   host name and readiness dot as static text in a browser, and leaves a standalone composer on its
@@ -601,9 +601,10 @@ Archived section above the footer.
   threads and a local title fallback for a host that predates the route. Arrow keys move the
   highlight and Enter opens a result, and an active search replaces the scrollable list while the
   fixed Archived header stays in place. The project filter narrows the project groups and the live
-  Archived projection and shows a No Project choice only while that space has threads; header
-  back/forward, `Alt+ArrowLeft`/`Alt+ArrowRight` and `New Thread` step through a bounded 50-entry
-  thread history. `Mod+B` and the desktop collapse control persist `layout.sidebarCollapsed`, and an
+  Archived projection and shows a No Project choice only while that space has threads;
+  `Alt+ArrowLeft`/`Alt+ArrowRight` step through a bounded 50-entry thread history (there are no
+  Back/Forward history buttons). `Mod+B` and the desktop collapse control persist
+  `layout.sidebarCollapsed`, and
   eight-second undo notice reverses the latest accepted arrangement, also through `Mod+Z`. The
   sidebar has no view switch or Working-shelf preference: `sidebar.mode`, `sidebar.workingShelf` and
   `SidebarPreferences` are removed, and an old stored `sidebar` group is ignored and dropped on the
@@ -618,11 +619,11 @@ Archived section above the footer.
   Pull requests and Issues read live forge data per project and gate on `supports_pr_sync` and
   `supports_issue_sync`; an older peer without a bit hides that entry, and a missing or
   unauthenticated `gh`, a non-GitHub remote or a timeout renders an explicit unavailable state
-  instead of a page failure. The footer keeps the Settings, Pull requests, Issues and Usage work tools
-  as a left-aligned group of icon-only buttons beside the right-aligned Updates entry; the work tools
-  and Settings each have an accessible name and a matching title, while Updates has the accessible
-  name `Updates` and a dynamic status title; approvals stay reachable from the composer host switcher
-  and the command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
+  instead of a page failure. The footer keeps Worktrees (when supported), Pull requests, Issues and
+  Usage as a left-aligned group of icon-only buttons, with the right-aligned Updates entry beside
+  Settings and no divider between the groups; the work tools and Settings each have an accessible
+  name and a matching title, while Updates has the accessible name `Updates` and a dynamic status
+  title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
   Shortcuts, Notifications, Projects, Providers, Hosts, Devices and About & Diagnostics — holding the
   theme and Seasonal Effects switches, new-draft composer defaults and favorite models, keyboard
   chords, desktop notification preferences, per-project Auto worktree, provider updates, remote-host

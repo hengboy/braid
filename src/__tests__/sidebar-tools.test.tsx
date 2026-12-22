@@ -568,7 +568,7 @@ describe("sidebar tool pages", () => {
       HOST_ID,
       descriptor({ supports_pr_sync: true, supports_issue_sync: true }),
     );
-    renderApp(on);
+    const second = renderApp(on);
     const secondSidebar = await sidebar();
     expect(
       within(secondSidebar).getByRole("button", { name: "Pull requests" }),
@@ -583,26 +583,11 @@ describe("sidebar tool pages", () => {
     expect(actionGroups).toHaveLength(1);
     const actionGroup = actionGroups[0];
     const actionButtons = within(actionGroup).getAllByRole("button");
-    expect(actionButtons).toHaveLength(7);
+    expect(actionButtons).toHaveLength(5);
     expect(
       actionButtons.map((button) => button.getAttribute("aria-label")),
-    ).toEqual([
-      "Back",
-      "Forward",
-      "Pull requests",
-      "Issues",
-      "Usage",
-      "Updates",
-      "Settings",
-    ]);
-    for (const name of [
-      "Back",
-      "Forward",
-      "Settings",
-      "Pull requests",
-      "Issues",
-      "Usage",
-    ]) {
+    ).toEqual(["Pull requests", "Issues", "Usage", "Updates", "Settings"]);
+    for (const name of ["Settings", "Pull requests", "Issues", "Usage"]) {
       const button = within(actionGroup).getByRole("button", { name });
       expect(button).toHaveAttribute("title", name);
     }
@@ -617,6 +602,32 @@ describe("sidebar tool pages", () => {
     for (const button of actionButtons) {
       expect(button.textContent).toBe("");
     }
+    second.unmount();
+
+    const allTools = createFakeClient();
+    allTools.store.setHostDescriptor(
+      HOST_ID,
+      descriptor({
+        supports_worktree_resources: true,
+        supports_pr_sync: true,
+        supports_issue_sync: true,
+      }),
+    );
+    renderApp(allTools);
+    const thirdSidebar = await sidebar();
+    const worktreeButtons = within(
+      within(thirdSidebar).getByRole("group", { name: "Sidebar actions" }),
+    ).getAllByRole("button");
+    expect(
+      worktreeButtons.map((button) => button.getAttribute("aria-label")),
+    ).toEqual([
+      "Worktrees",
+      "Pull requests",
+      "Issues",
+      "Usage",
+      "Updates",
+      "Settings",
+    ]);
   });
 
   it("replaces the workspace, hides the drawer and restores it on Back", async () => {
@@ -642,6 +653,12 @@ describe("sidebar tool pages", () => {
       await screen.findByRole("region", { name: "Workbench panel" }),
     ).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/Ask anything/)).toBeInTheDocument();
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Back" }),
+    ).toBeNull();
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Forward" }),
+    ).toBeNull();
 
     await user.click(
       within(rootSidebar).getByRole("button", { name: "Usage" }),
@@ -655,8 +672,8 @@ describe("sidebar tool pages", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByPlaceholderText(/Ask anything/)).toBeNull();
-    // A tool page owns the single workspace Back control; the sidebar history
-    // arrows step aside rather than offering a second Back into thread history.
+    // The sidebar footer has no history controls; a tool page owns the single
+    // workspace Back control.
     expect(
       within(rootSidebar).queryByRole("button", { name: "Back" }),
     ).toBeNull();
@@ -668,8 +685,11 @@ describe("sidebar tool pages", () => {
     await user.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
     expect(
-      within(rootSidebar).getByRole("button", { name: "Back" }),
-    ).toBeInTheDocument();
+      within(rootSidebar).queryByRole("button", { name: "Back" }),
+    ).toBeNull();
+    expect(
+      within(rootSidebar).queryByRole("button", { name: "Forward" }),
+    ).toBeNull();
     expect(
       await screen.findByPlaceholderText(/Ask anything/),
     ).toBeInTheDocument();

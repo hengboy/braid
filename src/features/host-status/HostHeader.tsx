@@ -22,8 +22,8 @@ const iconControlClass =
 /**
  * Sidebar top chrome: the Braid brand mark at the leading edge, a centered
  * window title with the collapse control at the trailing edge, followed by the
- * full-width conversation search entry. History controls live in the sidebar
- * footer.
+ * full-width conversation search entry. Thread history navigation uses
+ * Alt+ArrowLeft / Alt+ArrowRight; the sidebar footer has no history controls.
  */
 export function HostHeader({
   macTitlebar = false,
