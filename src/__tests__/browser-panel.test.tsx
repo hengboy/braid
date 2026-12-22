@@ -9,12 +9,14 @@ import type {
   BrowserAction,
   BrowserApproval,
   BrowserDownload,
+  BrowserExtensionEntry,
   BrowserGrabHoverResponse,
   BrowserGrabPayload,
   BrowserHostFacts,
   BrowserLocalServerEntry,
   BrowserNavigationError,
   BrowserNetworkResponse,
+  BrowserPasswordSummary,
   BrowserPolicy,
   BrowserRuntimeStatusResponse,
   BrowserSession,
@@ -375,6 +377,9 @@ type HostFixture = {
   subagentStepsByRun: Record<string, BrowserSubagentStep[]>;
   visits?: BrowserVisitEntry[];
   localServers?: BrowserLocalServerEntry[];
+  extensions?: BrowserExtensionEntry[];
+  extensionLoadError?: string;
+  passwordRecords?: Array<BrowserPasswordSummary & { password: string }>;
   pullRequests?: ProjectPullRequests;
   issues?: ProjectIssues;
   navigateError?:
@@ -594,6 +599,199 @@ function installFetch(host: HostFixture): {
         space.space_id === spaceId ? updatedSpace : space,
       );
       return jsonResponse({ space: updatedSpace });
+    }
+    const identityMatch = /^\/api\/browser\/spaces\/([^/]+)\/identity$/.exec(
+      path,
+    );
+    if (method === "POST" && identityMatch) {
+      const spaceId = decodeURIComponent(identityMatch[1] ?? "");
+      const request = (body ?? {}) as {
+        profile_scope?: BrowserSpace["profile_scope"];
+        user_agent_mode?: BrowserSpace["user_agent_mode"];
+      };
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updated: BrowserSpace = {
+        ...existing,
+        profile_scope: request.profile_scope ?? existing.profile_scope ?? null,
+        user_agent_mode:
+          request.user_agent_mode ?? existing.user_agent_mode ?? null,
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.some((space) => space.space_id === spaceId)
+        ? host.spaces.map((space) =>
+            space.space_id === spaceId ? updated : space,
+          )
+        : [...host.spaces, updated];
+      return jsonResponse({ space: updated });
+    }
+    const cookiesImportMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/cookies\/import$/.exec(path);
+    if (method === "POST" && cookiesImportMatch) {
+      const request = (body ?? {}) as {
+        cookies?: Array<{
+          name?: unknown;
+          value?: unknown;
+          domain?: unknown;
+        }>;
+      };
+      const cookies = Array.isArray(request.cookies) ? request.cookies : [];
+      const valid = cookies.filter(
+        (cookie) =>
+          typeof cookie.name === "string" &&
+          cookie.name.length > 0 &&
+          typeof cookie.value === "string" &&
+          typeof cookie.domain === "string" &&
+          cookie.domain.length > 0,
+      );
+      return jsonResponse({
+        imported_count: valid.length,
+        skipped_count: cookies.length - valid.length,
+        warnings:
+          cookies.length > valid.length ? ["Skipped invalid cookies"] : [],
+      });
+    }
+    const cookiesClearMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/cookies\/clear$/.exec(path);
+    if (method === "POST" && cookiesClearMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const extensionsMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/extensions$/.exec(path);
+    if (extensionsMatch) {
+      if (method === "GET") {
+        return jsonResponse({ extensions: host.extensions ?? [] });
+      }
+      if (method === "POST") {
+        const request = (body ?? {}) as { path?: string };
+        if (host.extensionLoadError) {
+          return jsonResponse(
+            { code: "invalid_request", message: host.extensionLoadError },
+            400,
+          );
+        }
+        const extensionPath = request.path ?? "";
+        const current = host.extensions ?? [];
+        const name =
+          extensionPath.split("/").filter(Boolean).pop() ?? "Extension";
+        const loaded: BrowserExtensionEntry = {
+          extension_id: `ext-${current.length + 1}`,
+          name,
+          version: "1.0.0",
+          path: extensionPath,
+          enabled: true,
+        };
+        host.extensions = [...current, loaded];
+        return jsonResponse(loaded);
+      }
+    }
+    const extensionItemMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/extensions\/([^/]+)$/.exec(path);
+    if (extensionItemMatch) {
+      const extensionId = decodeURIComponent(extensionItemMatch[2] ?? "");
+      if (method === "PATCH") {
+        const request = (body ?? {}) as { enabled?: boolean };
+        const existing = (host.extensions ?? []).find(
+          (entry) => entry.extension_id === extensionId,
+        );
+        if (!existing) {
+          return jsonResponse({ code: "not_found", message: extensionId }, 404);
+        }
+        const updated: BrowserExtensionEntry = {
+          ...existing,
+          enabled: Boolean(request.enabled),
+        };
+        host.extensions = (host.extensions ?? []).map((entry) =>
+          entry.extension_id === extensionId ? updated : entry,
+        );
+        return jsonResponse(updated);
+      }
+      if (method === "DELETE") {
+        host.extensions = (host.extensions ?? []).filter(
+          (entry) => entry.extension_id !== extensionId,
+        );
+        return jsonResponse(undefined, 204);
+      }
+    }
+    const passwordRecordSummary = (
+      record: BrowserPasswordSummary & { password: string },
+    ): BrowserPasswordSummary => {
+      const { password: _password, ...summary } = record;
+      return summary;
+    };
+    const passwordsMatch = /^\/api\/browser\/spaces\/([^/]+)\/passwords$/.exec(
+      path,
+    );
+    if (passwordsMatch) {
+      if (method === "GET") {
+        return jsonResponse({
+          entries: (host.passwordRecords ?? []).map(passwordRecordSummary),
+        });
+      }
+      if (method === "POST") {
+        const request = (body ?? {}) as {
+          origin?: string;
+          username?: string;
+          password?: string;
+          note?: string | null;
+        };
+        const records = host.passwordRecords ?? [];
+        const origin = request.origin ?? "";
+        const username = request.username ?? "";
+        const existing = records.find(
+          (record) => record.origin === origin && record.username === username,
+        );
+        const record = existing
+          ? {
+              ...existing,
+              password: request.password ?? "",
+              note: request.note ?? null,
+              updated_at: existing.updated_at + 1,
+            }
+          : {
+              entry_id: `pw-${records.length + 1}`,
+              origin,
+              username,
+              password: request.password ?? "",
+              note: request.note ?? null,
+              updated_at: 1,
+            };
+        host.passwordRecords = existing
+          ? records.map((item) =>
+              item.entry_id === existing.entry_id ? record : item,
+            )
+          : [...records, record];
+        return jsonResponse(passwordRecordSummary(record));
+      }
+    }
+    const passwordRevealMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/passwords\/([^/]+)\/reveal$/.exec(
+        path,
+      );
+    if (method === "POST" && passwordRevealMatch) {
+      const entryId = decodeURIComponent(passwordRevealMatch[2] ?? "");
+      const record = (host.passwordRecords ?? []).find(
+        (item) => item.entry_id === entryId,
+      );
+      if (!record) {
+        return jsonResponse({ code: "not_found", message: entryId }, 404);
+      }
+      return jsonResponse({
+        entry_id: record.entry_id,
+        origin: record.origin,
+        username: record.username,
+        password: record.password,
+      });
+    }
+    const passwordItemMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/passwords\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && passwordItemMatch) {
+      const entryId = decodeURIComponent(passwordItemMatch[2] ?? "");
+      host.passwordRecords = (host.passwordRecords ?? []).filter(
+        (record) => record.entry_id !== entryId,
+      );
+      return jsonResponse(undefined, 204);
     }
     const projectPrMatch = /^\/api\/projects\/([^/]+)\/pull-requests$/.exec(
       path,
@@ -5530,6 +5728,330 @@ describe("BrowserPanel", () => {
     await waitFor(() =>
       expect(
         screen.queryByTestId("browser-policy-drawer"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("configures identity and imports and clears cookies from the drawer", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(
+      within(drawer).getByRole("tab", { name: "Identity & Cookies" }),
+    );
+    const panel = await within(drawer).findByTestId("browser-identity-panel");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-identity-profile-scope"),
+      { target: { value: "per_project" } },
+    );
+    fireEvent.change(
+      within(panel).getByTestId("browser-identity-user-agent-mode"),
+      { target: { value: "clean" } },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Save identity" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/identity",
+        ),
+      ).toBe(true),
+    );
+    const identityCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/identity",
+    );
+    expect(identityCall?.body).toMatchObject({
+      profile_scope: "per_project",
+      user_agent_mode: "clean",
+    });
+    await waitFor(() =>
+      expect(
+        view.store.getState().hosts[HOST_ID]?.browser.spaces[0]
+          ?.user_agent_mode,
+      ).toBe("clean"),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.profile_scope,
+    ).toBe("per_project");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-cookies-import-input"),
+      {
+        target: {
+          value: JSON.stringify([
+            { name: "sid", value: "cookie-secret", domain: "example.com" },
+          ]),
+        },
+      },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Import cookies" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/cookies/import",
+        ),
+      ).toBe(true),
+    );
+    const importCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/cookies/import",
+    );
+    expect(
+      (importCall?.body as { cookies?: unknown[] } | undefined)?.cookies,
+    ).toEqual([{ name: "sid", value: "cookie-secret", domain: "example.com" }]);
+    const importResult = await within(panel).findByTestId(
+      "browser-cookies-import-result",
+    );
+    expect(importResult).toHaveTextContent("Imported 1");
+    expect(importResult).toHaveTextContent("Skipped 0");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-cookies-clear-domain"),
+      { target: { value: "example.com" } },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Clear cookies" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/cookies/clear" &&
+            (call.body as { domain?: string } | undefined)?.domain ===
+              "example.com",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("loads, toggles and removes unpacked MV3 extensions from the drawer", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(within(drawer).getByRole("tab", { name: "Extensions" }));
+    const panel = await within(drawer).findByTestId("browser-extensions-panel");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/extensions",
+        ),
+      ).toBe(true),
+    );
+
+    await user.type(
+      within(panel).getByLabelText("Extension path"),
+      "/tmp/mv3-extension",
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Load unpacked" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/extensions",
+        ),
+      ).toBe(true),
+    );
+    const loadCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/extensions",
+    );
+    expect(loadCall?.body).toMatchObject({ path: "/tmp/mv3-extension" });
+
+    const row = await within(panel).findByTestId("browser-extension-ext-1");
+    expect(row).toHaveTextContent("mv3-extension");
+    expect(row).toHaveTextContent("/tmp/mv3-extension");
+    const toggle = within(row).getByRole("switch", {
+      name: "Toggle extension mv3-extension",
+    });
+    expect(toggle).toBeChecked();
+
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "PATCH" &&
+            call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+        ),
+      ).toBe(true),
+    );
+    const toggleCall = view.calls.find(
+      (call) =>
+        call.method === "PATCH" &&
+        call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+    );
+    expect(toggleCall?.body).toMatchObject({ enabled: false });
+    await waitFor(() => expect(toggle).not.toBeChecked());
+
+    await user.click(
+      within(row).getByRole("button", {
+        name: "Remove extension mv3-extension",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(panel).queryByTestId("browser-extension-ext-1"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("saves, reveals and deletes sealed passwords without exposing plaintext by default", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(within(drawer).getByRole("tab", { name: "Passwords" }));
+    const panel = await within(drawer).findByTestId("browser-passwords-panel");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/passwords",
+        ),
+      ).toBe(true),
+    );
+
+    await user.type(
+      within(panel).getByTestId("browser-password-origin"),
+      "https://example.com",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-username"),
+      "alice",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-secret"),
+      "hunter2-secret",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-note"),
+      "Saving account",
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Save password" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/passwords",
+        ),
+      ).toBe(true),
+    );
+    const saveCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/passwords",
+    );
+    expect(saveCall?.body).toMatchObject({
+      origin: "https://example.com",
+      username: "alice",
+      password: "hunter2-secret",
+      note: "Saving account",
+    });
+
+    const row = await within(panel).findByTestId("browser-password-pw-1");
+    expect(row).toHaveTextContent("https://example.com");
+    expect(row).toHaveTextContent("alice");
+    expect(row).toHaveTextContent("Saving account");
+    expect(row).not.toHaveTextContent("hunter2-secret");
+    expect(
+      within(panel).queryByTestId("browser-password-plaintext-pw-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      view.calls.filter(
+        (call) =>
+          call.method === "GET" &&
+          call.path === "/api/browser/spaces/space-1/passwords",
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    await user.click(within(row).getByRole("button", { name: "Reveal" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/passwords/pw-1/reveal",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(row).getByTestId("browser-password-plaintext-pw-1"),
+      ).toHaveTextContent("hunter2-secret"),
+    );
+
+    await user.click(within(row).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/passwords/pw-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(panel).queryByTestId("browser-password-pw-1"),
       ).not.toBeInTheDocument(),
     );
   });

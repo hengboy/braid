@@ -104,6 +104,11 @@ export type { BrowserOmniboxProps } from "./omnibox/BrowserOmnibox";
 export { BrowserOmnibox } from "./omnibox/BrowserOmnibox";
 export type { BrowserPolicyDrawerProps } from "./policy/BrowserPolicyDrawer";
 export { BrowserPolicyDrawer } from "./policy/BrowserPolicyDrawer";
+export type {
+  BrowserSpaceAdvancedTab,
+  BrowserSpaceAdvancedTabsProps,
+} from "./policy/BrowserSpaceAdvancedTabs";
+export { BrowserSpaceAdvancedTabs } from "./policy/BrowserSpaceAdvancedTabs";
 export type { BrowserPagePromptDialogProps } from "./prompts/BrowserPagePromptDialog";
 export { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
 export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";

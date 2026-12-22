@@ -2549,11 +2549,7 @@ export function BrowserPanel({
     }
   };
 
-  const saveSpacePolicy = async (spaceId: string, policy: BrowserPolicy) => {
-    if (!browser) {
-      throw new Error("browser unavailable");
-    }
-    const updated = await browser.updatePolicy(spaceId, policy);
+  const applyUpdatedSpace = (updated: BrowserSpace) => {
     const existing = store.getState().hosts[hostId]?.browser?.spaces ?? [];
     store.setBrowserSpaces(
       hostId,
@@ -2563,6 +2559,14 @@ export function BrowserPanel({
           )
         : [...existing, updated],
     );
+  };
+
+  const saveSpacePolicy = async (spaceId: string, policy: BrowserPolicy) => {
+    if (!browser) {
+      throw new Error("browser unavailable");
+    }
+    const updated = await browser.updatePolicy(spaceId, policy);
+    applyUpdatedSpace(updated);
   };
 
   const createBrowserSpace = async (
@@ -3642,6 +3646,8 @@ export function BrowserPanel({
           onSavePolicy={saveSpacePolicy}
           onCreateSpace={createBrowserSpace}
           onDeleteSpace={deleteBrowserSpace}
+          browserClient={browser}
+          onSpaceUpdated={applyUpdatedSpace}
         />
         <BrowserPagePromptDialog
           prompts={pagePrompts}
