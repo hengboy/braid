@@ -1205,40 +1205,35 @@ export function ThreadListColumn({
     expanded: boolean,
     onToggle: () => void,
     showMore: (() => void) | null,
-  ) => (
-    <section
-      aria-label={t("Archived")}
-      data-inbox-section="archived"
-      onDragOver={archiveDragOverHandlerFor(view.hostId)}
-      onDrop={archiveDropHandlerFor(view.hostId)}
-      className="mt-1 flex shrink-0 flex-col gap-1"
-    >
-      {expanded ? (
-        <div className="flex max-h-[45vh] flex-col gap-1 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
-          {view.archivedList.length === 0 ? (
-            <p className="px-2.5 py-1 text-xs text-muted-foreground">
-              {t("No archived threads.")}
-            </p>
-          ) : (
-            <>
-              {view.visibleArchived.map((thread) =>
-                renderThreadRow(
-                  view,
-                  thread,
-                  projectForId(view, thread.project_id),
-                  view.visibleArchived,
-                  { compact: true },
-                ),
-              )}
-              {showMore ? (
-                <Button size="sm" variant="ghost" onClick={showMore}>
-                  {t("Show more")}
-                </Button>
-              ) : null}
-            </>
-          )}
-        </div>
-      ) : null}
+    expandBelow = false,
+  ) => {
+    const body = expanded ? (
+      <div className="flex max-h-[45vh] flex-col gap-1 overflow-y-auto overscroll-y-none pr-0.5 pb-1">
+        {view.archivedList.length === 0 ? (
+          <p className="px-2.5 py-1 text-xs text-muted-foreground">
+            {t("No archived threads.")}
+          </p>
+        ) : (
+          <>
+            {view.visibleArchived.map((thread) =>
+              renderThreadRow(
+                view,
+                thread,
+                projectForId(view, thread.project_id),
+                view.visibleArchived,
+                { compact: true },
+              ),
+            )}
+            {showMore ? (
+              <Button size="sm" variant="ghost" onClick={showMore}>
+                {t("Show more")}
+              </Button>
+            ) : null}
+          </>
+        )}
+      </div>
+    ) : null;
+    const header = (
       <button
         type="button"
         aria-expanded={expanded}
@@ -1270,8 +1265,29 @@ export function ThreadListColumn({
           />
         )}
       </button>
-    </section>
-  );
+    );
+    return (
+      <section
+        aria-label={t("Archived")}
+        data-inbox-section="archived"
+        onDragOver={archiveDragOverHandlerFor(view.hostId)}
+        onDrop={archiveDropHandlerFor(view.hostId)}
+        className="mt-1 flex shrink-0 flex-col gap-1"
+      >
+        {expandBelow ? (
+          <>
+            {header}
+            {body}
+          </>
+        ) : (
+          <>
+            {body}
+            {header}
+          </>
+        )}
+      </section>
+    );
+  };
 
   const contextMenu = (
     <ThreadContextMenu
@@ -1462,6 +1478,7 @@ export function ThreadListColumn({
                               ),
                             }))
                         : null,
+                      true,
                     )}
                   </>
                 )}

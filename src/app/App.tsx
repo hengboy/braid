@@ -3622,79 +3622,82 @@ function AppContent({
     knownProjects.map((project) => project.project_id),
   );
 
-  const projectsHeading = (
+  // The filter and Add project controls live beside the New Thread row in
+  // grouped multi-host mode (hosts render directly below the toolbar); the
+  // legacy single-host path keeps its Projects heading row unchanged.
+  const projectFilterControl = (
+    <SidebarProjectFilter
+      projects={knownProjects}
+      selectedProjectIds={filterProjectIds}
+      showNoProject={threads.some(
+        (thread) => thread.project_id === NO_PROJECT_ID,
+      )}
+      noProjectLabel={noProjectProject?.name ?? t("No Project")}
+      onSelectionChange={setFilterProjectIds}
+      onAddProject={() => setNewProjectOpen(true)}
+      onCreateThread={(projectId) => {
+        if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+          return;
+        }
+        void newThreadForProject(projectId, "auto");
+      }}
+      onOpenProjectSettings={(projectId) => {
+        if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+          return;
+        }
+        openProjectSettings(projectId);
+      }}
+      onRevealProject={(project) => {
+        if (multiHostMode && !activeHostProjectIds.has(project.project_id)) {
+          return;
+        }
+        void revealProjectInFileManager(project);
+      }}
+      onDeleteProject={(projectId) => {
+        if (multiHostMode && !activeHostProjectIds.has(projectId)) {
+          return;
+        }
+        requestProjectDelete(projectId);
+      }}
+      showRevealInFinder={
+        platformMode === "tauri" && descriptor?.kind !== "remote_headless"
+      }
+      {...(multiHostMode
+        ? {
+            hostGroups: filterHostGroups,
+            selectedHostIds,
+            onHostSelectionChange: setSelectedHostIds,
+            selectedProjectKeys,
+            onProjectSelectionChange: setSelectedProjectKeys,
+          }
+        : {
+            hosts: desktopHosts ? managedHosts : [],
+            activeHostId: desktopHosts?.activeHostId?.() ?? client.hostId,
+            onSelectHost: (selectionHostId: string) =>
+              desktopHosts?.selectHost?.(selectionHostId),
+          })}
+    />
+  );
+
+  const addProjectButton = (
+    <button
+      type="button"
+      aria-label={t("Add project")}
+      title={t("Add project")}
+      onClick={() => setNewProjectOpen(true)}
+      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+    >
+      <FolderPlus aria-hidden="true" className="size-4" />
+    </button>
+  );
+
+  const projectsHeading = multiHostMode ? null : (
     <div className="flex shrink-0 items-center gap-1 px-2.5 pt-2 pb-1">
       <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold text-muted-foreground">
-        {multiHostMode ? t("Hosts") : t("Projects")}
-        {multiHostMode ? (
-          <span
-            data-testid="sidebar-host-count"
-            className="ml-1.5 text-[11px] font-normal tabular-nums text-muted-foreground/70"
-          >
-            {filteredHostGroups.length}/{allHostGroups.length}
-          </span>
-        ) : null}
+        {t("Projects")}
       </h2>
-      <SidebarProjectFilter
-        projects={knownProjects}
-        selectedProjectIds={filterProjectIds}
-        showNoProject={threads.some(
-          (thread) => thread.project_id === NO_PROJECT_ID,
-        )}
-        noProjectLabel={noProjectProject?.name ?? t("No Project")}
-        onSelectionChange={setFilterProjectIds}
-        onAddProject={() => setNewProjectOpen(true)}
-        onCreateThread={(projectId) => {
-          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
-            return;
-          }
-          void newThreadForProject(projectId, "auto");
-        }}
-        onOpenProjectSettings={(projectId) => {
-          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
-            return;
-          }
-          openProjectSettings(projectId);
-        }}
-        onRevealProject={(project) => {
-          if (multiHostMode && !activeHostProjectIds.has(project.project_id)) {
-            return;
-          }
-          void revealProjectInFileManager(project);
-        }}
-        onDeleteProject={(projectId) => {
-          if (multiHostMode && !activeHostProjectIds.has(projectId)) {
-            return;
-          }
-          requestProjectDelete(projectId);
-        }}
-        showRevealInFinder={
-          platformMode === "tauri" && descriptor?.kind !== "remote_headless"
-        }
-        {...(multiHostMode
-          ? {
-              hostGroups: filterHostGroups,
-              selectedHostIds,
-              onHostSelectionChange: setSelectedHostIds,
-              selectedProjectKeys,
-              onProjectSelectionChange: setSelectedProjectKeys,
-            }
-          : {
-              hosts: desktopHosts ? managedHosts : [],
-              activeHostId: desktopHosts?.activeHostId?.() ?? client.hostId,
-              onSelectHost: (selectionHostId: string) =>
-                desktopHosts?.selectHost?.(selectionHostId),
-            })}
-      />
-      <button
-        type="button"
-        aria-label={t("Add project")}
-        title={t("Add project")}
-        onClick={() => setNewProjectOpen(true)}
-        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-      >
-        <FolderPlus aria-hidden="true" className="size-4" />
-      </button>
+      {projectFilterControl}
+      {addProjectButton}
     </div>
   );
 
@@ -3730,22 +3733,30 @@ function AppContent({
         data-fixed="true"
         className="flex shrink-0 flex-col px-2.5 pb-2"
       >
-        <button
-          type="button"
-          aria-label={t("New Thread")}
-          title={t("New thread")}
-          onClick={openNewThreadPicker}
-          className="flex h-[35px] w-full items-center gap-2 rounded-lg border border-transparent px-2.5 text-left text-[12.5px] font-medium text-foreground/85 transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        >
-          <Plus
-            aria-hidden="true"
-            className="size-4 shrink-0 text-muted-foreground"
-          />
-          <span className="min-w-0 flex-1 truncate">{t("New Thread")}</span>
-          <kbd className="shrink-0 font-mono text-[10px] leading-none text-muted-foreground/60">
-            {newThreadShortcutLabel}
-          </kbd>
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label={t("New Thread")}
+            title={t("New thread")}
+            onClick={openNewThreadPicker}
+            className="flex h-[35px] min-w-0 flex-1 items-center gap-2 rounded-lg border border-transparent px-2.5 text-left text-[12.5px] font-medium text-foreground/85 transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <Plus
+              aria-hidden="true"
+              className="size-4 shrink-0 text-muted-foreground"
+            />
+            <span className="min-w-0 flex-1 truncate">{t("New Thread")}</span>
+            <kbd className="shrink-0 font-mono text-[10px] leading-none text-muted-foreground/60">
+              {newThreadShortcutLabel}
+            </kbd>
+          </button>
+          {multiHostMode ? (
+            <>
+              {projectFilterControl}
+              {addProjectButton}
+            </>
+          ) : null}
+        </div>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>

@@ -336,8 +336,14 @@ describe("host-grouped sidebar integration", () => {
     expect(headerB.querySelector("[data-host-count]")).toHaveTextContent("1");
     expect(headerB.querySelectorAll("button")).toHaveLength(0);
 
-    expect(screen.getByRole("heading", { name: /Hosts/ })).toBeInTheDocument();
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("2/2");
+    expect(screen.queryByRole("heading", { name: /Hosts/ })).toBeNull();
+    const toolbar = screen.getByTestId("sidebar-toolbar");
+    expect(
+      within(toolbar).getByRole("button", { name: "Project filter" }),
+    ).toBeInTheDocument();
+    expect(
+      within(toolbar).getByRole("button", { name: "Add project" }),
+    ).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Add project" })).toHaveLength(
       1,
     );
@@ -394,7 +400,6 @@ describe("host-grouped sidebar integration", () => {
     await waitFor(() => expect(threadCard("thread-a2")).toBeNull());
     expect(threadCard("thread-a")).not.toBeNull();
     expect(threadCard("thread-b")).toBeNull();
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("1/2");
 
     harness.select("host-b");
     await waitFor(() =>
@@ -402,7 +407,6 @@ describe("host-grouped sidebar integration", () => {
     );
     expect(hostSection("host-a")).not.toBeNull();
     expect(hostSection("host-b")).toBeNull();
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("1/2");
     expect(
       within(hostChips).getByRole("button", { name: "Alpha Mac" }),
     ).toHaveAttribute("aria-pressed", "true");
@@ -429,7 +433,6 @@ describe("host-grouped sidebar integration", () => {
     );
     await waitFor(() => expect(hostSection("host-b")).not.toBeNull());
     await waitForCard("thread-b");
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("2/2");
   });
 
   it("renders a grouped empty state for an empty host/project intersection and clears both filters", async () => {
@@ -463,7 +466,6 @@ describe("host-grouped sidebar integration", () => {
     );
     expect(hostSection("host-a")).toBeNull();
     expect(hostSection("host-b")).toBeNull();
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("0/2");
 
     fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
     await waitFor(() =>
@@ -477,7 +479,6 @@ describe("host-grouped sidebar integration", () => {
     await waitFor(() => expect(hostSection("host-b")).not.toBeNull());
     await waitForCard("thread-a");
     await waitForCard("thread-b");
-    expect(screen.getByTestId("sidebar-host-count")).toHaveTextContent("2/2");
     expect(
       screen.queryByText("No conversations match the current filter."),
     ).toBeNull();
@@ -560,7 +561,7 @@ describe("host-grouped sidebar integration", () => {
     renderHarness([hostA(), hostB()]);
     await waitForCard("thread-a");
     await waitForCard("thread-b");
-    // The grouped sidebar has no per-host add buttons; only the heading keeps one.
+    // The grouped sidebar has no per-host add buttons; only the toolbar keeps one.
     expect(screen.getAllByRole("button", { name: "Add project" })).toHaveLength(
       1,
     );

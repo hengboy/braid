@@ -267,6 +267,16 @@ describe("host-grouped sidebar", () => {
     expect(remoteToggle).toHaveAttribute("aria-expanded", "false");
     expect(card("lz", hostSection("host-local"))).not.toBeNull();
     expect(card("rz")).toBeNull();
+    // In grouped mode the header sits above its expanded rows (project-like
+    // accordion) instead of staying pinned below them at the host's bottom.
+    const expandedArchived = card(
+      "lz",
+      hostSection("host-local"),
+    ) as HTMLElement;
+    expect(
+      localToggle.compareDocumentPosition(expandedArchived) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     fireEvent.click(card("lz", hostSection("host-local")) as HTMLElement);
     expect(onSelectThread).toHaveBeenCalledWith("lz", "proj-a", "host-local");
