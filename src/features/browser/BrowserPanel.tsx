@@ -8,8 +8,11 @@ import {
 } from "@braid/client-runtime";
 import type {
   AllowLocalServerRequest,
+  AttachmentInfo,
   BrowserApproval,
   BrowserDownload,
+  BrowserGrabHoverResponse,
+  BrowserGrabPayload,
   BrowserLocalServerEntry,
   BrowserNavigationError,
   BrowserSession,
@@ -33,8 +36,24 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
+import { requestComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { getPlatform, platformMode } from "@/platform";
+import {
+  appendBrowserAnnotation,
+  type BrowserAnnotation,
+  createBrowserAnnotationFromGrab,
+  loadBrowserAnnotations,
+  MAX_BROWSER_ANNOTATIONS,
+  removeBrowserAnnotation,
+  saveBrowserAnnotations,
+  updateBrowserAnnotation,
+} from "./annotate/annotations/annotation-model";
+import {
+  attachGrabPayloadToComposer,
+  formatGrabPayloadAsMarkdown,
+  GrabConfirmationSheet,
+} from "./annotate/grab/GrabConfirmationSheet";
 import {
   BrowserApprovalCard,
   type BrowserApprovalDecision,
@@ -48,6 +67,7 @@ import {
   BrowserSubagentStrip,
 } from "./BrowserSubagentStrip";
 import {
+  type BrowserAiMode,
   type BrowserControlMode,
   type BrowserFindResult,
   type BrowserTabScope,
@@ -113,6 +133,11 @@ export type BrowserPanelProps = {
   onActiveSessionChange?: (sessionId: string | null) => void;
   /** Whether this persistently mounted browser tab is currently visible. */
   visible?: boolean;
+  /** Uploads one browser-captured file as a thread attachment. */
+  onUploadAttachment?: (
+    threadId: string,
+    file: File,
+  ) => Promise<AttachmentInfo>;
 };
 
 function errorMessage(
@@ -129,6 +154,25 @@ function isBlankBrowserUrl(url: string | null | undefined): boolean {
 
 function isHttpUrl(url: string | null | undefined): boolean {
   return /^https?:\/\//i.test((url ?? "").trim());
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === "undefined") {
+      reject(new Error("FileReader is unavailable"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Could not read screenshot blob"));
+      }
+    };
+    reader.onerror = () => reject(new Error("Could not read screenshot blob"));
+    reader.readAsDataURL(blob);
+  });
 }
 
 type SessionHistoryCache = {
@@ -170,6 +214,7 @@ export function BrowserPanel({
   onTitleChange,
   onActiveSessionChange,
   visible = true,
+  onUploadAttachment,
 }: BrowserPanelProps) {
   const { hostId, store } = client;
   const t = useT();
@@ -280,6 +325,21 @@ export function BrowserPanel({
   const [uploadStagingError, setUploadStagingError] = useState<string | null>(
     null,
   );
+  const [interactMode, setInteractModeState] = useState<BrowserAiMode | null>(
+    null,
+  );
+  const [grabHover, setGrabHover] = useState<BrowserGrabHoverResponse | null>(
+    null,
+  );
+  const [grabSheet, setGrabSheet] = useState<{
+    payload: BrowserGrabPayload;
+    screenshotUrl: string | null;
+    screenshotBlob: Blob | null;
+  } | null>(null);
+  const [annotations, setAnnotations] = useState<BrowserAnnotation[]>([]);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<
+    string | null
+  >(null);
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
@@ -323,6 +383,13 @@ export function BrowserPanel({
     undefined,
   );
   const closedTabsRef = useRef<ClosedBrowserTab[]>([]);
+  const interactModeRef = useRef<BrowserAiMode | null>(null);
+  const annotationsRef = useRef<BrowserAnnotation[]>([]);
+  const canvasViewportRef = useRef({ width: 1280, height: 720 });
+  const grabHoverSeqRef = useRef(0);
+  const grabScreenshotSeqRef = useRef(0);
+  const grabScreenshotRequestRef = useRef<Promise<Blob> | null>(null);
+  const grabObjectUrlRef = useRef<string | null>(null);
 
   openUrlRequestRef.current = openUrlRequest ?? null;
   onOpenUrlHandledRef.current = onOpenUrlHandled;
@@ -331,6 +398,8 @@ export function BrowserPanel({
   activeSessionIdRef.current = activeSessionId;
   focusSessionIdRef.current = focusSessionId;
   closedTabsRef.current = closedTabs;
+  interactModeRef.current = interactMode;
+  annotationsRef.current = annotations;
 
   const pendingOpenRequest =
     openUrlRequest && !consumedRequestIdsRef.current.has(openUrlRequest.id)
@@ -349,6 +418,15 @@ export function BrowserPanel({
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
         feedbackTimerRef.current = null;
+      }
+      const objectUrl = grabObjectUrlRef.current;
+      grabObjectUrlRef.current = null;
+      if (
+        objectUrl &&
+        typeof URL !== "undefined" &&
+        typeof URL.revokeObjectURL === "function"
+      ) {
+        URL.revokeObjectURL(objectUrl);
       }
     };
   }, []);
@@ -617,6 +695,15 @@ export function BrowserPanel({
         visibleSessions[0] ??
         null));
   const effectiveSessionId = activeSession?.session_id ?? null;
+  const targetThreadId = threadId ?? activeSession?.thread_id ?? null;
+  const activePageUrl = activeSession?.url ?? "";
+
+  useEffect(() => {
+    const loaded = loadBrowserAnnotations(activePageUrl);
+    annotationsRef.current = loaded;
+    setAnnotations(loaded);
+    setSelectedAnnotationId(null);
+  }, [activePageUrl]);
 
   const activeTitleRaw = activeSession?.title?.trim() ?? "";
   const activeSessionTitle =
@@ -2154,6 +2241,297 @@ export function BrowserPanel({
     handleActivateSession(sessionId);
   };
 
+  const revokeGrabScreenshotUrl = () => {
+    const url = grabObjectUrlRef.current;
+    grabObjectUrlRef.current = null;
+    if (
+      url &&
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const closeGrabSheet = () => {
+    grabScreenshotSeqRef.current += 1;
+    grabScreenshotRequestRef.current = null;
+    setGrabSheet(null);
+    revokeGrabScreenshotUrl();
+  };
+
+  const activateInteractMode = (mode: BrowserAiMode | null) => {
+    interactModeRef.current = mode;
+    setInteractModeState(mode);
+    grabHoverSeqRef.current += 1;
+    setGrabHover(null);
+    if (mode !== "grab") {
+      closeGrabSheet();
+    }
+    if (mode !== "annotate") {
+      setSelectedAnnotationId(null);
+    }
+  };
+
+  const toggleInteractMode = (mode: BrowserAiMode) => {
+    activateInteractMode(interactModeRef.current === mode ? null : mode);
+  };
+
+  const handleGrabHover = async (x: number, y: number) => {
+    const sessionId = effectiveSessionId;
+    const mode = interactModeRef.current;
+    if (
+      !browser ||
+      !sessionId ||
+      (mode !== "grab" && mode !== "annotate") ||
+      typeof browser.grabHover !== "function"
+    ) {
+      return;
+    }
+    const sequence = ++grabHoverSeqRef.current;
+    try {
+      const response = await browser.grabHover(sessionId, { x, y });
+      if (sequence !== grabHoverSeqRef.current) {
+        return;
+      }
+      const currentMode = interactModeRef.current;
+      if (currentMode !== "grab" && currentMode !== "annotate") {
+        return;
+      }
+      setGrabHover(response.found ? response : null);
+    } catch {
+      if (sequence === grabHoverSeqRef.current) {
+        setGrabHover(null);
+      }
+    }
+  };
+
+  const appendGrabAnnotation = (payload: BrowserGrabPayload) => {
+    if (interactModeRef.current !== "annotate") {
+      return;
+    }
+    if (annotationsRef.current.length >= MAX_BROWSER_ANNOTATIONS) {
+      showFeedback(
+        t("Annotation limit reached ({max})", {
+          max: MAX_BROWSER_ANNOTATIONS,
+        }),
+      );
+      return;
+    }
+    const annotation = createBrowserAnnotationFromGrab(payload, {
+      viewport: canvasViewportRef.current,
+    });
+    const next = appendBrowserAnnotation(annotationsRef.current, annotation);
+    annotationsRef.current = next;
+    setAnnotations(next);
+    saveBrowserAnnotations(activePageUrl || payload.url, next);
+    setSelectedAnnotationId(annotation.id);
+  };
+
+  const openGrabSheet = (payload: BrowserGrabPayload) => {
+    const sequence = ++grabScreenshotSeqRef.current;
+    revokeGrabScreenshotUrl();
+    setGrabSheet({ payload, screenshotUrl: null, screenshotBlob: null });
+    const hash = payload.screenshot_blob_sha256 ?? null;
+    if (
+      !hash ||
+      !browser ||
+      typeof browser.fetchScreenshotBlob !== "function"
+    ) {
+      return;
+    }
+    const request = browser.fetchScreenshotBlob(hash);
+    grabScreenshotRequestRef.current = request;
+    void request
+      .then(async (blob) => {
+        if (sequence !== grabScreenshotSeqRef.current) {
+          return;
+        }
+        let previewUrl: string | null = null;
+        if (
+          typeof URL !== "undefined" &&
+          typeof URL.createObjectURL === "function"
+        ) {
+          try {
+            const objectUrl = URL.createObjectURL(blob);
+            if (objectUrl) {
+              grabObjectUrlRef.current = objectUrl;
+              previewUrl = objectUrl;
+            }
+          } catch {
+            previewUrl = null;
+          }
+        }
+        if (!previewUrl) {
+          try {
+            previewUrl = await readBlobAsDataUrl(blob);
+          } catch {
+            previewUrl = null;
+          }
+        }
+        if (sequence !== grabScreenshotSeqRef.current) {
+          return;
+        }
+        grabScreenshotRequestRef.current = null;
+        setGrabSheet((current) =>
+          current
+            ? {
+                ...current,
+                screenshotUrl: previewUrl ?? current.screenshotUrl,
+                screenshotBlob: blob,
+              }
+            : current,
+        );
+      })
+      .catch(() => {
+        if (sequence === grabScreenshotSeqRef.current) {
+          grabScreenshotRequestRef.current = null;
+        }
+      });
+  };
+
+  const handleGrabPick = async (x: number, y: number) => {
+    const sessionId = effectiveSessionId;
+    const mode = interactModeRef.current;
+    if (
+      !browser ||
+      !sessionId ||
+      (mode !== "grab" && mode !== "annotate") ||
+      typeof browser.grabElement !== "function"
+    ) {
+      return;
+    }
+    try {
+      const response = await browser.grabElement(sessionId, {
+        x,
+        y,
+        include_screenshot: mode === "grab",
+      });
+      if (interactModeRef.current !== mode) {
+        return;
+      }
+      if (mode === "grab") {
+        openGrabSheet(response.payload);
+      } else {
+        appendGrabAnnotation(response.payload);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const persistAnnotations = (next: BrowserAnnotation[]) => {
+    const limited = next.slice(0, MAX_BROWSER_ANNOTATIONS);
+    annotationsRef.current = limited;
+    setAnnotations(limited);
+    saveBrowserAnnotations(activePageUrl, limited);
+  };
+
+  const handleUpdateAnnotation = (
+    id: string,
+    patch: Partial<Pick<BrowserAnnotation, "intent" | "comment">>,
+  ) => {
+    persistAnnotations(
+      updateBrowserAnnotation(annotationsRef.current, id, patch),
+    );
+  };
+
+  const handleDeleteAnnotation = (id: string) => {
+    persistAnnotations(removeBrowserAnnotation(annotationsRef.current, id));
+    setSelectedAnnotationId((current) => (current === id ? null : current));
+  };
+
+  const handleAnnotationsSent = (sentIds: string[]) => {
+    const sent = new Set(sentIds);
+    persistAnnotations(
+      annotationsRef.current.filter((annotation) => !sent.has(annotation.id)),
+    );
+    setSelectedAnnotationId(null);
+    showFeedback(t("Annotations sent to thread"));
+  };
+
+  const handleCopyGrabContext = async () => {
+    if (!grabSheet) {
+      return;
+    }
+    const markdown = formatGrabPayloadAsMarkdown(grabSheet.payload);
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.writeText !== "function"
+    ) {
+      throw new Error(
+        t("Clipboard text copy is not supported in this browser."),
+      );
+    }
+    await navigator.clipboard.writeText(markdown);
+    showFeedback(t("Context copied"));
+  };
+
+  const handleCopyGrabScreenshot = async () => {
+    const blob = grabSheet?.screenshotBlob;
+    if (!blob) {
+      throw new Error(t("Could not copy image to clipboard."));
+    }
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.write !== "function" ||
+      typeof ClipboardItem === "undefined"
+    ) {
+      throw new Error(
+        t("Clipboard image copy is not supported in this browser."),
+      );
+    }
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    showFeedback(t("Screenshot copied"));
+  };
+
+  const handleAttachGrabToThread = async () => {
+    if (!grabSheet || !targetThreadId) {
+      return;
+    }
+    let screenshotBlob = grabSheet.screenshotBlob;
+    if (!screenshotBlob && grabSheet.payload.screenshot_blob_sha256) {
+      const pending = grabScreenshotRequestRef.current;
+      if (pending) {
+        try {
+          screenshotBlob = await pending;
+        } catch {
+          screenshotBlob = null;
+        }
+      } else if (browser && typeof browser.fetchScreenshotBlob === "function") {
+        try {
+          screenshotBlob = await browser.fetchScreenshotBlob(
+            grabSheet.payload.screenshot_blob_sha256,
+          );
+        } catch {
+          screenshotBlob = null;
+        }
+      }
+    }
+    await attachGrabPayloadToComposer({
+      threadId: targetThreadId,
+      payload: grabSheet.payload,
+      screenshotBlob,
+      onUploadAttachment,
+    });
+    closeGrabSheet();
+  };
+
+  const handleAttachDrawToThread = async (blob: Blob) => {
+    if (!targetThreadId || !onUploadAttachment) {
+      throw new Error(t("attachment upload is unavailable"));
+    }
+    const file = new File([blob], `browser-annotation-${Date.now()}.png`, {
+      type: "image/png",
+    });
+    const attachment = await onUploadAttachment(targetThreadId, file);
+    requestComposerInsert(targetThreadId, "", [attachment]);
+  };
+
   const handleRootKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented) {
       return;
@@ -2162,6 +2540,15 @@ export function BrowserPanel({
       return;
     }
     const key = event.key.toLowerCase();
+    if (event.shiftKey && key === "c") {
+      if (!effectiveSessionId) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      activateInteractMode("annotate");
+      return;
+    }
     if (!event.shiftKey && key === "l") {
       event.preventDefault();
       event.stopPropagation();
@@ -2513,6 +2900,8 @@ export function BrowserPanel({
           onFindQueryChange={handleFindQueryChange}
           onFindNext={handleFindNext}
           onFindPrevious={handleFindPrevious}
+          interactMode={interactMode}
+          onToggleInteractMode={toggleInteractMode}
         />
       ) : null}
 
@@ -2700,7 +3089,41 @@ export function BrowserPanel({
               onContextMenu={(position) => setContextMenu(position)}
               visible={visible}
               error={null}
+              interactMode={interactMode}
+              grabHover={grabHover}
+              onGrabHover={(x, y) => void handleGrabHover(x, y)}
+              onGrabPick={(x, y) => void handleGrabPick(x, y)}
+              onViewportSizeChange={(width, height) => {
+                canvasViewportRef.current = { width, height };
+              }}
+              annotations={annotations}
+              selectedAnnotationId={selectedAnnotationId}
+              threadId={targetThreadId}
+              onSelectAnnotation={setSelectedAnnotationId}
+              onUpdateAnnotation={handleUpdateAnnotation}
+              onDeleteAnnotation={handleDeleteAnnotation}
+              onAnnotationsSent={handleAnnotationsSent}
+              onExitInteractMode={() => activateInteractMode(null)}
+              onAttachDrawToThread={handleAttachDrawToThread}
+              canAttachDrawToThread={Boolean(
+                targetThreadId && onUploadAttachment,
+              )}
             />
+            {grabSheet ? (
+              <GrabConfirmationSheet
+                payload={grabSheet.payload}
+                screenshotUrl={grabSheet.screenshotUrl}
+                onClose={closeGrabSheet}
+                onCopyContext={handleCopyGrabContext}
+                onCopyScreenshot={
+                  grabSheet.screenshotBlob
+                    ? handleCopyGrabScreenshot
+                    : undefined
+                }
+                onAttachToThread={handleAttachGrabToThread}
+                canAttachToThread={Boolean(targetThreadId)}
+              />
+            ) : null}
             {feedbackBadge ? (
               <div
                 key={feedbackBadge.id}

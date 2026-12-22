@@ -5,9 +5,12 @@ import {
   createBraidStore,
 } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   BrowserAction,
   BrowserApproval,
   BrowserDownload,
+  BrowserGrabHoverResponse,
+  BrowserGrabPayload,
   BrowserHostFacts,
   BrowserLocalServerEntry,
   BrowserNavigationError,
@@ -58,6 +61,7 @@ import {
   BrowserApprovalCard,
   type BrowserOpenUrlRequest,
   BrowserPanel,
+  browserAnnotationsStorageKey,
   formatUnfocusedUrl,
   normalizeBrowserAddress,
   pickHumanBrowserSession,
@@ -66,6 +70,7 @@ import {
 } from "../features/browser";
 import { WorkbenchPanel, type WorkbenchTab } from "../features/review";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
+import { subscribeComposerInsert } from "../lib/composer-insert";
 
 const HOST_ID = "host-browser";
 
@@ -76,6 +81,42 @@ function jsonResponse(body: unknown, status = 200): Response {
     json: async () => body,
     text: async () => JSON.stringify(body),
   } as unknown as Response;
+}
+
+function blobResponse(blob: Blob, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    blob: async () => blob,
+  } as unknown as Response;
+}
+
+function grabPayloadFixture(
+  overrides: Partial<BrowserGrabPayload> = {},
+): BrowserGrabPayload {
+  return {
+    url: "https://example.com",
+    title: "Example",
+    tag_name: "button",
+    selector: "#save",
+    element_path: "body > form > button",
+    role: "button",
+    accessible_name: "Save",
+    text_snippet: "Save",
+    html_snippet: '<button id="save">Save</button>',
+    css_classes: ["btn", "primary"],
+    react_components: ["App", "SaveButton"],
+    source_file: "src/SaveButton.tsx",
+    computed_styles: {
+      "background-color": "#2f6feb",
+      "font-size": "14px",
+    },
+    nearby_text: "Save changes",
+    rect: { x: 40, y: 30, width: 200, height: 48 },
+    screenshot_blob_sha256: "a".repeat(64),
+    captured_at: 1,
+    ...overrides,
+  };
 }
 
 class FakeSocket implements BrowserSocket {
@@ -352,6 +393,9 @@ type HostFixture = {
     sessionId: string,
     request: { text: string; forward: boolean; find_next: boolean },
   ) => { matches_count: number; active_match_ordinal: number };
+  grabHover?: BrowserGrabHoverResponse | null;
+  grabPayload?: BrowserGrabPayload;
+  screenshotBlob?: Blob;
 };
 
 type RecordedCall = {
@@ -861,6 +905,29 @@ function installFetch(host: HostFixture): {
         files: host.uploads.filter((file) => file.session_id === sessionId),
       });
     }
+    const grabHoverMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/grab\/hover$/.exec(path);
+    if (method === "POST" && grabHoverMatch) {
+      return jsonResponse(host.grabHover ?? { found: false });
+    }
+    const grabMatch = /^\/api\/browser\/sessions\/([^/]+)\/grab$/.exec(path);
+    if (method === "POST" && grabMatch) {
+      const sessionId = decodeURIComponent(grabMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      return jsonResponse({
+        payload:
+          host.grabPayload ??
+          grabPayloadFixture({ url: current.url, title: current.title }),
+      });
+    }
+    const screenshotMatch = /^\/api\/browser\/screenshots\/([^/]+)$/.exec(path);
+    if (method === "GET" && screenshotMatch) {
+      return blobResponse(
+        host.screenshotBlob ?? new Blob(["png"], { type: "image/png" }),
+      );
+    }
     const auditMatch = /^\/api\/browser\/sessions\/([^/]+)\/audit$/.exec(path);
     if (method === "GET" && auditMatch) {
       return jsonResponse({ actions: host.audit });
@@ -1005,6 +1072,10 @@ function renderPanel(
     onOpenUrlHandled?: (requestId: number) => void;
     onTitleChange?: (title: string) => void;
     onActiveSessionChange?: (sessionId: string | null) => void;
+    onUploadAttachment?: (
+      threadId: string,
+      file: File,
+    ) => Promise<AttachmentInfo>;
   } = {},
 ) {
   const store = options.store ?? createBraidStore();
@@ -1050,6 +1121,7 @@ function renderPanel(
       onOpenUrlHandled={options.onOpenUrlHandled}
       onTitleChange={options.onTitleChange}
       onActiveSessionChange={options.onActiveSessionChange}
+      onUploadAttachment={options.onUploadAttachment}
     />,
   );
   return { ...view, store, client, sockets, calls, host };
@@ -1071,6 +1143,10 @@ function renderPanelWithFocus(
     onOpenUrlHandled?: (requestId: number) => void;
     onTitleChange?: (title: string) => void;
     onActiveSessionChange?: (sessionId: string | null) => void;
+    onUploadAttachment?: (
+      threadId: string,
+      file: File,
+    ) => Promise<AttachmentInfo>;
   } = {},
 ) {
   const store = options.store ?? createBraidStore();
@@ -1295,6 +1371,9 @@ describe("BrowserPanel", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     window.localStorage.removeItem(SITE_DISPLAY_STORAGE_KEY);
+    window.localStorage.removeItem(
+      browserAnnotationsStorageKey("https://example.com"),
+    );
   });
 
   it("boots the project space, shows the origin-highlighted address bar and navigates on Enter", async () => {
@@ -4923,6 +5002,243 @@ describe("BrowserPanel", () => {
     expect(
       await within(shelf).findByTestId("browser-staged-upload-staged-1"),
     ).toHaveTextContent("demo-upload.csv");
+  });
+  it("grabs an element from the toolbar, shows the hover highlight and confirmation sheet, and attaches context to the composer", async () => {
+    const host = createHostFixture({
+      grabHover: {
+        found: true,
+        rect: { x: 40, y: 30, width: 200, height: 48 },
+        tag_name: "button",
+        role: "button",
+        label: "Save",
+        component_name: "SaveButton",
+        source_file: "src/SaveButton.tsx",
+      },
+      grabPayload: grabPayloadFixture(),
+    });
+    const view = renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Grab" }));
+      expect(screen.getByRole("button", { name: "Grab" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.pointerMove(canvas, { clientX: 120, clientY: 90 });
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/grab/hover",
+          ),
+        ).toBe(true),
+      );
+      const highlight = await screen.findByTestId(
+        "browser-grab-hover-highlight",
+      );
+      expect(
+        within(highlight).getByTestId("browser-grab-hover-label"),
+      ).toHaveTextContent("<button> SaveButton · 200×48");
+
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      const sheet = await screen.findByTestId("browser-grab-sheet");
+      expect(sheet).toHaveTextContent("<button>");
+      expect(sheet).toHaveTextContent("SaveButton");
+      expect(sheet).toHaveTextContent("src/SaveButton.tsx");
+      expect(sheet).toHaveTextContent("#save");
+      expect(sheet).toHaveTextContent("200 × 48 px");
+      expect(sheet).toHaveTextContent("#2f6feb");
+      expect(sheet).toHaveTextContent('<button id="save">Save</button>');
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "GET" &&
+              call.path.startsWith("/api/browser/screenshots/"),
+          ),
+        ).toBe(true),
+      );
+
+      fireEvent.click(
+        within(sheet).getByRole("button", { name: "Attach to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+        attachments?: unknown[];
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("## Element context");
+      expect(detail.text).toContain("#save");
+      expect(detail.text).toContain("SaveButton");
+      expect(detail.attachments).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("uploads the grabbed element screenshot as an attachment when an uploader is available", async () => {
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture(),
+      screenshotBlob: new Blob(["png"], { type: "image/png" }),
+    });
+    const attachment: AttachmentInfo = {
+      attachment_id: "att-grab",
+      thread_id: "thread-1",
+      name: "button-screenshot.png",
+      mime_type: "image/png",
+      size_bytes: 3,
+      sha256: "b".repeat(64),
+      created_at: 1,
+    };
+    const uploadAttachment = vi.fn(
+      async (_threadId: string, _file: File) => attachment,
+    );
+    renderPanel(host, {
+      onUploadAttachment: uploadAttachment,
+    });
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Grab" }));
+      fireEvent.click(screen.getByLabelText("Browser viewport"), {
+        clientX: 120,
+        clientY: 90,
+      });
+      const sheet = await screen.findByTestId("browser-grab-sheet");
+      fireEvent.click(
+        within(sheet).getByRole("button", { name: "Attach to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      expect(uploadAttachment).toHaveBeenCalledTimes(1);
+      const [threadId, file] = uploadAttachment.mock.calls[0] ?? [];
+      expect(threadId).toBe("thread-1");
+      expect(file).toBeInstanceOf(File);
+      expect(file?.type).toBe("image/png");
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+        attachments?: AttachmentInfo[];
+      };
+      expect(detail.attachments).toEqual([attachment]);
+      expect(detail.text).toContain("#save");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("annotates elements with numbered markers, edits the comment and sends Markdown to the thread", async () => {
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture({
+        selector: "#save",
+        react_components: ["App", "SaveButton"],
+      }),
+    });
+    renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Annotate" }));
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+
+      const marker = await screen.findByTestId("browser-annotation-marker");
+      expect(marker).toHaveTextContent("1");
+      expect(screen.getByTestId("browser-annotate-mode")).toHaveTextContent(
+        "Annotate",
+      );
+      const editor = await screen.findByTestId("browser-annotation-editor");
+      fireEvent.click(
+        within(editor).getByRole("button", { name: "Close editor" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-annotation-editor"),
+        ).not.toBeInTheDocument(),
+      );
+
+      fireEvent.click(marker);
+      const reopened = await screen.findByTestId("browser-annotation-editor");
+      fireEvent.change(
+        within(reopened).getByRole("textbox", { name: "Comment" }),
+        { target: { value: "Make this button blue" } },
+      );
+      fireEvent.click(
+        within(reopened).getByRole("button", { name: "Question" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send annotations to thread" }),
+      );
+
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("Browser annotations");
+      expect(detail.text).toContain("Question");
+      expect(detail.text).toContain("#save");
+      expect(detail.text).toContain("Make this button blue");
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-annotation-marker"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("opens the draw overlay from the toolbar and closes it with Escape", async () => {
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Draw" }));
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-draw-overlay]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "Draw" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-draw-overlay]"),
+      ).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "Draw" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
 });
 

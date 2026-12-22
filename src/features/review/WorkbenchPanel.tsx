@@ -808,6 +808,29 @@ export function WorkbenchPanel({
           .filter((tab) => tab.kind === "browser")
           .map((browserTab) => {
             const isActive = activeTab.id === browserTab.id;
+            const hostId = client.hostId;
+            const store = client.store;
+            const attachmentHttp = client.http as {
+              uploadAttachment?: (
+                threadId: string,
+                file: File,
+              ) => Promise<AttachmentInfo>;
+            };
+            const uploadAttachment = attachmentHttp.uploadAttachment
+              ? async (targetThreadId: string, file: File) => {
+                  const uploaded = await attachmentHttp.uploadAttachment?.(
+                    targetThreadId,
+                    file,
+                  );
+                  if (!uploaded) {
+                    throw new Error(t("attachment upload is unavailable"));
+                  }
+                  if (store && hostId) {
+                    store.addAttachment(hostId, targetThreadId, uploaded);
+                  }
+                  return uploaded;
+                }
+              : undefined;
             return (
               <div
                 key={browserTab.id}
@@ -830,11 +853,11 @@ export function WorkbenchPanel({
                       }
                 }
               >
-                {client.hostId && client.store ? (
+                {hostId && store ? (
                   <BrowserPanel
                     client={{
-                      hostId: client.hostId,
-                      store: client.store,
+                      hostId,
+                      store,
                       baseUrl: client.baseUrl,
                       wsUrl: client.wsUrl,
                     }}
@@ -850,6 +873,7 @@ export function WorkbenchPanel({
                       isActive ? onBrowserActiveSessionChange : undefined
                     }
                     visible={isActive}
+                    onUploadAttachment={uploadAttachment}
                   />
                 ) : (
                   <p className="px-3 pt-2 text-xs text-muted-foreground">

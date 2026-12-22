@@ -1,4 +1,36 @@
 export type {
+  BrowserAnnotation,
+  BrowserAnnotationIntent,
+  BrowserAnnotationRect,
+} from "./annotate/annotations/annotation-model";
+export {
+  appendBrowserAnnotation,
+  BROWSER_ANNOTATIONS_STORAGE_KEY,
+  browserAnnotationsStorageKey,
+  createBrowserAnnotationFromGrab,
+  formatBrowserAnnotationsAsMarkdown,
+  grabRectToPercentRect,
+  limitBrowserAnnotations,
+  loadBrowserAnnotations,
+  MAX_BROWSER_ANNOTATIONS,
+  removeBrowserAnnotation,
+  saveBrowserAnnotations,
+  updateBrowserAnnotation,
+} from "./annotate/annotations/annotation-model";
+export type { BrowserAnnotateOverlayProps } from "./annotate/annotations/BrowserAnnotateOverlay";
+export { BrowserAnnotateOverlay } from "./annotate/annotations/BrowserAnnotateOverlay";
+export type { BrowserDrawOverlayProps } from "./annotate/draw/BrowserDrawOverlay";
+export { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
+export type {
+  AttachGrabPayloadToComposerOptions,
+  GrabConfirmationSheetProps,
+} from "./annotate/grab/GrabConfirmationSheet";
+export {
+  attachGrabPayloadToComposer,
+  formatGrabPayloadAsMarkdown,
+  GrabConfirmationSheet,
+} from "./annotate/grab/GrabConfirmationSheet";
+export type {
   BrowserApprovalCardProps,
   BrowserApprovalDecision,
 } from "./BrowserApprovalCard";
@@ -29,6 +61,7 @@ export {
   BrowserSubagentStrip,
 } from "./BrowserSubagentStrip";
 export type {
+  BrowserAiMode,
   BrowserControlMode,
   BrowserFindResult,
   BrowserTabScope,

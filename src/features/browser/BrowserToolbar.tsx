@@ -11,13 +11,16 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Crosshair,
   Download,
   Ellipsis,
   ExternalLink,
   Maximize2,
+  MessageSquarePlus,
   Monitor,
   MonitorUp,
   Moon,
+  Pencil,
   RefreshCw,
   RotateCcw,
   ScrollText,
@@ -67,6 +70,9 @@ export type BrowserControlMode = "agent" | "human" | "waiting_human" | "idle";
 
 /** Whether session tabs show only the current thread or the whole project Space. */
 export type BrowserTabScope = "thread" | "project";
+
+/** Active AI interaction mode layered over the browser viewport. */
+export type BrowserAiMode = "grab" | "annotate" | "draw";
 
 /** One in-page find result reported by the host. */
 export type BrowserFindResult = {
@@ -136,6 +142,8 @@ export type BrowserToolbarProps = {
   onFindQueryChange: (query: string) => void;
   onFindNext: () => void;
   onFindPrevious: () => void;
+  interactMode?: BrowserAiMode | null;
+  onToggleInteractMode?: (mode: BrowserAiMode) => void;
 };
 
 const iconButtonClass =
@@ -248,6 +256,8 @@ export function BrowserToolbar({
   onFindQueryChange,
   onFindNext,
   onFindPrevious,
+  interactMode = null,
+  onToggleInteractMode,
 }: BrowserToolbarProps) {
   const t = useT();
   const [overflowOpen, setOverflowOpen] = useState(false);
@@ -481,6 +491,43 @@ export function BrowserToolbar({
             </button>
           </span>
         ) : null}
+
+        <fieldset
+          aria-label={t("AI tools")}
+          data-testid="browser-ai-tools"
+          className="m-0 flex min-w-0 shrink-0 items-center gap-0.5 rounded-md border border-border/70 bg-surface-raised/70 p-0.5"
+        >
+          {(
+            [
+              { mode: "grab", label: "Grab", Icon: Crosshair },
+              { mode: "annotate", label: "Annotate", Icon: MessageSquarePlus },
+              { mode: "draw", label: "Draw", Icon: Pencil },
+            ] as const
+          ).map(({ mode, label, Icon }) => {
+            const active = interactMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-label={t(label)}
+                title={t(label)}
+                aria-pressed={active}
+                disabled={!onToggleInteractMode}
+                data-testid={`browser-ai-${mode}`}
+                onClick={() => onToggleInteractMode?.(mode)}
+                className={cn(
+                  "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
+                  active
+                    ? "bg-accent/15 text-accent"
+                    : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                )}
+              >
+                <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="hidden @min-[640px]:inline">{t(label)}</span>
+              </button>
+            );
+          })}
+        </fieldset>
 
         <div className="relative shrink-0">
           {overflowOpen ? (
