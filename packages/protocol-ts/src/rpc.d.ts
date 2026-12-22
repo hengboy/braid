@@ -5,9 +5,34 @@ import type { HostDescriptor, ProviderSummary } from "./host";
 import type { AttachmentInfo, ErrorBody } from "./http";
 
 /**
+ * One local agent session discovered across the supported histories.
+ */
+export type AgentSessionCandidate = { key: string, source: string, session_id: string, title: string, cwd: string, branch?: string | null, model?: string | null, message_count: number, subagent_count: number, updated_at?: number | null, file_path: string, resume_command: string, preview_messages: Array<AgentSessionPreviewMessage>, first_prompt?: string | null, resumable: boolean, project_id?: string | null, thread_id?: string | null, already_imported: boolean, new_turns: number, };
+
+/**
+ * One text-only preview message of a discovered local agent session.
+ */
+export type AgentSessionPreviewMessage = { role: string, text: string, };
+
+/**
  * One project directory discovered while scanning local agent session histories.
  */
 export type AgentSessionProjectCandidate = { path: string, title: string, project_id?: string | null, sources: Array<string>, thread_count: number, last_active_at?: number | null, already_imported: boolean, repo?: string | null, };
+
+/**
+ * Parameters for adopting one discovered local agent session into Braid.
+ */
+export type AgentSessionsHistoryAdoptParams = { key: string, };
+
+/**
+ * Result of adopting one local agent session into Braid.
+ */
+export type AgentSessionsHistoryAdoptResult = { project: Project, thread_id: string, created_thread: boolean, added_turns: number, total_turns: number, };
+
+/**
+ * Result of scanning local agent histories for individual sessions.
+ */
+export type AgentSessionsHistoryScanResult = { sessions: Array<AgentSessionCandidate>, truncated: boolean, };
 
 /**
  * Parameters for importing selected agent history projects.

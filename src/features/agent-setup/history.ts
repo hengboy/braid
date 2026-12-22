@@ -1,90 +1,108 @@
-import type { AgentSessionProjectCandidate } from "@braid/protocol-ts";
+import type { AgentSessionCandidate } from "@braid/protocol-ts";
+import { providerFallbackName } from "@/lib/providers";
 
-/** A project active within this window is preselected when it has enough threads. */
-export const HISTORY_ACTIVE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+export type HistoryGroupMode = "project" | "agent";
+export type HistorySortMode = "updated" | "created";
 
-/** Server-side cap on project paths one import request may carry. */
-export const MAX_HISTORY_IMPORT_PROJECTS = 100;
-
-/** Minimum thread count for the recent-activity default selection. */
-export const HISTORY_DEFAULT_MIN_THREADS = 3;
-
-/**
- * Default history import selection: recent, sufficiently large projects that
- * have not been imported yet; otherwise every not-yet-imported candidate;
- * otherwise every candidate the scan returned.
- */
-export function defaultHistorySelection(
-  candidates: readonly AgentSessionProjectCandidate[],
-  nowMs: number = Date.now(),
-): string[] {
-  const recent = candidates.filter(
-    (candidate) =>
-      !candidate.already_imported &&
-      candidate.thread_count >= HISTORY_DEFAULT_MIN_THREADS &&
-      typeof candidate.last_active_at === "number" &&
-      Number.isFinite(candidate.last_active_at) &&
-      nowMs - candidate.last_active_at <= HISTORY_ACTIVE_WINDOW_MS,
-  );
-  if (recent.length > 0) {
-    return recent
-      .slice(0, MAX_HISTORY_IMPORT_PROJECTS)
-      .map((candidate) => candidate.path);
-  }
-  const fresh = candidates.filter((candidate) => !candidate.already_imported);
-  if (fresh.length > 0) {
-    return fresh
-      .slice(0, MAX_HISTORY_IMPORT_PROJECTS)
-      .map((candidate) => candidate.path);
-  }
-  return candidates
-    .slice(0, MAX_HISTORY_IMPORT_PROJECTS)
-    .map((candidate) => candidate.path);
-}
-
-export type HistoryRepoGroup = {
-  repo: string;
-  candidates: AgentSessionProjectCandidate[];
+export type HistorySessionFilter = {
+  query: string;
+  agents: ReadonlySet<string>;
+  hideEmpty: boolean;
 };
 
-/** Groups repository-backed candidates by repo label in first-seen order. */
-export function groupHistoryByRepo(
-  candidates: readonly AgentSessionProjectCandidate[],
-): HistoryRepoGroup[] {
-  const groups = new Map<string, AgentSessionProjectCandidate[]>();
-  for (const candidate of candidates) {
-    const repo = candidate.repo?.trim();
-    if (!repo) {
-      continue;
+export type HistorySessionGroup = {
+  key: string;
+  label: string;
+  sessions: AgentSessionCandidate[];
+};
+
+/** Display name of the agent that recorded a native session. */
+export function sessionAgentLabel(source: string): string {
+  return providerFallbackName(source);
+}
+
+function matchesQuery(session: AgentSessionCandidate, query: string): boolean {
+  if (!query) {
+    return true;
+  }
+  const haystack = [
+    session.title,
+    session.cwd,
+    session.branch ?? "",
+    session.model ?? "",
+    session.first_prompt ?? "",
+    ...session.preview_messages.map((message) => message.text),
+  ]
+    .join("\n")
+    .toLowerCase();
+  return haystack.includes(query);
+}
+
+/** Applies the search text, agent picker and hide-empty filter. */
+export function filterHistorySessions(
+  sessions: readonly AgentSessionCandidate[],
+  { query, agents, hideEmpty }: HistorySessionFilter,
+): AgentSessionCandidate[] {
+  const needle = query.trim().toLowerCase();
+  return sessions.filter((session) => {
+    if (!agents.has(session.source)) {
+      return false;
     }
-    const group = groups.get(repo);
-    if (group) {
-      group.push(candidate);
+    if (hideEmpty && !session.resumable) {
+      return false;
+    }
+    return matchesQuery(session, needle);
+  });
+}
+
+function projectLabel(cwd: string): string {
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return "";
+  }
+  const segment = trimmed.split(/[\\/]/).filter(Boolean).at(-1);
+  return segment || trimmed;
+}
+
+/** Groups sorted sessions by project folder or by agent label, first-seen order. */
+export function groupHistorySessions(
+  sessions: readonly AgentSessionCandidate[],
+  group: HistoryGroupMode,
+): HistorySessionGroup[] {
+  const groups = new Map<string, HistorySessionGroup>();
+  for (const session of sessions) {
+    const key =
+      group === "agent" ? session.source : session.cwd.trim() || "(unknown)";
+    const label =
+      group === "agent"
+        ? sessionAgentLabel(session.source)
+        : projectLabel(session.cwd) || "(unknown)";
+    const existing = groups.get(key);
+    if (existing) {
+      existing.sessions.push(session);
     } else {
-      groups.set(repo, [candidate]);
+      groups.set(key, { key, label, sessions: [session] });
     }
   }
-  return [...groups.entries()].map(([repo, entries]) => ({
-    repo,
-    candidates: entries,
-  }));
+  return [...groups.values()];
 }
 
-export function isOtherFolderCandidate(
-  candidate: AgentSessionProjectCandidate,
-): boolean {
-  return !candidate.repo?.trim();
+function updatedAtOf(session: AgentSessionCandidate): number {
+  const value = session.updated_at;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-export function selectedThreadCount(
-  candidates: readonly AgentSessionProjectCandidate[],
-  selectedPaths: ReadonlySet<string>,
-): number {
-  let total = 0;
-  for (const candidate of candidates) {
-    if (selectedPaths.has(candidate.path)) {
-      total += candidate.thread_count;
-    }
-  }
-  return total;
+/**
+ * Orders sessions newest-updated first by default. Candidate rows carry no
+ * creation timestamp, so the "Created" sort falls back to updated_at ascending
+ * (oldest session first); Array.sort keeps equal timestamps in input order.
+ */
+export function sortHistorySessions(
+  sessions: readonly AgentSessionCandidate[],
+  sort: HistorySortMode,
+): AgentSessionCandidate[] {
+  const direction = sort === "created" ? 1 : -1;
+  return [...sessions].sort(
+    (left, right) => (updatedAtOf(left) - updatedAtOf(right)) * direction,
+  );
 }

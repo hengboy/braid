@@ -14,12 +14,12 @@ export {
   providerSetupActionLabel,
 } from "./commands";
 export {
-  defaultHistorySelection,
-  groupHistoryByRepo,
-  HISTORY_ACTIVE_WINDOW_MS,
-  HISTORY_DEFAULT_MIN_THREADS,
-  type HistoryRepoGroup,
-  isOtherFolderCandidate,
-  MAX_HISTORY_IMPORT_PROJECTS,
-  selectedThreadCount,
+  filterHistorySessions,
+  groupHistorySessions,
+  type HistoryGroupMode,
+  type HistorySessionFilter,
+  type HistorySessionGroup,
+  type HistorySortMode,
+  sessionAgentLabel,
+  sortHistorySessions,
 } from "./history";

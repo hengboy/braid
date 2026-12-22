@@ -83,7 +83,9 @@ use braid_protocol::http::{
     WorktreeResource, WorktreeResourcesResponse,
 };
 use braid_protocol::rpc::{
-    AgentSessionProjectCandidate, AgentSessionsImportParams, AgentSessionsImportResult,
+    AgentSessionCandidate, AgentSessionPreviewMessage, AgentSessionProjectCandidate,
+    AgentSessionsHistoryAdoptParams, AgentSessionsHistoryAdoptResult,
+    AgentSessionsHistoryScanResult, AgentSessionsImportParams, AgentSessionsImportResult,
     AgentSessionsScanResult, Command, CommandEnvelope, CommandResponse, CommandStatus,
     EventEnvelope, GlobalSubscribeResult, HelloParams, HelloResult, MessageSubmitParams,
     PongResult, ProviderRefreshResult, ProviderUpdateCheck, ProviderUpdateCheckResult,
@@ -347,7 +349,12 @@ fn domain_module(cfg: &Config) -> String {
 
 fn rpc_module(cfg: &Config) -> String {
     render_module(&[
+        chunk::<AgentSessionCandidate>(cfg),
+        chunk::<AgentSessionPreviewMessage>(cfg),
         chunk::<AgentSessionProjectCandidate>(cfg),
+        chunk::<AgentSessionsHistoryAdoptParams>(cfg),
+        chunk::<AgentSessionsHistoryAdoptResult>(cfg),
+        chunk::<AgentSessionsHistoryScanResult>(cfg),
         chunk::<AgentSessionsImportParams>(cfg),
         chunk::<AgentSessionsImportResult>(cfg),
         chunk::<AgentSessionsScanResult>(cfg),
