@@ -18,7 +18,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { RunningActivity } from "@/components/agentic/running-activity";
+import { StatusIcon } from "@/components/agentic/status-icon";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -160,29 +160,18 @@ function syntheticProject(projectId: string, name: string): Project {
   };
 }
 
-function dotClass(dot: StatusDot): string {
-  return dot === "none"
-    ? ""
-    : dot === "danger"
-      ? "bg-danger"
-      : dot === "warning"
-        ? "bg-warning"
-        : "bg-accent";
-}
-
-/** A section or project header's status mark; the accent value animates. */
+/** A section or project header's shared circular status glyph. */
 function StatusSignal({ dot }: { dot: StatusDot }) {
   if (dot === "none") {
     return null;
   }
-  if (dot === "accent") {
-    return <RunningActivity />;
-  }
   return (
-    <span
-      aria-hidden="true"
+    <StatusIcon
+      kind={
+        dot === "accent" ? "running" : dot === "danger" ? "failed" : "waiting"
+      }
       data-status-signal={dot}
-      className={cn("size-1.5 shrink-0 rounded-full", dotClass(dot))}
+      data-running-marker={dot === "accent" ? "" : undefined}
     />
   );
 }
@@ -216,12 +205,10 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * collapsible project headers (with No Project
  * last only when non-empty) and ordered newest-first within each group.
  * In-flight conversations and the conversations a host restart interrupted
- * leave their project for one Working section below the groups, newest first
- * when a row enters and keeping that arrangement while it stays, so opening a
- * detail subscription cannot reshuffle the rows the reader is watching. Work
- * interrupted by a restart stays in the list the reader was watching.
- * Grouped cards omit the redundant project label while cross-project Pinned and
- * Working cards retain full three-row cards and Archived rows collapse to one
+ * stay inside their own project group in the same newest-activity order as
+ * every other conversation, so an in-flight run never leaves the project the
+ * reader is watching. Grouped cards omit the redundant project label while
+ * cross-project Pinned cards retain full three-row cards and Archived rows collapse to one
  * compact title row that still carries the in-flight running mark beside the
  * agent marks; every card's hover detail card shows its project, host, branch
  * and separate Model and Reasoning effort rows.
@@ -357,15 +344,12 @@ export function ThreadListColumn({
     [displayProjects, flatThreads, t, language],
   );
 
-  const workingThreads = projectGroups.working;
-
   const allActiveThreads = useMemo(
     () => [
       ...projectGroups.pinned,
       ...projectGroups.groups.flatMap((group) => group.threads),
-      ...workingThreads,
     ],
-    [projectGroups.pinned, projectGroups.groups, workingThreads],
+    [projectGroups.pinned, projectGroups.groups],
   );
 
   // The archive route is the live host-wide projection; without it the locally
@@ -851,22 +835,6 @@ export function ThreadListColumn({
               </p>
             ) : null}
           </div>
-        )}
-        {workingThreads.length === 0 ? null : (
-          <section
-            aria-label={t("Working")}
-            data-inbox-section="working"
-            className="flex flex-col gap-1.5"
-          >
-            <SectionHeader
-              title={t("Working")}
-              count={workingThreads.length}
-              dot={highestPriorityDot(workingThreads)}
-            />
-            {workingThreads.map((thread) =>
-              renderThreadRow(thread, projectForThread(thread), workingThreads),
-            )}
-          </section>
         )}
       </div>
       <section

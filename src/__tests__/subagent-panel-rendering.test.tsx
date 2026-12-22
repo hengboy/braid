@@ -267,7 +267,7 @@ describe("subagent panel rendering", () => {
     expect(texts[3]).toContain("tail note");
   });
 
-  it("marks an in-flight run with the shared three-bar breathing marker", () => {
+  it("marks an in-flight run with the shared spinning status ring", () => {
     const loadedItems = [item({ text: "Reading routes" })];
     const { container, rerender } = render(
       <SubagentPanel
@@ -288,7 +288,11 @@ describe("subagent panel rendering", () => {
     expect(
       container.querySelector("[data-subagent-status] [data-running-marker]"),
     ).not.toBeNull();
-    expect(container.querySelectorAll(".braid-running-bar")).toHaveLength(3);
+    expect(
+      container.querySelector(
+        '[data-subagent-status] [data-status-ring="running"]',
+      ),
+    ).not.toBeNull();
 
     rerender(
       <SubagentPanel

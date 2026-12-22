@@ -13,6 +13,10 @@ import {
   Square,
 } from "lucide-react";
 import { type FormEvent, useState } from "react";
+import {
+  StatusIcon,
+  type StatusIconKind,
+} from "@/components/agentic/status-icon";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
@@ -22,58 +26,15 @@ type SubagentStatus = BrowserSubagentRun["status"];
 
 const STATUS_META: Record<
   SubagentStatus,
-  {
-    label: string;
-    tone: BadgeTone;
-    dot: string;
-    ping: boolean;
-    pulse?: boolean;
-  }
+  { label: string; tone: BadgeTone; kind: StatusIconKind }
 > = {
-  running: {
-    label: "运行中",
-    tone: "warning",
-    dot: "bg-warning",
-    ping: true,
-    pulse: true,
-  },
-  waiting_human: {
-    label: "等待人工",
-    tone: "danger",
-    dot: "bg-danger",
-    ping: true,
-    pulse: true,
-  },
-  idle: {
-    label: "空闲可续跑",
-    tone: "success",
-    dot: "bg-success",
-    ping: false,
-  },
-  completed: {
-    label: "已完成",
-    tone: "success",
-    dot: "bg-success",
-    ping: false,
-  },
-  failed: {
-    label: "失败",
-    tone: "danger",
-    dot: "bg-danger",
-    ping: false,
-  },
-  cancelled: {
-    label: "已停止",
-    tone: "neutral",
-    dot: "bg-muted-foreground",
-    ping: false,
-  },
-  unknown: {
-    label: "未知",
-    tone: "neutral",
-    dot: "bg-muted-foreground",
-    ping: false,
-  },
+  running: { label: "运行中", tone: "warning", kind: "running" },
+  waiting_human: { label: "等待人工", tone: "danger", kind: "waiting" },
+  idle: { label: "空闲可续跑", tone: "success", kind: "idle" },
+  completed: { label: "已完成", tone: "success", kind: "done" },
+  failed: { label: "失败", tone: "danger", kind: "failed" },
+  cancelled: { label: "已停止", tone: "neutral", kind: "interrupted" },
+  unknown: { label: "未知", tone: "neutral", kind: "unknown" },
 };
 
 function stepStatusTone(status: string): BadgeTone {
@@ -189,23 +150,7 @@ export function BrowserSubagentStrip({
           className="gap-1 px-1.5 py-0 text-[10px] transition-colors"
           aria-live="polite"
         >
-          <span aria-hidden="true" className="relative flex size-1.5">
-            {meta.ping ? (
-              <span
-                className={cn(
-                  "absolute inline-flex h-full w-full animate-ping rounded-full opacity-70",
-                  meta.dot,
-                )}
-              />
-            ) : null}
-            <span
-              className={cn(
-                "relative inline-flex size-1.5 rounded-full transition-colors",
-                meta.dot,
-                meta.pulse && "animate-pulse",
-              )}
-            />
-          </span>
+          <StatusIcon kind={meta.kind} className="size-3" />
           {meta.label}
         </Badge>
         <span

@@ -1,37 +1,36 @@
 import type { SubagentSummary } from "@braid/protocol-ts";
 import { type Translate, translate, useT } from "@/lib/i18n";
-import { cn } from "@/lib/utils";
 import type { BadgeTone } from "../ui/badge";
-import { RunningActivity } from "./running-activity";
+import { StatusIcon, type StatusIconKind } from "./status-icon";
 
 const STATUS_TONE: Record<
   SubagentSummary["status"],
-  { label: string; tone: BadgeTone; dot: string }
+  { label: string; tone: BadgeTone; kind: StatusIconKind }
 > = {
   running: {
     label: "Running",
     tone: "info",
-    dot: "bg-accent",
+    kind: "running",
   },
   completed: {
     label: "Completed",
     tone: "success",
-    dot: "bg-success",
+    kind: "done",
   },
   failed: {
     label: "Failed",
     tone: "danger",
-    dot: "bg-danger",
+    kind: "failed",
   },
   cancelled: {
     label: "Stopped",
     tone: "warning",
-    dot: "bg-warning",
+    kind: "interrupted",
   },
   unknown: {
     label: "Unknown",
     tone: "neutral",
-    dot: "bg-muted-foreground",
+    kind: "unknown",
   },
 };
 
@@ -67,26 +66,18 @@ export function formatElapsed(
 export function SubagentStatusDot({ run }: { run: SubagentSummary }) {
   const t = useT();
   const status = statusOf(run);
-  if (run.status === "running") {
-    return (
-      <span
-        data-subagent-status
-        role="img"
-        aria-label={t(status.label)}
-        title={t(status.label)}
-        className="inline-flex shrink-0 items-center"
-      >
-        <RunningActivity />
-      </span>
-    );
-  }
   return (
     <span
       data-subagent-status
       role="img"
       aria-label={t(status.label)}
       title={t(status.label)}
-      className={cn("inline-block size-2 shrink-0 rounded-full", status.dot)}
-    />
+      className="inline-flex shrink-0 items-center"
+    >
+      <StatusIcon
+        kind={status.kind}
+        data-running-marker={run.status === "running" ? "" : undefined}
+      />
+    </span>
   );
 }

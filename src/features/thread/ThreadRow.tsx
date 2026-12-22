@@ -4,16 +4,10 @@ import {
   ArchiveRestore,
   ArrowLeftRight,
   Brain,
-  Check,
-  CirclePause,
-  Clock,
   Copy,
   GitBranch,
   GitFork,
-  GitMerge,
   Laptop,
-  ListOrdered,
-  PenLine,
   Pin,
 } from "lucide-react";
 import {
@@ -25,7 +19,10 @@ import {
   useState,
 } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
-import { RunningActivity } from "@/components/agentic/running-activity";
+import {
+  StatusIcon,
+  type StatusIconKind,
+} from "@/components/agentic/status-icon";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
@@ -37,11 +34,7 @@ import {
   threadCopyValue,
 } from "./ThreadActionsMenu";
 import { type ThreadErrorHint, ThreadErrorPeek } from "./ThreadErrorPeek";
-import {
-  ProjectBadge,
-  providerDisplayName,
-  threadStatusLabel,
-} from "./thread-card-meta";
+import { providerDisplayName, threadStatusLabel } from "./thread-card-meta";
 import { type StatusDot, threadDisplayTitle } from "./thread-sections";
 
 const MONTHS = [
@@ -66,12 +59,6 @@ const DAY_MS = 86_400_000;
 /** Persisted activity timestamps before this are fixture sentinels, not dates. */
 const MIN_ACTIVITY_MS = 946_684_800_000;
 
-const DOT_CLASS: Record<Exclude<StatusDot, "none">, string> = {
-  danger: "bg-danger",
-  warning: "bg-warning",
-  accent: "bg-accent",
-};
-
 type CardMark =
   | "conflict"
   | "waiting_approval"
@@ -90,12 +77,21 @@ const MARK_LABELS: Record<CardMark, string> = {
 };
 
 const MARK_TONES: Record<CardMark, string> = {
-  conflict: "bg-danger-surface text-danger",
-  waiting_approval: "bg-warning-surface text-warning",
-  queued: "bg-accent/15 text-accent",
-  draft: "bg-surface-raised text-muted-foreground",
-  done: "bg-success-surface text-success",
-  interrupted: "bg-surface-raised text-muted-foreground",
+  conflict: "text-danger",
+  waiting_approval: "text-warning",
+  queued: "text-muted-foreground",
+  draft: "text-muted-foreground",
+  done: "text-success",
+  interrupted: "text-warning",
+};
+
+const MARK_ICON_KIND: Record<CardMark, StatusIconKind> = {
+  conflict: "conflict",
+  waiting_approval: "waiting",
+  queued: "queued",
+  draft: "draft",
+  done: "done",
+  interrupted: "interrupted",
 };
 
 /** The chip label of one mark; only a queue carries a count. */
@@ -114,11 +110,11 @@ function cardMarkLabel(
 }
 
 /**
- * Compact card mark: a red merge conflict, an orange clock while the host waits
- * for an approval, an accent queue count, a neutral unsent draft, a green check
- * once a finished run has not been opened yet, and a muted pause mark for a run
- * a host restart ended. The visual is a single icon; the label stays available
- * to assistive tech and the hover title.
+ * Compact card mark drawn with the shared circular status glyph language: a
+ * dashed ring for a draft, a neutral spinner for queued turns, an amber ring
+ * for waiting approval, a green check ring for finished runs, ringed alert
+ * glyphs for conflicts, and a paused amber ring for restart interruptions. The
+ * label stays available to assistive tech and the hover title.
  */
 function CardMarkChip({
   mark,
@@ -129,18 +125,6 @@ function CardMarkChip({
   queuedCount: number;
   targetBranch: string;
 }) {
-  const Icon =
-    mark === "conflict"
-      ? GitMerge
-      : mark === "waiting_approval"
-        ? Clock
-        : mark === "queued"
-          ? ListOrdered
-          : mark === "draft"
-            ? PenLine
-            : mark === "done"
-              ? Check
-              : CirclePause;
   const t = useT();
   const title =
     mark === "conflict"
@@ -161,11 +145,11 @@ function CardMarkChip({
       data-thread-run-state={mark}
       title={title}
       className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-full leading-none",
+        "inline-flex shrink-0 items-center justify-center leading-none",
         MARK_TONES[mark],
       )}
     >
-      <Icon aria-hidden="true" className="size-3" />
+      <StatusIcon kind={MARK_ICON_KIND[mark]} />
       <span className="sr-only">{cardMarkLabel(mark, queuedCount, t)}</span>
     </span>
   );
@@ -415,22 +399,37 @@ export function ThreadRow({
       : mark === "conflict"
         ? t("Merge conflict")
         : cardMarkLabel(mark, queuedCount, t);
+  const previewStatusIcon: StatusIconKind =
+    mark !== null
+      ? MARK_ICON_KIND[mark]
+      : displayStatus === "preparing" || displayStatus === "working"
+        ? "running"
+        : displayStatus === "waiting_approval"
+          ? "waiting"
+          : displayStatus === "interrupted"
+            ? "interrupted"
+            : displayStatus === "error" || displayStatus === "auth_required"
+              ? "failed"
+              : displayStatus === "unknown"
+                ? "unknown"
+                : "idle";
   // A queued or drafted conversation may still be working, so those marks keep
   // the breathing dot beside them; every other mark replaces it.
   const showsLeadingStatusDot =
     mark === null || mark === "queued" || mark === "draft";
-  // A running row breathes instead of painting a static accent dot.
+  // Running rows spin the same amber ring used everywhere else; stale warning
+  // and failed rows keep the shared ring glyphs with their data-status-signal.
   const statusSignal =
     effectiveStatusDot === "none" ? null : effectiveStatusDot === "accent" ? (
-      <RunningActivity />
+      <StatusIcon
+        kind="running"
+        data-status-signal="accent"
+        data-running-marker=""
+      />
     ) : (
-      <span
-        aria-hidden="true"
+      <StatusIcon
+        kind={effectiveStatusDot === "danger" ? "failed" : "waiting"}
         data-status-signal={effectiveStatusDot}
-        className={cn(
-          "size-1.5 shrink-0 rounded-full",
-          DOT_CLASS[effectiveStatusDot],
-        )}
       />
     );
   // The error peek renders its dot as a sibling button instead of nesting it
@@ -499,7 +498,6 @@ export function ThreadRow({
       <dl className="flex flex-col gap-1.5 text-xs text-muted-foreground">
         <div className="flex items-center gap-2">
           <dt className="sr-only">{t("Project")}</dt>
-          <ProjectBadge projectId={projectId} projectName={projectName} />
           <dd className="min-w-0 truncate">{projectName}</dd>
         </div>
         <div className="flex items-center gap-2">
@@ -577,19 +575,7 @@ export function ThreadRow({
         {showStatusInPreview ? (
           <div className="flex items-center gap-2">
             <dt className="sr-only">{t("Status")}</dt>
-            {effectiveStatusDot === "accent" ? (
-              <RunningActivity className="mx-1" />
-            ) : (
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "mx-1 size-1.5 shrink-0 rounded-full",
-                  effectiveStatusDot === "none"
-                    ? "bg-muted-foreground"
-                    : DOT_CLASS[effectiveStatusDot],
-                )}
-              />
-            )}
+            <StatusIcon kind={previewStatusIcon} />
             <dd className="min-w-0 truncate">{previewStatusLabel}</dd>
           </div>
         ) : null}
@@ -610,11 +596,7 @@ export function ThreadRow({
   ) : showsLeadingStatusDot ? (
     (inlineStatusSignal ??
     (effectiveStatusDot === "none" ? (
-      <Check
-        aria-hidden="true"
-        data-idle-mark
-        className="size-3 shrink-0 text-success/70"
-      />
+      <StatusIcon kind="idle" data-idle-mark="" />
     ) : null))
   ) : null;
 
@@ -622,7 +604,6 @@ export function ThreadRow({
     hideProjectBadge || compact ? null : (
       <span className="flex h-5 w-full items-center justify-between gap-2">
         <span className="flex min-w-0 items-center gap-1.5">
-          <ProjectBadge projectId={projectId} projectName={projectName} />
           <span className="min-w-0 truncate text-[11px] leading-none text-muted-foreground">
             {projectName}
           </span>
@@ -703,6 +684,7 @@ export function ThreadRow({
         onContextMenu={(event) => onContextMenu?.(thread, event)}
         className={cn(
           "group relative mx-1 rounded-xl border border-transparent transition-colors",
+          editing ? "cursor-text" : "cursor-pointer",
           multiSelected
             ? "bg-accent/15 ring-1 ring-inset ring-accent/40"
             : selected
@@ -865,16 +847,13 @@ export function ThreadRow({
               setPeekOpen((open) => !open);
             }}
             className={cn(
-              "absolute z-10 flex size-2 items-center justify-center rounded-full",
-              "left-2.5",
-              hideProjectBadge || compact ? "top-3" : "top-[38px]",
+              "absolute z-10 inline-flex items-center justify-center rounded-full",
+              "left-[7px]",
+              hideProjectBadge || compact ? "top-[9px]" : "top-[29px]",
               "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
             )}
           >
-            <span
-              aria-hidden="true"
-              className="size-1.5 rounded-full bg-danger"
-            />
+            <StatusIcon kind="failed" />
           </button>
         ) : null}
 

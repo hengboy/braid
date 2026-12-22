@@ -15,14 +15,14 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-pinned, non-working thread of the project, newest first. */
+  /** Every non-archived, non-pinned thread of the project, newest first. */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
   statusDot: StatusDot;
 };
 
-/** Project groups plus the global pinned, working and archived lists. */
+/** Project groups plus the global pinned and archived lists. */
 export type ProjectGroups = {
   groups: ProjectGroup[];
   /**
@@ -30,11 +30,6 @@ export type ProjectGroups = {
    * Pinned section, newest pin first.
    */
   pinned: Thread[];
-  /**
-   * Conversations that left their project group for the Working section, newest
-   * creation first: in-flight runs and restart-interrupted runs.
-   */
-  working: Thread[];
   archived: Thread[];
 };
 
@@ -56,16 +51,6 @@ export function isRunInFlight(status: Thread["status"]): boolean {
  */
 export function isRestartInterrupted(status: Thread["status"]): boolean {
   return status === "interrupted";
-}
-
-/**
- * Whether one thread keeps its card in the Working section. A run still in
- * flight belongs there by definition, and a restart-interrupted run stays beside
- * it so the work that was underway before a restart is still in the list the
- * reader was watching instead of silently dropping into its project group.
- */
-export function isWorkingSectionStatus(status: Thread["status"]): boolean {
-  return isRunInFlight(status) || isRestartInterrupted(status);
 }
 
 /**
@@ -156,24 +141,6 @@ export function nextArchivedCount(shown: number): number {
  */
 export function newestFirst(threads: Thread[]): Thread[] {
   return [...threads].sort((left, right) => right.updated_at - left.updated_at);
-}
-
-/**
- * Newest creation first, independent of activity.
- *
- * Thread identifiers are UUIDv7 (a recorded runtime invariant), so descending
- * identifier order is creation order. Unlike `updated_at`, which advances with
- * every committed run event, that order never changes when a row is refreshed,
- * so the Working section keeps its arrangement while runs keep producing
- * activity.
- */
-export function newestCreatedFirst(threads: Thread[]): Thread[] {
-  return [...threads].sort((left, right) => {
-    if (left.thread_id === right.thread_id) {
-      return 0;
-    }
-    return left.thread_id < right.thread_id ? 1 : -1;
-  });
 }
 
 /**
@@ -316,8 +283,8 @@ function projectGroup(
  * Groups every visible project in display order, including projects with no
  * listed conversations. Archived rows leave their project for one global
  * archived list, pinned rows leave their project for one top-most pinned list,
- * an in-flight row and a restart-interrupted row leave their project for one
- * global working list, and No Project sorts last.
+ * in-flight and restart-interrupted rows stay under their own project, and No
+ * Project sorts last. Each project keeps its threads newest-activity-first.
  */
 export function buildProjectGroups(
   projects: Project[],
@@ -326,7 +293,6 @@ export function buildProjectGroups(
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const pinned: Thread[] = [];
-  const working: Thread[] = [];
   const archived: Thread[] = [];
 
   for (const thread of threads) {
@@ -336,10 +302,6 @@ export function buildProjectGroups(
     }
     if (thread.pinned_at !== null && thread.pinned_at !== undefined) {
       pinned.push(thread);
-      continue;
-    }
-    if (isWorkingSectionStatus(thread.status)) {
-      working.push(thread);
       continue;
     }
     const rows = byProject.get(thread.project_id) ?? [];
@@ -375,7 +337,6 @@ export function buildProjectGroups(
   return {
     groups,
     pinned: orderPinnedThreads(pinned),
-    working: newestCreatedFirst(working),
     archived: newestFirst(archived),
   };
 }

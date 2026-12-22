@@ -48,13 +48,8 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
-  canonicalQuotaProviderId,
-  PickerQuotaDetails,
   PickerQuotaFooter,
-  PickerQuotaSummary,
   type ProviderQuotaHttp,
-  quotaPickerHasDetails,
-  quotaPickerPlanLabel,
   useProviderQuotas,
 } from "../provider-quota";
 import {
@@ -463,7 +458,7 @@ const PICKER_RAIL =
   "flex w-[54px] shrink-0 flex-col items-center gap-1 border-r border-border bg-surface-muted/40 px-0 py-2";
 
 const PICKER_RAIL_OPTION =
-  "group/agent relative flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-[9px] transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
+  "relative flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-[9px] transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 
 const PICKER_HEADING =
   "flex shrink-0 items-center gap-1.5 px-3 pb-1.5 min-h-[26px]";
@@ -829,6 +824,10 @@ export function Composer({
     )
     .sort((a, b) => compareModelLabels(a.model, b.model));
   const activeAgent = agents.find((agent) => agent.id === modelGroup);
+  const quotaFooterAgent =
+    modelGroup === "favorites"
+      ? (agents.find((agent) => agent.id === providerId) ?? activeAgent)
+      : (activeAgent ?? agents.find((agent) => agent.id === providerId));
   const groupRows: { agent: AgentGroup; model: AgentModel }[] =
     modelGroup === "favorites"
       ? favoriteRows
@@ -848,26 +847,6 @@ export function Composer({
     modelGroup === "favorites"
       ? t("Favorite Models")
       : (activeAgent?.label ?? t("Models"));
-  const activeQuotaCanonical =
-    quotaActive && modelGroup !== "favorites"
-      ? canonicalQuotaProviderId(modelGroup)
-      : null;
-  const activeQuotaSnapshot =
-    activeQuotaCanonical !== null
-      ? quota.data?.snapshots.find(
-          (snapshot) =>
-            canonicalQuotaProviderId(snapshot.provider_id) ===
-            activeQuotaCanonical,
-        )
-      : undefined;
-  const activePlanLabel =
-    quotaActive && modelGroup !== "favorites"
-      ? quotaPickerPlanLabel(activeQuotaSnapshot)
-      : null;
-  const activeShowQuotaLine =
-    quotaActive &&
-    activeQuotaCanonical !== null &&
-    (activeQuotaSnapshot !== undefined || quota.isLoading);
   const effortAgent = agents.find(
     (agent) => agent.id === effortModel?.providerId,
   );
@@ -1510,21 +1489,6 @@ export function Composer({
     favorites?: boolean;
   }) => {
     const selected = options.id === modelGroup;
-    const canonical = options.favorites
-      ? null
-      : canonicalQuotaProviderId(options.id);
-    const quotaSnapshot =
-      quotaActive && canonical
-        ? quota.data?.snapshots.find(
-            (snapshot) =>
-              canonicalQuotaProviderId(snapshot.provider_id) === canonical,
-          )
-        : undefined;
-    const showQuotaLine =
-      quotaActive &&
-      canonical !== null &&
-      (quotaSnapshot !== undefined || quota.isLoading);
-    const planLabel = quotaActive ? quotaPickerPlanLabel(quotaSnapshot) : null;
     const needsAttention =
       !options.favorites &&
       (options.health === "unauthenticated" || options.health === "error");
@@ -1586,43 +1550,6 @@ export function Composer({
             title={t("This agent needs attention")}
             className="absolute right-0.5 bottom-0.5 size-1.5 rounded-full bg-danger"
           />
-        ) : null}
-        {!options.favorites && (planLabel || showQuotaLine) ? (
-          <div
-            data-agent-quota-card=""
-            className="pointer-events-none invisible absolute top-1/2 left-[42px] z-40 w-[17rem] -translate-y-1/2 rounded-md border border-border-strong bg-surface-raised p-2 text-left opacity-0 shadow-2xl transition-opacity group-hover/agent:pointer-events-auto group-hover/agent:visible group-hover/agent:opacity-100 group-focus-within/agent:pointer-events-auto group-focus-within/agent:visible group-focus-within/agent:opacity-100"
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-sm font-medium text-foreground">
-                {options.label}
-              </span>
-              {planLabel ? (
-                <span
-                  data-picker-plan-label={planLabel}
-                  className="shrink-0 rounded-full border border-border bg-surface-muted px-1.5 text-[9.5px] leading-4 text-muted-foreground"
-                >
-                  {planLabel}
-                </span>
-              ) : null}
-              {quotaActive &&
-              quotaSnapshot &&
-              quotaPickerHasDetails(quotaSnapshot) ? (
-                <PickerQuotaDetails
-                  snapshot={quotaSnapshot}
-                  nowMs={quota.nowMs}
-                />
-              ) : null}
-            </span>
-            {showQuotaLine ? (
-              <span className="block min-w-0 pl-[26px]">
-                <PickerQuotaSummary
-                  snapshot={quotaSnapshot}
-                  loading={quota.isLoading}
-                  nowMs={quota.nowMs}
-                />
-              </span>
-            ) : null}
-          </div>
         ) : null}
         {options.favorites ? (
           <span className="sr-only">{favoriteRows.length}</span>
@@ -2953,37 +2880,12 @@ export function Composer({
                             ? ` · ${t("Matching {count}", { count: visibleRows.length })}`
                             : ""}
                         </span>
-                        {activePlanLabel ? (
-                          <span
-                            data-picker-plan-label={activePlanLabel}
-                            className="shrink-0 rounded-full border border-border bg-surface-muted px-1.5 text-[9.5px] leading-4 text-muted-foreground"
-                          >
-                            {activePlanLabel}
-                          </span>
-                        ) : null}
                         <span className="ml-auto min-w-0 truncate text-[10px] text-muted-foreground">
                           {t("Current: {model}", {
                             model: selectedModelLabel,
                           })}
                         </span>
-                        {quotaActive &&
-                        activeQuotaSnapshot &&
-                        quotaPickerHasDetails(activeQuotaSnapshot) ? (
-                          <PickerQuotaDetails
-                            snapshot={activeQuotaSnapshot}
-                            nowMs={quota.nowMs}
-                          />
-                        ) : null}
                       </div>
-                      {activeShowQuotaLine ? (
-                        <div className="-mt-1 min-w-0 shrink-0 px-3 pb-1.5 pl-[31px]">
-                          <PickerQuotaSummary
-                            snapshot={activeQuotaSnapshot}
-                            loading={quota.isLoading}
-                            nowMs={quota.nowMs}
-                          />
-                        </div>
-                      ) : null}
                       <div className={PICKER_COLUMNS}>
                         <div
                           ref={modelsRef}
@@ -3042,6 +2944,14 @@ export function Composer({
                   {quotaActive ? (
                     <PickerQuotaFooter
                       quota={quota}
+                      agent={
+                        quotaFooterAgent
+                          ? {
+                              providerId: quotaFooterAgent.id,
+                              label: quotaFooterAgent.label,
+                            }
+                          : null
+                      }
                       onOpenUsage={
                         onOpenUsage
                           ? () => {

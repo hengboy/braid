@@ -459,7 +459,7 @@ async function lastSearchCall(client: FakeClient): Promise<unknown[]> {
 
 /**
  * The project-grouped contract uses `data-folder-header` buttons named by the
- * project, `data-inbox-section` regions for Pinned/Working/Archived, and rows
+ * project, `data-inbox-section` regions for Pinned/Archived, and rows
  * carrying `[data-thread-card][data-thread-id]`. Archived sits outside the
  * scroll area.
  */
@@ -1554,31 +1554,23 @@ describe("project groups, sections and row interactions", () => {
     const activeIds = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    expect(activeIds).toEqual(["a2", "b1", "s1"]);
+    // In-flight rows stay under their project header in newest-activity order.
+    expect(activeIds).toEqual(["a1", "a2", "b1", "s1"]);
+    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
+    expect(
+      list.querySelector('#project-threads-proj-a [data-thread-id="a1"]'),
+    ).not.toBeNull();
     // Grouped active cards omit the redundant project header badge/label while
-    // also dropping the per-card host footer; cross-project Working cards
-    // retain the project badge.
+    // also dropping the per-card host footer.
+    expect(card("a2")).toHaveClass("cursor-pointer");
     expect(card("a2").querySelector("[data-project-badge]")).toBeNull();
     expect(card("a2")).not.toHaveTextContent("Local Host");
     expect(card("a2").querySelector("[data-agent-logo]")).not.toBeNull();
-    expect(
-      card("a1").querySelector('[data-project-badge="proj-a"]'),
-    ).not.toBeNull();
-    expect(inRegion("Working", "a1")).toBe(true);
-    // The Working header's accent signal is the breathing bars, and the running
-    // card repeats them instead of painting the old static blue dot.
-    const headerMarker = section("Working")
-      .querySelector("[data-section-title]")
-      ?.parentElement?.querySelector("[data-running-marker]");
-    expect(headerMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(
-      3,
-    );
+    expect(card("a1").querySelector("[data-project-badge]")).toBeNull();
+    // The running card carries the shared spinning status ring in its leading
+    // status slot.
     const runCardMarker = card("a1").querySelector("[data-running-marker]");
-    expect(runCardMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(
-      3,
-    );
-    // The card marker sits in the content column's leading slot, aligned with
-    // the project badge on the row above.
+    expect(runCardMarker).toHaveAttribute("data-status-ring", "running");
     expect(runCardMarker?.parentElement?.getAttribute("class")).toContain(
       "w-2",
     );
@@ -1710,11 +1702,12 @@ describe("project groups, sections and row interactions", () => {
         row.getAttribute("data-thread-id"),
       ),
     ).toEqual(["beta-pinned-run", "beta-pinned", "alpha-pinned"]);
-    // Cross-project Pinned cards keep the project badge.
+    // Cross-project Pinned cards keep the project name but no project icon.
     expect(
-      card("alpha-pinned").querySelector('[data-project-badge="proj-a"]'),
-    ).not.toBeNull();
-    // Pinned rows leave their project group.
+      card("alpha-pinned").querySelector("[data-project-badge]"),
+    ).toBeNull();
+    expect(card("alpha-pinned")).toHaveTextContent("Alpha");
+    // Pinned rows leave their project group while in-flight rows stay there.
     const alphaGroup = listScroller().querySelector("#project-threads-proj-a");
     expect(
       alphaGroup?.querySelector('[data-thread-id="alpha-pinned"]'),
@@ -1722,8 +1715,8 @@ describe("project groups, sections and row interactions", () => {
     expect(
       alphaGroup?.querySelector('[data-thread-id="alpha-live"]'),
     ).not.toBeNull();
-    // A pinned interrupted row keeps its run chip in Pinned instead of
-    // leaving for the Working section.
+    // A pinned interrupted row keeps its run chip in Pinned; unpinned rows
+    // rejoin their own project groups.
     expect(
       card("beta-pinned-run").querySelector(
         '[data-thread-run-state="interrupted"]',
@@ -1749,12 +1742,12 @@ describe("project groups, sections and row interactions", () => {
         ),
       ).not.toBeNull(),
     );
-    // An unpinned interrupted row rejoins the Working section instead.
+    // An unpinned interrupted row rejoins its project group instead.
     await unpin("beta-pinned-run");
     await waitFor(() =>
       expect(
         listScroller().querySelector(
-          '[data-inbox-section="working"] [data-thread-id="beta-pinned-run"]',
+          '#project-threads-proj-b [data-thread-id="beta-pinned-run"]',
         ),
       ).not.toBeNull(),
     );
@@ -1878,7 +1871,7 @@ describe("project groups, sections and row interactions", () => {
     const runMarker = card("archived-running").querySelector(
       "[data-running-marker]",
     );
-    expect(runMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(3);
+    expect(runMarker).toHaveAttribute("data-status-ring", "running");
     expect(
       card("archived-idle").querySelector("[data-running-marker]"),
     ).toBeNull();
@@ -1961,7 +1954,7 @@ describe("project groups, sections and row interactions", () => {
     }
   });
 
-  it("moves in-flight cards into a bottom Working section and marks completed runs Done", async () => {
+  it("keeps in-flight cards in their project group and marks completed runs Done", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -1996,28 +1989,21 @@ describe("project groups, sections and row interactions", () => {
     });
 
     const list = listScroller();
-    const working = section("Working");
-    expect(list.lastElementChild).toBe(working);
-    expect(working).toHaveAttribute("data-inbox-section", "working");
+    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
+    expect(list.querySelector('[data-inbox-section="working"]')).toBeNull();
     expect(
-      [...working.querySelectorAll("[data-thread-card]")].map((row) =>
-        row.getAttribute("data-thread-id"),
-      ),
-    ).toEqual(["run", "ask"]);
-    expect(
-      list.querySelector('#sidebar-threads-list [data-thread-id="run"]'),
-    ).toBeNull();
-    expect(
-      list.querySelector('#sidebar-threads-list [data-thread-id="idle"]'),
-    ).not.toBeNull();
+      [
+        ...list.querySelectorAll("#project-threads-proj-a [data-thread-card]"),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual(["run", "ask", "idle"]);
 
     // A plain working run carries no card chip; the Waiting approval card
-    // shows the orange icon-and-text chip instead of a duplicate status dot.
+    // shows the amber waiting ring instead of a duplicate status dot.
     expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
 
-    // The running row marks itself with the breathing bars, not a static dot.
+    // The running row marks itself with the shared spinning status ring.
     const runMarker = card("run").querySelector("[data-running-marker]");
-    expect(runMarker?.querySelectorAll(".braid-running-bar")).toHaveLength(3);
+    expect(runMarker).toHaveAttribute("data-status-ring", "running");
     const waitingChip = card("ask").querySelector(
       '[data-thread-run-state="waiting_approval"]',
     );
@@ -2026,7 +2012,7 @@ describe("project groups, sections and row interactions", () => {
     expect(waitingChip?.className).toContain("text-warning");
     expect(card("ask").querySelector("[data-status-signal]")).toBeNull();
 
-    // A finished run leaves Working, rejoins its project group and shows Done.
+    // A finished run stays in its project group and shows the Done ring.
     act(() => {
       client.store.applyEvent(HOST_ID, {
         seq: 750,
@@ -2043,11 +2029,19 @@ describe("project groups, sections and row interactions", () => {
         },
       });
     });
-    await waitFor(() => expect(inRegion("Working", "run")).toBe(false));
-    expect(inRegion("Working", "ask")).toBe(true);
+    await waitFor(() =>
+      expect(
+        card("run").querySelector('[data-thread-run-state="done"]'),
+      ).not.toBeNull(),
+    );
     expect(
-      list.querySelector('#sidebar-threads-list [data-thread-id="run"]'),
+      list.querySelector('#project-threads-proj-a [data-thread-id="run"]'),
     ).not.toBeNull();
+    expect(
+      [
+        ...list.querySelectorAll("#project-threads-proj-a [data-thread-card]"),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual(["run", "ask", "idle"]);
     const doneChip = card("run").querySelector(
       '[data-thread-run-state="done"]',
     );
@@ -2159,7 +2153,7 @@ describe("project groups, sections and row interactions", () => {
     expect(card("run").querySelector("[data-running-marker]")).toBeNull();
   });
 
-  it("keeps a restart-interrupted card in the Working section with its own chip", async () => {
+  it("keeps a restart-interrupted card under its project with its own chip", async () => {
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
@@ -2184,22 +2178,22 @@ describe("project groups, sections and row interactions", () => {
       expect(card("idle")).not.toBeNull();
     });
 
-    // The restart-interrupted row leaves its project group for Working, exactly
-    // like the in-flight row that survived in the reader's list before a restart.
-    expect(inRegion("Working", "stopped")).toBe(true);
+    expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
     expect(
       listScroller().querySelector(
-        '#sidebar-threads-list [data-thread-id="stopped"]',
-      ),
-    ).toBeNull();
-    expect(
-      listScroller().querySelector(
-        '#sidebar-threads-list [data-thread-id="idle"]',
+        '#project-threads-proj-a [data-thread-id="stopped"]',
       ),
     ).not.toBeNull();
+    expect(
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual(["stopped", "idle"]);
 
     // The card names the restart instead of quietly looking like a finished run,
-    // and the chip replaces the redundant warning dot.
+    // and the paused ring replaces the redundant warning dot.
     const chip = card("stopped").querySelector(
       '[data-thread-run-state="interrupted"]',
     );
@@ -2208,7 +2202,8 @@ describe("project groups, sections and row interactions", () => {
     expect(chip?.getAttribute("title")).toBe("Host restarted during this run");
     expect(card("stopped").querySelector("[data-status-signal]")).toBeNull();
 
-    // Sending the next message returns the conversation to the live section.
+    // Sending the next message swaps the chip for the running ring while the
+    // conversation stays under the same project.
     act(() => {
       client.store.applyEvent(HOST_ID, {
         seq: 770,
@@ -2230,7 +2225,14 @@ describe("project groups, sections and row interactions", () => {
         card("stopped").querySelector('[data-thread-run-state="interrupted"]'),
       ).toBeNull(),
     );
-    expect(inRegion("Working", "stopped")).toBe(true);
+    expect(
+      listScroller().querySelector(
+        '#project-threads-proj-a [data-thread-id="stopped"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      card("stopped").querySelector("[data-running-marker]"),
+    ).toHaveAttribute("data-status-ring", "running");
   });
 
   it("renders one card mark by conflict, queue, draft, done and interruption priority", async () => {
@@ -2276,7 +2278,10 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(queuedChip).not.toBeNull();
     expect(queuedChip).toHaveTextContent("Queued 2");
-    expect(queuedChip?.className).toContain("text-accent");
+    expect(queuedChip?.className).toContain("text-muted-foreground");
+    expect(
+      queuedChip?.querySelector('[data-status-ring="queued"]'),
+    ).not.toBeNull();
     expect(
       card("queued-row").querySelector("[data-running-marker]"),
     ).not.toBeNull();
@@ -2407,7 +2412,7 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
-  it("keeps the Working arrangement when opening a run refreshes its activity", async () => {
+  it("keeps in-flight project cards in newest-activity order when a run refreshes", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -2452,9 +2457,11 @@ describe("project groups, sections and row interactions", () => {
     renderApp(client);
     await waitFor(() => expect(card(olderId)).not.toBeNull());
     const order = () =>
-      [...section("Working").querySelectorAll("[data-thread-card]")].map(
-        (row) => row.getAttribute("data-thread-id"),
-      );
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id"));
     expect(order()).toEqual([newerId, olderId]);
 
     await user.click(
@@ -2467,9 +2474,11 @@ describe("project groups, sections and row interactions", () => {
           ?.getAttribute("aria-current"),
       ).toBe("true"),
     );
-    expect(order()).toEqual([newerId, olderId]);
+    // The refreshed activity moves the older run to the top of its project
+    // group, matching every other project conversation's ordering.
+    await waitFor(() => expect(order()).toEqual([olderId, newerId]));
 
-    // A run created afterwards still sorts by its own creation time.
+    // A run created afterwards sorts by its own newest activity time.
     const freshId = "018f0b6e-1c02-7000-8000-000000000003";
     act(() => {
       client.store.applyEvent(HOST_ID, {
@@ -2487,7 +2496,7 @@ describe("project groups, sections and row interactions", () => {
         },
       });
     });
-    await waitFor(() => expect(order()).toEqual([freshId, newerId, olderId]));
+    await waitFor(() => expect(order()).toEqual([freshId, olderId, newerId]));
   });
 
   it("keeps a Done mark across a remount until the row is opened", async () => {
@@ -2624,18 +2633,18 @@ describe("project groups, sections and row interactions", () => {
     expect(card("ar").querySelector("[data-project-badge]")).toBeNull();
     expect(card("ar").querySelector("[data-thread-host]")).toBeNull();
     // The archived row stays compact but never drops a live run signal.
-    expect(
-      card("ar")
-        .querySelector("[data-running-marker]")
-        ?.querySelectorAll(".braid-running-bar"),
-    ).toHaveLength(3);
+    expect(card("ar").querySelector("[data-running-marker]")).toHaveAttribute(
+      "data-status-ring",
+      "running",
+    );
     expect(within(card("ar")).queryByText("Alpha")).toBeNull();
     expect(card("ar").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card("ar").textContent).not.toMatch(/\bArchived\b/);
     expect(
       within(card("ar")).queryByRole("button", { name: "Archive thread" }),
     ).toBeNull();
-    expect(card("ac")).toHaveTextContent("Alpha");
+    expect(card("ac").querySelector("[data-project-badge]")).toBeNull();
+    expect(card("ac")).not.toHaveTextContent("Alpha");
     expect(card("ac").querySelector("[data-thread-host]")).toBeNull();
     expect(card("ac").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(within(section("Archived")).getByText("ar")).toBeInTheDocument();
@@ -2766,9 +2775,9 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(projectHeaderIcon).not.toBeNull();
     expect(projectHeaderIcon?.getAttribute("class")).toContain("lucide-folder");
-    // An in-flight row sits in the cross-project Working section, so it keeps
-    // its own project badge.
-    expect(row.querySelector('[data-project-badge="proj-tu"]')).not.toBeNull();
+    // An in-flight row stays under its project group, so it omits the
+    // redundant project badge on the card while the preview still names it.
+    expect(row.querySelector('[data-project-badge="proj-tu"]')).toBeNull();
     expect(row.querySelector("[data-thread-host]")).toBeNull();
     expect(row).not.toHaveTextContent("于起宇 的MacBook Pro");
     // Multi-agent sessions show overlapping title avatars plus one agent line

@@ -4,6 +4,7 @@ import type {
   ProviderQuotaWindow,
 } from "@braid/protocol-ts";
 import { LoaderCircle, RefreshCw } from "lucide-react";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -16,6 +17,7 @@ import {
   formatUsedWithReset,
   type QuotaTone,
   quotaLastUpdatedAge,
+  quotaPickerHasDetails,
   quotaPickerPlanLabel,
   quotaPickerStaleInlineNote,
   quotaRemainingPercent,
@@ -70,52 +72,6 @@ function meterBarToneClass(tone: QuotaTone): string {
       : "bg-success";
 }
 
-function meterTextToneClass(tone: QuotaTone): string {
-  return tone === "danger"
-    ? "text-danger"
-    : tone === "warning"
-      ? "text-warning"
-      : "text-foreground";
-}
-
-function QuotaMeter({ window }: { window: CompactQuotaWindow }) {
-  const t = useT();
-  const { tone, displayPercent } = window;
-  return (
-    <span
-      data-picker-quota-window=""
-      data-quota-tone={tone}
-      data-quota-low={tone === "danger" ? "true" : undefined}
-      data-quota-warning={tone === "warning" ? "true" : undefined}
-      className="flex min-w-0 flex-col gap-1"
-    >
-      <span className="flex min-w-0 items-baseline justify-between gap-1">
-        <span className="truncate text-[10px] leading-none text-muted-foreground">
-          {compactQuotaWindowLabel(window.minutes, t)}
-        </span>
-        <span
-          className={cn(
-            "shrink-0 text-[10px] leading-none font-medium tabular-nums",
-            meterTextToneClass(tone),
-          )}
-        >
-          {displayPercent}%
-        </span>
-      </span>
-      <span
-        data-picker-quota-track=""
-        className="block h-1 w-full overflow-hidden rounded-full bg-border"
-      >
-        <span
-          data-picker-quota-fill=""
-          className={cn("block h-full rounded-full", meterBarToneClass(tone))}
-          style={{ width: `${displayPercent}%` }}
-        />
-      </span>
-    </span>
-  );
-}
-
 export type PickerQuotaDetailsProps = {
   snapshot: ProviderQuotaSnapshot;
   /** Current time used to render reset and last-updated copy in the popup. */
@@ -155,7 +111,7 @@ export function PickerQuotaDetails({
         delay={120}
         data-picker-quota-info=""
         aria-label={t("More quota details")}
-        className="ml-auto inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] leading-none text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+        className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] leading-none text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
         onClick={(event) => {
           event.stopPropagation();
         }}
@@ -283,9 +239,9 @@ export type PickerQuotaSummaryProps = {
 };
 
 /**
- * Compact quota line under an agent's top line in the model picker: dual
- * window meters for ready or stale cached rows, a skeleton while loading and
- * a wrapped reason line otherwise.
+ * Compact inline agent quota line for the picker footer: per-window bars and
+ * remaining percentages for ready or stale cached rows, skeleton cells while
+ * loading and a wrapped status reason otherwise.
  */
 export function PickerQuotaSummary({
   snapshot,
@@ -298,16 +254,16 @@ export function PickerQuotaSummary({
       <span
         aria-hidden="true"
         data-picker-quota-summary="loading"
-        className="mt-1 grid min-w-0 grid-cols-2 gap-1.5"
+        className="inline-flex min-w-0 items-center gap-1.5"
       >
         {[0, 1].map((index) => (
           <span
             key={index}
             data-picker-quota-loading-cell=""
-            className="flex min-w-0 flex-col gap-1"
+            className="inline-flex min-w-0 items-center gap-1"
           >
-            <span className="block h-2.5 w-10 max-w-full animate-pulse rounded bg-surface-muted" />
-            <span className="block h-1 w-full animate-pulse rounded-full bg-surface-muted" />
+            <span className="block h-2.5 w-6 max-w-full animate-pulse rounded bg-surface-muted" />
+            <span className="block h-1 w-6 max-w-full animate-pulse rounded-full bg-surface-muted" />
           </span>
         ))}
       </span>
@@ -317,21 +273,78 @@ export function PickerQuotaSummary({
     return null;
   }
   const windows = compactQuotaWindows(snapshot);
+  const renderWindows = (dimmed = false) => (
+    <span
+      className={cn(
+        "inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1",
+        dimmed && "opacity-60",
+      )}
+    >
+      {windows.map((window) => {
+        const tone = window.tone;
+        return (
+          <span
+            key={window.minutes ?? "primary"}
+            data-picker-quota-window=""
+            data-quota-tone={tone}
+            data-quota-low={tone === "danger" ? "true" : undefined}
+            data-quota-warning={tone === "warning" ? "true" : undefined}
+            className="inline-flex items-center gap-1 whitespace-nowrap"
+          >
+            <span aria-hidden="true" className="opacity-40">
+              ·
+            </span>
+            <span
+              data-picker-quota-track=""
+              className="block h-1 w-[26px] shrink-0 overflow-hidden rounded-full bg-border"
+            >
+              <span
+                data-picker-quota-fill=""
+                className={cn(
+                  "block h-full rounded-full",
+                  tone === "danger"
+                    ? "bg-danger"
+                    : tone === "warning"
+                      ? "bg-warning"
+                      : "bg-success",
+                )}
+                style={{ width: `${window.displayPercent}%` }}
+              />
+            </span>
+            <span className="text-muted-foreground">
+              {compactQuotaWindowLabel(window.minutes, t)}
+            </span>
+            <b
+              className={cn(
+                "font-mono text-[9.5px] leading-none font-semibold",
+                tone === "danger"
+                  ? "text-danger"
+                  : tone === "warning"
+                    ? "text-warning"
+                    : "text-foreground/85",
+              )}
+            >
+              {window.displayPercent}%
+            </b>
+          </span>
+        );
+      })}
+    </span>
+  );
   if (snapshot.status === "ready") {
     if (windows.length === 0) {
       return (
-        <span className="mt-1 flex min-w-0 items-start gap-1 text-[10px] leading-snug">
+        <span
+          data-picker-quota-summary="ready"
+          data-picker-quota-status=""
+          className="inline-flex min-w-0 items-center gap-1 text-[10px] leading-snug"
+        >
           <span
             aria-hidden="true"
             data-picker-quota-dot="muted"
-            className="mt-[3px] size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
+            className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
           />
-          <span
-            aria-hidden="true"
-            data-picker-quota-summary="ready"
-            data-picker-quota-status=""
-            className="min-w-0 flex-1 text-muted-foreground"
-          >
+          <span aria-hidden="true" className="min-w-0 text-muted-foreground">
             {t("Ready")}
           </span>
         </span>
@@ -340,11 +353,9 @@ export function PickerQuotaSummary({
     return (
       <span
         data-picker-quota-summary="ready"
-        className="mt-1 grid min-w-0 grid-cols-2 gap-1.5"
+        className="inline-flex min-w-0 items-center"
       >
-        {windows.map((window) => (
-          <QuotaMeter key={window.minutes ?? "primary"} window={window} />
-        ))}
+        {renderWindows()}
       </span>
     );
   }
@@ -352,21 +363,17 @@ export function PickerQuotaSummary({
     return (
       <span
         data-picker-quota-summary="stale"
-        className="mt-1 flex min-w-0 flex-col gap-1"
+        className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1"
       >
-        <span className="grid min-w-0 grid-cols-2 gap-1.5 opacity-60">
-          {windows.map((window) => (
-            <QuotaMeter key={window.minutes ?? "primary"} window={window} />
-          ))}
-        </span>
-        <span className="flex min-w-0 items-start gap-1">
+        {renderWindows(true)}
+        <span className="inline-flex min-w-0 items-center gap-1">
           <span
             aria-hidden="true"
-            className="mt-[3px] size-1.5 shrink-0 rounded-full bg-danger"
+            className="size-1.5 shrink-0 rounded-full bg-danger"
           />
           <span
             data-picker-quota-stale-note=""
-            className="min-w-0 flex-1 text-[10px] leading-snug text-danger/80"
+            className="min-w-0 text-[10px] leading-snug text-danger/80"
           >
             {quotaPickerStaleInlineNote(snapshot.updated_at, nowMs, t)}
           </span>
@@ -384,12 +391,25 @@ export function PickerQuotaSummary({
         ? "warning"
         : "muted";
   return (
-    <span className="mt-1 flex min-w-0 flex-wrap items-start gap-1 text-[10px] leading-snug">
+    <span
+      data-picker-quota-summary={snapshot.status}
+      data-picker-quota-status=""
+      title={reason}
+      className={cn(
+        "inline-flex min-w-0 items-center gap-1 text-[10px] leading-snug whitespace-normal",
+        snapshot.status === "error"
+          ? "text-danger"
+          : snapshot.status === "api_key_only" ||
+              snapshot.status === "auth_required"
+            ? "text-warning"
+            : "text-muted-foreground",
+      )}
+    >
       <span
         aria-hidden="true"
         data-picker-quota-dot={dotTone}
         className={cn(
-          "mt-[3px] size-1.5 shrink-0 rounded-full",
+          "size-1.5 shrink-0 rounded-full",
           dotTone === "danger"
             ? "bg-danger"
             : dotTone === "warning"
@@ -397,23 +417,7 @@ export function PickerQuotaSummary({
               : "bg-muted-foreground/40",
         )}
       />
-      <span
-        aria-hidden="true"
-        data-picker-quota-summary={snapshot.status}
-        data-picker-quota-status=""
-        title={reason}
-        className={cn(
-          "min-w-0 flex-1 text-[10px] leading-snug break-words whitespace-normal",
-          snapshot.status === "error"
-            ? "text-danger"
-            : snapshot.status === "api_key_only" ||
-                snapshot.status === "auth_required"
-              ? "text-warning"
-              : "text-muted-foreground",
-        )}
-      >
-        {summaryText}
-      </span>
+      <span className="min-w-0 whitespace-normal">{summaryText}</span>
     </span>
   );
 }
@@ -421,6 +425,11 @@ export function PickerQuotaSummary({
 export type PickerQuotaFooterProps = {
   quota: ProviderQuotasController;
   onOpenUsage?: () => void;
+  /** Selected agent whose remaining quota is shown at the footer's left. */
+  agent?: {
+    providerId: string;
+    label: string;
+  } | null;
 };
 
 /**
@@ -431,12 +440,26 @@ export type PickerQuotaFooterProps = {
 export function PickerQuotaFooter({
   quota,
   onOpenUsage,
+  agent = null,
 }: PickerQuotaFooterProps) {
   const t = useT();
   const data = quota.data;
   const snapshots = data?.snapshots ?? [];
   const loading = quota.isLoading && !data;
   const unavailable = quota.isError && !data;
+  const focusCanonical = agent
+    ? canonicalQuotaProviderId(agent.providerId)
+    : null;
+  const focusSnapshot =
+    focusCanonical !== null
+      ? snapshots.find(
+          (snapshot) =>
+            canonicalQuotaProviderId(snapshot.provider_id) === focusCanonical,
+        )
+      : undefined;
+  const focusPlanLabel = quotaPickerPlanLabel(focusSnapshot);
+  const showFocusQuota =
+    agent !== null && (focusSnapshot !== undefined || quota.isLoading);
   const hasError =
     quota.refreshFailed ||
     snapshots.some((snapshot) => snapshot.status === "error");
@@ -475,52 +498,83 @@ export function PickerQuotaFooter({
     null,
   );
   const updated = quotaUpdatedAge(latestUpdatedAt, quota.nowMs, t);
+  const cacheNote = t("Reuses cache for 1 min · checks every 5 min while open");
+  const freshnessTitle = [updated, cacheNote].filter(Boolean).join(" · ");
   const refreshDisabled = quota.refreshing;
   const refreshLabel = quota.refreshing ? t("Refreshing…") : t("Refresh quota");
 
   return (
     <div
       data-picker-quota-footer=""
-      className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-2 py-1.5 text-[10px] text-muted-foreground"
+      className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-t border-border bg-surface-muted/45 px-2.5 py-1.5 text-[10px] text-muted-foreground"
     >
-      {unavailable ? (
-        <>
-          <span
-            aria-hidden="true"
-            data-picker-quota-dot="error"
-            className="size-1.5 shrink-0 rounded-full bg-danger"
+      {agent ? (
+        <div
+          data-picker-quota-agent=""
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1"
+        >
+          <AgentLogo
+            providerId={agent.providerId}
+            className="size-4 shrink-0 text-foreground/85"
           />
-          <span>{t("Quota unavailable")}</span>
+          <span className="shrink-0 font-semibold whitespace-nowrap text-foreground/85">
+            {agent.label}
+          </span>
+          {focusPlanLabel ? (
+            <span
+              data-picker-plan-label={focusPlanLabel}
+              className="shrink-0 whitespace-nowrap text-muted-foreground"
+            >
+              {focusPlanLabel}
+            </span>
+          ) : null}
+          {showFocusQuota ? (
+            <PickerQuotaSummary
+              snapshot={focusSnapshot}
+              loading={quota.isLoading}
+              nowMs={quota.nowMs}
+            />
+          ) : !loading && !unavailable ? (
+            <span className="text-muted-foreground/70">
+              {t("No official plan quota")}
+            </span>
+          ) : null}
+          {focusSnapshot && quotaPickerHasDetails(focusSnapshot) ? (
+            <PickerQuotaDetails snapshot={focusSnapshot} nowMs={quota.nowMs} />
+          ) : null}
+        </div>
+      ) : null}
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <span
+          aria-hidden="true"
+          data-picker-quota-dot={unavailable ? "error" : dotTone}
+          title={freshnessTitle}
+          className={cn("size-1.5 shrink-0 rounded-full", dotClass)}
+        />
+        {updated ? <span className="sr-only">{updated}</span> : null}
+        <span className="sr-only">{cacheNote}</span>
+        {loading ? (
+          <span className="sr-only">{t("Loading quotas…")}</span>
+        ) : null}
+        {unavailable ? (
+          <>
+            <span>{t("Quota unavailable")}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-5 px-1.5 text-[10px]"
+              onClick={() => void quota.refetch()}
+            >
+              {t("Retry")}
+            </Button>
+          </>
+        ) : (
           <Button
             size="sm"
             variant="ghost"
-            className="h-5 px-1.5 text-[10px]"
-            onClick={() => void quota.refetch()}
-          >
-            {t("Retry")}
-          </Button>
-        </>
-      ) : (
-        <>
-          <span
-            aria-hidden="true"
-            data-picker-quota-dot={dotTone}
-            className={cn("size-1.5 shrink-0 rounded-full", dotClass)}
-          />
-          {loading ? (
-            <span>{t("Loading quotas…")}</span>
-          ) : (
-            <>
-              {updated ? <span>{updated}</span> : null}
-              <span>
-                {t("Reuses cache for 1 min · checks every 5 min while open")}
-              </span>
-            </>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-5 px-1.5 text-[10px]"
+            className="h-5 px-1 text-[10px]"
+            aria-label={refreshLabel}
+            title={refreshLabel}
             disabled={refreshDisabled}
             onClick={() => void quota.refresh()}
           >
@@ -532,20 +586,19 @@ export function PickerQuotaFooter({
             ) : (
               <RefreshCw aria-hidden="true" className="size-3" />
             )}
-            {refreshLabel}
           </Button>
-        </>
-      )}
-      {onOpenUsage ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto h-5 px-1.5 text-[10px]"
-          onClick={onOpenUsage}
-        >
-          {t("Full usage →")}
-        </Button>
-      ) : null}
+        )}
+        {onOpenUsage ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-5 px-1.5 text-[10px] font-semibold text-accent hover:bg-surface-muted hover:text-accent"
+            onClick={onOpenUsage}
+          >
+            {t("Full usage →")}
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

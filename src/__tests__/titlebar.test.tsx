@@ -231,7 +231,9 @@ describe("macOS titlebar row", () => {
     const bar = hostActionBar(sidebarSync());
     expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
-    // The header centers the window title and keeps only the collapse control.
+    // The header keeps the Braid brand mark at the leading edge, centers the
+    // window title and keeps the collapse control at the trailing edge.
+    expect(bar.querySelector("[data-brand-mark]")).not.toBeNull();
     expect(within(bar).getByText("Braid")).toBeInTheDocument();
     expect(
       within(bar).getByRole("button", { name: "Collapse sidebar" }),

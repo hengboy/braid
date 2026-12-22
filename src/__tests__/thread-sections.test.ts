@@ -8,7 +8,6 @@ import {
   groupThreadsByProject,
   highestPriorityDot,
   isUnstartedThread,
-  newestCreatedFirst,
   newestFirst,
   nextArchivedCount,
   orderPinnedThreads,
@@ -19,8 +18,8 @@ import {
 /**
  * Public classification contract for the project-grouped sidebar. The module
  * must export `buildProjectGroups(projects, threads)`, returning one group per
- * visible project plus global `pinned`, `working` and `archived` lists, and keep
- * the status-dot and Archived-pagination helpers.
+ * visible project plus global `pinned` and `archived` lists, and keep the
+ * status-dot and Archived-pagination helpers.
  */
 function project(projectId: string, name: string, updatedAt = 100): Project {
   return {
@@ -102,7 +101,7 @@ describe("project-grouped thread sections", () => {
     expect(result.archived).toEqual([]);
   });
 
-  it("keeps a restart-interrupted conversation in the Working list beside live runs", () => {
+  it("keeps in-flight and restart-interrupted conversations under their project", () => {
     const projects = [project("proj-a", "Alpha")];
     const result = buildProjectGroups(projects, [
       thread("run", "proj-a", { status: "working", updated_at: 500 }),
@@ -118,14 +117,19 @@ describe("project-grouped thread sections", () => {
       thread("idle", "proj-a", { updated_at: 100 }),
     ]);
 
-    // A restart interruption and every in-flight status share the Working list;
-    // only a failed run rejoins its project group.
-    expect(ids(result.working).sort()).toEqual(["ask", "run", "stopped"]);
-    expect(ids(at(result.groups, 0).threads)).toEqual(["failed", "idle"]);
+    expect(result.groups).toHaveLength(1);
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      "stopped",
+      "ask",
+      "run",
+      "failed",
+      "idle",
+    ]);
+    expect(at(result.groups, 0).count).toBe(5);
     expect(at(result.groups, 0).statusDot).toBe("danger");
   });
 
-  it("orders the Working list by creation and keeps that order as activity advances", () => {
+  it("orders in-flight conversations inside each project by newest activity", () => {
     const older = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
       status: "working",
       updated_at: 900,
@@ -134,22 +138,32 @@ describe("project-grouped thread sections", () => {
       status: "working",
       updated_at: 100,
     });
+    const idle = thread("idle", "proj-a", {
+      updated_at: 500,
+    });
     const projects = [project("proj-a", "Alpha")];
 
-    expect(ids(buildProjectGroups(projects, [older, newer]).working)).toEqual([
-      newer.thread_id,
-      older.thread_id,
-    ]);
-
-    // A subscription refresh returns the same conversations with a newer
-    // activity time; creation order must not reshuffle the section.
-    const refreshedOlder = { ...older, updated_at: 9_000 };
     expect(
-      ids(buildProjectGroups(projects, [refreshedOlder, newer]).working),
-    ).toEqual([newer.thread_id, older.thread_id]);
+      ids(
+        at(buildProjectGroups(projects, [older, newer, idle]).groups, 0)
+          .threads,
+      ),
+    ).toEqual([older.thread_id, "idle", newer.thread_id]);
+
+    // The project group keeps its existing newest-activity ordering when a
+    // subscription refresh advances one conversation's updated_at.
+    const refreshedNewer = { ...newer, updated_at: 9_000 };
+    expect(
+      ids(
+        at(
+          buildProjectGroups(projects, [older, refreshedNewer, idle]).groups,
+          0,
+        ).threads,
+      ),
+    ).toEqual([refreshedNewer.thread_id, older.thread_id, "idle"]);
   });
 
-  it("never moves an archived restart-interrupted conversation into Working", () => {
+  it("keeps archived restart-interrupted conversations in Archived only", () => {
     const result = buildProjectGroups(
       [project("proj-a", "Alpha")],
       [
@@ -160,7 +174,7 @@ describe("project-grouped thread sections", () => {
       ],
     );
 
-    expect(result.working).toEqual([]);
+    expect(ids(at(result.groups, 0).threads)).toEqual([]);
     expect(ids(result.archived)).toEqual(["archived"]);
   });
 
@@ -183,18 +197,18 @@ describe("project-grouped thread sections", () => {
       thread("beta", "proj-b", { updated_at: 400 }),
     ]);
 
-    // Pin membership wins over the project group and the Working shelf, so a
-    // pinned running conversation still sits in Pinned with its run status.
+    // Pin membership wins over the project group, so a pinned running
+    // conversation still sits in Pinned with its run status; unpinned
+    // in-flight conversations stay in their project group in newest order.
     expect(ids(result.pinned)).toEqual([
       "pinned-working",
       "pinned-new",
       "pinned-old",
     ]);
     const alpha = at(result.groups, 0);
-    expect(ids(alpha.threads)).toEqual(["newest", "older"]);
-    expect(alpha.count).toBe(2);
-    expect(alpha.statusDot).toBe("none");
-    expect(ids(result.working)).toEqual(["working"]);
+    expect(ids(alpha.threads)).toEqual(["newest", "working", "older"]);
+    expect(alpha.count).toBe(3);
+    expect(alpha.statusDot).toBe("accent");
     expect(ids(at(result.groups, 1).threads)).toEqual(["beta"]);
     expect(at(result.groups, 1).count).toBe(1);
     expect(
@@ -282,7 +296,6 @@ describe("project-grouped thread sections", () => {
     const result = buildProjectGroups([], []);
     expect(result.groups).toEqual([]);
     expect(result.pinned).toEqual([]);
-    expect(result.working).toEqual([]);
     expect(result.archived).toEqual([]);
   });
 
@@ -376,31 +389,6 @@ describe("flat project grouping and ordering", () => {
 
     expect(ids(newestFirst(rows))).toEqual(["new", "mid", "old"]);
     expect(ids(rows)).toEqual(["old", "new", "mid"]);
-  });
-
-  it("orders newest creation first from the UUIDv7 identifier", () => {
-    const rows = [
-      thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
-        updated_at: 30,
-      }),
-      thread("018f0b6e-1c02-7000-8000-000000000003", "proj-a", {
-        updated_at: 10,
-      }),
-      thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a", {
-        updated_at: 20,
-      }),
-    ];
-
-    expect(ids(newestCreatedFirst(rows))).toEqual([
-      "018f0b6e-1c02-7000-8000-000000000003",
-      "018f0b6e-1c01-7000-8000-000000000002",
-      "018f0b6e-1c00-7000-8000-000000000001",
-    ]);
-    expect(ids(rows)).toEqual([
-      "018f0b6e-1c00-7000-8000-000000000001",
-      "018f0b6e-1c02-7000-8000-000000000003",
-      "018f0b6e-1c01-7000-8000-000000000002",
-    ]);
   });
 });
 

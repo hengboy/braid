@@ -266,6 +266,21 @@ async function openModels(user: User): Promise<HTMLElement> {
   return screen.findByRole("listbox", { name: "Agents" });
 }
 
+async function selectQuotaAgent(
+  user: User,
+  name: string,
+): Promise<HTMLElement> {
+  const agents = screen.getByRole("listbox", { name: "Agents" });
+  await user.click(within(agents).getByRole("option", { name }));
+  const footer = document.querySelector<HTMLElement>(
+    "[data-picker-quota-footer]",
+  );
+  if (!footer) {
+    throw new Error("picker quota footer is missing");
+  }
+  return footer;
+}
+
 function commandMethod(command: unknown): string | undefined {
   const record = command as { method?: unknown } | null;
   return typeof record?.method === "string" ? record.method : undefined;
@@ -1000,21 +1015,21 @@ describe("provider quota in the composer model picker", () => {
     );
     const { fakes } = mountApp({ response: quotaResponse(now, snapshots) });
     const agents = await openModels(user);
-    // The merged Orca picker keeps the icon rail narrow; quota detail lives
-    // in each agent's hover/focus popover and the active agent header.
+    // The Orca picker keeps the 54px icon rail while showing the selected
+    // agent's remaining quota in the footer's left block.
     expect(agents).toHaveClass("w-[54px]");
     const panel = agents.parentElement?.parentElement;
     expect(panel).toHaveClass("w-[640px]");
     expect(panel).not.toHaveClass("h-80");
 
-    const claude = within(agents).getByRole("option", {
-      name: "Claude Code",
-    });
-    expect(claude).toHaveTextContent("API key only");
+    const claudeFooter = await selectQuotaAgent(user, "Claude Code");
+    expect(claudeFooter).toHaveTextContent("API key only");
     expect(
-      within(claude).queryByRole("button", { name: "More quota details" }),
+      within(claudeFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
-    const claudeLine = claude.querySelector(
+    const claudeLine = claudeFooter.querySelector(
       '[data-picker-quota-summary="api_key_only"]',
     );
     expect(claudeLine).toHaveClass("whitespace-normal");
@@ -1022,18 +1037,22 @@ describe("provider quota in the composer model picker", () => {
       "title",
       "Claude CLI is configured with an API key",
     );
-    const claudeDot = claude.querySelector('[data-picker-quota-dot="warning"]');
+    const claudeDot = claudeFooter.querySelector(
+      '[data-picker-quota-dot="warning"]',
+    );
     expect(claudeDot).not.toBeNull();
     expect(claudeDot).toHaveClass("bg-warning");
-    expect(claude.querySelector("[data-picker-plan-label]")).toBeNull();
+    expect(claudeFooter.querySelector("[data-picker-plan-label]")).toBeNull();
 
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const codexSummary = codex.querySelector(
+    const codexFooter = await selectQuotaAgent(user, "Codex");
+    expect(codexFooter).toHaveTextContent("Codex");
+    const codexSummary = codexFooter.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
     expect(codexSummary).not.toBeNull();
-    expect(codexSummary?.parentElement).toHaveClass("pl-[26px]");
-    const codexWindows = codex.querySelectorAll("[data-picker-quota-window]");
+    const codexWindows = codexFooter.querySelectorAll(
+      "[data-picker-quota-window]",
+    );
     expect(codexWindows).toHaveLength(2);
     expect(codexWindows[0]).toHaveTextContent("5h");
     expect(codexWindows[0]).toHaveTextContent("84%");
@@ -1041,47 +1060,44 @@ describe("provider quota in the composer model picker", () => {
     expect(codexWindows[1]).toHaveTextContent("Weekly");
     expect(codexWindows[1]).toHaveTextContent("78%");
     expect(codexWindows[1]).toHaveAttribute("data-quota-tone", "ok");
-    expect(codex).not.toHaveTextContent("Remaining ");
-    expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
-      "Plus",
-    );
-    expect(codex.querySelector("[data-picker-quota-dot]")).toBeNull();
-    const codexTrigger = within(codex).getByRole("button", {
+    expect(codexFooter).not.toHaveTextContent("Remaining ");
+    expect(
+      codexFooter.querySelector("[data-picker-plan-label]"),
+    ).toHaveTextContent("Plus");
+    expect(codexSummary?.querySelector("[data-picker-quota-dot]")).toBeNull();
+    const codexTrigger = within(codexFooter).getByRole("button", {
       name: "More quota details",
     });
     expect(codexTrigger).toHaveAttribute("data-picker-quota-info");
+    expect(codexSummary).not.toHaveClass("truncate");
 
-    const antigravity = within(agents).getByRole("option", {
-      name: "Antigravity",
-    });
-    const agWindows = antigravity.querySelectorAll(
+    const antigravityFooter = await selectQuotaAgent(user, "Antigravity");
+    const agWindows = antigravityFooter.querySelectorAll(
       "[data-picker-quota-window]",
     );
     expect(agWindows).toHaveLength(1);
     expect(agWindows[0]).toHaveTextContent("Weekly");
     expect(agWindows[0]).toHaveTextContent("86%");
-    expect(antigravity).not.toHaveTextContent("Claude");
-    expect(antigravity).not.toHaveTextContent("64%");
+    expect(antigravityFooter).not.toHaveTextContent("Claude");
+    expect(antigravityFooter).not.toHaveTextContent("64%");
 
-    const opencode = within(agents).getByRole("option", {
-      name: "OpenCode",
-    });
-    expect(opencode).toHaveTextContent("No official plan quota");
-    expect(opencode.querySelector("[data-picker-plan-label]")).toBeNull();
-    const opencodeLine = opencode.querySelector(
+    const opencodeFooter = await selectQuotaAgent(user, "OpenCode");
+    expect(opencodeFooter).toHaveTextContent("No official plan quota");
+    expect(opencodeFooter.querySelector("[data-picker-plan-label]")).toBeNull();
+    const opencodeLine = opencodeFooter.querySelector(
       '[data-picker-quota-summary="unsupported"]',
     );
     expect(opencodeLine).toHaveAttribute("title", "no official quota command");
-    const opencodeDot = opencode.querySelector(
+    const opencodeDot = opencodeFooter.querySelector(
       '[data-picker-quota-dot="muted"]',
     );
     expect(opencodeDot).not.toBeNull();
     expect(opencodeDot).toHaveClass("bg-muted-foreground/40");
     expect(
-      within(opencode).queryByRole("button", { name: "More quota details" }),
+      within(opencodeFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
-
-    expect(codexSummary).not.toHaveClass("truncate");
 
     const footer = document.querySelector<HTMLElement>(
       "[data-picker-quota-footer]",
@@ -1140,11 +1156,11 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const line = codex.querySelector('[data-picker-quota-summary="ready"]');
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const line = footer.querySelector('[data-picker-quota-summary="ready"]');
     expect(line).not.toBeNull();
-    const meter = codex.querySelector<HTMLElement>(
+    const meter = footer.querySelector<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(meter).not.toBeNull();
@@ -1209,12 +1225,12 @@ describe("provider quota in the composer model picker", () => {
           : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    expect(codex.querySelector("[data-picker-plan-label]")).toHaveTextContent(
-      "Plus",
-    );
-    const codexMeter = codex.querySelector<HTMLElement>(
+    await openModels(user);
+    const codexFooter = await selectQuotaAgent(user, "Codex");
+    expect(
+      codexFooter.querySelector("[data-picker-plan-label]"),
+    ).toHaveTextContent("Plus");
+    const codexMeter = codexFooter.querySelector<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(codexMeter).not.toBeNull();
@@ -1228,10 +1244,8 @@ describe("provider quota in the composer model picker", () => {
     expect(codexMeter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
       "bg-warning",
     );
-    const antigravity = within(agents).getByRole("option", {
-      name: "Antigravity",
-    });
-    const agMeter = antigravity.querySelector<HTMLElement>(
+    const antigravityFooter = await selectQuotaAgent(user, "Antigravity");
+    const agMeter = antigravityFooter.querySelector<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(agMeter).not.toBeNull();
@@ -1263,32 +1277,38 @@ describe("provider quota in the composer model picker", () => {
       return snapshot;
     });
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const claude = within(agents).getByRole("option", {
-      name: "Claude Code",
-    });
-    const claudeLine = claude.querySelector(
+    await openModels(user);
+    const claudeFooter = await selectQuotaAgent(user, "Claude Code");
+    const claudeLine = claudeFooter.querySelector(
       '[data-picker-quota-summary="not_installed"]',
     );
     expect(claudeLine).toHaveTextContent("CLI not detected");
     expect(claudeLine).toHaveAttribute("title", "CLI not detected");
-    const claudeDot = claude.querySelector('[data-picker-quota-dot="muted"]');
+    const claudeDot = claudeFooter.querySelector(
+      '[data-picker-quota-dot="muted"]',
+    );
     expect(claudeDot).not.toBeNull();
     expect(claudeDot).toHaveClass("bg-muted-foreground/40");
     expect(
-      within(claude).queryByRole("button", { name: "More quota details" }),
+      within(claudeFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const codexLine = codex.querySelector(
+    const codexFooter = await selectQuotaAgent(user, "Codex");
+    const codexLine = codexFooter.querySelector(
       '[data-picker-quota-summary="error"]',
     );
     expect(codexLine).toHaveTextContent("Read failed");
     expect(codexLine).toHaveAttribute("title", "codex timed out");
-    const codexDot = codex.querySelector('[data-picker-quota-dot="danger"]');
+    const codexDot = codexFooter.querySelector(
+      '[data-picker-quota-dot="danger"]',
+    );
     expect(codexDot).not.toBeNull();
     expect(codexDot).toHaveClass("bg-danger");
     expect(
-      within(codex).queryByRole("button", { name: "More quota details" }),
+      within(codexFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
   });
 
@@ -1329,18 +1349,14 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const antigravity = within(agents).getByRole("option", {
-      name: "Antigravity",
-    });
-    const agWindows = antigravity.querySelectorAll(
-      "[data-picker-quota-window]",
-    );
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Antigravity");
+    const agWindows = footer.querySelectorAll("[data-picker-quota-window]");
     expect(agWindows).toHaveLength(1);
     expect(agWindows[0]).toHaveTextContent("5h");
     expect(agWindows[0]).toHaveTextContent("20%");
-    expect(antigravity).not.toHaveTextContent("Claude");
-    expect(antigravity).not.toHaveTextContent("64%");
+    expect(footer).not.toHaveTextContent("Claude");
+    expect(footer).not.toHaveTextContent("64%");
   });
 
   it("merges non-Antigravity multi-group windows without group prefixes", async () => {
@@ -1386,9 +1402,9 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const windows = codex.querySelectorAll("[data-picker-quota-window]");
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const windows = footer.querySelectorAll("[data-picker-quota-window]");
     expect(windows).toHaveLength(2);
     expect(windows[0]).toHaveTextContent("5h");
     expect(windows[0]).toHaveTextContent("84%");
@@ -1434,21 +1450,17 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const antigravity = within(agents).getByRole("option", {
-      name: "Antigravity",
-    });
-    const line = antigravity.querySelector(
-      '[data-picker-quota-summary="ready"]',
-    );
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Antigravity");
+    const line = footer.querySelector('[data-picker-quota-summary="ready"]');
     expect(line).toHaveTextContent("Ready");
     expect(line).toHaveAttribute("data-picker-quota-status");
-    expect(line).not.toHaveTextContent("Claude");
-    expect(line).not.toHaveTextContent("64%");
-    expect(line).not.toHaveTextContent("5h");
-    expect(antigravity.querySelector("[data-picker-quota-window]")).toBeNull();
+    expect(footer).not.toHaveTextContent("Claude");
+    expect(footer).not.toHaveTextContent("64%");
+    expect(footer).not.toHaveTextContent("5h");
+    expect(footer.querySelector("[data-picker-quota-window]")).toBeNull();
     expect(
-      within(antigravity).queryByRole("button", { name: "More quota details" }),
+      within(footer).queryByRole("button", { name: "More quota details" }),
     ).toBeNull();
   });
 
@@ -1495,13 +1507,13 @@ describe("provider quota in the composer model picker", () => {
           : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const codexLine = codex.querySelector(
+    await openModels(user);
+    const codexFooter = await selectQuotaAgent(user, "Codex");
+    const codexLine = codexFooter.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
     expect(codexLine).not.toBeNull();
-    const codexMeter = codex.querySelector<HTMLElement>(
+    const codexMeter = codexFooter.querySelector<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(codexMeter).not.toBeNull();
@@ -1513,14 +1525,12 @@ describe("provider quota in the composer model picker", () => {
     expect(codexMeter).toHaveAttribute("data-quota-warning", "true");
     expect(codexMeter).not.toHaveAttribute("data-quota-low");
     expect(within(codexMeter).getByText("15%")).toHaveClass("text-warning");
-    const antigravity = within(agents).getByRole("option", {
-      name: "Antigravity",
-    });
-    const antigravityLine = antigravity.querySelector(
+    const antigravityFooter = await selectQuotaAgent(user, "Antigravity");
+    const antigravityLine = antigravityFooter.querySelector(
       '[data-picker-quota-summary="ready"]',
     );
     expect(antigravityLine).not.toBeNull();
-    const agMeter = antigravity.querySelector<HTMLElement>(
+    const agMeter = antigravityFooter.querySelector<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(agMeter).not.toBeNull();
@@ -1532,7 +1542,7 @@ describe("provider quota in the composer model picker", () => {
     expect(agMeter).toHaveAttribute("data-quota-tone", "ok");
     expect(agMeter).not.toHaveAttribute("data-quota-warning");
     expect(agMeter).not.toHaveAttribute("data-quota-low");
-    expect(within(agMeter).getByText("30%")).toHaveClass("text-foreground");
+    expect(within(agMeter).getByText("30%")).toHaveClass("text-foreground/85");
     expect(agMeter.querySelector('[data-picker-quota-fill=""]')).toHaveClass(
       "bg-success",
     );
@@ -1545,7 +1555,8 @@ describe("provider quota in the composer model picker", () => {
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
-    const trigger = within(antigravity).getByRole("button", {
+    const footer = await selectQuotaAgent(user, "Antigravity");
+    const trigger = within(footer).getByRole("button", {
       name: "More quota details",
     });
     expect(trigger).toHaveAttribute("data-picker-quota-info");
@@ -1646,9 +1657,9 @@ describe("provider quota in the composer model picker", () => {
   it("shows single-group tooltip content on keyboard focus", async () => {
     const user = userEvent.setup();
     mountApp({ response: quotaResponse(Date.now()) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const trigger = within(codex).getByRole("button", {
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const trigger = within(footer).getByRole("button", {
       name: "More quota details",
     });
     act(() => {
@@ -1734,9 +1745,9 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const meters = codex.querySelectorAll<HTMLElement>(
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const meters = footer.querySelectorAll<HTMLElement>(
       "[data-picker-quota-window]",
     );
     expect(meters).toHaveLength(2);
@@ -1748,7 +1759,9 @@ describe("provider quota in the composer model picker", () => {
     );
     expect(meters[1]).toHaveAttribute("data-quota-tone", "ok");
     expect(meters[1]).not.toHaveAttribute("data-quota-low");
-    expect(within(meters[1]).getByText("45%")).toHaveClass("text-foreground");
+    expect(within(meters[1]).getByText("45%")).toHaveClass(
+      "text-foreground/85",
+    );
     expect(meters[1].querySelector('[data-picker-quota-fill=""]')).toHaveClass(
       "bg-success",
     );
@@ -1769,9 +1782,9 @@ describe("provider quota in the composer model picker", () => {
         : snapshot,
     );
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const stale = codex.querySelector<HTMLElement>(
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const stale = footer.querySelector<HTMLElement>(
       '[data-picker-quota-summary="stale"]',
     );
     expect(stale).not.toBeNull();
@@ -1794,7 +1807,7 @@ describe("provider quota in the composer model picker", () => {
     expect(
       within(stale).getByText("Read failed · cached 2 min ago"),
     ).toBeInTheDocument();
-    const trigger = within(codex).getByRole("button", {
+    const trigger = within(footer).getByRole("button", {
       name: "More quota details",
     });
     await user.hover(trigger);
@@ -1845,32 +1858,34 @@ describe("provider quota in the composer model picker", () => {
       return snapshot;
     });
     mountApp({ response: quotaResponse(now, snapshots) });
-    const agents = await openModels(user);
-    const claude = within(agents).getByRole("option", {
-      name: "Claude Code",
-    });
-    const claudeLine = claude.querySelector(
+    await openModels(user);
+    const claudeFooter = await selectQuotaAgent(user, "Claude Code");
+    const claudeLine = claudeFooter.querySelector(
       '[data-picker-quota-summary="auth_required"]',
     );
     expect(claudeLine).toHaveTextContent("Not signed in");
     expect(
-      claude.querySelector('[data-picker-quota-dot="warning"]'),
+      claudeFooter.querySelector('[data-picker-quota-dot="warning"]'),
     ).not.toBeNull();
     expect(
-      within(claude).queryByRole("button", { name: "More quota details" }),
+      within(claudeFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const codexLine = codex.querySelector(
+    const codexFooter = await selectQuotaAgent(user, "Codex");
+    const codexLine = codexFooter.querySelector(
       '[data-picker-quota-summary="error"]',
     );
     expect(codexLine).toHaveTextContent("Read failed");
     expect(codexLine).toHaveAttribute("title", "Read failed");
     expect(
-      codex.querySelector('[data-picker-quota-dot="danger"]'),
+      codexFooter.querySelector('[data-picker-quota-dot="danger"]'),
     ).not.toBeNull();
-    expect(codex.querySelector("[data-picker-quota-window]")).toBeNull();
+    expect(codexFooter.querySelector("[data-picker-quota-window]")).toBeNull();
     expect(
-      within(codex).queryByRole("button", { name: "More quota details" }),
+      within(codexFooter).queryByRole("button", {
+        name: "More quota details",
+      }),
     ).toBeNull();
   });
 
@@ -1881,8 +1896,9 @@ describe("provider quota in the composer model picker", () => {
     const antigravity = within(agents).getByRole("option", {
       name: "Antigravity",
     });
+    const footer = await selectQuotaAgent(user, "Antigravity");
     const selectedBefore = antigravity.getAttribute("aria-selected") ?? "false";
-    const trigger = within(antigravity).getByRole("button", {
+    const trigger = within(footer).getByRole("button", {
       name: "More quota details",
     });
     expect(trigger).toHaveAttribute("data-picker-quota-info");
@@ -1916,11 +1932,7 @@ describe("provider quota in the composer model picker", () => {
     ).toHaveLength(2);
     expect(first.querySelector("[data-picker-quota-window]")).toBeNull();
     expect(first).not.toHaveTextContent("%");
-    expect(
-      first
-        .closest('[role="option"]')
-        ?.querySelector("[data-picker-quota-dot]"),
-    ).toBeNull();
+    expect(first.querySelector("[data-picker-quota-dot]")).toBeNull();
     expect(document.querySelector('[data-picker-quota-info=""]')).toBeNull();
     const footer = document.querySelector<HTMLElement>(
       "[data-picker-quota-footer]",
@@ -2384,9 +2396,9 @@ describe("startup official-plan quota refresh", () => {
     });
     expect(fakes.getProviderQuotas).not.toHaveBeenCalled();
 
-    const agents = await openModels(user);
-    const codex = within(agents).getByRole("option", { name: "Codex" });
-    const windows = codex.querySelectorAll("[data-picker-quota-window]");
+    await openModels(user);
+    const footer = await selectQuotaAgent(user, "Codex");
+    const windows = footer.querySelectorAll("[data-picker-quota-window]");
     expect(windows).toHaveLength(2);
     expect(windows[0]).toHaveTextContent("5h");
     expect(windows[0]).toHaveTextContent("84%");
