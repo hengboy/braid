@@ -1,4 +1,4 @@
-import { Check, GitMerge, Pause, X } from "lucide-react";
+import { Check, GitMerge, Lock, Pause, X } from "lucide-react";
 import {
   type CSSProperties,
   type HTMLAttributes,
@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 
 export type StatusIconKind =
   | "running"
+  | "loading"
   | "waiting"
   | "queued"
   | "draft"
@@ -17,7 +18,49 @@ export type StatusIconKind =
   | "failed"
   | "conflict"
   | "interrupted"
+  | "blocked"
   | "unknown";
+
+export type StatusIconSize = "xs" | "sm" | "md" | "lg";
+
+export type StatusIconProps = Omit<
+  HTMLAttributes<HTMLSpanElement>,
+  "children"
+> & {
+  kind: StatusIconKind;
+  size?: StatusIconSize;
+  /** Turns the glyph into `role="img"` with this accessible label. */
+  label?: string;
+};
+
+const SIZE_GEOMETRY: Record<StatusIconSize, { px: number; ringWidth: number }> =
+  {
+    xs: { px: 10, ringWidth: 2.2 },
+    sm: { px: 12, ringWidth: 2.4 },
+    md: { px: 14, ringWidth: 2.6 },
+    lg: { px: 20, ringWidth: 3.0 },
+  };
+
+const KIND_COLOR: Record<StatusIconKind, string> = {
+  running: "text-warning",
+  loading: "text-accent",
+  waiting: "text-warning",
+  queued: "text-muted-foreground",
+  draft: "text-muted-foreground",
+  done: "text-success",
+  idle: "text-success",
+  failed: "text-danger",
+  conflict: "text-danger",
+  interrupted: "text-warning",
+  blocked: "text-warning",
+  unknown: "text-muted-foreground",
+};
+
+const SPINNING_KINDS: ReadonlySet<StatusIconKind> = new Set([
+  "running",
+  "loading",
+  "queued",
+]);
 
 const SPIN_DURATION_MS = 900;
 
@@ -35,8 +78,9 @@ function syncedSpinStyle(): CSSProperties {
  * Keeps every spinning status ring on the same rotation phase. The negative
  * delay offsets each newly mounted ring to the shared clock, so rings that
  * appear at different times still point in the same direction. Timing is
- * computed once per mount and the rotation stays a compositor-only CSS
- * transform, so many in-flight conversations add no JavaScript work per frame.
+ * computed once per mount or spin transition and the rotation stays a
+ * compositor-only CSS transform, so many in-flight conversations add no
+ * JavaScript work per frame.
  */
 function useSyncedSpinStyle(spinning: boolean): CSSProperties | undefined {
   const [style, setStyle] = useState<CSSProperties | undefined>(() =>
@@ -52,75 +96,97 @@ function useSyncedSpinStyle(spinning: boolean): CSSProperties | undefined {
   return style;
 }
 
-const KIND_CLASS: Record<StatusIconKind, string> = {
-  running:
-    "border-[1.6px] border-warning/25 border-t-warning animate-spin will-change-transform motion-reduce:animate-none motion-reduce:will-change-auto",
-  waiting: "border-[1.6px] border-warning",
-  queued:
-    "border-[1.6px] border-foreground/20 border-t-muted-foreground animate-spin will-change-transform motion-reduce:animate-none motion-reduce:will-change-auto",
-  draft: "border-[1.5px] border-dashed border-muted-foreground",
-  done: "border-[1.3px] border-success/55 text-success",
-  idle: "border-[1.3px] border-success/55 text-success",
-  failed: "border-[1.3px] border-danger/60 text-danger",
-  conflict: "border-[1.3px] border-danger/60 text-danger",
-  interrupted: "border-[1.3px] border-warning/75 text-warning",
-  unknown: "border-[1.3px] border-muted-foreground/50 text-muted-foreground",
-};
-
-type StatusIconProps = Omit<HTMLAttributes<HTMLSpanElement>, "children"> & {
-  kind: StatusIconKind;
-};
+function renderStatusGlyph(kind: StatusIconKind) {
+  if (kind === "done" || kind === "idle") {
+    return <Check aria-hidden="true" />;
+  }
+  if (kind === "failed") {
+    return <X aria-hidden="true" />;
+  }
+  if (kind === "conflict") {
+    return <GitMerge aria-hidden="true" />;
+  }
+  if (kind === "interrupted") {
+    return <Pause aria-hidden="true" />;
+  }
+  if (kind === "blocked") {
+    return <Lock aria-hidden="true" />;
+  }
+  return null;
+}
 
 /**
- * Compact circular status marker shared by conversation cards and subagent
- * rows. It follows the approved Orca-style status glyphs: a spinning amber ring
- * for running, a solid amber ring for waiting, a neutral spinner for queued, a
- * dashed circle for drafts, a green check ring for completed/idle work, and
- * ringed alert glyphs for failures, conflicts and interruptions.
+ * Unified status glyph shared by conversation cards, subagent rows and
+ * loading indicators. The SVG ring carries the tone, the spin state and the
+ * gap/closed design, while the optional center symbol sits on a separate
+ * non-rotating layer so it stays upright.
+ *
+ * Only running, loading and queued may show an open 245° arc; every other
+ * kind is a closed ring (draft uses a closed dashed ring).
  */
 export function StatusIcon({
   kind,
+  size = "sm",
+  label,
   className,
   style,
   ...props
 }: StatusIconProps) {
-  const spinStyle = useSyncedSpinStyle(kind === "running" || kind === "queued");
+  const { px, ringWidth } = SIZE_GEOMETRY[size];
+  const spinning = SPINNING_KINDS.has(kind);
+  const spinStyle = useSyncedSpinStyle(spinning);
+  const center = px / 2;
+  const radius = (px - ringWidth) / 2;
+  const dashArray = spinning
+    ? "245 115"
+    : kind === "draft"
+      ? "12 12"
+      : undefined;
+  const glyph = renderStatusGlyph(kind);
+  const a11yProps = label
+    ? { role: "img" as const, "aria-label": label }
+    : { "aria-hidden": "true" as const };
+
   return (
     <span
       {...props}
-      aria-hidden="true"
+      {...a11yProps}
       data-status-ring={kind}
-      style={spinStyle ? { ...spinStyle, ...style } : style}
+      style={{ width: px, height: px, ...style }}
       className={cn(
-        "inline-flex size-3.5 shrink-0 items-center justify-center rounded-full leading-none",
-        KIND_CLASS[kind],
+        "relative inline-flex shrink-0 items-center justify-center leading-none",
+        KIND_COLOR[kind],
         className,
       )}
     >
-      {kind === "done" || kind === "idle" ? (
-        <Check
-          className="size-[9px] shrink-0"
-          strokeWidth={2.8}
-          aria-hidden="true"
+      <svg
+        aria-hidden="true"
+        className={cn(
+          "braid-status-ring absolute inset-0",
+          spinning && "braid-status-spin",
+        )}
+        width={px}
+        height={px}
+        viewBox={`0 0 ${px} ${px}`}
+        style={spinStyle}
+      >
+        <circle
+          cx={center}
+          cy={center}
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={ringWidth}
+          strokeLinecap="butt"
+          pathLength={360}
+          strokeDasharray={dashArray}
+          transform={spinning ? `rotate(-90 ${center} ${center})` : undefined}
         />
-      ) : kind === "failed" ? (
-        <X
-          className="size-[9px] shrink-0"
-          strokeWidth={2.8}
-          aria-hidden="true"
-        />
-      ) : kind === "conflict" ? (
-        <GitMerge
-          className="size-[9px] shrink-0"
-          strokeWidth={2.6}
-          aria-hidden="true"
-        />
-      ) : kind === "interrupted" ? (
-        <Pause
-          className="size-[8px] shrink-0"
-          strokeWidth={2.8}
-          aria-hidden="true"
-        />
+      </svg>
+      {glyph ? (
+        <span className="braid-status-glyph-core pointer-events-none absolute inset-0 grid place-items-center">
+          {glyph}
+        </span>
       ) : null}
     </span>
   );

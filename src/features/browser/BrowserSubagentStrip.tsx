@@ -7,7 +7,6 @@ import {
   Bot,
   ChevronDown,
   Hand,
-  LoaderCircle,
   Send,
   ShieldCheck,
   Square,
@@ -20,6 +19,7 @@ import {
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 type SubagentStatus = BrowserSubagentRun["status"];
@@ -150,7 +150,7 @@ export function BrowserSubagentStrip({
           className="gap-1 px-1.5 py-0 text-[10px] transition-colors"
           aria-live="polite"
         >
-          <StatusIcon kind={meta.kind} className="size-3" />
+          <StatusIcon kind={meta.kind} size="xs" />
           {meta.label}
         </Badge>
         <span
@@ -196,10 +196,7 @@ export function BrowserSubagentStrip({
             onClick={onToggleSteps}
           >
             {stepsLoading ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3 animate-spin"
-              />
+              <Spinner size="sm" />
             ) : (
               <ChevronDown
                 aria-hidden="true"
@@ -308,10 +305,7 @@ export function BrowserSubagentStrip({
         >
           {stepsLoading && steps.length === 0 ? (
             <p className="flex items-center gap-1.5 px-1 py-1 text-[11px] text-muted-foreground">
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3 animate-spin"
-              />
+              <Spinner size="sm" />
               正在加载步骤…
             </p>
           ) : steps.length === 0 ? (
@@ -399,10 +393,7 @@ export function BrowserSubagentStrip({
             className="h-7 shrink-0"
           >
             {followupBusy ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3.5 animate-spin"
-              />
+              <Spinner size="md" />
             ) : (
               <Send aria-hidden="true" className="size-3.5" />
             )}
@@ -507,10 +498,7 @@ export function BrowserDelegateForm({
           className="h-7 shrink-0"
         >
           {busy ? (
-            <LoaderCircle
-              aria-hidden="true"
-              className="size-3.5 animate-spin"
-            />
+            <Spinner size="md" />
           ) : (
             <Bot aria-hidden="true" className="size-3.5" />
           )}

@@ -744,7 +744,7 @@ export function ToolCategoryIcon({
   status: ToolCallProgress["status"];
 }) {
   if (status === "running") {
-    return <Spinner className="size-3.5 text-accent" />;
+    return <Spinner size="md" className="text-accent" />;
   }
   const iconClass = cn(
     "size-3.5 shrink-0",
@@ -1228,7 +1228,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
           {hasRunning ? (
-            <Spinner className="size-4 text-accent" />
+            <Spinner size="md" className="text-accent" />
           ) : isEditGroup ? (
             <FilePenLine
               aria-hidden="true"

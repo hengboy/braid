@@ -2,17 +2,14 @@ import type {
   ProviderQuotaSnapshot,
   ProviderQuotaWindow,
 } from "@braid/protocol-ts";
-import {
-  ChartColumn,
-  LoaderCircle,
-  RefreshCw,
-  TriangleAlert,
-} from "lucide-react";
+import { ChartColumn, RefreshCw, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -468,10 +465,7 @@ function QuotaCard({
               onClick={() => void quota.refresh(snapshot.provider_id)}
             >
               {quota.refreshing ? (
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-3 animate-spin"
-                />
+                <Spinner size="sm" />
               ) : (
                 <RefreshCw aria-hidden="true" className="size-3" />
               )}
@@ -498,8 +492,8 @@ function QuotaSkeleton() {
     <div className="flex flex-col gap-2.5" aria-busy="true">
       <span className="sr-only">{t("Loading plan quotas…")}</span>
       <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-        <div className="h-[132px] animate-pulse rounded-card border border-border bg-surface-muted" />
-        <div className="h-[132px] animate-pulse rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[132px] rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[132px] rounded-card border border-border bg-surface-muted" />
       </div>
     </div>
   );
@@ -584,10 +578,7 @@ export function ProviderQuotaSection({
             onClick={() => void quota.refresh()}
           >
             {quota.refreshing ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3.5 animate-spin"
-              />
+              <Spinner size="md" />
             ) : (
               <RefreshCw aria-hidden="true" className="size-3.5" />
             )}

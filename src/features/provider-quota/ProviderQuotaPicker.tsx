@@ -3,9 +3,11 @@ import type {
   ProviderQuotaSnapshot,
   ProviderQuotaWindow,
 } from "@braid/protocol-ts";
-import { LoaderCircle, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -262,8 +264,8 @@ export function PickerQuotaSummary({
             data-picker-quota-loading-cell=""
             className="inline-flex min-w-0 items-center gap-1"
           >
-            <span className="block h-2.5 w-6 max-w-full animate-pulse rounded bg-surface-muted" />
-            <span className="block h-1 w-6 max-w-full animate-pulse rounded-full bg-surface-muted" />
+            <Skeleton className="block h-2.5 w-6 max-w-full rounded bg-surface-muted" />
+            <Skeleton className="block h-1 w-6 max-w-full rounded-full bg-surface-muted" />
           </span>
         ))}
       </span>
@@ -579,10 +581,7 @@ export function PickerQuotaFooter({
             onClick={() => void quota.refresh()}
           >
             {quota.refreshing ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3 animate-spin"
-              />
+              <Spinner size="sm" />
             ) : (
               <RefreshCw aria-hidden="true" className="size-3" />
             )}

@@ -8,6 +8,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SubagentDelegationRow } from "@/components/agentic/subagent-delegation-row";
+import { SubagentStatusDot } from "@/components/agentic/subagent-row";
 import { SubagentPanel } from "@/features/thread/SubagentPanel";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
 
@@ -413,5 +414,41 @@ describe("subagent completion gating", () => {
       readOnlySegmented.container.querySelector("[data-completion-report]"),
     ).toBeNull();
     expect(screen.getByText("Completed analysis")).toBeVisible();
+  });
+
+  it("uses the shared spinning status ring for a running delegation row", () => {
+    const { container } = render(
+      <SubagentDelegationRow
+        run={makeRun({ status: "running", finished_at: null })}
+      />,
+    );
+    const row = container.querySelector(
+      '[data-subagent-delegation="sa-1"]',
+    ) as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(
+      row?.querySelector(
+        '[data-subagent-status] [data-status-ring="running"][data-running-marker]',
+      ),
+    ).not.toBeNull();
+    expect(row?.querySelector(".animate-pulse")).toBeNull();
+    const marker = row?.querySelector(
+      "[data-subagent-status]",
+    ) as HTMLElement | null;
+    expect(marker).not.toBeNull();
+    expect(marker).toHaveAttribute("aria-hidden", "true");
+    expect(marker).not.toHaveAttribute("role");
+    expect(marker).not.toHaveAttribute("aria-label");
+    expect(row?.textContent).toContain("Running");
+  });
+
+  it("keeps the default SubagentStatusDot accessible label for session context rows", () => {
+    const { container } = render(
+      <SubagentStatusDot run={makeRun({ status: "completed" })} />,
+    );
+    const marker = container.querySelector("[data-subagent-status]");
+    expect(marker).toHaveAttribute("role", "img");
+    expect(marker).toHaveAttribute("aria-label", "Completed");
+    expect(marker).not.toHaveAttribute("aria-hidden");
   });
 });

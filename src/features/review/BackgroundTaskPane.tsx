@@ -83,7 +83,8 @@ export function BackgroundTaskPane({
         <div className="flex min-w-0 items-start gap-2">
           <BackgroundTaskStatusIcon
             status={task.status}
-            className="mt-0.5 size-4 shrink-0"
+            size="md"
+            className="mt-0.5 shrink-0"
           />
           <div className="min-w-0 flex-1">
             <h2

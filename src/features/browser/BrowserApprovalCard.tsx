@@ -9,7 +9,6 @@ import {
   Download,
   FileUp,
   Globe,
-  LoaderCircle,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -17,6 +16,7 @@ import {
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Spinner } from "@/components/ui/spinner";
 
 /** Decision returned by the browser approval card. */
 export type BrowserApprovalDecision = "once" | "deny" | "session";
@@ -445,10 +445,7 @@ export function BrowserApprovalCard({
             onClick={() => void onDecide("once")}
           >
             {busy ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3.5 animate-spin"
-              />
+              <Spinner size="md" />
             ) : (
               <ShieldCheck aria-hidden="true" className="size-3.5" />
             )}

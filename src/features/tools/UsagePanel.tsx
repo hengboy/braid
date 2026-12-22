@@ -9,6 +9,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ChartColumn, TriangleAlert } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { type Translate, useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { formatTokenCount, formatTokenNumber } from "@/lib/usage";
@@ -284,14 +285,14 @@ function UsageSkeleton() {
     <div className="mt-4 flex flex-col gap-3.5" aria-busy="true">
       <span className="sr-only">{t("Loading usage…")}</span>
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-card border border-border bg-border">
-        <div className="h-[82px] animate-pulse bg-surface-muted" />
-        <div className="h-[82px] animate-pulse bg-surface-muted" />
+        <Skeleton className="h-[82px] bg-surface-muted" />
+        <Skeleton className="h-[82px] bg-surface-muted" />
       </div>
-      <div className="h-[168px] animate-pulse rounded-card border border-border bg-surface-muted" />
+      <Skeleton className="h-[168px] rounded-card border border-border bg-surface-muted" />
       <div className="grid grid-cols-[repeat(auto-fit,minmax(225px,1fr))] gap-2.5">
-        <div className="h-[188px] animate-pulse rounded-card border border-border bg-surface-muted" />
-        <div className="h-[188px] animate-pulse rounded-card border border-border bg-surface-muted" />
-        <div className="h-[188px] animate-pulse rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[188px] rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[188px] rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[188px] rounded-card border border-border bg-surface-muted" />
       </div>
     </div>
   );

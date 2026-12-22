@@ -17,6 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { describeError } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
@@ -102,9 +103,9 @@ function SkeletonRows({ count = 3 }: { count?: number }) {
   return (
     <div className="flex flex-col gap-2" aria-hidden="true">
       {Array.from({ length: count }, (_, index) => (
-        <div
+        <Skeleton
           key={index}
-          className="h-[62px] animate-pulse rounded-card border border-border bg-surface-muted/60"
+          className="h-[62px] rounded-card border border-border bg-surface-muted/60"
         />
       ))}
     </div>
@@ -618,7 +619,7 @@ export function AgentHistoryPanel({
       >
         <div className="flex flex-col gap-3 rounded-card border border-border bg-surface p-4">
           <div className="flex items-center gap-2 text-sm text-foreground">
-            <Spinner className="size-4" />
+            <Spinner size="md" />
             <span>{t("Scanning sessions")}</span>
           </div>
           <SkeletonRows count={3} />

@@ -99,8 +99,9 @@ describe("session context steps", () => {
     const completedIcon = within(completedRow).getByRole("img", {
       name: "completed",
     });
-    expect(completedIcon).toHaveClass("size-3.5", "text-success");
-    expect(completedIcon).not.toHaveClass("animate-spin");
+    expect(completedIcon).toHaveAttribute("data-status-ring", "done");
+    expect(completedIcon).toHaveClass("text-success");
+    expect(completedIcon.querySelector(".braid-status-spin")).toBeNull();
 
     const activeRow = rows[1] as HTMLElement;
     expect(activeRow).toHaveAttribute("data-session-context-step", "1");
@@ -121,7 +122,9 @@ describe("session context steps", () => {
     const activeIcon = within(activeRow).getByRole("img", {
       name: "in progress",
     });
-    expect(activeIcon).toHaveClass("size-3.5", "text-accent", "animate-spin");
+    expect(activeIcon).toHaveAttribute("data-status-ring", "running");
+    expect(activeIcon).toHaveClass("text-warning");
+    expect(activeIcon.querySelector(".braid-status-spin")).not.toBeNull();
 
     const pendingRow = rows[2] as HTMLElement;
     expect(pendingRow).toHaveAttribute("data-session-context-step", "2");
@@ -139,8 +142,9 @@ describe("session context steps", () => {
     const pendingIcon = within(pendingRow).getByRole("img", {
       name: "pending",
     });
-    expect(pendingIcon).toHaveClass("size-3.5", "text-muted-foreground/70");
-    expect(pendingIcon).not.toHaveClass("animate-spin");
+    expect(pendingIcon).toHaveAttribute("data-status-ring", "draft");
+    expect(pendingIcon).toHaveClass("text-muted-foreground");
+    expect(pendingIcon.querySelector(".braid-status-spin")).toBeNull();
 
     const unknownRow = rows[3] as HTMLElement;
     expect(unknownRow).toHaveAttribute("data-session-context-step", "3");
@@ -158,7 +162,8 @@ describe("session context steps", () => {
     const unknownIcon = within(unknownRow).getByRole("img", {
       name: "unknown",
     });
-    expect(unknownIcon).toHaveClass("size-3.5", "text-warning");
+    expect(unknownIcon).toHaveAttribute("data-status-ring", "unknown");
+    expect(unknownIcon).toHaveClass("text-muted-foreground");
 
     for (const label of ["completed", "in progress", "pending", "unknown"]) {
       expect(
@@ -345,24 +350,28 @@ describe("session context steps", () => {
     expect(skeletonRows).toHaveLength(3);
     const widths = ["84%", "66%", "73%"];
     skeletonRows.forEach((row, index) => {
-      expect(row).toHaveClass("animate-pulse");
+      expect(row).not.toHaveClass("animate-pulse");
       const [circle, bar] = Array.from(row.children) as HTMLElement[];
       expect(circle).toHaveClass(
+        "braid-skeleton",
         "size-3.5",
+        "shrink-0",
         "rounded-full",
-        "bg-surface-muted",
       );
-      expect(bar).toHaveClass("rounded", "bg-surface-muted");
+      expect(circle).not.toHaveClass("bg-surface-muted");
+      expect(bar).toHaveClass("braid-skeleton", "h-3", "rounded");
       expect(bar).toHaveStyle({ width: widths[index] });
     });
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent("Reading steps…");
-    const spinner = status.querySelector(".animate-spin");
+    const loadingRing = status.querySelector('[data-status-ring="loading"]');
+    expect(loadingRing).not.toBeNull();
+    expect(loadingRing).toHaveClass("text-accent");
+    expect(loadingRing).toHaveAttribute("aria-hidden", "true");
+    const spinner = loadingRing?.querySelector(".braid-status-spin");
     expect(spinner).not.toBeNull();
-    expect(spinner?.tagName).toBe("SPAN");
-    expect(spinner).toHaveClass("animate-spin", "text-accent");
-    expect(spinner).toHaveAttribute("aria-hidden", "true");
-    expect(spinner?.querySelector("svg")).toHaveClass("lucide-loader-2");
+    expect(spinner?.tagName.toLowerCase()).toBe("svg");
+    expect(spinner).toHaveClass("braid-status-ring", "braid-status-spin");
 
     const retry = vi.fn();
     rerender(
@@ -405,7 +414,7 @@ describe("session context steps", () => {
     );
     expect(
       within(formerlyActive).getByRole("img", { name: "unknown" }),
-    ).toHaveClass("text-warning");
+    ).toHaveAttribute("data-status-ring", "unknown");
     expect(within(formerlyActive).getByText("Three")).toHaveClass(
       "text-warning",
     );
@@ -413,7 +422,7 @@ describe("session context steps", () => {
     expect(
       screen
         .getByTestId("session-context-panel")
-        .querySelector(".animate-spin"),
+        .querySelector(".braid-status-spin"),
     ).toBeNull();
     expect(screen.getByTestId("session-context-tasks-progress")).toHaveStyle({
       width: "50%",

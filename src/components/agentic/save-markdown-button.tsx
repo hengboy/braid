@@ -114,7 +114,7 @@ export function SaveMarkdownButton({
         className={cn(BUTTON_CLASS, saving && "opacity-60")}
       >
         {saving ? (
-          <Spinner className="size-3" />
+          <Spinner size="sm" />
         ) : saved ? (
           <Check className="size-3 text-success" aria-hidden="true" />
         ) : (

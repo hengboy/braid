@@ -267,6 +267,27 @@ describe("subagent panel rendering", () => {
     expect(texts[3]).toContain("tail note");
   });
 
+  it("shows the complete subagent model in the panel header", () => {
+    const longModel = "anthropic/claude-sonnet-4-5-20250929:thinking-extended";
+    const { container } = render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ model: longModel })}
+        items={[]}
+        approvals={[]}
+      />,
+    );
+    const model = container.querySelector(
+      "[data-subagent-model]",
+    ) as HTMLElement | null;
+    expect(model).not.toBeNull();
+    expect(model).toHaveTextContent(longModel);
+    expect(model).toHaveAttribute("title", longModel);
+    expect(model).not.toHaveClass("hidden");
+    expect(model).not.toHaveClass("truncate");
+  });
+
   it("marks an in-flight run with the shared spinning status ring", () => {
     const loadedItems = [item({ text: "Reading routes" })];
     const { container, rerender } = render(
@@ -293,6 +314,14 @@ describe("subagent panel rendering", () => {
         '[data-subagent-status] [data-status-ring="running"]',
       ),
     ).not.toBeNull();
+    const headerMarker = container.querySelector(
+      "[data-subagent-status]",
+    ) as HTMLElement | null;
+    expect(headerMarker).not.toBeNull();
+    expect(headerMarker).toHaveAttribute("aria-hidden", "true");
+    expect(headerMarker).not.toHaveAttribute("role");
+    expect(headerMarker).not.toHaveAttribute("aria-label");
+    expect(container.textContent).toContain("Running");
 
     rerender(
       <SubagentPanel

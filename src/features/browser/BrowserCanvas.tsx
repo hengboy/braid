@@ -14,7 +14,6 @@ import {
   Download,
   Globe,
   Hand,
-  LoaderCircle,
   MonitorUp,
   MousePointer2,
   RefreshCw,
@@ -33,6 +32,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import type { BrowserControlMode } from "./BrowserToolbar";
 
@@ -673,10 +673,7 @@ export function BrowserCanvas({
       {!showRuntimeOnboarding && live && streamStatus !== "open" ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="flex items-center gap-2 rounded-full border border-border/70 bg-surface-raised/85 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur">
-            <LoaderCircle
-              aria-hidden="true"
-              className="size-3.5 animate-spin text-accent"
-            />
+            <Spinner size="md" className="text-accent" />
             {streamStatus === "error"
               ? "画面连接出错，正在重试…"
               : "正在连接浏览器画面…"}
@@ -824,10 +821,7 @@ export function BrowserCanvas({
                           className="size-3.5 shrink-0 text-success"
                         />
                       ) : (
-                        <LoaderCircle
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0 animate-spin text-accent"
-                        />
+                        <Spinner size="md" className="shrink-0 text-accent" />
                       )}
                       <span className="truncate">
                         {runtimeStageLabel(progress, runtime)}
@@ -887,10 +881,7 @@ export function BrowserCanvas({
                   onClick={() => void onDownloadRuntime?.()}
                 >
                   {runtimeBusyNow ? (
-                    <LoaderCircle
-                      aria-hidden="true"
-                      className="size-3.5 animate-spin"
-                    />
+                    <Spinner size="md" />
                   ) : stage === "failed" ? (
                     <RefreshCw aria-hidden="true" className="size-3.5" />
                   ) : (

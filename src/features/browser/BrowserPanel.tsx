@@ -12,13 +12,7 @@ import type {
   BrowserSubagentRun,
   HostToClient,
 } from "@braid/protocol-ts";
-import {
-  AlertTriangle,
-  ExternalLink,
-  Globe,
-  LoaderCircle,
-  RefreshCw,
-} from "lucide-react";
+import { AlertTriangle, ExternalLink, Globe, RefreshCw } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -30,6 +24,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Spinner } from "@/components/ui/spinner";
 import { getPlatform } from "@/platform";
 import {
   BrowserApprovalCard,
@@ -1745,10 +1740,7 @@ export function BrowserPanel({
         ) : booting && !runtime ? (
           <div className="flex flex-1 items-center justify-center">
             <div className="flex items-center gap-2 rounded-full border border-border/70 bg-surface-raised/85 px-3 py-1.5 text-xs text-muted-foreground shadow-lg">
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3.5 animate-spin text-accent"
-              />
+              <Spinner size="md" className="text-accent" />
               正在准备隔离浏览器空间…
             </div>
           </div>
@@ -1802,10 +1794,7 @@ export function BrowserPanel({
                   role="status"
                   className="flex max-w-full items-center gap-2 rounded-full border border-border/70 bg-surface-raised/90 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur"
                 >
-                  <LoaderCircle
-                    aria-hidden="true"
-                    className="size-3.5 shrink-0 animate-spin text-accent"
-                  />
+                  <Spinner size="md" className="shrink-0 text-accent" />
                   <span className="shrink-0">正在打开</span>
                   <span className="min-w-0 truncate font-mono text-[11px] text-foreground">
                     {linkOpening}

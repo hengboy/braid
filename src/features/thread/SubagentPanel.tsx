@@ -29,6 +29,7 @@ import { readQuestionnaire } from "@/components/agentic/questionnaire-card";
 import {
   formatElapsed,
   SubagentStatusDot,
+  subagentStatusMeta,
 } from "@/components/agentic/subagent-row";
 import { ThoughtRow } from "@/components/agentic/thought-row";
 import { ToolCallInspector } from "@/components/agentic/tool-call-inspector";
@@ -680,32 +681,18 @@ export function SubagentPanel({
             {run?.title || subagentId}
           </h2>
           {run?.model ? (
-            <span className="hidden max-w-44 truncate font-mono text-2xs text-muted-foreground sm:inline">
+            <span
+              data-subagent-model
+              title={run.model}
+              className="max-w-full min-w-0 shrink-0 font-mono text-2xs break-all text-muted-foreground"
+            >
               {run.model}
             </span>
           ) : null}
-          {run ? <SubagentStatusDot run={run} /> : null}
+          {run ? <SubagentStatusDot run={run} decorative /> : null}
           {run ? (
-            <Badge
-              tone={
-                run.status === "completed"
-                  ? "success"
-                  : run.status === "failed"
-                    ? "danger"
-                    : run.status === "cancelled"
-                      ? "warning"
-                      : "info"
-              }
-            >
-              {run.status === "running"
-                ? t("Running")
-                : run.status === "completed"
-                  ? t("Completed")
-                  : run.status === "failed"
-                    ? t("Failed")
-                    : run.status === "cancelled"
-                      ? t("Stopped")
-                      : t("Unknown")}
+            <Badge tone={subagentStatusMeta(run.status).tone}>
+              {t(subagentStatusMeta(run.status).label)}
             </Badge>
           ) : null}
           {showsBrowserIsolation ? (

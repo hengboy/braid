@@ -3,13 +3,16 @@ import { type Translate, translate, useT } from "@/lib/i18n";
 import type { BadgeTone } from "../ui/badge";
 import { StatusIcon, type StatusIconKind } from "./status-icon";
 
-const STATUS_TONE: Record<
-  SubagentSummary["status"],
-  { label: string; tone: BadgeTone; kind: StatusIconKind }
-> = {
+export type SubagentStatusMeta = {
+  label: string;
+  tone: BadgeTone;
+  kind: StatusIconKind;
+};
+
+const STATUS_TONE: Record<SubagentSummary["status"], SubagentStatusMeta> = {
   running: {
     label: "Running",
-    tone: "info",
+    tone: "warning",
     kind: "running",
   },
   completed: {
@@ -34,8 +37,10 @@ const STATUS_TONE: Record<
   },
 };
 
-function statusOf(run: SubagentSummary) {
-  return STATUS_TONE[run.status] ?? STATUS_TONE.unknown;
+export function subagentStatusMeta(
+  status: SubagentSummary["status"],
+): SubagentStatusMeta {
+  return STATUS_TONE[status] ?? STATUS_TONE.unknown;
 }
 
 /** Compact wall-clock duration used by the child view and the session card. */
@@ -63,15 +68,26 @@ export function formatElapsed(
 }
 
 /** One status marker shared by the child view and the session context card. */
-export function SubagentStatusDot({ run }: { run: SubagentSummary }) {
+export function SubagentStatusDot({
+  run,
+  decorative = false,
+}: {
+  run: SubagentSummary;
+  /**
+   * Hides the marker from assistive tech when adjacent visible text already
+   * announces the status, avoiding a duplicate status announcement.
+   */
+  decorative?: boolean;
+}) {
   const t = useT();
-  const status = statusOf(run);
+  const status = subagentStatusMeta(run.status);
+  const label = t(status.label);
   return (
     <span
       data-subagent-status
-      role="img"
-      aria-label={t(status.label)}
-      title={t(status.label)}
+      {...(decorative
+        ? { "aria-hidden": true as const, title: label }
+        : { role: "img" as const, "aria-label": label, title: label })}
       className="inline-flex shrink-0 items-center"
     >
       <StatusIcon

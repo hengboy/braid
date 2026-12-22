@@ -1,40 +1,36 @@
 import type { BackgroundTaskSummary } from "@braid/protocol-ts";
-import { CheckCircle2, Circle, XCircle } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { TerminalRunningIcon } from "./terminal-running-icon";
+import {
+  StatusIcon,
+  type StatusIconKind,
+  type StatusIconSize,
+} from "./status-icon";
+
+const STATUS_KIND: Record<BackgroundTaskSummary["status"], StatusIconKind> = {
+  running: "running",
+  completed: "done",
+  failed: "failed",
+  cancelled: "interrupted",
+  unknown: "unknown",
+};
 
 /**
- * Status marker shared by background task rows, tab pills and the task pane:
- * the animated terminal while running, then a green check, red cross or muted
- * circle for terminal states.
+ * Status marker shared by background task rows, tab pills and the task pane,
+ * delegating to the unified status glyph.
  */
 export function BackgroundTaskStatusIcon({
   status,
+  size = "sm",
   className,
 }: {
   status: BackgroundTaskSummary["status"];
+  size?: StatusIconSize;
   className?: string;
 }) {
-  if (status === "running") {
-    return <TerminalRunningIcon className={cn("text-accent", className)} />;
-  }
-  if (status === "completed") {
-    return (
-      <CheckCircle2
-        aria-hidden="true"
-        className={cn("text-success", className)}
-      />
-    );
-  }
-  if (status === "failed") {
-    return (
-      <XCircle aria-hidden="true" className={cn("text-danger", className)} />
-    );
-  }
   return (
-    <Circle
-      aria-hidden="true"
-      className={cn("text-muted-foreground", className)}
+    <StatusIcon
+      kind={STATUS_KIND[status] ?? "unknown"}
+      size={size}
+      className={className}
     />
   );
 }

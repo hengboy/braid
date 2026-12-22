@@ -507,7 +507,7 @@ function TodoEvidence({ tool }: { tool: ToolCallProgress }) {
                     aria-hidden="true"
                   />
                 ) : todo.status === "in_progress" ? (
-                  <Spinner className="size-3.5 shrink-0 text-accent" />
+                  <Spinner size="md" className="shrink-0 text-accent" />
                 ) : (
                   <Circle
                     className="size-3.5 shrink-0 text-muted-foreground/70"

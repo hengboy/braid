@@ -15,6 +15,7 @@ import {
 import { type ReactElement, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
@@ -238,7 +239,7 @@ export function ProjectsSettingsPanel({
     if (!summary || summary.status === "loading") {
       return (
         <span className="flex items-center gap-1.5 text-[0.65rem] text-muted-foreground">
-          <Spinner className="size-3" />
+          <Spinner size="sm" />
           {t("Loading…")}
         </span>
       );
@@ -314,16 +315,16 @@ export function ProjectsSettingsPanel({
     return (
       <div aria-busy="true" className="flex flex-col gap-3.5">
         <span className="sr-only">{t("Loading projects…")}</span>
-        <div className="h-16 animate-pulse rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-16 rounded-card border border-border bg-surface-muted" />
         <div className="flex flex-col gap-2.5">
           {[0, 1].map((index) => (
             <div
               key={index}
-              className="flex animate-pulse flex-col gap-2 rounded-card border border-border bg-surface p-3.5"
+              className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3.5"
             >
-              <div className="h-3 w-1/3 rounded bg-surface-muted" />
-              <div className="h-2.5 w-1/2 rounded bg-surface-muted" />
-              <div className="h-2.5 w-2/3 rounded bg-surface-muted" />
+              <Skeleton className="h-3 w-1/3 rounded bg-surface-muted" />
+              <Skeleton className="h-2.5 w-1/2 rounded bg-surface-muted" />
+              <Skeleton className="h-2.5 w-2/3 rounded bg-surface-muted" />
             </div>
           ))}
         </div>

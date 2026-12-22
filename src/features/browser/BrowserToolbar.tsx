@@ -11,7 +11,6 @@ import {
   Globe,
   Hand,
   Layers,
-  LoaderCircle,
   Lock,
   MonitorUp,
   Plus,
@@ -34,6 +33,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -377,10 +377,11 @@ export function BrowserToolbar({
           onClick={onReload}
           className={iconButtonClass}
         >
-          <RefreshCw
-            aria-hidden="true"
-            className={cn("size-3.5", loading && "animate-spin")}
-          />
+          {loading ? (
+            <Spinner size="md" />
+          ) : (
+            <RefreshCw aria-hidden="true" className="size-3.5" />
+          )}
         </button>
         <button
           type="button"
@@ -852,10 +853,7 @@ export function BrowserToolbar({
                   onClick={() => onActivateSession(session.session_id)}
                 >
                   {active && loading ? (
-                    <LoaderCircle
-                      aria-hidden="true"
-                      className="size-3 shrink-0 animate-spin text-accent"
-                    />
+                    <Spinner size="sm" className="shrink-0" />
                   ) : (
                     <Globe
                       aria-hidden="true"

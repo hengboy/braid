@@ -29,6 +29,8 @@ import {
 } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
+import { StatusIcon } from "@/components/agentic/status-icon";
+import { subagentStatusMeta } from "@/components/agentic/subagent-row";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
@@ -215,7 +217,7 @@ function TabLeadingIcon({
       return (
         <BackgroundTaskStatusIcon
           status={backgroundTask?.status ?? "unknown"}
-          className="size-3.5 shrink-0"
+          size="sm"
         />
       );
     case "tool":
@@ -564,16 +566,17 @@ export function WorkbenchPanel({
                   />
                   <span className="max-w-32 truncate">{label}</span>
                   {subagentApproval ? (
-                    <span
-                      aria-hidden="true"
+                    <StatusIcon
+                      kind="waiting"
+                      size="xs"
                       title={t("Waiting approval")}
-                      className="size-1.5 shrink-0 rounded-full bg-warning"
                     />
-                  ) : subagentRunning ? (
-                    <span
-                      aria-hidden="true"
+                  ) : subagentRunning && subagentMeta?.status ? (
+                    <StatusIcon
+                      kind={subagentStatusMeta(subagentMeta.status).kind}
+                      size="xs"
                       title={t("Running")}
-                      className="size-1.5 shrink-0 rounded-full bg-success"
+                      data-running-marker=""
                     />
                   ) : null}
                 </button>

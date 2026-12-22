@@ -361,32 +361,36 @@
   }
 
   /*
-   * Running-session marker. Each bar breathes around its own centre with a
-   * staggered delay, and both animated properties stay off the layout and
-   * paint paths.
+   * Unified status ring. Rotation stays on the compositor: only the SVG ring
+   * layer rotates via a transform animation and the phase is synced in JS.
    */
-  .braid-running-bar {
-    transform-origin: center;
-    animation: braid-running-bar 1.15s ease-in-out infinite;
-    will-change: transform, opacity;
+  @keyframes braid-status-spin {
+    from {
+      transform: rotate(0deg);
+    }
+
+    to {
+      transform: rotate(360deg);
+    }
   }
 
-  @keyframes braid-running-bar {
-    0%,
-    100% {
-      opacity: 0.55;
-      transform: scaleY(0.55);
-    }
+  .braid-status-spin {
+    animation: braid-status-spin 900ms linear infinite;
+    transform-origin: 50% 50%;
+    will-change: transform;
+    backface-visibility: hidden;
+  }
 
-    50% {
-      opacity: 1;
-      transform: scaleY(1);
-    }
+  .braid-status-glyph-core > svg {
+    width: 54%;
+    height: 54%;
+    stroke-width: 3.4;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .braid-running-bar {
+    .braid-status-spin {
       animation: none;
+      will-change: auto;
     }
   }
 
@@ -410,11 +414,6 @@
     will-change: opacity;
   }
 
-  /* Loading skeleton blocks stay on the compositor instead of repainting. */
-  .animate-pulse {
-    will-change: opacity;
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .braid-thinking-shimmer {
       animation: none;
@@ -422,46 +421,26 @@
     }
   }
 
-  /*
-   * Running background-task terminal marker: a softly breathing frame and a
-   * stepped blinking cursor. Reduced motion freezes both at full opacity.
-   */
-  .braid-term-frame-pulse {
-    animation: braid-term-frame-pulse 2.1s ease-in-out infinite;
-    will-change: opacity;
-  }
-
-  .braid-term-cursor-blink {
-    animation: braid-term-cursor-blink 1.05s steps(1, end) infinite;
-    will-change: opacity;
-  }
-
-  @keyframes braid-term-frame-pulse {
+  /* Skeleton placeholder blocks pulse opacity on the compositor. */
+  @keyframes braid-skeleton-pulse {
     0%,
     100% {
-      opacity: 0.78;
+      opacity: 1;
     }
 
     50% {
-      opacity: 1;
+      opacity: 0.5;
     }
   }
 
-  @keyframes braid-term-cursor-blink {
-    0%,
-    49% {
-      opacity: 1;
-    }
-
-    50%,
-    100% {
-      opacity: 0;
-    }
+  .braid-skeleton {
+    background: var(--color-surface-muted);
+    animation: braid-skeleton-pulse 1800ms ease-in-out infinite;
+    will-change: opacity;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .braid-term-frame-pulse,
-    .braid-term-cursor-blink {
+    .braid-skeleton {
       animation: none;
       opacity: 1;
     }

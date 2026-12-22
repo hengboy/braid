@@ -248,6 +248,7 @@ describe("session detail timeline redesign", () => {
     const row = container.querySelector("[data-user-input-pending]");
     expect(row).not.toBeNull();
     expect(row?.textContent).toContain("Waiting for your input");
+    expect(row?.querySelector('[data-status-ring="waiting"]')).not.toBeNull();
     expect(row?.textContent).toContain(
       "Should commit file lists hide git diff counts?",
     );
