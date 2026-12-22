@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
+use braid_core::proxy::{ProxyEnv, ProxyRuntime};
 use braid_core::redaction::redact;
 use braid_protocol::host::ProviderHealthStatus;
 use sha2::{Digest, Sha256};
@@ -418,6 +419,21 @@ impl ProviderMaintenanceService {
         )
     }
 
+    /// Wire the production service routed through the host proxy relay.
+    pub fn production_with_proxy(
+        registry: Arc<dyn ProviderRegistry>,
+        proxy: &Arc<ProxyRuntime>,
+    ) -> Self {
+        Self::new(
+            registry,
+            Arc::new(HttpLatestVersionLookup::with_proxy(proxy)),
+            Arc::new(ProxiedUpdateRunner {
+                proxy_env: proxy.proxy_env(),
+            }),
+            Arc::new(SystemClock),
+        )
+    }
+
     /// Report every registry provider's installed and published versions.
     pub async fn check(&self) -> Vec<ProviderUpdateCheck> {
         let summaries = self.registry.refresh().await;
@@ -683,6 +699,19 @@ impl Default for HttpLatestVersionLookup {
 }
 
 impl HttpLatestVersionLookup {
+    /// Build a lookup client configured for the host proxy relay.
+    pub fn with_proxy(proxy: &ProxyRuntime) -> Self {
+        let client = proxy
+            .configure_reqwest(
+                reqwest::Client::builder()
+                    .timeout(LOOKUP_BUDGET)
+                    .redirect(reqwest::redirect::Policy::none()),
+            )
+            .build()
+            .expect("build provider update lookup client");
+        Self { client }
+    }
+
     pub fn new() -> Self {
         Self {
             client: reqwest::Client::builder()
@@ -798,6 +827,11 @@ impl LatestVersionLookup for HttpLatestVersionLookup {
 /// returned encoded as UTF-8.
 pub struct ProcessUpdateRunner;
 
+/// Runs a provider update command with the host proxy environment injected.
+pub struct ProxiedUpdateRunner {
+    proxy_env: ProxyEnv,
+}
+
 /// Kills the child's process group when the future is dropped before the command exits.
 #[cfg(unix)]
 struct ProcessGroupGuard {
@@ -854,6 +888,23 @@ fn redact_bytes(bytes: Vec<u8>) -> Vec<u8> {
 #[async_trait]
 impl UpdateCommandRunner for ProcessUpdateRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
+        run_update_command(program, args, &ProxyEnv::default()).await
+    }
+}
+
+#[async_trait]
+impl UpdateCommandRunner for ProxiedUpdateRunner {
+    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
+        run_update_command(program, args, &self.proxy_env).await
+    }
+}
+
+async fn run_update_command(
+    program: &str,
+    args: &[String],
+    proxy_env: &ProxyEnv,
+) -> Result<CommandOutcome, String> {
+    {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -861,6 +912,7 @@ impl UpdateCommandRunner for ProcessUpdateRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        proxy_env.apply_tokio(&mut command);
         #[cfg(unix)]
         unsafe {
             // SAFETY: `pre_exec` runs between `fork` and `exec`, so the closure may only call

@@ -275,6 +275,7 @@ pub struct ClaudeSdkBridgeAdapter {
     watchdog: WatchdogTimeouts,
     idle_reap: Duration,
     sidecar: AsyncMutex<Option<Arc<Sidecar>>>,
+    proxy_env: braid_core::proxy::ProxyEnv,
 }
 
 impl ClaudeSdkBridgeAdapter {
@@ -288,6 +289,7 @@ impl ClaudeSdkBridgeAdapter {
             watchdog: WatchdogTimeouts::default(),
             idle_reap: DEFAULT_IDLE_REAP,
             sidecar: AsyncMutex::new(None),
+            proxy_env: braid_core::proxy::ProxyEnv::default(),
         }
     }
 
@@ -301,7 +303,14 @@ impl ClaudeSdkBridgeAdapter {
             watchdog: WatchdogTimeouts::default(),
             idle_reap: DEFAULT_IDLE_REAP,
             sidecar: AsyncMutex::new(None),
+            proxy_env: braid_core::proxy::ProxyEnv::default(),
         }
+    }
+
+    /// Overlays the host proxy environment on the sidecar process.
+    pub fn with_proxy_env(mut self, proxy_env: &braid_core::proxy::ProxyEnv) -> Self {
+        self.proxy_env = proxy_env.clone();
+        self
     }
 
     /// Selects whether the sidecar uses its own bundled Claude Code executable.
@@ -359,7 +368,8 @@ impl ClaudeSdkBridgeAdapter {
             current.take();
         }
         let program = self.program()?;
-        let (process, io) = ManagedProcess::spawn(&program, &self.args, &ctx.cwd, &[])?;
+        let (process, io) =
+            ManagedProcess::spawn(&program, &self.args, &ctx.cwd, self.proxy_env.entries())?;
         process::spawn_stderr_drain(io.stderr, "claude_sdk", None);
 
         let (outbound, mut frames) = mpsc::channel::<Value>(OUTBOUND_QUEUE);

@@ -50,6 +50,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Page load event wait budget after a navigation command.
 const LOAD_EVENT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Proxy relay the managed Chromium must use for every non-loopback connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserProxyConfig {
+    /// Loopback HTTP proxy URL serving in direct or upstream-proxied mode.
+    pub relay_url: String,
+}
+
 /// Static configuration of the managed Chromium engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromiumEngineConfig {
@@ -59,6 +66,8 @@ pub struct ChromiumEngineConfig {
     /// Expose the managed Chromium's CDP endpoint on a loopback port instead of the pipe.
     /// Enabled only by an explicit test env gate; production keeps the portless pipe.
     pub loopback_cdp: bool,
+    /// Loopback relay every page-level network connection goes through when present.
+    pub proxy: Option<BrowserProxyConfig>,
 }
 
 impl Default for ChromiumEngineConfig {
@@ -68,6 +77,7 @@ impl Default for ChromiumEngineConfig {
             extra_args: Vec::new(),
             engine_name: "chromium".to_owned(),
             loopback_cdp: false,
+            proxy: None,
         }
     }
 }
@@ -359,6 +369,28 @@ impl std::fmt::Debug for ChromiumEngine {
     }
 }
 
+/// Launch arguments that would bypass the host relay if accepted from caller extra arguments.
+fn is_network_override_arg(arg: &str) -> bool {
+    let name = arg
+        .trim_start_matches('-')
+        .split('=')
+        .next()
+        .unwrap_or_default();
+    matches!(
+        name,
+        "proxy-server"
+            | "proxy-bypass-list"
+            | "no-proxy-server"
+            | "proxy-pac-url"
+            | "proxy-auto-detect"
+            | "host-resolver-rules"
+            | "disable-quic"
+            | "force-webrtc-ip-handling-policy"
+            | "dns-prefetch-disable"
+            | "disable-background-networking"
+    )
+}
+
 impl ChromiumEngine {
     /// Create an engine with the supplied configuration.
     pub fn new(config: ChromiumEngineConfig) -> Self {
@@ -408,6 +440,36 @@ impl ChromiumEngine {
             args.push("--headless=new".to_owned());
         }
         args
+    }
+
+    /// Append caller launch overrides and the non-bypassable proxy flags.
+    ///
+    /// Network-related caller arguments are refused so a launch request can never replace the
+    /// host relay or re-enable a direct path.
+    pub fn append_launch_overrides(
+        args: &mut Vec<String>,
+        extra_args: &[String],
+        proxy: Option<&BrowserProxyConfig>,
+    ) {
+        for arg in extra_args.iter().filter(|arg| {
+            !arg.starts_with("--user-data-dir") && !arg.starts_with("--remote-debugging-port")
+        }) {
+            if arg == "--app" || arg.starts_with("--app=") {
+                continue;
+            }
+            if is_network_override_arg(arg) {
+                continue;
+            }
+            args.push(arg.clone());
+        }
+        if let Some(proxy) = proxy {
+            args.push(format!("--proxy-server={}", proxy.relay_url));
+            args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_owned());
+            args.push("--disable-quic".to_owned());
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned());
+            args.push("--dns-prefetch-disable".to_owned());
+            args.push("--disable-background-networking".to_owned());
+        }
     }
 
     /// Replace the pipe transport arguments with a loopback CDP port for test automation.
@@ -493,14 +555,7 @@ impl ChromiumEngine {
         if loopback_cdp {
             Self::apply_loopback_cdp_args(&mut args);
         }
-        for arg in extra_args.iter().filter(|arg| {
-            !arg.starts_with("--user-data-dir") && !arg.starts_with("--remote-debugging-port")
-        }) {
-            if arg == "--app" || arg.starts_with("--app=") {
-                continue;
-            }
-            args.push(arg.clone());
-        }
+        Self::append_launch_overrides(&mut args, &extra_args, self.config.proxy.as_ref());
 
         let (transport, mut child) =
             spawn_browser(&executable, &args, &profile_dir, loopback_cdp).await?;

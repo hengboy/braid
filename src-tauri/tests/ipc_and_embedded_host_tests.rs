@@ -50,6 +50,16 @@ async fn embedded_host_binds_loopback_with_ephemeral_token_and_releases_it() {
     assert!(endpoint.host_id.len() >= 32);
     assert!(endpoint.http_url.starts_with("http://127.0.0.1:"));
     assert!(endpoint.ws_url.starts_with("ws://127.0.0.1:"));
+    assert!(endpoint.proxy_url.starts_with("http://127.0.0.1:"));
+    assert_ne!(
+        endpoint.proxy_url.trim_start_matches("http://").to_owned(),
+        endpoint.http_url.trim_start_matches("http://").to_owned(),
+        "the proxy relay must listen on its own loopback port"
+    );
+    let proxy_addr = endpoint.proxy_url.trim_start_matches("http://").to_owned();
+    tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("the loopback proxy relay must accept connections");
 
     let health = get_health(&endpoint).await;
     assert!(health.contains("200 OK"), "health response: {health}");

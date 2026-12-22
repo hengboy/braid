@@ -87,6 +87,7 @@ pub(crate) async fn create_host(
         credential,
         &state.pairing_allowed_hosts,
         state.pairing_redemption_timeout,
+        state.proxy.as_deref(),
     )
     .await?;
 
@@ -138,6 +139,7 @@ pub(crate) async fn update_host(
                 credential,
                 &state.pairing_allowed_hosts,
                 state.pairing_redemption_timeout,
+                state.proxy.as_deref(),
             )
             .await?;
             registry
@@ -300,12 +302,13 @@ async fn resolve_credential(
     credential: Credential,
     allowed_hosts: &[String],
     timeout: Duration,
+    proxy: Option<&braid_core::proxy::ProxyRuntime>,
 ) -> Result<(String, Option<String>), ApiError> {
     match credential {
         Credential::Token(token) => Ok((token, None)),
         Credential::PairingCode(pairing_code) => {
             let paired =
-                redeem_pairing_code(base_url, &pairing_code, allowed_hosts, timeout).await?;
+                redeem_pairing_code(base_url, &pairing_code, allowed_hosts, timeout, proxy).await?;
             Ok((paired.token, Some(paired.token_id)))
         }
     }
@@ -331,11 +334,13 @@ async fn redeem_pairing_code(
     pairing_code: &str,
     allowed_hosts: &[String],
     timeout: Duration,
+    proxy: Option<&braid_core::proxy::ProxyRuntime>,
 ) -> Result<PairResponse, ApiError> {
     validate_base_url(base_url).map_err(|_| invalid_base_url())?;
     let url = pairing_endpoint(base_url)?;
     let pinned = resolve_pairing_target(&url, allowed_hosts).await?;
-    let client = pairing_client(pinned.as_ref(), timeout).map_err(|_| redemption_failed())?;
+    let client =
+        pairing_client(pinned.as_ref(), timeout, proxy).map_err(|_| redemption_failed())?;
     let response = client
         .post(url)
         .json(&PairRequest {
@@ -355,12 +360,16 @@ async fn redeem_pairing_code(
 fn pairing_client(
     pinned: Option<&(String, Vec<SocketAddr>)>,
     timeout: Duration,
+    proxy: Option<&braid_core::proxy::ProxyRuntime>,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .timeout(timeout)
         .connect_timeout(timeout);
+    builder = match proxy {
+        Some(proxy) => proxy.configure_reqwest(builder),
+        None => builder.no_proxy(),
+    };
     if let Some((host, addrs)) = pinned {
         builder = builder.resolve_to_addrs(host, addrs);
     }
@@ -714,7 +723,7 @@ mod tests {
         ] {
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
-                redeem_pairing_code(base_url, "code", &[], REDEMPTION_TIMEOUT),
+                redeem_pairing_code(base_url, "code", &[], REDEMPTION_TIMEOUT, None),
             )
             .await
             .expect("blocked target must fail before connecting");
@@ -735,7 +744,14 @@ mod tests {
     async fn loopback_redemption_still_succeeds() {
         let (addr, hits, task) =
             spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
-        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        match redeem_pairing_code(
+            &format!("http://{addr}"),
+            "code",
+            &[],
+            REDEMPTION_TIMEOUT,
+            None,
+        )
+        .await
         {
             Ok(paired) => assert_eq!(
                 paired,
@@ -760,9 +776,15 @@ mod tests {
         )))
         .await;
         assert!(
-            redeem_pairing_code(&format!("http://{origin}"), "code", &[], REDEMPTION_TIMEOUT)
-                .await
-                .is_err(),
+            redeem_pairing_code(
+                &format!("http://{origin}"),
+                "code",
+                &[],
+                REDEMPTION_TIMEOUT,
+                None
+            )
+            .await
+            .is_err(),
             "a redirect must fail the redemption"
         );
         assert_eq!(
@@ -778,7 +800,14 @@ mod tests {
     #[tokio::test]
     async fn oversized_response_bodies_are_refused() {
         let (addr, hits, task) = spawn_fixture(FixtureReply::Oversized).await;
-        match redeem_pairing_code(&format!("http://{addr}"), "code", &[], REDEMPTION_TIMEOUT).await
+        match redeem_pairing_code(
+            &format!("http://{addr}"),
+            "code",
+            &[],
+            REDEMPTION_TIMEOUT,
+            None,
+        )
+        .await
         {
             Ok(_) => panic!("a body over 64 KiB must fail"),
             Err(error) => assert_eq!(error_message(error).await, "pairing redemption failed"),
@@ -792,7 +821,7 @@ mod tests {
         let (addr, hits, task) =
             spawn_fixture(FixtureReply::Token(pair_response("tok", "device"))).await;
         let pinned = Some(("rebind.invalid".to_owned(), vec![addr]));
-        let client = match pairing_client(pinned.as_ref(), REDEMPTION_TIMEOUT) {
+        let client = match pairing_client(pinned.as_ref(), REDEMPTION_TIMEOUT, None) {
             Ok(client) => client,
             Err(_) => panic!("pinned client must build"),
         };

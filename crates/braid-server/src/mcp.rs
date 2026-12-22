@@ -221,12 +221,22 @@ impl BrowserGateway {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        let discovery_config = BrowserDiscoveryConfig {
             custom_path: chrome_path,
             cft_root: data_dir.join("tools").join("cft"),
-        });
+        };
+        let discovery = match state.proxy.as_ref() {
+            Some(proxy) => BrowserDiscovery::with_proxy(discovery_config, proxy),
+            None => BrowserDiscovery::new(discovery_config),
+        };
         let engine = ChromiumEngine::new(ChromiumEngineConfig {
             loopback_cdp,
+            proxy: state
+                .proxy
+                .as_ref()
+                .map(|proxy| braid_browser::BrowserProxyConfig {
+                    relay_url: proxy.relay_url().to_owned(),
+                }),
             ..ChromiumEngineConfig::default()
         });
         let bus = (*state.runtime.bus()).clone();
@@ -237,6 +247,10 @@ impl BrowserGateway {
             config,
         )
         .with_event_bus(bus);
+        let service = match state.proxy.as_ref() {
+            Some(proxy) => service.with_proxy(Arc::clone(proxy)),
+            None => service,
+        };
         state.set_browser_capabilities(service.capabilities());
         let fallback_addr = if state.config.bind.port() == 0 {
             SocketAddr::from(([127, 0, 0, 1], 7420))

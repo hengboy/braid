@@ -104,6 +104,12 @@ impl AntigravityAdapter {
     }
 
     /// Adds child-process environment overrides scoped to this adapter.
+    /// Overlays the host proxy environment on every Antigravity child.
+    pub fn with_proxy_env(mut self, proxy_env: &braid_core::proxy::ProxyEnv) -> Self {
+        self.env.extend(proxy_env.entries().iter().cloned());
+        self
+    }
+
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
         self.env = env;
         self

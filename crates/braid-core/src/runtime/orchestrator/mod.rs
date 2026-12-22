@@ -148,6 +148,7 @@ impl Runtime {
         if let Some(handle) = config.cli_env.clone() {
             supervisor.set_cli_env(handle);
         }
+        supervisor.set_proxy_env(config.proxy_env.clone());
 
         let outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
         outbox.register(
@@ -201,7 +202,8 @@ impl Runtime {
             config.hooks.clone(),
             config.host_id.clone(),
             config.data_dir.clone(),
-        );
+        )
+        .with_proxy_env(config.proxy_env.clone());
         let hook_outbox = OutboxWorker::new(storage.clone(), OUTBOX_LEASE);
         hook_outbox.register(
             "run_hook",

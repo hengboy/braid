@@ -20,6 +20,7 @@ import type {
   InitProjectRequest,
   LogoutResponse,
   MergePullRequestResponse,
+  NetworkProxyStatus,
   OpenPreviewRequest,
   OpenPreviewResponse,
   PaginatedDiffResponse,
@@ -48,6 +49,7 @@ import type {
   Thread,
   ThreadSearchResponse,
   Turn,
+  UpdateNetworkProxyRequest,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
   UpdateWorktreeConfigRequest,
@@ -415,6 +417,18 @@ export class HttpClient {
     return this.send<CliControlStatus>("PATCH", "/api/cli-control", {
       enabled,
     });
+  }
+
+  /** Outbound network proxy mode and effective upstream of this host. */
+  getNetworkProxy(): Promise<NetworkProxyStatus> {
+    return this.send<NetworkProxyStatus>("GET", "/api/network-proxy");
+  }
+
+  /** Change the host's outbound network proxy setting. */
+  updateNetworkProxy(
+    body: UpdateNetworkProxyRequest,
+  ): Promise<NetworkProxyStatus> {
+    return this.send<NetworkProxyStatus>("PATCH", "/api/network-proxy", body);
   }
 
   /** Re-read CLI control and Braid skill status. */

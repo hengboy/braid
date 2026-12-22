@@ -588,6 +588,12 @@ impl ClaudeCliAdapter {
         self
     }
 
+    /// Overlays the host proxy environment on every Claude child.
+    pub fn with_proxy_env(mut self, proxy_env: &braid_core::proxy::ProxyEnv) -> Self {
+        self.env.extend(proxy_env.entries().iter().cloned());
+        self
+    }
+
     /// Overrides the silence budget of the default streaming stage only.
     pub fn with_streaming_timeout(mut self, timeout: Duration) -> Self {
         self.watchdog.streaming = timeout;
@@ -1015,14 +1021,16 @@ impl ProviderAdapter for ClaudeCliAdapter {
         };
         let program = program.to_string_lossy().into_owned();
         let Some(version) =
-            executable::probe_version(&program, &self.probe_args(&["--version"])).await
+            executable::probe_version(&program, &self.probe_args(&["--version"]), &self.env).await
         else {
             return ProviderHealth {
                 status: ProviderHealthStatus::NotInstalled,
                 detail: Some(format!("`{program}` did not report a version")),
             };
         };
-        match executable::probe_login(&program, &self.probe_args(&["auth", "status"])).await {
+        match executable::probe_login(&program, &self.probe_args(&["auth", "status"]), &self.env)
+            .await
+        {
             Some(true) => ProviderHealth {
                 status: ProviderHealthStatus::Ready,
                 detail: Some(version),

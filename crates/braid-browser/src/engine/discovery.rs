@@ -124,6 +124,22 @@ impl BrowserDiscovery {
         }
     }
 
+    /// Create a discovery service whose HTTP client routes through the host relay.
+    pub fn with_proxy(
+        config: BrowserDiscoveryConfig,
+        proxy: &braid_core::proxy::ProxyRuntime,
+    ) -> Self {
+        let client = proxy
+            .configure_reqwest(reqwest::Client::builder())
+            .build()
+            .expect("build browser discovery HTTP client");
+        Self {
+            config,
+            client,
+            state: Arc::new(Mutex::new(DiscoveryState::default())),
+        }
+    }
+
     /// Current discovery configuration.
     pub fn config(&self) -> &BrowserDiscoveryConfig {
         &self.config

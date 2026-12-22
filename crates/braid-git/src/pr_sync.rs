@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
 use braid_core::ports::{PortError, PullRequestPort, PullRequestSyncRequest};
+use braid_core::proxy::ProxyEnv;
 use braid_protocol::http::PullRequestRecord;
 use serde_json::Value;
 
@@ -29,6 +30,7 @@ struct GhPullRequest {
 /// GitHub CLI implementation of the read-only pull request port.
 pub struct GitPullRequestService {
     gh_executable: PathBuf,
+    proxy_env: ProxyEnv,
 }
 
 impl GitPullRequestService {
@@ -36,6 +38,7 @@ impl GitPullRequestService {
     pub fn new() -> Self {
         Self {
             gh_executable: PathBuf::from("gh"),
+            proxy_env: ProxyEnv::default(),
         }
     }
 
@@ -44,7 +47,16 @@ impl GitPullRequestService {
     /// A host injects an explicit path when its client lives outside `PATH`, and a test injects a
     /// script to keep the forge interaction deterministic.
     pub fn with_gh_executable(gh_executable: PathBuf) -> Self {
-        Self { gh_executable }
+        Self {
+            gh_executable,
+            proxy_env: ProxyEnv::default(),
+        }
+    }
+
+    /// Overlay the host proxy environment on every `gh` invocation.
+    pub fn with_proxy_env(mut self, proxy_env: ProxyEnv) -> Self {
+        self.proxy_env = proxy_env;
+        self
     }
 }
 
@@ -61,10 +73,11 @@ impl PullRequestPort for GitPullRequestService {
         request: PullRequestSyncRequest,
     ) -> Result<Vec<PullRequestRecord>, PortError> {
         let gh = self.gh_executable.clone();
+        let proxy_env = self.proxy_env.clone();
         let root = request.repository_root;
         // `gh` is a blocking child process, so the read runs off the async worker. A panicked task
         // is as unanswerable as a missing client and degrades the same way.
-        let records = tokio::task::spawn_blocking(move || sync_blocking(&gh, &root))
+        let records = tokio::task::spawn_blocking(move || sync_blocking(&gh, &root, &proxy_env))
             .await
             .unwrap_or_default();
         Ok(records)
@@ -72,11 +85,12 @@ impl PullRequestPort for GitPullRequestService {
 }
 
 /// Read the current stack, returning nothing at all when the forge cannot be asked.
-fn sync_blocking(gh: &Path, root: &Path) -> Vec<PullRequestRecord> {
+fn sync_blocking(gh: &Path, root: &Path, proxy_env: &ProxyEnv) -> Vec<PullRequestRecord> {
     if !origin_is_github(root) {
         return Vec::new();
     }
-    let output = match Command::new(gh)
+    let mut command = Command::new(gh);
+    command
         .args([
             "pr",
             "list",
@@ -86,9 +100,9 @@ fn sync_blocking(gh: &Path, root: &Path) -> Vec<PullRequestRecord> {
             "100",
         ])
         .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-    {
+        .stdin(Stdio::null());
+    proxy_env.apply_std(&mut command);
+    let output = match command.output() {
         Ok(output) => output,
         Err(_) => return Vec::new(),
     };

@@ -21,6 +21,7 @@ use braid_core::now_ms;
 use braid_core::ports::{
     PortError, ProviderRegistry, PullRequestPort, PullRequestSyncRequest, SecretError, SecretStore,
 };
+use braid_core::proxy::{ProxyRuntime, SystemProxy};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
@@ -3029,4 +3030,126 @@ async fn commit_message_rate_limits_a_hammering_token() {
     }
     let body = limited_body.expect("hammering commit-message must eventually return 429");
     assert_eq!(body["code"], json!("rate_limited"), "{body}");
+}
+
+#[tokio::test]
+async fn network_proxy_api_reads_saves_and_rejects_invalid_settings() {
+    let rig = new_rig(HostKind::LocalEmbedded, None).await;
+    let proxy = ProxyRuntime::start_with_sources(
+        &rig.data_dir,
+        Arc::new(|| SystemProxy::None),
+        Arc::new(|_| None),
+    )
+    .await
+    .expect("proxy runtime");
+    let state = ServerState::with_collaborators(
+        rig.storage.clone(),
+        rig.tokens.clone(),
+        rig.pairing.clone(),
+        BlobStore::new(rig.dir.path().join("blobs")),
+        rig.runtime.clone(),
+        rig.providers.clone(),
+        rig.identity.clone(),
+        ServerConfig {
+            host_kind: HostKind::LocalEmbedded,
+            ..ServerConfig::loopback()
+        },
+        ServerCollaborators {
+            host_registry: Some(rig.registry.clone()),
+            data_dir: rig.data_dir.clone(),
+            supports_sdk_bridge: true,
+            proxy: Some(proxy),
+            ..Default::default()
+        },
+    );
+    let router = build_router(state);
+
+    let initial = http(
+        router.clone(),
+        with_bearer(request("GET", "/api/network-proxy"), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial = body_json(initial).await;
+    assert_eq!(
+        initial,
+        json!({
+            "mode": "auto",
+            "manual_url": null,
+            "effective_url": null,
+            "source": "none",
+            "error": null,
+        })
+    );
+
+    let saved = http(
+        router.clone(),
+        with_bearer(
+            json_request(
+                "PATCH",
+                "/api/network-proxy",
+                json!({"mode": "manual", "manual_url": "socks5://u:p%40ss@127.0.0.1:1080"}),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = body_json(saved).await;
+    assert_eq!(
+        saved,
+        json!({
+            "mode": "manual",
+            "manual_url": "socks5://u:p%40ss@127.0.0.1:1080",
+            "effective_url": "socks5://u:p%40ss@127.0.0.1:1080",
+            "source": "manual",
+            "error": null,
+        })
+    );
+    let persisted = std::fs::read_to_string(rig.data_dir.join("network-proxy.json"))
+        .expect("persisted setting");
+    let persisted: Value = serde_json::from_str(&persisted).expect("valid persisted JSON");
+    assert_eq!(persisted["mode"], json!("manual"));
+
+    let rejected = http(
+        router.clone(),
+        with_bearer(
+            json_request(
+                "PATCH",
+                "/api/network-proxy",
+                json!({"mode": "manual", "manual_url": "https://proxy.example:443"}),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = body_json(rejected).await;
+    assert_eq!(rejected["code"], json!("validation_failed"));
+
+    let bad_mode = http(
+        router.clone(),
+        with_bearer(
+            json_request(
+                "PATCH",
+                "/api/network-proxy",
+                json!({"mode": "pac", "manual_url": null}),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    let still_manual = http(
+        router,
+        with_bearer(request("GET", "/api/network-proxy"), MEMORY_TOKEN),
+    )
+    .await;
+    let still_manual = body_json(still_manual).await;
+    assert_eq!(still_manual["mode"], json!("manual"));
+    assert_eq!(
+        still_manual["manual_url"],
+        json!("socks5://u:p%40ss@127.0.0.1:1080")
+    );
 }

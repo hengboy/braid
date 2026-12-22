@@ -211,6 +211,7 @@ pub struct HookRegistry {
     host_id: Option<String>,
     data_dir: PathBuf,
     tracker: Mutex<HookTracker>,
+    proxy_env: crate::proxy::ProxyEnv,
 }
 
 impl HookRegistry {
@@ -221,7 +222,29 @@ impl HookRegistry {
             host_id,
             data_dir,
             tracker: Mutex::new(HookTracker::default()),
+            proxy_env: crate::proxy::ProxyEnv::default(),
         })
+    }
+
+    /// Overlay the host proxy environment onto every hook command.
+    pub fn with_proxy_env(mut self: Arc<Self>, proxy_env: crate::proxy::ProxyEnv) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.proxy_env = proxy_env;
+            self
+        } else {
+            Arc::new(Self {
+                specs: self.specs.clone(),
+                host_id: self.host_id.clone(),
+                data_dir: self.data_dir.clone(),
+                tracker: Mutex::new(HookTracker::default()),
+                proxy_env,
+            })
+        }
+    }
+
+    /// Proxy environment applied to hook children.
+    pub fn proxy_env(&self) -> &crate::proxy::ProxyEnv {
+        &self.proxy_env
     }
 
     /// Configured hooks in file order.
@@ -692,7 +715,9 @@ impl EffectHandler for RunHookHandler {
         let cwd = self
             .handle
             .block_on(self.hooks.resolve_cwd(spec, &event, &self.storage))?;
-        let outcome = self.handle.block_on(run_hook_command(spec, &event, &cwd))?;
+        let outcome =
+            self.handle
+                .block_on(run_hook_command(spec, &event, &cwd, self.hooks.proxy_env()))?;
         let duration_ms = outcome.duration.as_millis();
         if outcome.success() {
             tracing::info!(
@@ -852,6 +877,7 @@ pub async fn run_hook_command(
     spec: &HookSpec,
     event: &HookEvent,
     cwd: &Path,
+    proxy_env: &crate::proxy::ProxyEnv,
 ) -> Result<HookOutcome, String> {
     let payload = serde_json::to_vec(event)
         .map_err(|error| format!("event could not be encoded: {error}"))?;
@@ -869,6 +895,7 @@ pub async fn run_hook_command(
         .env("BRAID_HOOK_VERSION", HOOK_VERSION)
         .env("BRAID_EVENT", event.event.as_str())
         .env("BRAID_EVENT_ID", &event.event_id);
+    proxy_env.apply_tokio(&mut command);
     if let Some(host_id) = &event.host_id {
         command.env("BRAID_HOST_ID", host_id);
     }
@@ -1432,9 +1459,14 @@ cwd = "relative/path"
             enabled: true,
         };
         let event = sample_event(HookEventKind::ApprovalWaiting, None);
-        let outcome = run_hook_command(&spec, &event, dir.path())
-            .await
-            .expect("hook runs");
+        let outcome = run_hook_command(
+            &spec,
+            &event,
+            dir.path(),
+            &crate::proxy::ProxyEnv::default(),
+        )
+        .await
+        .expect("hook runs");
         assert!(outcome.success());
         let captured = std::fs::read_to_string(&target).expect("captured event");
         let parsed: Value = serde_json::from_str(&captured).expect("captured JSON");
@@ -1456,9 +1488,14 @@ cwd = "relative/path"
             env: BTreeMap::new(),
             enabled: true,
         };
-        let error = run_hook_command(&slow, &event, dir.path())
-            .await
-            .expect_err("timeout");
+        let error = run_hook_command(
+            &slow,
+            &event,
+            dir.path(),
+            &crate::proxy::ProxyEnv::default(),
+        )
+        .await
+        .expect_err("timeout");
         assert!(error.contains("timed out"));
 
         let failing = HookSpec {
@@ -1471,9 +1508,14 @@ cwd = "relative/path"
             env: BTreeMap::new(),
             enabled: true,
         };
-        let outcome = run_hook_command(&failing, &event, dir.path())
-            .await
-            .expect("command ran");
+        let outcome = run_hook_command(
+            &failing,
+            &event,
+            dir.path(),
+            &crate::proxy::ProxyEnv::default(),
+        )
+        .await
+        .expect("command ran");
         assert!(!outcome.success());
         assert_eq!(outcome.status, Some(7));
     }

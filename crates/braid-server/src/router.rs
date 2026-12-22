@@ -44,6 +44,7 @@ use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
 use crate::api_hosts;
+use crate::api_network_proxy;
 use crate::api_preview;
 use crate::api_projects;
 use crate::api_provider_quota;
@@ -450,6 +451,11 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/cli-control",
             get(api_cli_control::get_cli_control).patch(api_cli_control::update_cli_control),
+        )
+        .route(
+            "/network-proxy",
+            get(api_network_proxy::get_network_proxy)
+                .patch(api_network_proxy::update_network_proxy),
         )
         .route(
             "/braid-skill",

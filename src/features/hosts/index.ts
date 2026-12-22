@@ -27,6 +27,10 @@ export {
   HostsSettingsPanel,
   type HostsSettingsPanelProps,
 } from "./HostsSettings";
+export {
+  NetworkProxySettingsPanel,
+  type NetworkProxySettingsPanelProps,
+} from "./NetworkProxySettingsPanel";
 export { NotificationsSettingsPanel } from "./NotificationsSettings";
 export {
   RemoteHostDialog,

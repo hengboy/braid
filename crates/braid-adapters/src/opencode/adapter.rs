@@ -1287,6 +1287,8 @@ pub struct OpenCodeAdapter {
     managed_registry_dir: Option<PathBuf>,
     /// Generation bumped whenever a managed server finishes spawning and becomes reachable.
     managed_ready_tx: watch::Sender<u64>,
+    /// Proxy environment overlaid on every managed OpenCode child.
+    proxy_env: braid_core::proxy::ProxyEnv,
 }
 
 impl Default for OpenCodeAdapter {
@@ -1322,7 +1324,18 @@ impl OpenCodeAdapter {
             mcp_policy: OpenCodeMcpPolicy::default(),
             managed_registry_dir: None,
             managed_ready_tx: watch::channel(0).0,
+            proxy_env: braid_core::proxy::ProxyEnv::default(),
         }
+    }
+
+    /// Routes this adapter's HTTP client and managed server through the host proxy relay.
+    pub fn with_proxy(mut self, proxy: Arc<braid_core::proxy::ProxyRuntime>) -> Self {
+        self.client = proxy
+            .configure_reqwest(reqwest::Client::builder())
+            .build()
+            .expect("build OpenCode HTTP client");
+        self.proxy_env = proxy.proxy_env();
+        self
     }
 
     /// Overrides the home directory scanned for user-scoped skills and commands.
@@ -1759,6 +1772,7 @@ impl OpenCodeAdapter {
             }
         };
         env.push((mcp_policy::CONFIG_CONTENT_ENV.to_owned(), content));
+        self.proxy_env.extend_into(&mut env);
         env
     }
 

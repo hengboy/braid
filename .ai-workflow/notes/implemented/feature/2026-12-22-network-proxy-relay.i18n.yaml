@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-22-network-proxy-relay.md
+2026-12-22-network-proxy-relay.md: 423a949d1d900c9f8445d0cc033913276c401f3f
+2026-12-22-network-proxy-relay.zh.md: f1c356d7ba1274bf5573318a7628f7487ebade68

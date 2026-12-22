@@ -9,10 +9,12 @@ import type {
   AuthTokenInfo,
   CliControlStatus,
   HostDescriptor,
+  NetworkProxyStatus,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
   UpdateJob,
+  UpdateNetworkProxyRequest,
   UpdateWorktreeConfigRequest,
   WorktreeConfigResponse,
 } from "@braid/protocol-ts";
@@ -20,6 +22,7 @@ import {
   Bell,
   Check,
   Folder,
+  Globe,
   Info,
   Keyboard,
   type LucideIcon,
@@ -52,6 +55,7 @@ import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
+import { NetworkProxySettingsPanel } from "./NetworkProxySettingsPanel";
 import { NotificationsSettingsPanel } from "./NotificationsSettings";
 import { ProjectsSettingsPanel } from "./ProjectsSettingsPanel";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
@@ -63,6 +67,7 @@ export type SettingsCategory =
   | "composer"
   | "shortcuts"
   | "notifications"
+  | "network"
   | "projects"
   | "providers"
   | "hosts"
@@ -131,6 +136,10 @@ export type HostSettingsDialogProps = {
   onLoadCliControl?: () => Promise<CliControlStatus>;
   onSetCliControl?: (enabled: boolean) => Promise<CliControlStatus>;
   onInstallBraidSkill?: () => Promise<CliControlStatus>;
+  onLoadNetworkProxy?: () => Promise<NetworkProxyStatus>;
+  onUpdateNetworkProxy?: (
+    body: UpdateNetworkProxyRequest,
+  ) => Promise<NetworkProxyStatus>;
   /** Persisted appearance preference; defaults to following the system. */
   themePreference?: ThemePreference;
   /** Applies a new appearance preference. */
@@ -198,6 +207,12 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Notifications",
     description: "Desktop banners and sounds for the local host.",
     icon: Bell,
+  },
+  {
+    id: "network",
+    label: "Network",
+    description: "Outbound proxy for Braid and its agents and browser.",
+    icon: Globe,
   },
   {
     id: "projects",
@@ -347,6 +362,8 @@ export function HostSettingsDialog({
   onLoadCliControl,
   onSetCliControl,
   onInstallBraidSkill,
+  onLoadNetworkProxy,
+  onUpdateNetworkProxy,
   themePreference = "system",
   onThemePreferenceChange,
   languagePreference = "en",
@@ -754,6 +771,13 @@ export function HostSettingsDialog({
         );
       case "notifications":
         return <NotificationsSettingsPanel />;
+      case "network":
+        return (
+          <NetworkProxySettingsPanel
+            loadStatus={onLoadNetworkProxy}
+            updateStatus={onUpdateNetworkProxy}
+          />
+        );
       case "projects":
         return (
           <ProjectsSettingsPanel

@@ -25,8 +25,9 @@ pub use cdp::{
 };
 pub use engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserInstallSource,
-    BrowserInstallation, BrowserLaunchConfig, BrowserSpaceRuntime, ChromiumEngine,
-    ChromiumEngineConfig, DownloadProgressSink, NavigationOutcome, ScreencastConfig,
+    BrowserInstallation, BrowserLaunchConfig, BrowserProxyConfig, BrowserSpaceRuntime,
+    ChromiumEngine, ChromiumEngineConfig, DownloadProgressSink, NavigationOutcome,
+    ScreencastConfig,
 };
 pub use error::{BrowserError, BrowserResult};
 pub use lease::{BrowserLeaseManager, LeaseAcquireResult, LeaseConfig};

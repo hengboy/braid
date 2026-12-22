@@ -478,4 +478,35 @@ export const zhHosts: Record<string, string> = {
   "{count} update available": "{count} 个可更新",
   "{current} / {total} up to date": "{current} / {total} 已是最新",
   "{enabled} / {total} enabled": "{enabled} / {total} 已开启",
+  Network: "网络",
+  "Outbound proxy for Braid and its agents and browser.":
+    "Braid 及其智能体与浏览器的出站代理。",
+  "Effective proxy": "当前生效代理",
+  "Could not read network proxy settings.": "无法读取网络代理设置。",
+  "Could not save network proxy settings.": "无法保存网络代理设置。",
+  "Network proxy settings saved.": "网络代理设置已保存。",
+  "Network proxy settings unavailable": "网络代理设置不可用",
+  "Network proxy settings are unavailable on this host version.":
+    "当前主机版本不支持网络代理设置。",
+  "Loading network proxy settings…": "正在加载网络代理设置…",
+  "Manual proxy": "手动代理",
+  "System proxy": "系统代理",
+  "Environment variable": "环境变量",
+  "No proxy": "未使用代理",
+  Source: "来源",
+  "Direct connection (no proxy configured)": "直连（未配置代理）",
+  Refresh: "刷新",
+  "Proxy mode": "代理模式",
+  Automatic: "自动",
+  "Use the macOS system proxy, then environment variables.":
+    "优先使用 macOS 系统代理，其次读取环境变量。",
+  Manual: "手动",
+  "Send every external connection through this proxy URL.":
+    "所有外部连接都经过此代理地址。",
+  "Proxy URL": "代理地址",
+  "Supports http:// (also for HTTPS targets), socks5:// and socks5h://, with optional username and password. Changes apply immediately to new connections.":
+    "支持 http://（同样用于 HTTPS 目标）、socks5:// 与 socks5h://，可带用户名和密码。保存后立即对新建连接生效。",
+  "Save proxy settings": "保存代理设置",
+  "Loopback addresses stay direct. All other Braid traffic, the browser, provider CLIs and terminals use this proxy.":
+    "本机回环地址始终直连；Braid 的其余流量、内置浏览器、模型 CLI 与终端都使用此代理。",
 };

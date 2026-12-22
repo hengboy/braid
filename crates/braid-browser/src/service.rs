@@ -115,6 +115,7 @@ pub struct BrowserService {
     sessions: BrowserSessionManager,
     leases: BrowserLeaseManager,
     config: BrowserServiceConfig,
+    proxy: Option<Arc<braid_core::proxy::ProxyRuntime>>,
     approvals: BrowserApprovalRouter,
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
     event_bus: Option<EventBus>,
@@ -168,10 +169,17 @@ impl BrowserService {
             sessions,
             leases,
             config,
+            proxy: None,
             approvals: BrowserApprovalRouter::default(),
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
             event_bus: None,
         }
+    }
+
+    /// Route host-side browser preflight requests through the host proxy relay.
+    pub fn with_proxy(mut self, proxy: Arc<braid_core::proxy::ProxyRuntime>) -> Self {
+        self.proxy = Some(proxy);
+        self
     }
 
     /// Attach the host event bus so browser events reach connected clients.
@@ -1620,12 +1628,14 @@ impl BrowserService {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Ok(());
         }
-        let Ok(client) = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(1500))
-            .no_proxy()
-            .build()
-        else {
+            .timeout(Duration::from_millis(1500));
+        let builder = match &self.proxy {
+            Some(proxy) => proxy.configure_reqwest(builder),
+            None => builder.no_proxy(),
+        };
+        let Ok(client) = builder.build() else {
             return Ok(());
         };
         let Ok(response) = client.head(url).send().await else {
