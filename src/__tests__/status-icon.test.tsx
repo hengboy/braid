@@ -91,8 +91,9 @@ describe("StatusIcon", () => {
     const rings = [firstRoot, loadingRoot, queuedRoot].map((root) => {
       expect(root.style.animationDuration).toBe("");
       expect(root.style.animationDelay).toBe("");
-      const ring = root.querySelector("svg.braid-status-spin") as HTMLElement;
+      const ring = root.querySelector("span.braid-status-spin") as HTMLElement;
       expect(ring).not.toBeNull();
+      expect(ring.querySelector("svg")).toHaveClass("braid-status-ring");
       expect(ring.style.animationDuration).toBe("900ms");
       expect(parseTimeMs(ring.style.animationDelay)).toBeLessThanOrEqual(0);
       return ring;
@@ -120,8 +121,10 @@ describe("StatusIcon", () => {
       const { container, unmount } = render(<StatusIcon kind={kind} />);
       const root = container.querySelector("[data-status-ring]") as HTMLElement;
       expect(root).toHaveClass(TONE_CLASS[kind]);
-      const ring = root.querySelector("svg.braid-status-spin");
+      const ring = root.querySelector(".braid-status-spin");
       expect(ring).not.toBeNull();
+      expect(ring?.tagName.toLowerCase()).toBe("span");
+      expect(ring?.querySelector("svg")).not.toBeNull();
       const circle = root.querySelector("circle");
       expect(circle).toHaveAttribute("stroke-dasharray", "245 115");
       expect(circle).toHaveAttribute("stroke-linecap", "butt");
@@ -136,7 +139,7 @@ describe("StatusIcon", () => {
       expect(root).toHaveClass(TONE_CLASS[kind]);
       const svg = root.querySelector("svg") as SVGElement;
       expect(svg).toHaveClass("braid-status-ring");
-      expect(svg).not.toHaveClass("braid-status-spin");
+      expect(root.querySelector(".braid-status-spin")).toBeNull();
       expect(svg.style.animationDuration).toBe("");
       expect(svg.style.animationDelay).toBe("");
       const circle = root.querySelector("circle");

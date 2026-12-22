@@ -370,8 +370,9 @@ describe("session context steps", () => {
     expect(loadingRing).toHaveAttribute("aria-hidden", "true");
     const spinner = loadingRing?.querySelector(".braid-status-spin");
     expect(spinner).not.toBeNull();
-    expect(spinner?.tagName.toLowerCase()).toBe("svg");
-    expect(spinner).toHaveClass("braid-status-ring", "braid-status-spin");
+    expect(spinner?.tagName.toLowerCase()).toBe("span");
+    expect(spinner).toHaveClass("braid-status-spin");
+    expect(spinner?.querySelector("svg")).toHaveClass("braid-status-ring");
 
     const retry = vi.fn();
     rerender(

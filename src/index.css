@@ -361,8 +361,10 @@
   }
 
   /*
-   * Unified status ring. Rotation stays on the compositor: only the SVG ring
-   * layer rotates via a transform animation and the phase is synced in JS.
+   * Unified status ring. Rotation stays on the compositor: an HTML wrapper
+   * span rotates via a transform animation around the static ring SVG, and the
+   * phase is synced in JS. WebKit cannot composite SVG transforms, so the
+   * animation must never live on the <svg> itself.
    */
   @keyframes braid-status-spin {
     from {

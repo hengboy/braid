@@ -31,8 +31,9 @@ describe("Spinner", () => {
     );
     expect(wrapper.style.width).toBe("14px");
     expect(wrapper.style.height).toBe("14px");
-    const ring = wrapper.querySelector("svg.braid-status-spin") as SVGElement;
+    const ring = wrapper.querySelector("span.braid-status-spin") as HTMLElement;
     expect(ring).not.toBeNull();
+    expect(ring.querySelector("svg.braid-status-ring")).not.toBeNull();
     expect(ring).toHaveAttribute("aria-hidden", "true");
     expect(ring.style.animationDuration).toBe("900ms");
     expect(ring.style.animationDelay).toBe("-120ms");
@@ -46,7 +47,7 @@ describe("Spinner", () => {
     const { container } = render(<Spinner circle />);
     const wrapper = container.firstElementChild as HTMLElement;
     expect(wrapper).toHaveAttribute("data-status-ring", "loading");
-    expect(wrapper.querySelector("svg.braid-status-spin")).not.toBeNull();
+    expect(wrapper.querySelector("span.braid-status-spin")).not.toBeNull();
     expect(wrapper.querySelector(".lucide-loader-circle")).toBeNull();
   });
 
@@ -58,8 +59,9 @@ describe("Spinner", () => {
     expect(wrapper).toHaveAttribute("aria-label", "in progress");
     expect(wrapper).not.toHaveAttribute("aria-hidden");
     expect(wrapper).toHaveAttribute("data-status-ring", "loading");
-    const ring = wrapper.querySelector("svg.braid-status-spin");
+    const ring = wrapper.querySelector("span.braid-status-spin");
     expect(ring).not.toBeNull();
+    expect(ring?.querySelector("svg.braid-status-ring")).not.toBeNull();
     expect(ring).toHaveAttribute("aria-hidden", "true");
   });
 

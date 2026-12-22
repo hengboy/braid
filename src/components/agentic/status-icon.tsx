@@ -117,9 +117,12 @@ function renderStatusGlyph(kind: StatusIconKind) {
 
 /**
  * Unified status glyph shared by conversation cards, subagent rows and
- * loading indicators. The SVG ring carries the tone, the spin state and the
- * gap/closed design, while the optional center symbol sits on a separate
- * non-rotating layer so it stays upright.
+ * loading indicators. The SVG ring carries the tone and the gap/closed
+ * design, while the optional center symbol sits on a separate non-rotating
+ * layer so it stays upright. The spin animation lives on an HTML wrapper
+ * span rather than the SVG itself, because WebKit can only composite a
+ * transform animation on an HTML element; animating the SVG repaints on the
+ * main thread and stalls every loading ring while the timeline scrolls.
  *
  * Only running, loading and queued may show an open 245° arc; every other
  * kind is a closed ring (draft uses a closed dashed ring).
@@ -159,30 +162,35 @@ export function StatusIcon({
         className,
       )}
     >
-      <svg
+      <span
         aria-hidden="true"
         className={cn(
-          "braid-status-ring absolute inset-0",
+          "pointer-events-none absolute inset-0",
           spinning && "braid-status-spin",
         )}
-        width={px}
-        height={px}
-        viewBox={`0 0 ${px} ${px}`}
         style={spinStyle}
       >
-        <circle
-          cx={center}
-          cy={center}
-          r={radius}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={ringWidth}
-          strokeLinecap="butt"
-          pathLength={360}
-          strokeDasharray={dashArray}
-          transform={spinning ? `rotate(-90 ${center} ${center})` : undefined}
-        />
-      </svg>
+        <svg
+          aria-hidden="true"
+          className="braid-status-ring absolute inset-0"
+          width={px}
+          height={px}
+          viewBox={`0 0 ${px} ${px}`}
+        >
+          <circle
+            cx={center}
+            cy={center}
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={ringWidth}
+            strokeLinecap="butt"
+            pathLength={360}
+            strokeDasharray={dashArray}
+            transform={spinning ? `rotate(-90 ${center} ${center})` : undefined}
+          />
+        </svg>
+      </span>
       {glyph ? (
         <span className="braid-status-glyph-core pointer-events-none absolute inset-0 grid place-items-center">
           {glyph}
