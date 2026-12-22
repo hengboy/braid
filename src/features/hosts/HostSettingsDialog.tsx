@@ -975,14 +975,6 @@ export function HostSettingsDialog({
             );
           })}
         </nav>
-        <div className="mt-auto flex flex-col gap-2 border-t border-border pt-3">
-          <Button size="sm" className="w-full" onClick={requestClose}>
-            {t("Done")}
-          </Button>
-          <p className="text-center text-[0.65rem] text-muted-foreground">
-            Braid {descriptor?.server_version ?? t("local")}
-          </p>
-        </div>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">

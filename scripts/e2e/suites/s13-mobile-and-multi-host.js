@@ -390,11 +390,11 @@ async function openHostSwitcher(page) {
   return switcher;
 }
 
-/** Closes Settings through its Done control, if it is open. */
+/** Closes Settings through its Close settings control, if it is open. */
 async function closeSettings(page) {
   const dialog = page.getByRole("dialog", { name: "Settings" });
   if (!(await dialog.isVisible().catch(() => false))) return;
-  await dialog.getByRole("button", { name: "Done" }).click();
+  await dialog.getByRole("button", { name: "Close settings" }).click();
   await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
 }
 

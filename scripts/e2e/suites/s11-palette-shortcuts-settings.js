@@ -279,7 +279,9 @@ export default defineSuite({
               (await toggle.getAttribute("aria-pressed")) === "false",
               "The Seasonal Effects switch did not turn off.",
             );
-            await dialog.getByRole("button", { name: "Done" }).click();
+            await dialog
+              .getByRole("button", { name: "Close settings" })
+              .click();
             await dialog.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,
@@ -503,7 +505,9 @@ export default defineSuite({
           "Pair a second device and revoke it live",
           async ({ check }) => {
             const dialog = page.getByRole("dialog", { name: "Settings" });
-            await dialog.getByRole("button", { name: "Done" }).click();
+            await dialog
+              .getByRole("button", { name: "Close settings" })
+              .click();
             await dialog.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,
@@ -706,7 +710,9 @@ export default defineSuite({
               (await storedPreferences(page)).language === "en",
               "Switching back to English must persist braid.preferences.language = 'en'.",
             );
-            await dialog.getByRole("button", { name: "Done" }).click();
+            await dialog
+              .getByRole("button", { name: "Close settings" })
+              .click();
             await dialog.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,

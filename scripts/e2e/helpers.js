@@ -658,7 +658,7 @@ export async function setAutoWorktree(page, projectName, enabled) {
   if ((await checkbox.isChecked()) !== enabled) {
     await checkbox.locator("xpath=..").click();
   }
-  await dialog.getByRole("button", { name: "Done" }).click();
+  await dialog.getByRole("button", { name: "Close settings" }).click();
   await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
 }
 

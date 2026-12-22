@@ -271,7 +271,7 @@ describe("language preference integration", () => {
     expect(
       JSON.parse(localStorage.getItem(PREFERENCES_KEY) ?? "{}"),
     ).toMatchObject({ language: "zh" });
-    await user.click(within(dialog).getByRole("button", { name: "完成" }));
+    await user.click(within(dialog).getByRole("button", { name: "关闭设置" }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
@@ -284,7 +284,9 @@ describe("language preference integration", () => {
     const zhGroup = within(reopened).getByRole("group", { name: "语言" });
     await user.click(within(zhGroup).getByRole("button", { name: /^English/ }));
     await user.click(
-      await within(reopened).findByRole("button", { name: "Done" }),
+      await within(reopened).findByRole("button", {
+        name: "Close settings",
+      }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
@@ -301,7 +303,7 @@ describe("language preference integration", () => {
       ).getByRole("button", { name: /简体中文/ }),
     );
     await user.click(
-      await within(thirdDialog).findByRole("button", { name: "完成" }),
+      await within(thirdDialog).findByRole("button", { name: "关闭设置" }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
