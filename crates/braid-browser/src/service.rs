@@ -670,10 +670,9 @@ impl BrowserService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(domain) => Some(
-                sanitize_clear_domain(domain)
-                    .map_err(|reason| BrowserError::InvalidRequest(reason))?,
-            ),
+            Some(domain) => {
+                Some(sanitize_clear_domain(domain).map_err(BrowserError::InvalidRequest)?)
+            }
             None => None,
         };
         for session in self.live_sessions_in_space(space_id).await? {

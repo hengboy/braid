@@ -209,5 +209,6 @@ async fn real_chromium_navigation_proxies_external_and_keeps_loopback_direct() {
         leaked_loopback.is_empty(),
         "loopback page must not hit the proxy: {leaked_loopback:?}"
     );
+    drop(entries);
     service.shutdown().await;
 }
