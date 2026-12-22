@@ -1155,11 +1155,12 @@ function AppContent({
   for (const row of managedHosts) {
     statusByHostId[row.hostId] = row.status;
   }
-  // Grouped host rendering activates only when the desktop manager exposes
-  // per-host clients and pools more than one host; browser and single-host
-  // managers stay on the legacy single-host path.
+  // Grouped host rendering activates when the desktop manager exposes
+  // per-host clients and has at least one managed host, so a desktop running
+  // only the local host still shows its host section; browser runtimes without
+  // per-host clients stay on the legacy single-host path.
   const multiHostMode =
-    Boolean(manager?.clientForHost) && managedHosts.length > 1;
+    Boolean(manager?.clientForHost) && managedHosts.length > 0;
   /** Resolved client per pooled host in manager order; unpooled rows are absent. */
   const multiHostClientByHostId = new Map<string, BraidClient>();
   if (multiHostMode) {

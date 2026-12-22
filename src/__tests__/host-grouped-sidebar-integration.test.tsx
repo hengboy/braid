@@ -349,6 +349,29 @@ describe("host-grouped sidebar integration", () => {
     );
   });
 
+  it("renders the local host group even when only the local host is present", async () => {
+    renderHarness([hostA()]);
+
+    await waitForCard("thread-a");
+
+    expect(document.querySelectorAll("[data-host-group]")).toHaveLength(1);
+    const header = hostHeader("host-a");
+    expect(header).toHaveTextContent("Alpha Mac");
+    expect(header).toHaveTextContent("Local");
+    expect(header).toHaveTextContent("Connected");
+    expect(header.querySelector("[data-host-count]")).toHaveTextContent("2");
+    expect(header.querySelectorAll("button")).toHaveLength(0);
+
+    expect(screen.queryByRole("heading", { name: "Projects" })).toBeNull();
+    const toolbar = screen.getByTestId("sidebar-toolbar");
+    expect(
+      within(toolbar).getByRole("button", { name: "Project filter" }),
+    ).toBeInTheDocument();
+    expect(
+      within(toolbar).getByRole("button", { name: "Add project" }),
+    ).toBeInTheDocument();
+  });
+
   it("switches active host and opens a thread clicked under another host", async () => {
     const harness = renderHarness([hostA(), hostB()]);
     await waitForCard("thread-a");
