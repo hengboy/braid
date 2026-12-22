@@ -84,16 +84,12 @@ export function formatQuotaPlan(plan: string): string {
     : trimmed;
 }
 
-/** Plan label shown on a provider row: plan when known, note when unsupported. */
+/** Real reported plan label for a provider row: formatted plan or null. */
 export function quotaPickerPlanLabel(
-  snapshot: ProviderQuotaSnapshot | undefined,
-  t: Translate,
+  snapshot: ProviderQuotaSnapshot | undefined | null,
 ): string | null {
-  if (!snapshot) {
+  if (!snapshot || snapshot.status === "unsupported") {
     return null;
-  }
-  if (snapshot.status === "unsupported") {
-    return t("No official plan");
   }
   const plan = snapshot.plan?.trim();
   return plan ? formatQuotaPlan(plan) : null;
@@ -122,6 +118,62 @@ export function quotaStaleNote(
   return t("Last successful read: {age}, reusing cached result", {
     age: relativeAge(seconds, t),
   });
+}
+
+/** Whether the picker row should show the info details trigger. */
+export function quotaPickerHasDetails(
+  snapshot: ProviderQuotaSnapshot | null | undefined,
+): boolean {
+  if (!snapshot || compactQuotaWindows(snapshot).length === 0) {
+    return false;
+  }
+  return (
+    snapshot.status === "ready" ||
+    (snapshot.status === "error" && Boolean(snapshot.stale))
+  );
+}
+
+/** One-line stale note for an error row that keeps cached meter windows. */
+export function quotaPickerStaleInlineNote(
+  updatedAt: number | null | undefined,
+  nowMs: number,
+  t: Translate,
+): string {
+  if (
+    typeof updatedAt !== "number" ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt <= 0
+  ) {
+    return t("Read failed");
+  }
+  const seconds = Math.max(
+    0,
+    Math.floor((nowMs - timestampToMs(updatedAt)) / 1000),
+  );
+  return t("Read failed · cached {age}", { age: relativeAge(seconds, t) });
+}
+
+/** Stale warning shown above cached windows in the picker details popup. */
+export function quotaStaleWarningCopy(
+  updatedAt: number | null | undefined,
+  nowMs: number,
+  t: Translate,
+): string {
+  if (
+    typeof updatedAt !== "number" ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt <= 0
+  ) {
+    return t("Read failed");
+  }
+  const seconds = Math.max(
+    0,
+    Math.floor((nowMs - timestampToMs(updatedAt)) / 1000),
+  );
+  return t(
+    "Read failed; using the successful result from {age}. Close and click Refresh quota in the footer to retry.",
+    { age: relativeAge(seconds, t) },
+  );
 }
 
 /** Local clock HH:MM for the next automatic refresh. */
@@ -306,10 +358,40 @@ function compactWindowPart(
   return t("Primary {percent}%", { percent });
 }
 
+/** Compact localized window label for the picker meter cells. */
+export function compactQuotaWindowLabel(
+  minutes: number | null,
+  t: Translate,
+): string {
+  if (minutes === 300) {
+    return t("5h");
+  }
+  if (minutes === 1440) {
+    return t("Daily");
+  }
+  if (minutes === 10_080) {
+    return t("Weekly");
+  }
+  if (minutes !== null && minutes > 0) {
+    if (minutes % 60 === 0) {
+      return t("{hours}h window", { hours: minutes / 60 });
+    }
+    return t("{minutes}m window", { minutes });
+  }
+  return t("Primary");
+}
+
 export type CompactQuotaSummary = {
   summary: string;
   tone: QuotaTone;
   low: boolean;
+};
+
+export type CompactQuotaWindow = {
+  minutes: number | null;
+  remaining: number;
+  displayPercent: number;
+  tone: QuotaTone;
 };
 
 function isGeminiGroup(group: ProviderQuotaSnapshot["groups"][number]) {
@@ -324,10 +406,9 @@ function isGeminiGroup(group: ProviderQuotaSnapshot["groups"][number]) {
  * 5-hour window leads the weekly window. Non-Antigravity snapshots merge every
  * readable group; Antigravity narrows to its Gemini group when one exists.
  */
-export function compactQuotaSummary(
+export function compactQuotaWindows(
   snapshot: ProviderQuotaSnapshot,
-  t: Translate,
-): CompactQuotaSummary | null {
+): CompactQuotaWindow[] {
   const readableGroups = snapshot.groups.filter((group) =>
     group.windows.some((window) => Number.isFinite(window.remaining_percent)),
   );
@@ -370,21 +451,31 @@ export function compactQuotaSummary(
     }
     return left.minutes - right.minutes;
   });
-  if (entries.length === 0) {
+  return entries.map((entry) => ({
+    minutes: entry.minutes,
+    remaining: entry.remaining,
+    displayPercent: Math.round(entry.remaining),
+    tone: quotaTone(entry.remaining),
+  }));
+}
+
+export function compactQuotaSummary(
+  snapshot: ProviderQuotaSnapshot,
+  t: Translate,
+): CompactQuotaSummary | null {
+  const windows = compactQuotaWindows(snapshot);
+  if (windows.length === 0) {
     return null;
   }
   let tone: QuotaTone = "ok";
   const parts: string[] = [];
-  for (const entry of entries) {
-    const entryTone = quotaTone(entry.remaining);
-    if (entryTone === "danger") {
+  for (const window of windows) {
+    if (window.tone === "danger") {
       tone = "danger";
-    } else if (entryTone === "warning" && tone === "ok") {
+    } else if (window.tone === "warning" && tone === "ok") {
       tone = "warning";
     }
-    parts.push(
-      compactWindowPart(entry.minutes, Math.round(entry.remaining), t),
-    );
+    parts.push(compactWindowPart(window.minutes, window.displayPercent, t));
   }
   return { summary: parts.join(" · "), tone, low: tone === "danger" };
 }

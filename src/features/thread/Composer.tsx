@@ -48,9 +48,11 @@ import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   canonicalQuotaProviderId,
+  PickerQuotaDetails,
   PickerQuotaFooter,
   PickerQuotaSummary,
   type ProviderQuotaHttp,
+  quotaPickerHasDetails,
   quotaPickerPlanLabel,
   useProviderQuotas,
 } from "../provider-quota";
@@ -451,10 +453,10 @@ function useCompactViewport(): boolean {
   return compact;
 }
 
-// One fixed panel height keeps the cascade steady while a click loads the
-// effort column; each column scrolls inside that height.
+// One fixed panel keeps the cascade steady while a click loads the effort
+// column; each column scrolls inside the height chosen at the call site.
 const CASCADE_PANEL =
-  "absolute bottom-full left-0 z-30 mb-1.5 flex h-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
+  "absolute bottom-full left-0 z-30 mb-1.5 flex max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
 
 const CASCADE_HEADING =
   "shrink-0 px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
@@ -1456,9 +1458,7 @@ export function Composer({
       quotaActive &&
       canonical !== null &&
       (quotaSnapshot !== undefined || quota.isLoading);
-    const planLabel = quotaActive
-      ? quotaPickerPlanLabel(quotaSnapshot, t)
-      : null;
+    const planLabel = quotaActive ? quotaPickerPlanLabel(quotaSnapshot) : null;
     return (
       <div
         key={options.id}
@@ -1467,7 +1467,11 @@ export function Composer({
         aria-selected={selected}
         tabIndex={0}
         title={options.label}
-        className={cn(CASCADE_OPTION, "py-1.5")}
+        className={cn(
+          CASCADE_OPTION,
+          "items-start border py-1.5 mb-1",
+          selected ? "border-border bg-surface-muted" : "border-transparent",
+        )}
         onClick={() => selectModelGroup(options.id)}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {
@@ -1480,64 +1484,75 @@ export function Composer({
           }
         }}
       >
-        {options.favorites ? (
-          // The star keeps the brand mark's 20px leading slot so the icon
-          // column stays centred and every agent row shares one label edge.
-          <span className="flex size-5 shrink-0 items-center justify-center">
-            <Star
-              aria-hidden="true"
-              className="size-4 text-amber-400"
-              fill="currentColor"
-            />
-          </span>
-        ) : (
-          // The brand mark occupies the leading slot; the tint stays as a
-          // secondary cue while the dedicated dot below carries the health
-          // state on its own.
-          <AgentLogo
-            providerId={options.id}
-            className={cn(
-              "size-5 shrink-0",
-              options.health === "ready"
-                ? "text-foreground"
-                : options.health === "unauthenticated" ||
-                    options.health === "error"
-                  ? "text-danger"
-                  : "text-muted-foreground",
-            )}
-          />
-        )}
-        <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="flex min-w-0 items-center gap-1.5">
+            {options.favorites ? (
+              // The star keeps the brand mark's 20px leading slot so the icon
+              // column stays centred and every agent row shares one label edge.
+              <span className="flex size-5 shrink-0 items-center justify-center">
+                <Star
+                  aria-hidden="true"
+                  className="size-4 text-amber-400"
+                  fill="currentColor"
+                />
+              </span>
+            ) : (
+              // The brand mark occupies the leading slot; the tint stays as a
+              // secondary cue while the dedicated dot below carries the health
+              // state on its own.
+              <AgentLogo
+                providerId={options.id}
+                className={cn(
+                  "size-5 shrink-0",
+                  options.health === "ready"
+                    ? "text-foreground"
+                    : options.health === "unauthenticated" ||
+                        options.health === "error"
+                      ? "text-danger"
+                      : "text-muted-foreground",
+                )}
+              />
+            )}
             <span className="min-w-0 truncate text-sm font-medium">
               {options.label}
             </span>
             {planLabel ? (
               <span
                 data-picker-plan-label={planLabel}
-                className="shrink-0 text-[10px] text-muted-foreground"
+                className="shrink-0 rounded-full border border-border bg-surface-muted px-1.5 text-[9.5px] leading-4 text-muted-foreground"
               >
                 {planLabel}
               </span>
             ) : null}
+            {!options.favorites &&
+            (options.health === "unauthenticated" ||
+              options.health === "error") ? (
+              <span
+                data-agent-health="error"
+                aria-hidden="true"
+                title={t("This agent needs attention")}
+                className="size-1.5 shrink-0 rounded-full bg-danger"
+              />
+            ) : null}
+            {quotaActive &&
+            quotaSnapshot &&
+            quotaPickerHasDetails(quotaSnapshot) ? (
+              <PickerQuotaDetails
+                snapshot={quotaSnapshot}
+                nowMs={quota.nowMs}
+              />
+            ) : null}
           </span>
           {showQuotaLine ? (
-            <PickerQuotaSummary
-              snapshot={quotaSnapshot}
-              loading={quota.isLoading}
-              nowMs={quota.nowMs}
-            />
+            <span className="block min-w-0 pl-[26px]">
+              <PickerQuotaSummary
+                snapshot={quotaSnapshot}
+                loading={quota.isLoading}
+                nowMs={quota.nowMs}
+              />
+            </span>
           ) : null}
         </span>
-        {!options.favorites &&
-        (options.health === "unauthenticated" || options.health === "error") ? (
-          <span
-            data-agent-health="error"
-            aria-hidden="true"
-            title={t("This agent needs attention")}
-            className="size-1.5 shrink-0 rounded-full bg-danger"
-          />
-        ) : null}
         {options.favorites ? (
           <span className="shrink-0 text-[10px] text-muted-foreground">
             {favoriteRows.length}
@@ -2600,17 +2615,37 @@ export function Composer({
               <ChevronDown aria-hidden="true" className="size-3" />
             </button>
             {modelOpen ? (
-              <div className={cn(CASCADE_PANEL, quotaActive && "flex-col")}>
+              <div
+                className={cn(
+                  CASCADE_PANEL,
+                  quotaActive ? "h-96 flex-col" : "h-80",
+                )}
+              >
                 <div
                   className={quotaActive ? "flex min-h-0 flex-1" : "contents"}
                 >
                   <div
                     className={cn(
-                      "w-48 shrink-0 border-r border-border sm:w-60",
+                      quotaActive
+                        ? "w-60 shrink-0 border-r border-border sm:w-[17rem]"
+                        : "w-48 shrink-0 border-r border-border sm:w-60",
                       CASCADE_COLUMN,
                     )}
                   >
-                    <div className={CASCADE_HEADING}>{t("Agents")}</div>
+                    <div
+                      className={cn(
+                        CASCADE_HEADING,
+                        quotaActive &&
+                          "flex items-center justify-between gap-2",
+                      )}
+                    >
+                      <span>{t("Agents")}</span>
+                      {quotaActive ? (
+                        <span className="text-[9.5px] font-normal tracking-normal normal-case">
+                          {t("Plan · remaining")}
+                        </span>
+                      ) : null}
+                    </div>
                     <div
                       ref={agentsRef}
                       role="listbox"

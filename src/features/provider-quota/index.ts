@@ -1,4 +1,6 @@
 export {
+  PickerQuotaDetails,
+  type PickerQuotaDetailsProps,
   PickerQuotaFooter,
   type PickerQuotaFooterProps,
   PickerQuotaSummary,
