@@ -19,6 +19,7 @@ use braid_adapters::acp::browser_mcp::{
 };
 use braid_browser::engine::{
     BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, NavigationOutcome, ScreencastConfig,
+    classify_navigation_error,
 };
 use braid_browser::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserSandboxConfig, BrowserService,
@@ -55,6 +56,7 @@ const BROWSER_PORT: u16 = 65_123;
 #[derive(Default)]
 struct FakeBrowserEngine {
     sessions: Mutex<HashMap<String, BrowserSession>>,
+    ignore_cert_sessions: Mutex<HashMap<String, bool>>,
     zoom_percent: AtomicUsize,
     counter: AtomicUsize,
 }
@@ -136,6 +138,18 @@ impl BrowserEngine for FakeBrowserEngine {
         request: &NavigateBrowserRequest,
         _policy: &BrowserPolicy,
     ) -> braid_browser::BrowserResult<NavigationOutcome> {
+        let now = braid_core::now_ms();
+        let ignoring_cert = self
+            .ignore_cert_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(false);
+        let simulated_cert_error = request.url.contains("sim_cert_err=1") && !ignoring_cert;
+        let nav_error = simulated_cert_error.then(|| {
+            classify_navigation_error(&request.url, "net::ERR_CERT_AUTHORITY_INVALID", now)
+        });
         let mut sessions = self
             .sessions
             .lock()
@@ -143,21 +157,24 @@ impl BrowserEngine for FakeBrowserEngine {
         if let Some(session) = sessions.get_mut(session_id) {
             session.url = request.url.clone();
             session.status = BrowserSessionStatus::Active;
-            session.updated_at = braid_core::now_ms();
+            session.last_error = nav_error.clone();
+            session.updated_at = now;
         }
         let session = sessions.get(session_id).cloned().unwrap_or(BrowserSession {
             session_id: session_id.to_owned(),
             url: request.url.clone(),
             status: BrowserSessionStatus::Active,
+            last_error: nav_error.clone(),
             ..Default::default()
         });
         Ok(NavigationOutcome {
             session,
             final_url: request.url.clone(),
             title: "Fake".to_owned(),
-            navigation_occurred: true,
+            navigation_occurred: !simulated_cert_error,
             policy_decision: PolicyDecision::Allow,
             policy_rule_id: None,
+            navigation_error: nav_error,
         })
     }
 
@@ -245,6 +262,18 @@ impl BrowserEngine for FakeBrowserEngine {
             },
             Some(bytes),
         ))
+    }
+
+    async fn set_ignore_certificate_errors(
+        &self,
+        session_id: &str,
+        ignore: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.ignore_cert_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned(), ignore);
+        Ok(())
     }
 
     async fn set_download_behavior(
@@ -2131,4 +2160,173 @@ async fn rest_reload_mute_and_visit_history_routes_preserve_legacy_history() {
     .await;
     assert_eq!(status, StatusCode::OK, "restore visits: {restored}");
     assert_eq!(restored["visits"].as_array().expect("restored").len(), 1);
+}
+
+#[tokio::test]
+async fn browser_local_servers_and_trust_certificate_rest_endpoints() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let (status, opened) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": format!("{BROWSER_ORIGIN}/start")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {opened}");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    // 1. Unauthenticated local-servers listing is rejected.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/local-servers")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. Bind an ephemeral local HTTP dev server and allow its port via REST.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        loop {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let body = "<html><head><title>API Dev Server</title></head><body>ok</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    // Reject privileged port and non-loopback origin.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/local-servers/allow"),
+            json!({ "port": 80 }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/local-servers/allow"),
+            json!({ "port": port, "origin": format!("http://169.254.169.254:{port}") }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, allowed_body) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/local-servers/allow"),
+            json!({ "port": port }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "allow local server: {allowed_body}");
+    let allowed_ports = allowed_body["space"]["policy"]["allowed_localhost_ports"]
+        .as_array()
+        .expect("allowed_localhost_ports");
+    assert!(allowed_ports.contains(&json!(port)));
+
+    let (status, servers_body) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/local-servers"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list local servers: {servers_body}");
+    let found = servers_body["servers"]
+        .as_array()
+        .expect("servers array")
+        .iter()
+        .find(|entry| entry["port"] == json!(port))
+        .expect("ephemeral server must be discovered");
+    assert_eq!(found["title"], json!("API Dev Server"));
+    assert_eq!(found["allowed"], json!(true));
+    server_task.abort();
+
+    // 3. Allow port 8443 and simulate a local self-signed certificate failure + approval.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/local-servers/allow"),
+            json!({ "port": 8443, "origin": "https://localhost:8443" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, nav_fail) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/navigate"),
+            json!({ "url": "https://localhost:8443/app?sim_cert_err=1" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "structured nav error: {nav_fail}");
+    assert_eq!(nav_fail["navigation_error"]["kind"], json!("cert_invalid"));
+    assert_eq!(
+        nav_fail["navigation_error"]["can_proceed_unsafe"],
+        json!(true)
+    );
+    let challenge_id = nav_fail["navigation_error"]["challenge_id"]
+        .as_str()
+        .expect("challenge_id issued")
+        .to_owned();
+
+    let (status, trusted) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/trust-certificate"),
+            json!({ "challenge_id": challenge_id }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "trust cert: {trusted}");
+    assert!(trusted.get("navigation_error").is_none());
+    assert!(trusted["session"].get("last_error").is_none());
+    assert_eq!(
+        trusted["session"]["url"],
+        json!("https://localhost:8443/app?sim_cert_err=1")
+    );
+
+    // Reusing the same challenge fails with 404 NotFound.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/trust-certificate"),
+            json!({ "challenge_id": challenge_id }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

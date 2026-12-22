@@ -154,6 +154,7 @@ impl BrowserEngine for FakeEngine {
             navigation_occurred: true,
             policy_decision: PolicyDecision::Allow,
             policy_rule_id: None,
+            navigation_error: None,
         })
     }
 

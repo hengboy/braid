@@ -19,12 +19,12 @@ use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
     BrowserActionPermission, BrowserActionResult, BrowserCapabilities, BrowserDisplayMode,
     BrowserDownload, BrowserDownloadStatus, BrowserHostFacts, BrowserNavigateResponse,
-    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
-    BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, SCREENCAST_FRAME_FLAG_KEYFRAME,
-    SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN, SCREENCAST_FRAME_MAGIC,
-    SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
+    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace,
+    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
+    SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::cdp::transport::base64_decode;
 use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
+use crate::engine::certificate::classify_navigation_error;
 use crate::engine::discovery::BrowserDiscovery;
 use crate::engine::{
     BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
@@ -307,6 +308,7 @@ struct SessionRuntime {
     status: BrowserSessionStatus,
     generation: u64,
     snapshot: Option<StoredSnapshot>,
+    last_error: Option<BrowserNavigationError>,
     /// Layout CSS zoom percentage persisted in memory for this session.
     zoom_percent: u32,
     /// CDP identifier of the new-document zoom script currently installed for this session.
@@ -334,6 +336,7 @@ impl SessionRuntime {
                 .snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.snapshot_id.clone()),
+            last_error: self.last_error.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -1707,6 +1710,7 @@ impl BrowserEngine for ChromiumEngine {
             status: BrowserSessionStatus::Active,
             generation: 0,
             snapshot: None,
+            last_error: None,
             zoom_percent: 100,
             zoom_script_id: None,
             mute_script_id: None,
@@ -1782,10 +1786,31 @@ impl BrowserEngine for ChromiumEngine {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            return Err(BrowserError::Cdp(format!(
-                "navigation to `{}` failed: {error_text}",
-                request.url
-            )));
+            let now = braid_core::now_ms();
+            let nav_error = classify_navigation_error(&request.url, error_text, now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.url = request.url.clone();
+                runtime.loading = false;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            return Ok(NavigationOutcome {
+                session: updated_session.clone(),
+                final_url: request.url.clone(),
+                title: updated_session.title,
+                navigation_occurred: false,
+                policy_decision: evaluation.decision,
+                policy_rule_id: evaluation.rule_id,
+                navigation_error: Some(nav_error),
+            });
         }
         let cdp_session_id = session.cdp_session_id.clone();
         let _ = CdpClient::<EngineTransport>::wait_for_event_on(
@@ -1813,6 +1838,7 @@ impl BrowserEngine for ChromiumEngine {
             }
             runtime.favicon_url = favicon_url.clone();
             runtime.loading = false;
+            runtime.last_error = None;
             runtime.status = BrowserSessionStatus::Active;
             runtime.updated_at = braid_core::now_ms();
             runtime.to_browser_session()
@@ -1832,6 +1858,7 @@ impl BrowserEngine for ChromiumEngine {
             navigation_occurred: true,
             policy_decision: evaluation.decision,
             policy_rule_id: evaluation.rule_id,
+            navigation_error: None,
         })
     }
 
@@ -2787,6 +2814,7 @@ impl BrowserEngine for ChromiumEngine {
                 runtime.favicon_url = favicon_url.clone();
             }
             runtime.loading = false;
+            runtime.last_error = None;
             runtime.updated_at = braid_core::now_ms();
             runtime.to_browser_session()
         };
@@ -2801,6 +2829,7 @@ impl BrowserEngine for ChromiumEngine {
         Ok(BrowserNavigateResponse {
             session: updated_session,
             snapshot: None,
+            navigation_error: None,
         })
     }
 
@@ -2824,6 +2853,23 @@ impl BrowserEngine for ChromiumEngine {
         runtime.muted = muted;
         runtime.mute_script_id = new_script_id;
         runtime.updated_at = braid_core::now_ms();
+        Ok(())
+    }
+
+    async fn set_ignore_certificate_errors(
+        &self,
+        session_id: &str,
+        ignore: bool,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": ignore }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
         Ok(())
     }
 

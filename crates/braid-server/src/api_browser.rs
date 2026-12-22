@@ -17,10 +17,11 @@ use axum::response::{IntoResponse, Response};
 use braid_browser::{BrowserError, SnapshotRequest};
 use braid_core::error::CoreError;
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserApprovalRespondRequest, BrowserApprovalResponse,
-    BrowserApprovalsResponse, BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse,
-    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
-    BrowserHistoryResponse, BrowserMuteRequest, BrowserNavigateResponse, BrowserNetworkResponse,
+    AllowLocalServerRequest, BrowserActRequest, BrowserApprovalRespondRequest,
+    BrowserApprovalResponse, BrowserApprovalsResponse, BrowserAuditResponse as AuditResponse,
+    BrowserCapabilitiesResponse, BrowserDownloadResponse, BrowserDownloadsResponse,
+    BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse, BrowserLocalServersResponse,
+    BrowserMuteRequest, BrowserNavigateResponse, BrowserNetworkResponse,
     BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
     BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
     BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
@@ -30,7 +31,7 @@ use braid_protocol::browser::{
     BrowserVisitEntry, BrowserVisitsResponse, BrowserZoomRequest, BrowserZoomResponse,
     ClearBrowserVisitsRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
     OpenBrowserSessionRequest, ReloadBrowserRequest, RestoreBrowserVisitsRequest,
-    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    StartBrowserSubagentRequest, TrustLocalCertificateRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::error::ErrorCode;
 use serde::Deserialize;
@@ -223,6 +224,27 @@ pub(crate) async fn delete_space(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) async fn list_local_servers(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserLocalServersResponse>, ApiError> {
+    Ok(Json(gateway.service().list_local_servers(&space_id).await?))
+}
+
+pub(crate) async fn allow_local_server(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<AllowLocalServerRequest>, JsonRejection>,
+) -> Result<Json<BrowserSpaceResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .allow_local_server(&space_id, &request)
+            .await?,
+    ))
+}
+
 pub(crate) async fn list_sessions(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     Query(params): Query<HashMap<String, String>>,
@@ -260,6 +282,20 @@ pub(crate) async fn navigate(
     let Json(request) = body.map_err(reject)?;
     Ok(Json(
         gateway.service().navigate(&session_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn trust_local_certificate(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<TrustLocalCertificateRequest>, JsonRejection>,
+) -> Result<Json<BrowserNavigateResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .trust_local_certificate(&session_id, &request.challenge_id)
+            .await?,
     ))
 }
 

@@ -110,6 +110,7 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserSession, Cor
         loading: row.try_get::<i64, _>("loading")? != 0,
         status: decode_wire_enum(&row.try_get::<String, _>("status")?)?,
         last_snapshot_id: row.try_get("last_snapshot_id")?,
+        last_error: None,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

@@ -5,17 +5,22 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserCapabilities,
-    BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse, BrowserNetworkEntry,
-    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
-    BrowserSnapshot, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
+    BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse, BrowserNavigationError,
+    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSnapshot, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
     OpenBrowserSessionRequest, PolicyDecision,
 };
 
 use crate::error::{BrowserError, BrowserResult};
 
+pub mod certificate;
 pub mod chromium;
 pub mod discovery;
 
+pub use certificate::{
+    ApprovedCertificateChallenge, DEFAULT_CERT_CHALLENGE_TTL_MS, LocalCertificateTrustController,
+    canonical_origin, classify_navigation_error, is_loopback_url,
+};
 pub use chromium::{
     BrowserProxyConfig, ChromiumEngine, ChromiumEngineConfig, ScreencastFrame,
     build_screencast_frame,
@@ -98,6 +103,7 @@ pub struct NavigationOutcome {
     pub navigation_occurred: bool,
     pub policy_decision: PolicyDecision,
     pub policy_rule_id: Option<String>,
+    pub navigation_error: Option<BrowserNavigationError>,
 }
 
 /// Configuration for a screencast stream.
@@ -233,6 +239,7 @@ pub trait BrowserEngine: Send + Sync {
                 ..BrowserSession::default()
             },
             snapshot: response.snapshot,
+            navigation_error: None,
         })
     }
 
@@ -247,6 +254,16 @@ pub trait BrowserEngine: Send + Sync {
 
     /// Mute or unmute page audio playback for one session.
     async fn set_muted(&self, _session_id: &str, _muted: bool) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Toggle temporary certificate error bypass for one session (used strictly for approved
+    /// local loopback development origins).
+    async fn set_ignore_certificate_errors(
+        &self,
+        _session_id: &str,
+        _ignore: bool,
+    ) -> BrowserResult<()> {
         Ok(())
     }
 

@@ -218,6 +218,40 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Structured classification of a browser navigation failure.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserNavigationErrorKind {
+        ConnectionRefused => "connection_refused",
+        DnsFailed => "dns_failed",
+        TimedOut => "timed_out",
+        CertInvalid => "cert_invalid",
+        Offline => "offline",
+        ConnectionReset => "connection_reset",
+        Blocked => "blocked",
+        Other => "other",
+    }
+}
+
+/// Structured navigation failure captured when a browser page cannot load.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserNavigationError {
+    pub kind: BrowserNavigationErrorKind,
+    pub url: String,
+    pub error_code: String,
+    pub message: String,
+    #[serde(default)]
+    pub can_proceed_unsafe: bool,
+    #[serde(default)]
+    pub auto_retry_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub challenge_id: Option<String>,
+    pub occurred_at: i64,
+}
+
 /// URL policy applied to operations inside one browser space.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(default)]
@@ -318,6 +352,9 @@ pub struct BrowserSession {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub last_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_error: Option<BrowserNavigationError>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -981,7 +1018,7 @@ pub struct NavigateBrowserRequest {
     pub url: String,
 }
 
-/// Navigation result carrying the updated session and optional snapshot.
+/// Navigation result carrying the updated session, optional snapshot, and optional load error.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
@@ -990,6 +1027,52 @@ pub struct BrowserNavigateResponse {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub snapshot: Option<BrowserSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub navigation_error: Option<BrowserNavigationError>,
+}
+
+/// One local loopback development server discovered on the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserLocalServerEntry {
+    pub port: u16,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub process_name: Option<String>,
+    #[serde(default)]
+    pub allowed: bool,
+}
+
+/// Listing of discovered local loopback development servers for one browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserLocalServersResponse {
+    pub servers: Vec<BrowserLocalServerEntry>,
+}
+
+/// Request body for allowing a local loopback development server in a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct AllowLocalServerRequest {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub origin: Option<String>,
+}
+
+/// Request body for temporarily approving a local loopback self-signed certificate challenge.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct TrustLocalCertificateRequest {
+    pub challenge_id: String,
 }
 
 /// Request body for capturing a browser snapshot.
@@ -2240,5 +2323,91 @@ mod tests {
             .unwrap(),
             restore
         );
+    }
+
+    #[test]
+    fn navigation_error_local_servers_and_trust_cert_dtos_round_trip() {
+        let unknown_kind: BrowserNavigationErrorKind =
+            serde_json::from_value(json!("quantum_flux")).unwrap();
+        assert_eq!(unknown_kind, BrowserNavigationErrorKind::Unknown);
+        assert_eq!(
+            serde_json::to_value(BrowserNavigationErrorKind::CertInvalid).unwrap(),
+            json!("cert_invalid")
+        );
+
+        let nav_error = BrowserNavigationError {
+            kind: BrowserNavigationErrorKind::CertInvalid,
+            url: "https://localhost:8443/".to_owned(),
+            error_code: "ERR_CERT_AUTHORITY_INVALID".to_owned(),
+            message: "Local certificate is untrusted".to_owned(),
+            can_proceed_unsafe: true,
+            auto_retry_eligible: false,
+            challenge_id: Some("chal-1".to_owned()),
+            occurred_at: 1_700_000_000_000,
+        };
+        let encoded = serde_json::to_value(&nav_error).unwrap();
+        assert_eq!(
+            serde_json::from_value::<BrowserNavigationError>(encoded).unwrap(),
+            nav_error
+        );
+
+        let legacy_session: BrowserSession = serde_json::from_value(json!({
+            "session_id": "s-1",
+            "space_id": "sp-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(legacy_session.last_error, None);
+        assert!(
+            serde_json::to_value(&legacy_session)
+                .unwrap()
+                .get("last_error")
+                .is_none()
+        );
+
+        let nav_resp = BrowserNavigateResponse {
+            session: BrowserSession {
+                session_id: "s-1".to_owned(),
+                last_error: Some(nav_error.clone()),
+                ..Default::default()
+            },
+            snapshot: None,
+            navigation_error: Some(nav_error),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserNavigateResponse>(
+                serde_json::to_value(&nav_resp).unwrap()
+            )
+            .unwrap(),
+            nav_resp
+        );
+
+        let servers = BrowserLocalServersResponse {
+            servers: vec![BrowserLocalServerEntry {
+                port: 5173,
+                url: "http://localhost:5173".to_owned(),
+                origin: "http://localhost:5173".to_owned(),
+                title: "Vite App".to_owned(),
+                process_name: None,
+                allowed: true,
+            }],
+        };
+        let servers_json = serde_json::to_value(&servers).unwrap();
+        assert!(servers_json["servers"][0].get("process_name").is_none());
+        assert_eq!(
+            serde_json::from_value::<BrowserLocalServersResponse>(servers_json).unwrap(),
+            servers
+        );
+
+        let allow_req: AllowLocalServerRequest =
+            serde_json::from_value(json!({ "port": 3000 })).unwrap();
+        assert_eq!(allow_req.port, 3000);
+        assert_eq!(allow_req.origin, None);
+
+        let trust_req: TrustLocalCertificateRequest =
+            serde_json::from_value(json!({ "challenge_id": "chal-1" })).unwrap();
+        assert_eq!(trust_req.challenge_id, "chal-1");
     }
 }

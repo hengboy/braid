@@ -7,24 +7,25 @@ use std::time::Duration;
 use braid_core::runtime::EventBus;
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
-    BrowserActionPermission, BrowserActionResult, BrowserApproval, BrowserApprovalActionKind,
-    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
-    BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
+    AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
+    BrowserActionKind, BrowserActionPermission, BrowserActionResult, BrowserApproval,
+    BrowserApprovalActionKind, BrowserApprovalRespondRequest, BrowserApprovalResponse,
+    BrowserApprovalStatus, BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
     BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload, BrowserDownloadProgress,
     BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
     BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse,
-    BrowserNavigateResponse, BrowserNetworkResponse, BrowserPrepareRuntimeRequest,
-    BrowserReleaseControlRequest, BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse,
-    BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
-    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
-    BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
-    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserVisitEntry, BrowserVisitsResponse,
-    BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse,
-    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    BrowserLocalServerEntry, BrowserLocalServersResponse, BrowserNavigateResponse,
+    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest,
+    BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse, BrowserSpaceStatus,
+    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
+    BrowserSubagentRun, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
+    BrowserUploadsResponse, BrowserVisitEntry, BrowserVisitsResponse, BrowserWaitRequest,
+    BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest,
+    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::EventEnvelope;
@@ -35,11 +36,15 @@ use uuid::Uuid;
 
 use crate::audit::BrowserAudit;
 use crate::engine::{
-    BrowserDiscovery, BrowserEngine, DownloadProgressSink, EngineEvent, NativeWindowBounds,
-    ScreencastConfig,
+    BrowserDiscovery, BrowserEngine, DownloadProgressSink, EngineEvent,
+    LocalCertificateTrustController, NativeWindowBounds, ScreencastConfig,
 };
 use crate::error::{BrowserError, BrowserResult};
 use crate::lease::{BrowserLeaseManager, LeaseConfig};
+use crate::local_servers::{
+    LOCAL_SERVERS_CACHE_TTL, ProbedLocalServer, candidate_ports, detect_host_listen_ports,
+    probe_local_servers, validate_allow_local_server,
+};
 use crate::policy::PolicyEngine;
 use crate::sandbox::{BrowserSandbox, BrowserSandboxConfig};
 use crate::session::{BrowserSessionConfig, BrowserSessionManager};
@@ -102,6 +107,12 @@ impl BrowserApprovalRouter {
     }
 }
 
+struct LocalServersCacheEntry {
+    scanned_at: tokio::time::Instant,
+    scanned_ports: Vec<u16>,
+    servers: Vec<ProbedLocalServer>,
+}
+
 /// Facade coordinating spaces, sessions, leases, snapshots, policy, sandbox and audit.
 pub struct BrowserService {
     storage: Storage,
@@ -118,6 +129,9 @@ pub struct BrowserService {
     proxy: Option<Arc<braid_core::proxy::ProxyRuntime>>,
     approvals: BrowserApprovalRouter,
     session_allowlist: Arc<std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>>,
+    cert_trust: Arc<LocalCertificateTrustController>,
+    local_servers_cache: Arc<Mutex<Option<LocalServersCacheEntry>>>,
+    excluded_local_ports: HashSet<u16>,
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
     event_bus: Option<EventBus>,
 }
@@ -140,12 +154,15 @@ impl BrowserService {
         let session_allowlist: Arc<
             std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>,
         > = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let cert_trust = Arc::new(LocalCertificateTrustController::new());
         if let Some(mut events) = engine.subscribe_events()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let audit_events = Arc::clone(&audit);
             let download_storage = storage.clone();
             let allowlist_events = Arc::clone(&session_allowlist);
+            let cert_trust_events = Arc::clone(&cert_trust);
+            let engine_events = Arc::clone(&engine);
             handle.spawn(async move {
                 loop {
                     match events.recv().await {
@@ -164,6 +181,11 @@ impl BrowserService {
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner())
                                 .retain(|(sid, _, _)| sid != &session_id);
+                            if cert_trust_events.on_session_closed(&session_id) {
+                                let _ = engine_events
+                                    .set_ignore_certificate_errors(&session_id, false)
+                                    .await;
+                            }
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -187,6 +209,9 @@ impl BrowserService {
             proxy: None,
             approvals: BrowserApprovalRouter::default(),
             session_allowlist,
+            cert_trust,
+            local_servers_cache: Arc::new(Mutex::new(None)),
+            excluded_local_ports: detect_host_listen_ports(),
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
             event_bus: None,
         }
@@ -377,6 +402,88 @@ impl BrowserService {
         self.spaces.delete_space(space_id).await
     }
 
+    /// Discover local loopback development servers listening on common dev ports and ports
+    /// already allowed by `space_id`. Results are cached in memory for 10 seconds.
+    pub async fn list_local_servers(
+        &self,
+        space_id: &str,
+    ) -> BrowserResult<BrowserLocalServersResponse> {
+        let space = self.spaces.get_space(space_id).await?;
+        let ports = candidate_ports(
+            &space.policy.allowed_localhost_ports,
+            &self.excluded_local_ports,
+        );
+        let probed = {
+            let cached = self.local_servers_cache.lock().await;
+            cached
+                .as_ref()
+                .filter(|entry| {
+                    entry.scanned_at.elapsed() < LOCAL_SERVERS_CACHE_TTL
+                        && entry.scanned_ports == ports
+                })
+                .map(|entry| entry.servers.clone())
+        };
+        let probed = match probed {
+            Some(servers) => servers,
+            None => {
+                let servers = probe_local_servers(&ports, &self.excluded_local_ports).await;
+                let mut cache = self.local_servers_cache.lock().await;
+                *cache = Some(LocalServersCacheEntry {
+                    scanned_at: tokio::time::Instant::now(),
+                    scanned_ports: ports,
+                    servers: servers.clone(),
+                });
+                servers
+            }
+        };
+        let servers = probed
+            .into_iter()
+            .map(|entry| BrowserLocalServerEntry {
+                allowed: space.policy.allowed_localhost_ports.contains(&entry.port),
+                port: entry.port,
+                url: entry.url,
+                origin: entry.origin,
+                title: entry.title,
+                process_name: entry.process_name,
+            })
+            .collect();
+        Ok(BrowserLocalServersResponse { servers })
+    }
+
+    /// Allow one local loopback development server (`1024..=65535`) in a browser space by adding
+    /// its port and loopback origins (`http://localhost:{port}`, `http://127.0.0.1:{port}`, plus
+    /// any validated loopback `origin`) to the space policy and broadcasting `BrowserSpaceUpdated`.
+    pub async fn allow_local_server(
+        &self,
+        space_id: &str,
+        request: &AllowLocalServerRequest,
+    ) -> BrowserResult<BrowserSpaceResponse> {
+        let (port, origins) = validate_allow_local_server(request)?;
+        let space = self.spaces.get_space(space_id).await?;
+        let mut policy = space.policy;
+        if !policy.allowed_localhost_ports.contains(&port) {
+            policy.allowed_localhost_ports.push(port);
+            policy.allowed_localhost_ports.sort_unstable();
+        }
+        for origin in origins {
+            if !policy
+                .trusted_dev_origins
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&origin))
+            {
+                policy.trusted_dev_origins.push(origin);
+            }
+        }
+        let updated = self
+            .spaces
+            .update_policy(space_id, &UpdateBrowserPolicyRequest { policy })
+            .await?;
+        self.publish(ServerEvent::BrowserSpaceUpdated {
+            space: updated.clone(),
+        });
+        Ok(BrowserSpaceResponse { space: updated })
+    }
+
     /// Open a browser session, launching its space on demand.
     pub async fn open_session(
         &self,
@@ -461,6 +568,12 @@ impl BrowserService {
     /// Close one browser session and revoke its lease.
     pub async fn close_session(&self, session_id: &str) -> BrowserResult<()> {
         self.leases.revoke_for_session_close(session_id).await?;
+        if self.cert_trust.on_session_closed(session_id) {
+            let _ = self
+                .engine
+                .set_ignore_certificate_errors(session_id, false)
+                .await;
+        }
         let result = self.sessions.close_session(session_id).await;
         let _ = self
             .sandbox
@@ -520,6 +633,39 @@ impl BrowserService {
         .await
     }
 
+    /// Approve a short-lived loopback certificate challenge for one session, temporarily enable
+    /// certificate error bypass for that loopback origin, and retry navigation to the original URL.
+    pub async fn trust_local_certificate(
+        &self,
+        session_id: &str,
+        challenge_id: &str,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        let space = self.spaces.get_space(&session.space_id).await?;
+        let approved = self
+            .cert_trust
+            .approve_challenge(session_id, challenge_id)?;
+        self.require_url_not_denied(&space, &approved.url, BrowserActionPermission::ExecuteUrl)?;
+        self.engine
+            .set_ignore_certificate_errors(session_id, true)
+            .await?;
+        self.navigate_internal(
+            &session,
+            &space,
+            &NavigateBrowserRequest { url: approved.url },
+            "human",
+            "browser.trust_certificate",
+            None,
+        )
+        .await
+    }
+
     async fn navigate_internal(
         &self,
         session: &BrowserSession,
@@ -530,17 +676,88 @@ impl BrowserService {
         approval_id: Option<String>,
     ) -> BrowserResult<BrowserNavigateResponse> {
         let previous_url = session.url.clone();
+        if self
+            .cert_trust
+            .is_origin_trusted(&session.session_id, &request.url)
+        {
+            let _ = self
+                .engine
+                .set_ignore_certificate_errors(&session.session_id, true)
+                .await;
+        } else if self
+            .cert_trust
+            .on_session_navigated(&session.session_id, &request.url)
+        {
+            let _ = self
+                .engine
+                .set_ignore_certificate_errors(&session.session_id, false)
+                .await;
+        }
         self.preflight_redirect_and_download(space, &request.url)
             .await?;
         let response = self
             .sessions
             .navigate(&session.session_id, request, &space.policy)
             .await?;
+        if let Some(mut nav_error) = response.navigation_error {
+            self.cert_trust
+                .attach_challenge_if_eligible(&session.session_id, &mut nav_error);
+            self.sessions
+                .set_last_error(&session.session_id, Some(nav_error.clone()));
+            let mut updated = response.session;
+            updated.last_error = Some(nav_error.clone());
+            let origin = origin_of(&request.url);
+            let facts = BrowserHostFacts {
+                facts: vec![format!(
+                    "navigation failed: {} ({})",
+                    nav_error.error_code,
+                    nav_error.kind.as_str()
+                )],
+                final_url: Some(request.url.clone()),
+                origin: (!origin.is_empty()).then_some(origin.clone()),
+                navigation_hops: vec![request.url.clone()],
+                blocked_redirect_count: 0,
+                uploads_cleared: false,
+                masked: false,
+                download_path: None,
+                screenshot_blob_sha256: None,
+            };
+            self.record_action(
+                &session.session_id,
+                session.thread_id.clone(),
+                actor,
+                tool,
+                origin,
+                BrowserActionKind::Navigate,
+                &request.url,
+                BrowserActionResult::Failed,
+                facts,
+                approval_id,
+            )
+            .await?;
+            self.publish(ServerEvent::BrowserSessionUpdated {
+                session: updated.clone(),
+            });
+            return Ok(BrowserNavigateResponse {
+                session: updated,
+                snapshot: None,
+                navigation_error: Some(nav_error),
+            });
+        }
         let final_url = if response.session.url.is_empty() {
             request.url.clone()
         } else {
             response.session.url.clone()
         };
+        if self
+            .cert_trust
+            .on_session_navigated(&session.session_id, &final_url)
+        {
+            let _ = self
+                .engine
+                .set_ignore_certificate_errors(&session.session_id, false)
+                .await;
+        }
         let uploads_cleared = self
             .sandbox
             .on_navigation(
@@ -550,13 +767,16 @@ impl BrowserService {
             )
             .await
             .unwrap_or(false);
+        self.sessions.set_last_error(&session.session_id, None);
         let mut updated = response.session;
+        updated.last_error = None;
         if self.policy.is_sensitive_host(&final_url)
             && updated.status != BrowserSessionStatus::WaitingHuman
         {
             updated.status = BrowserSessionStatus::WaitingHuman;
             updated.updated_at = braid_core::now_ms();
             updated = self.storage.upsert_browser_session(&updated).await?;
+            updated.last_error = None;
         }
         let origin = origin_of(&final_url);
         let facts = BrowserHostFacts {
@@ -601,6 +821,7 @@ impl BrowserService {
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: None,
+            navigation_error: None,
         })
     }
 
@@ -675,12 +896,23 @@ impl BrowserService {
             None,
         )
         .await?;
+        let mut navigation_error = response.navigation_error;
+        if let Some(err) = navigation_error.as_mut() {
+            self.cert_trust
+                .attach_challenge_if_eligible(session_id, err);
+            self.sessions.set_last_error(session_id, Some(err.clone()));
+            updated.last_error = Some(err.clone());
+        } else {
+            self.sessions.set_last_error(session_id, None);
+            updated.last_error = None;
+        }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
         });
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: response.snapshot,
+            navigation_error,
         })
     }
 
@@ -879,12 +1111,22 @@ impl BrowserService {
             approval_id,
         )
         .await?;
+        if self
+            .cert_trust
+            .on_session_navigated(&session_id, &updated.url)
+        {
+            let _ = self
+                .engine
+                .set_ignore_certificate_errors(&session_id, false)
+                .await;
+        }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
         });
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: response.snapshot,
+            navigation_error: None,
         })
     }
 

@@ -1,4 +1,5 @@
 import type {
+  AllowLocalServerRequest,
   BrowserAction,
   BrowserActionKind,
   BrowserActRequest,
@@ -17,6 +18,8 @@ import type {
   BrowserHistoryResponse,
   BrowserInputEvent,
   BrowserLeaseResponse,
+  BrowserLocalServerEntry,
+  BrowserLocalServersResponse,
   BrowserMuteRequest,
   BrowserNavigateResponse,
   BrowserNetworkResponse,
@@ -61,6 +64,7 @@ import type {
   ReloadBrowserRequest,
   RestoreBrowserVisitsRequest,
   StartBrowserSubagentRequest,
+  TrustLocalCertificateRequest,
   UpdateBrowserPolicyRequest,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
@@ -869,6 +873,26 @@ export class BrowserClient {
     );
   }
 
+  async listLocalServers(spaceId: string): Promise<BrowserLocalServerEntry[]> {
+    const response = await this.send<BrowserLocalServersResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/local-servers`,
+    );
+    return response.servers;
+  }
+
+  async allowLocalServer(
+    spaceId: string,
+    request: AllowLocalServerRequest,
+  ): Promise<BrowserSpace> {
+    const response = await this.send<BrowserSpaceResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/local-servers/allow`,
+      request,
+    );
+    return response.space;
+  }
+
   async listSessions(spaceId?: string | null): Promise<BrowserSession[]> {
     const response = await this.send<BrowserSessionsResponse>(
       "GET",
@@ -906,6 +930,18 @@ export class BrowserClient {
     return this.send<BrowserNavigateResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/navigate`,
+      body,
+    );
+  }
+
+  trustLocalCertificate(
+    sessionId: string,
+    challengeId: string,
+  ): Promise<BrowserNavigateResponse> {
+    const body: TrustLocalCertificateRequest = { challenge_id: challengeId };
+    return this.send<BrowserNavigateResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/trust-certificate`,
       body,
     );
   }

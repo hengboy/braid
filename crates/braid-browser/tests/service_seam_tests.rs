@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use braid_browser::engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
     BrowserSpaceRuntime, EngineEvent, NavigationOutcome, ScreencastConfig,
+    classify_navigation_error,
 };
 use braid_browser::{
     BrowserError, BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig,
@@ -19,11 +20,12 @@ use braid_browser::{
 use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind, BrowserActionResult,
-    BrowserApprovalRespondRequest, BrowserCapabilities, BrowserDisplayMode, BrowserFindRequest,
-    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserPolicy,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
+    BrowserActionKind, BrowserActionResult, BrowserApprovalRespondRequest, BrowserCapabilities,
+    BrowserDisplayMode, BrowserFindRequest, BrowserHistoryResponse, BrowserHostFacts,
+    BrowserInputEvent, BrowserNavigationErrorKind, BrowserPolicy, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
     BrowserUploadSubmitRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
     NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
 };
@@ -47,6 +49,9 @@ struct FakeEngine {
     stop_loading_calls: Mutex<Vec<String>>,
     reload_calls: Mutex<Vec<(String, bool)>>,
     mute_calls: Mutex<Vec<(String, bool)>>,
+    ignore_cert_calls: Mutex<Vec<(String, bool)>>,
+    ignore_cert_sessions: Mutex<HashMap<String, bool>>,
+    nav_errors_by_url: Mutex<HashMap<String, String>>,
     act_requests: Mutex<Vec<BrowserActRequest>>,
     ref_points: Mutex<HashMap<String, (f64, f64)>>,
     screenshot_png: Mutex<Option<Vec<u8>>>,
@@ -70,6 +75,9 @@ impl Default for FakeEngine {
             stop_loading_calls: Mutex::new(Vec::new()),
             reload_calls: Mutex::new(Vec::new()),
             mute_calls: Mutex::new(Vec::new()),
+            ignore_cert_calls: Mutex::new(Vec::new()),
+            ignore_cert_sessions: Mutex::new(HashMap::new()),
+            nav_errors_by_url: Mutex::new(HashMap::new()),
             act_requests: Mutex::new(Vec::new()),
             ref_points: Mutex::new(HashMap::new()),
             screenshot_png: Mutex::new(None),
@@ -161,6 +169,19 @@ impl BrowserEngine for FakeEngine {
         request: &NavigateBrowserRequest,
         _policy: &BrowserPolicy,
     ) -> braid_browser::BrowserResult<NavigationOutcome> {
+        let ignoring_cert = self
+            .ignore_cert_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(false);
+        let injected_error = self
+            .nav_errors_by_url
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&request.url)
+            .cloned();
         let mut sessions = self
             .sessions
             .lock()
@@ -170,6 +191,23 @@ impl BrowserEngine for FakeEngine {
             .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
         session.url = request.url.clone();
         session.updated_at = braid_core::now_ms();
+        if let Some(raw_err) = injected_error
+            && !(ignoring_cert && raw_err.contains("ERR_CERT_"))
+        {
+            let nav_error = classify_navigation_error(&request.url, &raw_err, session.updated_at);
+            session.last_error = Some(nav_error.clone());
+            let updated = session.clone();
+            return Ok(NavigationOutcome {
+                session: updated.clone(),
+                final_url: request.url.clone(),
+                title: updated.title,
+                navigation_occurred: false,
+                policy_decision: PolicyDecision::Allow,
+                policy_rule_id: None,
+                navigation_error: Some(nav_error),
+            });
+        }
+        session.last_error = None;
         let updated = session.clone();
         Ok(NavigationOutcome {
             session: updated.clone(),
@@ -178,6 +216,7 @@ impl BrowserEngine for FakeEngine {
             navigation_occurred: true,
             policy_decision: PolicyDecision::Allow,
             policy_rule_id: None,
+            navigation_error: None,
         })
     }
 
@@ -330,6 +369,7 @@ impl BrowserEngine for FakeEngine {
         Ok(braid_protocol::browser::BrowserNavigateResponse {
             session,
             snapshot: None,
+            navigation_error: None,
         })
     }
 
@@ -346,6 +386,22 @@ impl BrowserEngine for FakeEngine {
         {
             session.muted = muted;
         }
+        Ok(())
+    }
+
+    async fn set_ignore_certificate_errors(
+        &self,
+        session_id: &str,
+        ignore: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.ignore_cert_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), ignore));
+        self.ignore_cert_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(session_id.to_owned(), ignore);
         Ok(())
     }
 
@@ -1963,4 +2019,245 @@ async fn navigation_and_session_updates_record_sanitized_visit_history_and_suppo
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn navigation_errors_and_loopback_cert_trust_flow_and_auto_reset() {
+    let (_tmp, service, engine, _storage, _bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+
+    // Allow port 8443 for local HTTPS testing in this space.
+    service
+        .allow_local_server(
+            &session.space_id,
+            &AllowLocalServerRequest {
+                port: 8443,
+                origin: Some("https://localhost:8443".to_owned()),
+            },
+        )
+        .await
+        .expect("allow local https port");
+
+    {
+        let mut errors = engine
+            .nav_errors_by_url
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        errors.insert(
+            "https://localhost:8443/app".to_owned(),
+            "net::ERR_CERT_AUTHORITY_INVALID".to_owned(),
+        );
+        errors.insert(
+            "https://badssl.example/".to_owned(),
+            "net::ERR_CERT_AUTHORITY_INVALID".to_owned(),
+        );
+    }
+
+    // 1. Public cert failure must NEVER offer unsafe proceed or challenge.
+    let public_res = service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://badssl.example/".to_owned(),
+            },
+        )
+        .await
+        .expect("structured navigation error should not 500");
+    let public_err = public_res
+        .navigation_error
+        .expect("public navigation_error present");
+    assert_eq!(public_err.kind, BrowserNavigationErrorKind::CertInvalid);
+    assert!(!public_err.can_proceed_unsafe);
+    assert_eq!(public_err.challenge_id, None);
+    assert_eq!(public_res.session.last_error, Some(public_err));
+
+    // 2. Loopback cert failure issues a single-use challenge and updates session.last_error.
+    let local_res = service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://localhost:8443/app".to_owned(),
+            },
+        )
+        .await
+        .expect("loopback cert failure returns structured response");
+    let local_err = local_res
+        .navigation_error
+        .expect("local navigation_error present");
+    assert_eq!(local_err.kind, BrowserNavigationErrorKind::CertInvalid);
+    assert!(local_err.can_proceed_unsafe);
+    let challenge_id = local_err
+        .challenge_id
+        .clone()
+        .expect("loopback cert challenge issued");
+    let fetched = service
+        .get_session(&session.session_id)
+        .await
+        .expect("get session");
+    assert_eq!(fetched.last_error, Some(local_err));
+
+    // 3. Approving the challenge enables cert ignore and retries navigation successfully.
+    let trusted = service
+        .trust_local_certificate(&session.session_id, &challenge_id)
+        .await
+        .expect("trust local certificate succeeds");
+    assert_eq!(trusted.navigation_error, None);
+    assert_eq!(trusted.session.last_error, None);
+    assert_eq!(trusted.session.url, "https://localhost:8443/app");
+
+    // 4. Replaying the same challenge fails.
+    let replay = service
+        .trust_local_certificate(&session.session_id, &challenge_id)
+        .await;
+    assert!(matches!(replay, Err(BrowserError::NotFound(_))));
+
+    // 5. Navigating away to a public origin automatically disables cert error bypass.
+    let left = service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://example.com/".to_owned(),
+            },
+        )
+        .await
+        .expect("navigate away succeeds");
+    assert_eq!(left.navigation_error, None);
+    let calls = engine
+        .ignore_cert_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert!(calls.contains(&(session.session_id.clone(), true)));
+    assert_eq!(calls.last(), Some(&(session.session_id.clone(), false)));
+}
+
+#[tokio::test]
+async fn local_servers_allow_updates_policy_broadcasts_and_discovers_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (_tmp, service, _engine, _storage, bus) = service_rig_with_bus().await;
+    let mut rx = bus.subscribe_raw();
+
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("proj-local".to_owned()),
+            name: "Local Dev".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("create space")
+        .space;
+
+    // Bind an ephemeral HTTP dev server on 127.0.0.1.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        loop {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let body = "<html><head><title>Local Seam App</title></head><body>ok</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    // Reject privileged port and non-loopback origin.
+    assert!(
+        service
+            .allow_local_server(
+                &space.space_id,
+                &AllowLocalServerRequest {
+                    port: 80,
+                    origin: None,
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .allow_local_server(
+                &space.space_id,
+                &AllowLocalServerRequest {
+                    port,
+                    origin: Some(format!("http://192.168.1.5:{port}")),
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    // Allow the ephemeral port and confirm policy + BrowserSpaceUpdated broadcast.
+    let allowed_resp = service
+        .allow_local_server(
+            &space.space_id,
+            &AllowLocalServerRequest { port, origin: None },
+        )
+        .await
+        .expect("allow local server");
+    assert!(
+        allowed_resp
+            .space
+            .policy
+            .allowed_localhost_ports
+            .contains(&port)
+    );
+    assert!(
+        allowed_resp
+            .space
+            .policy
+            .trusted_dev_origins
+            .contains(&format!("http://localhost:{port}"))
+    );
+    assert!(
+        allowed_resp
+            .space
+            .policy
+            .trusted_dev_origins
+            .contains(&format!("http://127.0.0.1:{port}"))
+    );
+
+    let broadcast_space = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserSpaceUpdated { space: updated } = env.event
+                && updated.space_id == space.space_id
+                && updated.policy.allowed_localhost_ports.contains(&port)
+            {
+                return updated;
+            }
+        }
+    })
+    .await
+    .expect("must broadcast BrowserSpaceUpdated");
+    assert!(
+        broadcast_space
+            .policy
+            .allowed_localhost_ports
+            .contains(&port)
+    );
+
+    // list_local_servers probes the allowed ephemeral port and marks it allowed.
+    let discovered = service
+        .list_local_servers(&space.space_id)
+        .await
+        .expect("list local servers");
+    let found = discovered
+        .servers
+        .iter()
+        .find(|entry| entry.port == port)
+        .expect("ephemeral local server discovered");
+    assert!(found.allowed);
+    assert_eq!(found.title, "Local Seam App");
+    assert_eq!(found.url, format!("http://localhost:{port}"));
+
+    server_task.abort();
 }

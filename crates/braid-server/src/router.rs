@@ -292,6 +292,14 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             patch(api_browser::update_policy),
         )
         .route(
+            "/browser/spaces/{space_id}/local-servers",
+            get(api_browser::list_local_servers),
+        )
+        .route(
+            "/browser/spaces/{space_id}/local-servers/allow",
+            post(api_browser::allow_local_server),
+        )
+        .route(
             "/browser/spaces/{space_id}/visits",
             get(api_browser::list_visits),
         )
@@ -318,6 +326,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/navigate",
             post(api_browser::navigate),
+        )
+        .route(
+            "/browser/sessions/{session_id}/trust-certificate",
+            post(api_browser::trust_local_certificate),
         )
         .route(
             "/browser/sessions/{session_id}/back",

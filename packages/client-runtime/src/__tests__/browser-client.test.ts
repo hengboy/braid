@@ -6,6 +6,7 @@ import type {
   BrowserDownload,
   BrowserDownloadProgress,
   BrowserHostFacts,
+  BrowserLocalServerEntry,
   BrowserNetworkResponse,
   BrowserPolicy,
   BrowserRuntimeStatusResponse,
@@ -1173,6 +1174,76 @@ describe("BrowserClient HTTP surface", () => {
       "http://127.0.0.1:9000/api/browser/spaces/space%2F1/visits/restore",
     );
     expect(calls[6]?.body).toEqual({ visits: [visit] });
+  });
+
+  it("serializes local servers discovery, allow and trustLocalCertificate endpoints", async () => {
+    const entry: BrowserLocalServerEntry = {
+      port: 5173,
+      url: "http://localhost:5173",
+      origin: "http://localhost:5173",
+      title: "Vite App",
+      allowed: false,
+    };
+    const updatedSpace = spaceFixture({
+      policy: {
+        ...EMPTY_POLICY,
+        allowed_localhost_ports: [5173],
+        trusted_dev_origins: ["http://localhost:5173", "http://127.0.0.1:5173"],
+      },
+    });
+    const navResponse = {
+      session: sessionFixture({ url: "https://localhost:8443/app" }),
+      snapshot: null,
+    };
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/local-servers/allow")) {
+        return jsonResponse({ space: updatedSpace });
+      }
+      if (request.url.endsWith("/local-servers")) {
+        return jsonResponse({ servers: [entry] });
+      }
+      if (request.url.endsWith("/trust-certificate")) {
+        return jsonResponse(navResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "tok",
+      fetchImpl,
+    });
+
+    const detachedList = client.listLocalServers;
+    const servers = await detachedList("space/1");
+    expect(servers).toEqual([entry]);
+    expect(calls[0]?.method).toBe("GET");
+    expect(calls[0]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/local-servers",
+    );
+
+    const detachedAllow = client.allowLocalServer;
+    const space = await detachedAllow("space/1", {
+      port: 5173,
+      origin: "http://localhost:5173",
+    });
+    expect(space.policy.allowed_localhost_ports).toEqual([5173]);
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/local-servers/allow",
+    );
+    expect(calls[1]?.body).toEqual({
+      port: 5173,
+      origin: "http://localhost:5173",
+    });
+
+    const detachedTrust = client.trustLocalCertificate;
+    const trusted = await detachedTrust("session/1", "cert-123");
+    expect(trusted.session.url).toBe("https://localhost:8443/app");
+    expect(calls[2]?.method).toBe("POST");
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session%2F1/trust-certificate",
+    );
+    expect(calls[2]?.body).toEqual({ challenge_id: "cert-123" });
   });
 
   it("rejects non-2xx responses with an HttpError carrying the host body", async () => {

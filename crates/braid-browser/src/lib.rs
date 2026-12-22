@@ -11,6 +11,7 @@ pub mod cdp;
 pub mod engine;
 pub mod error;
 pub mod lease;
+pub mod local_servers;
 pub mod policy;
 pub mod sandbox;
 pub mod service;
@@ -24,10 +25,11 @@ pub use cdp::{
     CdpClient, CdpError, CdpRequest, CdpResponse, CdpTransport, LoopbackWsTransport, PipeTransport,
 };
 pub use engine::{
-    BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserInstallSource,
-    BrowserInstallation, BrowserLaunchConfig, BrowserProxyConfig, BrowserSpaceRuntime,
-    ChromiumEngine, ChromiumEngineConfig, DownloadProgressSink, NavigationOutcome,
-    ScreencastConfig,
+    ApprovedCertificateChallenge, BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine,
+    BrowserInstallSource, BrowserInstallation, BrowserLaunchConfig, BrowserProxyConfig,
+    BrowserSpaceRuntime, ChromiumEngine, ChromiumEngineConfig, DownloadProgressSink,
+    LocalCertificateTrustController, NavigationOutcome, ScreencastConfig,
+    classify_navigation_error, is_loopback_url,
 };
 pub use error::{BrowserError, BrowserResult};
 pub use lease::{BrowserLeaseManager, LeaseAcquireResult, LeaseConfig};
