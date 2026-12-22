@@ -7,8 +7,12 @@ import {
   EMPTY_BROWSER_STATE,
 } from "@braid/client-runtime";
 import type {
+  AllowLocalServerRequest,
   BrowserApproval,
+  BrowserLocalServerEntry,
+  BrowserNavigationError,
   BrowserSession,
+  BrowserSpace,
   BrowserSubagentRun,
   BrowserVisitEntry,
   HostToClient,
@@ -45,13 +49,14 @@ import {
   type BrowserFindResult,
   type BrowserTabScope,
   BrowserToolbar,
-  browserSessionLabel,
 } from "./BrowserToolbar";
+import { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
 import { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
 } from "./human-session";
+import { browserSessionLabel } from "./tabs/BrowserTabStrip";
 import { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
 
 export type BrowserPanelClient = {
@@ -219,6 +224,14 @@ export function BrowserPanel({
   const [findQuery, setFindQuery] = useState("");
   const [findResult, setFindResult] = useState<BrowserFindResult | null>(null);
   const [findFocusSignal, setFindFocusSignal] = useState(0);
+  const [navigationErrorsBySessionId, setNavigationErrorsBySessionId] =
+    useState<Record<string, BrowserNavigationError | null>>({});
+  const [
+    dismissedErrorOccurredAtBySessionId,
+    setDismissedErrorOccurredAtBySessionId,
+  ] = useState<Record<string, number>>({});
+  const [certTrustBusy, setCertTrustBusy] = useState(false);
+  const [certTrustError, setCertTrustError] = useState<string | null>(null);
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const historySeqRef = useRef<Record<string, number>>({});
@@ -298,9 +311,39 @@ export function BrowserPanel({
   const selectSession = useCallback(
     (sessionId: string | null) => {
       setActiveSessionId(sessionId);
+      setCertTrustError(null);
       reportActiveSession(sessionId);
     },
     [reportActiveSession],
+  );
+
+  const applyNavigationResponse = useCallback(
+    (
+      sessionId: string,
+      response: {
+        session: BrowserSession;
+        navigation_error?: BrowserNavigationError | null;
+      },
+    ) => {
+      store.upsertBrowserSession(hostId, response.session);
+      const nextError =
+        response.navigation_error ?? response.session.last_error ?? null;
+      setNavigationErrorsBySessionId((current) => ({
+        ...current,
+        [sessionId]: nextError,
+      }));
+      setCertTrustError(null);
+      if (nextError) {
+        setDismissedErrorOccurredAtBySessionId((current) => {
+          if (!(sessionId in current)) {
+            return current;
+          }
+          const { [sessionId]: _removed, ...rest } = current;
+          return rest;
+        });
+      }
+    },
+    [hostId, store],
   );
 
   // Boot: inspect runtime, ensure the project-isolated space, reuse or open a
@@ -720,6 +763,12 @@ export function BrowserPanel({
       switch (message.type) {
         case "subscribed":
           store.upsertBrowserSession(hostId, message.session);
+          if (message.session.last_error !== undefined) {
+            setNavigationErrorsBySessionId((current) => ({
+              ...current,
+              [message.session.session_id]: message.session.last_error ?? null,
+            }));
+          }
           if (message.lease !== undefined) {
             store.setBrowserLease(
               hostId,
@@ -731,6 +780,12 @@ export function BrowserPanel({
           break;
         case "session_updated":
           store.upsertBrowserSession(hostId, message.session);
+          if (message.session.last_error !== undefined) {
+            setNavigationErrorsBySessionId((current) => ({
+              ...current,
+              [message.session.session_id]: message.session.last_error ?? null,
+            }));
+          }
           void refreshHistory(message.session.session_id);
           break;
         case "lease_changed":
@@ -894,7 +949,7 @@ export function BrowserPanel({
       const response = await browser.navigate(activeSession.session_id, {
         url,
       });
-      store.upsertBrowserSession(hostId, response.session);
+      applyNavigationResponse(response.session.session_id, response);
       void refreshHistory(response.session.session_id);
     } catch (error) {
       setActionError(errorMessage(error));
@@ -906,6 +961,7 @@ export function BrowserPanel({
   const navigateHistory = async (
     action: (sessionId: string) => Promise<{
       session: BrowserSession;
+      navigation_error?: BrowserNavigationError | null;
     }>,
   ) => {
     if (!browser || !activeSession) {
@@ -917,12 +973,41 @@ export function BrowserPanel({
     setLinkExternalError(null);
     try {
       const response = await action(activeSession.session_id);
-      store.upsertBrowserSession(hostId, response.session);
+      applyNavigationResponse(response.session.session_id, response);
       void refreshHistory(response.session.session_id);
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleProceedUnsafe = async (challengeId: string) => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      typeof browser.trustLocalCertificate !== "function" ||
+      certTrustBusy
+    ) {
+      return;
+    }
+    setCertTrustBusy(true);
+    setCertTrustError(null);
+    try {
+      const response = await browser.trustLocalCertificate(
+        effectiveSessionId,
+        challengeId,
+      );
+      applyNavigationResponse(response.session.session_id, response);
+      void refreshHistory(response.session.session_id);
+    } catch (error) {
+      if (mountedRef.current) {
+        setCertTrustError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCertTrustBusy(false);
+      }
     }
   };
 
@@ -1118,7 +1203,7 @@ export function BrowserPanel({
         const navigated = await browser.navigate(opened.session_id, {
           url: entry.url,
         });
-        store.upsertBrowserSession(hostId, navigated.session);
+        applyNavigationResponse(navigated.session.session_id, navigated);
         void refreshHistory(navigated.session.session_id);
       } finally {
         setLoading(false);
@@ -1397,7 +1482,10 @@ export function BrowserPanel({
       const navigateResponse = await browser.navigate(human.session_id, {
         url,
       });
-      store.upsertBrowserSession(hostId, navigateResponse.session);
+      applyNavigationResponse(
+        navigateResponse.session.session_id,
+        navigateResponse,
+      );
       void refreshHistory(human.session_id);
     } catch (error) {
       if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
@@ -1555,6 +1643,41 @@ export function BrowserPanel({
   };
 
   const activeSpaceId = activeSpace?.space_id ?? null;
+
+  const listSpaceLocalServers = useCallback(
+    async (spaceId: string): Promise<BrowserLocalServerEntry[]> => {
+      if (!browser || typeof browser.listLocalServers !== "function") {
+        return [];
+      }
+      return browser.listLocalServers(spaceId);
+    },
+    [browser],
+  );
+
+  const allowSpaceLocalServer = useCallback(
+    async (
+      spaceId: string,
+      request: AllowLocalServerRequest,
+    ): Promise<BrowserSpace | undefined> => {
+      if (!browser || typeof browser.allowLocalServer !== "function") {
+        return undefined;
+      }
+      const updatedSpace = await browser.allowLocalServer(spaceId, request);
+      const existing = store.getState().hosts[hostId]?.browser?.spaces ?? [];
+      if (existing.length > 0) {
+        store.setBrowserSpaces(
+          hostId,
+          existing.some((item) => item.space_id === updatedSpace.space_id)
+            ? existing.map((item) =>
+                item.space_id === updatedSpace.space_id ? updatedSpace : item,
+              )
+            : [...existing, updatedSpace],
+        );
+      }
+      return updatedSpace;
+    },
+    [browser, hostId, store],
+  );
 
   const listSpaceVisits = useCallback(
     async (
@@ -1779,9 +1902,22 @@ export function BrowserPanel({
       label: browserSessionLabel(session),
       url: session.url,
     }));
+  const rawNavigationError = effectiveSessionId
+    ? navigationErrorsBySessionId[effectiveSessionId] !== undefined
+      ? navigationErrorsBySessionId[effectiveSessionId]
+      : (activeSession?.last_error ?? null)
+    : null;
+  const activeNavigationError =
+    rawNavigationError &&
+    effectiveSessionId &&
+    dismissedErrorOccurredAtBySessionId[effectiveSessionId] ===
+      rawNavigationError.occurred_at
+      ? null
+      : rawNavigationError;
   const startPageVisible = Boolean(
     activeSession &&
       isBlankBrowserUrl(activeSession.url) &&
+      !activeNavigationError &&
       !loading &&
       !booting &&
       !linkFlowGuardingSelection,
@@ -2058,9 +2194,48 @@ export function BrowserPanel({
             {startPageVisible ? (
               <BrowserStartPage
                 key={effectiveSessionId ?? "start-page"}
+                spaceId={activeSpaceId}
+                projectId={projectId}
+                apiBaseUrl={client.baseUrl ?? browser?.baseUrl}
+                apiToken={client.token}
                 quickLinks={quickLinks}
                 onNavigate={(url) => void navigate(url)}
                 onOpenSession={handleOpenQuickLink}
+                onListLocalServers={listSpaceLocalServers}
+                onAllowLocalServer={allowSpaceLocalServer}
+                onListVisits={listSpaceVisits}
+                onDeleteVisit={deleteSpaceVisit}
+                onRestoreVisits={restoreSpaceVisits}
+              />
+            ) : null}
+            {activeNavigationError && !linkOpenError ? (
+              <BrowserErrorOverlay
+                key={`${effectiveSessionId ?? "session"}-${activeNavigationError.occurred_at}`}
+                error={activeNavigationError}
+                proceedBusy={certTrustBusy}
+                proceedError={certTrustError}
+                onRetry={() => {
+                  if (activeNavigationError.url) {
+                    void navigate(activeNavigationError.url);
+                  } else {
+                    reloadSession(false);
+                  }
+                }}
+                onProceedUnsafe={(challengeId) =>
+                  void handleProceedUnsafe(challengeId)
+                }
+                onOpenExternal={() =>
+                  void openLinkErrorInSystemBrowser(activeNavigationError.url)
+                }
+                onDismiss={() => {
+                  if (effectiveSessionId) {
+                    setDismissedErrorOccurredAtBySessionId((current) => ({
+                      ...current,
+                      [effectiveSessionId]: activeNavigationError.occurred_at,
+                    }));
+                  }
+                  setCertTrustError(null);
+                }}
               />
             ) : null}
             {linkOpening ? (

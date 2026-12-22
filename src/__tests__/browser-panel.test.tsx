@@ -9,6 +9,8 @@ import type {
   BrowserApproval,
   BrowserDownload,
   BrowserHostFacts,
+  BrowserLocalServerEntry,
+  BrowserNavigationError,
   BrowserNetworkResponse,
   BrowserPolicy,
   BrowserRuntimeStatusResponse,
@@ -19,6 +21,8 @@ import type {
   BrowserSubagentStep,
   BrowserVisitEntry,
   ControlLease,
+  ProjectIssues,
+  ProjectPullRequests,
   SubagentSummary,
 } from "@braid/protocol-ts";
 import {
@@ -322,6 +326,13 @@ type HostFixture = {
   subagents: BrowserSubagentRun[];
   subagentStepsByRun: Record<string, BrowserSubagentStep[]>;
   visits?: BrowserVisitEntry[];
+  localServers?: BrowserLocalServerEntry[];
+  pullRequests?: ProjectPullRequests;
+  issues?: ProjectIssues;
+  navigateError?:
+    | BrowserNavigationError
+    | null
+    | ((url: string) => BrowserNavigationError | null);
   prepareResponse?: BrowserRuntimeStatusResponse;
   takeoverLease?: ControlLease | null;
   releaseLease?: ControlLease | null;
@@ -454,16 +465,108 @@ function installFetch(host: HostFixture): {
         typeof (body as { url?: string })?.url === "string"
           ? ((body as { url: string }).url ?? current.url)
           : (host.navigateUrl ?? current.url);
-      const updated = {
+      const navError =
+        action === "navigate"
+          ? typeof host.navigateError === "function"
+            ? host.navigateError(nextUrl)
+            : (host.navigateError ?? null)
+          : null;
+      const updated: BrowserSession = {
         ...current,
         url: nextUrl,
         title: action === "navigate" ? "Navigated" : current.title,
+        last_error: navError,
         updated_at: current.updated_at + 1,
       };
       host.sessions = host.sessions.map((session) =>
         session.session_id === sessionId ? updated : session,
       );
-      return jsonResponse({ session: updated, snapshot: null });
+      return jsonResponse({
+        session: updated,
+        snapshot: null,
+        navigation_error: navError,
+      });
+    }
+    const trustCertMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/trust-certificate$/.exec(path);
+    if (method === "POST" && trustCertMatch) {
+      const sessionId = decodeURIComponent(trustCertMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const updated: BrowserSession = {
+        ...current,
+        title: "Trusted Local HTTPS",
+        last_error: null,
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? updated : session,
+      );
+      return jsonResponse({
+        session: updated,
+        snapshot: null,
+        navigation_error: null,
+      });
+    }
+    const localServersMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/local-servers$/.exec(path);
+    if (method === "GET" && localServersMatch) {
+      return jsonResponse({ servers: host.localServers ?? [] });
+    }
+    const allowLocalServerMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/local-servers\/allow$/.exec(path);
+    if (method === "POST" && allowLocalServerMatch) {
+      const spaceId = decodeURIComponent(allowLocalServerMatch[1] ?? "");
+      const request = (body ?? {}) as { port?: number; origin?: string | null };
+      if (typeof request.port === "number") {
+        host.localServers = (host.localServers ?? []).map((server) =>
+          server.port === request.port ? { ...server, allowed: true } : server,
+        );
+      }
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updatedSpace: BrowserSpace = {
+        ...existing,
+        policy: {
+          ...existing.policy,
+          allowed_localhost_ports:
+            typeof request.port === "number" &&
+            !existing.policy.allowed_localhost_ports.includes(request.port)
+              ? [...existing.policy.allowed_localhost_ports, request.port]
+              : existing.policy.allowed_localhost_ports,
+        },
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.map((space) =>
+        space.space_id === spaceId ? updatedSpace : space,
+      );
+      return jsonResponse({ space: updatedSpace });
+    }
+    const projectPrMatch = /^\/api\/projects\/([^/]+)\/pull-requests$/.exec(
+      path,
+    );
+    if (method === "GET" && projectPrMatch) {
+      const projectId = decodeURIComponent(projectPrMatch[1] ?? "");
+      return jsonResponse(
+        host.pullRequests ?? {
+          project_id: projectId,
+          pull_requests: [],
+          unavailable: false,
+        },
+      );
+    }
+    const projectIssuesMatch = /^\/api\/projects\/([^/]+)\/issues$/.exec(path);
+    if (method === "GET" && projectIssuesMatch) {
+      const projectId = decodeURIComponent(projectIssuesMatch[1] ?? "");
+      return jsonResponse(
+        host.issues ?? {
+          project_id: projectId,
+          issues: [],
+          unavailable: false,
+        },
+      );
     }
     const muteMatch = /^\/api\/browser\/sessions\/([^/]+)\/mute$/.exec(path);
     if (method === "POST" && muteMatch) {
@@ -808,11 +911,23 @@ function renderPanel(
 ) {
   const store = options.store ?? createBraidStore();
   const { fetchImpl, calls } = installFetch(host);
+  const effectiveFetch = options.wrapFetch
+    ? options.wrapFetch(fetchImpl)
+    : fetchImpl;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return effectiveFetch(rawUrl, init);
+  });
   const sockets: FakeSocket[] = [];
   const client = new BrowserClient({
     baseUrl: "http://127.0.0.1:9000",
     token: "session-token",
-    fetchImpl: options.wrapFetch ? options.wrapFetch(fetchImpl) : fetchImpl,
+    fetchImpl: effectiveFetch,
     makeSocket: (url, protocols) => {
       const socket = new FakeSocket(url, protocols);
       sockets.push(socket);
@@ -821,7 +936,12 @@ function renderPanel(
   });
   const view = render(
     <BrowserPanel
-      client={{ hostId: HOST_ID, store }}
+      client={{
+        hostId: HOST_ID,
+        store,
+        baseUrl: "http://127.0.0.1:9000",
+        token: "session-token",
+      }}
       browserClient={client}
       projectId="project-1"
       projectName="Braid"
@@ -3962,6 +4082,394 @@ describe("BrowserPanel", () => {
         ),
       ).toHaveLength(2),
     );
+  });
+
+  it("shows running local dev servers on the new tab page and allows unauthorized ports before navigating", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          url: "about:blank",
+          title: "New Tab",
+        }),
+      ],
+      localServers: [
+        {
+          port: 5173,
+          url: "http://localhost:5173/",
+          origin: "http://localhost:5173",
+          title: "Vite Dev Server",
+          process_name: "vite",
+          allowed: false,
+        },
+        {
+          port: 3000,
+          url: "http://localhost:3000/",
+          origin: "http://localhost:3000",
+          title: "API Docs",
+          process_name: "node",
+          allowed: true,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+
+    const startPage = await screen.findByTestId("browser-start-page");
+    const serversSection = await within(startPage).findByTestId(
+      "browser-new-tab-local-servers",
+    );
+    expect(
+      await within(serversSection).findByText("Vite Dev Server"),
+    ).toBeInTheDocument();
+    expect(
+      within(serversSection).getByText("Allow & open"),
+    ).toBeInTheDocument();
+    expect(within(serversSection).getByText("API Docs")).toBeInTheDocument();
+    expect(within(serversSection).getByText("Allowed")).toBeInTheDocument();
+
+    await user.click(
+      within(serversSection).getByRole("button", {
+        name: /Refresh local servers/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/local-servers",
+        ).length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    await user.click(
+      within(serversSection).getByRole("button", { name: /Vite Dev Server/i }),
+    );
+
+    await waitFor(() => {
+      const allowIndex = view.calls.findIndex(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/spaces/space-1/local-servers/allow" &&
+          JSON.stringify(call.body) ===
+            JSON.stringify({ port: 5173, origin: "http://localhost:5173" }),
+      );
+      const navIndex = view.calls.findIndex(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/navigate" &&
+          JSON.stringify(call.body) ===
+            JSON.stringify({ url: "http://localhost:5173/" }),
+      );
+      expect(allowIndex).toBeGreaterThanOrEqual(0);
+      expect(navIndex).toBeGreaterThan(allowIndex);
+    });
+  });
+
+  it("shows suggested top sites excluding loopback, lists workspace PRs/Issues, and supports site removal with Undo", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          url: "about:blank",
+          title: "New Tab",
+        }),
+      ],
+      visits: [
+        {
+          visit_id: "v-local",
+          space_id: "space-1",
+          url: "http://localhost:5173/app",
+          title: "Local App",
+          favicon_url: null,
+          visit_count: 99,
+          last_visited_at: 5000,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-loopback-v4",
+          space_id: "space-1",
+          url: "http://127.0.0.1:8080/",
+          title: "Loopback V4",
+          favicon_url: null,
+          visit_count: 88,
+          last_visited_at: 4500,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-loopback-v6",
+          space_id: "space-1",
+          url: "http://[::1]:4000/",
+          title: "Loopback V6",
+          favicon_url: null,
+          visit_count: 77,
+          last_visited_at: 4200,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-docs",
+          space_id: "space-1",
+          url: "https://docs.rs/tokio",
+          title: "Tokio Docs",
+          favicon_url: null,
+          visit_count: 15,
+          last_visited_at: 4000,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-mdn",
+          space_id: "space-1",
+          url: "https://developer.mozilla.org/en-US/",
+          title: "MDN Web Docs",
+          favicon_url: null,
+          visit_count: 8,
+          last_visited_at: 3000,
+          created_at: 1000,
+        },
+      ],
+      pullRequests: {
+        project_id: "project-1",
+        unavailable: false,
+        pull_requests: [
+          {
+            number: 42,
+            title: "Add context-aware browser new tab",
+            state: "open",
+            head_branch: "feat/new-tab",
+            base_branch: "main",
+            url: "https://github.com/braid/braid/pull/42",
+          },
+          {
+            number: 18,
+            title: "Merged old PR",
+            state: "merged",
+            head_branch: "old",
+            base_branch: "main",
+            url: "https://github.com/braid/braid/pull/18",
+          },
+        ],
+      },
+      issues: {
+        project_id: "project-1",
+        unavailable: false,
+        issues: [
+          {
+            number: 109,
+            title: "Improve local HTTPS error flow",
+            labels: ["browser"],
+            url: "https://github.com/braid/braid/issues/109",
+          },
+        ],
+      },
+    });
+    const view = renderPanel(host);
+
+    const startPage = await screen.findByTestId("browser-start-page");
+
+    // Suggested Top Sites excludes localhost / 127.0.0.1 / [::1]
+    const topSites = await within(startPage).findByTestId(
+      "browser-new-tab-top-sites",
+    );
+    expect(await within(topSites).findByText("Tokio Docs")).toBeInTheDocument();
+    expect(within(topSites).getByText("MDN Web Docs")).toBeInTheDocument();
+    expect(within(topSites).queryByText("Local App")).not.toBeInTheDocument();
+    expect(within(topSites).queryByText("Loopback V4")).not.toBeInTheDocument();
+    expect(within(topSites).queryByText("Loopback V6")).not.toBeInTheDocument();
+
+    // Remove a top site and restore it with Undo
+    await user.click(
+      within(topSites).getByRole("button", { name: "Remove Tokio Docs" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/visits/v-docs",
+        ),
+      ).toBe(true),
+    );
+    expect(within(topSites).queryByText("Tokio Docs")).not.toBeInTheDocument();
+
+    const undoBar = await within(topSites).findByTestId(
+      "browser-new-tab-undo-bar",
+    );
+    await user.click(within(undoBar).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/restore",
+        ),
+      ).toBe(true),
+    );
+    expect(await within(topSites).findByText("Tokio Docs")).toBeInTheDocument();
+
+    // Workspace PRs & Issues renders open PRs + issues and navigates on click
+    const workspaceSection = await within(startPage).findByTestId(
+      "browser-new-tab-workspace-items",
+    );
+    expect(
+      within(workspaceSection).getByText("Add context-aware browser new tab"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspaceSection).getByText("Improve local HTTPS error flow"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspaceSection).queryByText("Merged old PR"),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(workspaceSection).getByRole("button", {
+        name: /Add context-aware browser new tab/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                url: "https://github.com/braid/braid/pull/42",
+              }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("renders classified certificate error overlay, allows local self-signed bypass, and blocks unsafe bypass on public origins", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      navigateError: (url) => {
+        if (url === "https://localhost:8443/") {
+          return {
+            kind: "cert_invalid",
+            url,
+            error_code: "ERR_CERT_AUTHORITY_INVALID",
+            message: "Self-signed local dev certificate",
+            can_proceed_unsafe: true,
+            auto_retry_eligible: false,
+            challenge_id: "cert-challenge-local-1",
+            occurred_at: 1001,
+          };
+        }
+        if (url === "https://expired.badssl.com/") {
+          return {
+            kind: "cert_invalid",
+            url,
+            error_code: "ERR_CERT_DATE_INVALID",
+            message: "Public certificate expired",
+            can_proceed_unsafe: false,
+            auto_retry_eligible: false,
+            challenge_id: null,
+            occurred_at: 1002,
+          };
+        }
+        if (url === "http://localhost:4321/") {
+          return {
+            kind: "connection_refused",
+            url,
+            error_code: "ERR_CONNECTION_REFUSED",
+            message: "Connection refused",
+            can_proceed_unsafe: false,
+            auto_retry_eligible: true,
+            challenge_id: null,
+            occurred_at: 1003,
+          };
+        }
+        return null;
+      },
+    });
+    const view = renderPanel(host);
+
+    const address = await screen.findByRole("textbox", { name: "Address bar" });
+    await waitFor(() => expect(address).toHaveValue("https://example.com"));
+
+    // 1) Local self-signed HTTPS error -> shows Proceed Anyway (Unsafe) and calls /trust-certificate
+    await user.clear(address);
+    await user.type(address, "https://localhost:8443/{Enter}");
+
+    const localOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(localOverlay).toHaveAttribute("data-error-kind", "cert_invalid");
+    expect(
+      within(localOverlay).getByText("Local HTTPS certificate is not trusted"),
+    ).toBeInTheDocument();
+    expect(
+      within(localOverlay).getByTestId("browser-error-code"),
+    ).toHaveTextContent("ERR_CERT_AUTHORITY_INVALID");
+
+    const proceedButton = within(localOverlay).getByTestId(
+      "browser-error-proceed-unsafe",
+    );
+    expect(proceedButton).toHaveTextContent("Proceed Anyway (Unsafe)");
+    await user.click(proceedButton);
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/trust-certificate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ challenge_id: "cert-challenge-local-1" }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-error-overlay"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // 2) Public cert_invalid (can_proceed_unsafe: false) -> never renders unsafe bypass button
+    await user.clear(address);
+    await user.type(address, "https://expired.badssl.com/{Enter}");
+
+    const publicOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(publicOverlay).toHaveAttribute("data-error-kind", "cert_invalid");
+    expect(
+      within(publicOverlay).getByText("HTTPS certificate is not trusted"),
+    ).toBeInTheDocument();
+    expect(
+      within(publicOverlay).getByTestId("browser-error-code"),
+    ).toHaveTextContent("ERR_CERT_DATE_INVALID");
+    expect(
+      within(publicOverlay).queryByTestId("browser-error-proceed-unsafe"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(publicOverlay).queryByRole("button", {
+        name: /Proceed Anyway \(Unsafe\)/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // 3) connection_refused with auto_retry_eligible -> shows message + auto-retry toggle
+    await user.clear(address);
+    await user.type(address, "http://localhost:4321/{Enter}");
+
+    const refusedOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(refusedOverlay).toHaveAttribute(
+      "data-error-kind",
+      "connection_refused",
+    );
+    expect(
+      within(refusedOverlay).getByText(
+        "Nothing is running at this address yet",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(refusedOverlay).getByTestId("browser-error-auto-retry"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(refusedOverlay).getByRole("button", { name: "Pause auto-retry" }),
+    );
+    expect(
+      within(refusedOverlay).getByText("Auto-retry paused"),
+    ).toBeInTheDocument();
   });
 });
 

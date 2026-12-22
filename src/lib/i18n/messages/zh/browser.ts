@@ -84,4 +84,57 @@ export const zhBrowser: Record<string, string> = {
   "Other human tabs in this space": "此空间中的其他人工标签页",
   "Braid never shares sign-in state between projects.":
     "Braid 不会在项目之间共享登录状态。",
+
+  "Running local dev servers": "运行中的本地开发服务",
+  "Refresh local servers": "刷新本地服务",
+  Refresh: "刷新",
+  "Allowing…": "正在放行…",
+  Allowed: "已放行",
+  "Allow & open": "放行并打开",
+  "Failed to allow local dev server": "放行本地开发服务失败",
+  "Scanning local ports…": "正在扫描本地端口…",
+  "No local dev servers detected": "未检测到运行中的本地开发服务",
+  "Workspace PRs & Issues": "工作区 PR 与 Issue",
+  Draft: "草稿",
+  "Suggested Top Sites": "常用站点推荐",
+  "Remove {title}": "移除 {title}",
+  "Remove from top sites": "从常用站点移除",
+  "Removed {title}": "已移除 {title}",
+
+  "Nothing is running at this address yet": "当前地址尚未启动服务",
+  "No service is listening on this address yet. Start your dev server and this page will retry automatically.":
+    "当前地址尚未有服务监听。启动本地开发服务后将自动重试。",
+  "Local HTTPS certificate is not trusted": "本地 HTTPS 证书不受信任",
+  "This local development server uses a self-signed certificate. Only proceed if you trust the server running on this machine.":
+    "此本地开发服务使用了自签名证书。请仅在信任本机运行的服务时继续访问。",
+  "HTTPS certificate is not trusted": "HTTPS 证书不受信任",
+  "This site's certificate is not trusted. Braid blocks bypassing certificate errors on public origins to protect your session.":
+    "该站点的证书不受信任。为保护你的会话安全，Braid 禁止跳过公网站点的证书校验。",
+  "This site can't be reached": "无法访问此网站",
+  "The server address could not be found. Check the domain spelling or your DNS settings.":
+    "无法解析服务器地址，请检查域名拼写或 DNS 设置。",
+  "The connection timed out": "连接超时",
+  "The server took too long to respond. Try reloading or checking whether the server is busy.":
+    "服务器响应时间过长，请重试或检查服务负载。",
+  "You appear to be offline": "当前似乎处于离线状态",
+  "Check your network connection and try loading this page again.":
+    "请检查网络连接后再试。",
+  "The connection was reset": "连接已被重置",
+  "The server closed the connection unexpectedly while loading this page.":
+    "加载页面时服务器意外关闭了连接。",
+  "Navigation blocked by browser policy": "导航已被浏览器策略拦截",
+  "This origin is blocked by the current project's isolated browser space policy.":
+    "该来源已被当前项目的隔离浏览器空间策略拦截。",
+  "This page failed to load": "页面加载失败",
+  "An unexpected error prevented the browser from loading this address.":
+    "加载该地址时发生了意外错误。",
+  "Dismiss error": "关闭错误提示",
+  "Retrying automatically in {seconds}s…": "将在 {seconds} 秒后自动重试…",
+  "Auto-retry paused": "自动重试已暂停",
+  "Pause auto-retry": "暂停自动重试",
+  "Resume auto-retry": "恢复自动重试",
+  Retry: "重试",
+  "Trusting certificate…": "正在信任证书…",
+  "Proceed Anyway (Unsafe)": "仍然继续访问（不安全）",
+  Dismiss: "关闭",
 };

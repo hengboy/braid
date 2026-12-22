@@ -16,6 +16,11 @@ export type {
 } from "./BrowserPanel";
 export { BrowserPanel } from "./BrowserPanel";
 export type {
+  BrowserStartPageProps,
+  BrowserStartPageQuickLink,
+} from "./BrowserStartPage";
+export { BrowserStartPage } from "./BrowserStartPage";
+export type {
   BrowserDelegateFormProps,
   BrowserSubagentStripProps,
 } from "./BrowserSubagentStrip";
@@ -38,10 +43,14 @@ export {
   normalizeBrowserAddress,
   splitBrowserUrl,
 } from "./BrowserToolbar";
+export type { BrowserErrorOverlayProps } from "./errors/BrowserErrorOverlay";
+export { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
 export type { BrowserHistoryDialogProps } from "./history/BrowserHistoryDialog";
 export { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 export type { HumanSessionCandidate } from "./human-session";
 export { pickHumanBrowserSession } from "./human-session";
+export type { BrowserNewTabPageProps } from "./new-tab/BrowserNewTabPage";
+export { BrowserNewTabPage } from "./new-tab/BrowserNewTabPage";
 export type { BrowserOmniboxProps } from "./omnibox/BrowserOmnibox";
 export { BrowserOmnibox } from "./omnibox/BrowserOmnibox";
 export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";
