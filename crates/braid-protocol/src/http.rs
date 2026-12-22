@@ -459,6 +459,38 @@ pub struct UpdateCliControlRequest {
     pub enabled: bool,
 }
 
+/// Outbound network proxy state of one host.
+///
+/// `mode` is `auto` or `manual`; `source` names where the effective proxy came from:
+/// `manual`, `system`, `environment` or `none`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct NetworkProxyStatus {
+    pub mode: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub manual_url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub effective_url: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+/// Request body for changing a host's outbound network proxy setting.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpdateNetworkProxyRequest {
+    pub mode: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub manual_url: Option<String>,
+}
+
 /// Per-file diff counts shown in the file navigator.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

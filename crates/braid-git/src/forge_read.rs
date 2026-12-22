@@ -17,6 +17,7 @@ use braid_core::ports::{
     ForgePullRequestCheck, ForgePullRequestContext, ForgePullRequestContextRequest,
     ForgePullRequestFile, ForgeReadPort, ForgeReadRequest, PortError,
 };
+use braid_core::proxy::ProxyEnv;
 use braid_core::text::sanitize_and_bound;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{IssueSummary, PullRequestState, PullRequestSummary};
@@ -51,6 +52,7 @@ const MAX_FORGE_ERROR_BYTES: usize = 2 * 1024;
 pub struct GitForgeReadService {
     gh_executable: PathBuf,
     timeout: Duration,
+    proxy_env: ProxyEnv,
 }
 
 impl GitForgeReadService {
@@ -59,6 +61,7 @@ impl GitForgeReadService {
         Self {
             gh_executable: PathBuf::from("gh"),
             timeout: GH_TIMEOUT,
+            proxy_env: ProxyEnv::default(),
         }
     }
 
@@ -70,12 +73,19 @@ impl GitForgeReadService {
         Self {
             gh_executable,
             timeout: GH_TIMEOUT,
+            proxy_env: ProxyEnv::default(),
         }
     }
 
     /// Build with an explicit per-invocation timeout instead of [`GH_TIMEOUT`].
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overlay the host proxy environment on every `gh` invocation.
+    pub fn with_proxy_env(mut self, proxy_env: ProxyEnv) -> Self {
+        self.proxy_env = proxy_env;
         self
     }
 }
@@ -96,6 +106,7 @@ impl ForgeReadPort for GitForgeReadService {
         let rows = read_json(
             gh,
             self.timeout,
+            &self.proxy_env,
             request.repository_root,
             ForgeKind::PullRequests,
         )
@@ -105,7 +116,14 @@ impl ForgeReadPort for GitForgeReadService {
 
     async fn issues(&self, request: ForgeReadRequest) -> Result<Vec<IssueSummary>, PortError> {
         let gh = self.gh_executable.clone();
-        let rows = read_json(gh, self.timeout, request.repository_root, ForgeKind::Issues).await?;
+        let rows = read_json(
+            gh,
+            self.timeout,
+            &self.proxy_env,
+            request.repository_root,
+            ForgeKind::Issues,
+        )
+        .await?;
         parse_issues(&rows)
     }
 
@@ -128,6 +146,7 @@ impl ForgeReadPort for GitForgeReadService {
         let view = run_gh_json(
             &self.gh_executable,
             self.timeout,
+            &self.proxy_env,
             &request.repository_root,
             context,
             &view_arguments,
@@ -137,6 +156,7 @@ impl ForgeReadPort for GitForgeReadService {
         let diff_output = capture_gh(
             &self.gh_executable,
             self.timeout,
+            &self.proxy_env,
             &request.repository_root,
             "pull request diff read",
             &diff_arguments,
@@ -166,6 +186,7 @@ impl ForgeReadPort for GitForgeReadService {
         let view = run_gh_json(
             &self.gh_executable,
             self.timeout,
+            &self.proxy_env,
             &request.repository_root,
             context,
             &arguments,
@@ -186,6 +207,7 @@ impl ForgeReadPort for GitForgeReadService {
         let output = capture_gh(
             &self.gh_executable,
             self.timeout,
+            &self.proxy_env,
             &request.repository_root,
             context,
             &arguments,
@@ -231,6 +253,7 @@ impl ForgeKind {
 async fn read_json(
     gh: PathBuf,
     timeout: Duration,
+    proxy_env: &ProxyEnv,
     root: PathBuf,
     kind: ForgeKind,
 ) -> Result<Vec<Value>, PortError> {
@@ -244,7 +267,7 @@ async fn read_json(
     arguments.push(MAX_FORGE_ROWS.to_string());
     arguments.push("--json".to_owned());
     arguments.push(kind.fields().to_owned());
-    let output = capture_gh(&gh, timeout, &root, kind.context(), &arguments).await?;
+    let output = capture_gh(&gh, timeout, proxy_env, &root, kind.context(), &arguments).await?;
     require_success(&output, kind.context())?;
     let values = serde_json::from_slice::<Vec<Value>>(&output.stdout).map_err(|error| {
         PortError::new(
@@ -263,6 +286,7 @@ async fn read_json(
 async fn capture_gh(
     gh: &Path,
     timeout: Duration,
+    proxy_env: &ProxyEnv,
     root: &Path,
     context: &'static str,
     arguments: &[String],
@@ -275,6 +299,7 @@ async fn capture_gh(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    proxy_env.apply_tokio(&mut command);
     let child = command.spawn().map_err(|error| {
         PortError::new(
             ErrorCode::GitUnavailable,
@@ -342,11 +367,12 @@ fn classify_merge_failure(output: &Output) -> PortError {
 async fn run_gh_json(
     gh: &Path,
     timeout: Duration,
+    proxy_env: &ProxyEnv,
     root: &Path,
     context: &'static str,
     arguments: &[String],
 ) -> Result<Value, PortError> {
-    let output = capture_gh(gh, timeout, root, context, arguments).await?;
+    let output = capture_gh(gh, timeout, proxy_env, root, context, arguments).await?;
     require_success(&output, context)?;
     serde_json::from_slice::<Value>(&output.stdout).map_err(|error| {
         PortError::new(

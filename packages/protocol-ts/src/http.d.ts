@@ -241,6 +241,14 @@ export type LogoutResponse = { ok: boolean, };
 export type MergePullRequestResponse = { merged: boolean, };
 
 /**
+ * Outbound network proxy state of one host.
+ *
+ * `mode` is `auto` or `manual`; `source` names where the effective proxy came from:
+ * `manual`, `system`, `environment` or `none`.
+ */
+export type NetworkProxyStatus = { mode: string, manual_url?: string | null, effective_url?: string | null, source: string, error?: string | null, };
+
+/**
  * Request body for opening one local HTML or SVG preview in the built-in browser.
  */
 export type OpenPreviewRequest = { workspace_id?: string | null, project_id?: string | null, path: string, };
@@ -558,6 +566,11 @@ token?: string | null, };
  * Request body for enabling or disabling the local CLI control channel.
  */
 export type UpdateCliControlRequest = { enabled: boolean, };
+
+/**
+ * Request body for changing a host's outbound network proxy setting.
+ */
+export type UpdateNetworkProxyRequest = { mode: string, manual_url?: string | null, };
 
 /**
  * Request body for updating a project's `.braid/config.toml` worktree settings.

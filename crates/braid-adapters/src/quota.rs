@@ -155,17 +155,19 @@ pub enum QuotaReadMode {
 }
 
 /// Production probe that shells out to locally installed provider CLIs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalCliQuotaProbe;
+#[derive(Clone, Debug, Default)]
+pub struct LocalCliQuotaProbe {
+    proxy_env: braid_core::proxy::ProxyEnv,
+}
 
 #[async_trait]
 impl QuotaProbe for LocalCliQuotaProbe {
     async fn read(&self, provider: QuotaProvider) -> QuotaReadOutcome {
         match provider {
-            QuotaProvider::Claude => read_claude(provider).await,
-            QuotaProvider::Codex => read_codex(provider).await,
+            QuotaProvider::Claude => read_claude(provider, &self.proxy_env).await,
+            QuotaProvider::Codex => read_codex(provider, &self.proxy_env).await,
             QuotaProvider::OpenCode => unsupported_outcome(provider),
-            QuotaProvider::Antigravity => read_antigravity(provider).await,
+            QuotaProvider::Antigravity => read_antigravity(provider, &self.proxy_env).await,
         }
     }
 }
@@ -183,6 +185,7 @@ struct CommandDetails {
 async fn run_cli_command(
     program: &std::path::Path,
     args: &[&str],
+    proxy_env: &braid_core::proxy::ProxyEnv,
 ) -> Result<CommandDetails, String> {
     let started = Instant::now();
     let mut command = Command::new(program);
@@ -192,6 +195,7 @@ async fn run_cli_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    proxy_env.apply_tokio(&mut command);
     let output = match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => return Err(format!("failed to run `{}`: {error}", program.display())),
@@ -311,11 +315,14 @@ fn bounded_text(text: &str) -> Option<String> {
 
 // ---- Claude -----------------------------------------------------------------------------------
 
-async fn read_claude(provider: QuotaProvider) -> QuotaReadOutcome {
+async fn read_claude(
+    provider: QuotaProvider,
+    proxy_env: &braid_core::proxy::ProxyEnv,
+) -> QuotaReadOutcome {
     let Some(program) = find_executable("claude") else {
         return not_installed_outcome(provider, "claude");
     };
-    let details = match run_cli_command(&program, &CLAUDE_ARGS).await {
+    let details = match run_cli_command(&program, &CLAUDE_ARGS, proxy_env).await {
         Ok(details) => details,
         Err(error) => return error_outcome(error, None),
     };
@@ -590,7 +597,10 @@ enum CodexFailure {
     Other(String),
 }
 
-async fn read_codex(provider: QuotaProvider) -> QuotaReadOutcome {
+async fn read_codex(
+    provider: QuotaProvider,
+    proxy_env: &braid_core::proxy::ProxyEnv,
+) -> QuotaReadOutcome {
     let Some(program) = find_executable("codex") else {
         return not_installed_outcome(provider, "codex");
     };
@@ -602,6 +612,7 @@ async fn read_codex(provider: QuotaProvider) -> QuotaReadOutcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    proxy_env.apply_tokio(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -870,11 +881,14 @@ fn codex_windows(snapshot: &Value) -> Vec<ProviderQuotaWindow> {
 
 // ---- Antigravity ------------------------------------------------------------------------------
 
-async fn read_antigravity(provider: QuotaProvider) -> QuotaReadOutcome {
+async fn read_antigravity(
+    provider: QuotaProvider,
+    proxy_env: &braid_core::proxy::ProxyEnv,
+) -> QuotaReadOutcome {
     let Some(program) = find_executable("agy") else {
         return not_installed_outcome(provider, "agy");
     };
-    let details = match run_cli_command(&program, &ANTIGRAVITY_ARGS).await {
+    let details = match run_cli_command(&program, &ANTIGRAVITY_ARGS, proxy_env).await {
         Ok(details) => details,
         Err(error) => return error_outcome(error, None),
     };
@@ -1110,7 +1124,18 @@ impl ProviderQuotaService {
     /// Production service backed by local CLI probes and the host wall clock.
     pub fn local() -> Arc<Self> {
         let clock: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(braid_core::now_ms);
-        Self::with_probe(Arc::new(LocalCliQuotaProbe), clock)
+        Self::with_probe(Arc::new(LocalCliQuotaProbe::default()), clock)
+    }
+
+    /// Production service whose CLI probes inherit the host proxy environment.
+    pub fn local_with_proxy(proxy: &braid_core::proxy::ProxyRuntime) -> Arc<Self> {
+        let clock: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(braid_core::now_ms);
+        Self::with_probe(
+            Arc::new(LocalCliQuotaProbe {
+                proxy_env: proxy.proxy_env(),
+            }),
+            clock,
+        )
     }
 
     /// Service with an injected probe and clock, used by tests and embedders.

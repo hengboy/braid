@@ -92,7 +92,9 @@ async fn test(event: &str, data_dir: &Path) -> Result<()> {
             cwd.display(),
             spec.timeout.as_secs()
         );
-        match hooks::run_hook_command(&spec, &event, &cwd).await {
+        match hooks::run_hook_command(&spec, &event, &cwd, &braid_core::proxy::ProxyEnv::default())
+            .await
+        {
             Ok(outcome) => {
                 print_outcome(&outcome);
                 failed |= !outcome.success();

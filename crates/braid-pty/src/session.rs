@@ -56,6 +56,8 @@ pub struct PtyManagerConfig {
     pub exited_ttl: Duration,
     /// How many `exited` replay buffers survive, oldest evicted first.
     pub exited_capacity: usize,
+    /// Proxy environment overlaid on every terminal and Quick Action child.
+    pub proxy_env: braid_core::proxy::ProxyEnv,
 }
 
 impl Default for PtyManagerConfig {
@@ -64,6 +66,7 @@ impl Default for PtyManagerConfig {
             max_sessions: 8,
             exited_ttl: Duration::from_secs(300),
             exited_capacity: 32,
+            proxy_env: braid_core::proxy::ProxyEnv::default(),
         }
     }
 }
@@ -200,7 +203,14 @@ impl PtyManager {
         let mut builder = CommandBuilder::new(shell_program());
         builder.cwd(worktree_path);
         builder.env("TERM", "xterm-256color");
+        self.apply_proxy_env(&mut builder);
         self.spawn(workspace_id, cols, rows, builder).await
+    }
+
+    fn apply_proxy_env(&self, builder: &mut CommandBuilder) {
+        for (key, value) in self.config.proxy_env.entries() {
+            builder.env(key, value);
+        }
     }
 
     /// Sessions the workspace currently owns, running and exited alike.
@@ -367,6 +377,7 @@ impl PtyManager {
         builder.arg(action_script(&request.commands, &request.worktree_path));
         builder.cwd(&request.worktree_path);
         builder.env("TERM", "xterm-256color");
+        self.apply_proxy_env(&mut builder);
         let info = self
             .spawn(&request.workspace_id, DEFAULT_COLS, DEFAULT_ROWS, builder)
             .await?;

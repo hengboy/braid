@@ -20,6 +20,7 @@ mod api_fs;
 mod api_git;
 mod api_health;
 mod api_hosts;
+mod api_network_proxy;
 mod api_preview;
 mod api_projects;
 mod api_provider_quota;

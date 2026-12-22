@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use braid_core::ports::{ProviderAdapter, ProviderRegistry};
 use braid_protocol::host::{ProviderHealthStatus, ProviderSummary};
 
+use braid_core::proxy::ProxyRuntime;
+
 use crate::bridge::ClaudeSdkBridgeAdapter;
 use crate::claude_cli::ClaudeCliAdapter;
 use crate::codex::CodexAdapter;
@@ -89,6 +91,7 @@ pub struct AdapterRegistry {
     summaries: RwLock<Vec<ProviderSummary>>,
     limits: RuntimeLimits,
     sdk_bridge: SdkBridgeSetting,
+    proxy: Option<Arc<ProxyRuntime>>,
     maintenance_started: AtomicBool,
     /// Serializes discovery so two overlapping refreshes never probe the adapters at once.
     refresh_lock: tokio::sync::Mutex<()>,
@@ -110,6 +113,7 @@ impl AdapterRegistry {
             summaries: RwLock::new(Vec::new()),
             limits: RuntimeLimits::default(),
             sdk_bridge: SdkBridgeSetting::default(),
+            proxy: None,
             maintenance_started: AtomicBool::new(false),
             refresh_lock: tokio::sync::Mutex::new(()),
             last_refresh: std::sync::Mutex::new(None),
@@ -137,6 +141,12 @@ impl AdapterRegistry {
             enabled,
             executable,
         };
+        self
+    }
+
+    /// Routes adapters the registry builds itself through the host proxy relay.
+    pub fn with_proxy(mut self, proxy: Option<Arc<ProxyRuntime>>) -> Self {
+        self.proxy = proxy;
         self
     }
 
@@ -373,12 +383,18 @@ impl AdapterRegistry {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         let limits = self.limits;
+        let proxy_env = self
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.proxy_env())
+            .unwrap_or_default();
         if !adapters
             .iter()
             .any(|adapter| adapter.provider_id() == "codex")
         {
             adapters.push(Arc::new(
                 CodexAdapter::new()
+                    .with_proxy_env(&proxy_env)
                     .with_watchdog_timeouts(
                         limits.watchdog.streaming,
                         limits.watchdog.reasoning,
@@ -393,6 +409,7 @@ impl AdapterRegistry {
         {
             adapters.push(Arc::new(
                 ClaudeCliAdapter::new()
+                    .with_proxy_env(&proxy_env)
                     .with_watchdog_timeouts(
                         limits.watchdog.streaming,
                         limits.watchdog.reasoning,
@@ -410,6 +427,7 @@ impl AdapterRegistry {
         {
             adapters.push(Arc::new(
                 ClaudeSdkBridgeAdapter::new(executable.clone())
+                    .with_proxy_env(&proxy_env)
                     .with_watchdog_timeouts(
                         limits.watchdog.streaming,
                         limits.watchdog.reasoning,

@@ -1161,6 +1161,41 @@ async fn context_env_reaches_child_without_mutating_host() {
 }
 
 #[tokio::test]
+async fn proxy_env_reaches_provider_child_and_overrides_inherited_proxy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("proxy-env.log");
+    let host_proxy_before = std::env::var("HTTPS_PROXY").ok();
+    let cli = adapter(&log)
+        .with_env("FAKE_CLAUDE_ECHO_ENV", "HTTPS_PROXY,NO_PROXY,https_proxy")
+        .with_proxy_env(&braid_core::proxy::ProxyEnv::for_relay(
+            "http://127.0.0.1:45123",
+        ));
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start proxied turn");
+    let _ = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let lines = log_lines(&log);
+    let echoed = lines
+        .iter()
+        .find_map(|entry| entry.get("env_echo")?.as_object())
+        .expect("fixture should echo proxy env keys");
+    assert_eq!(
+        echoed.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:45123")
+    );
+    assert_eq!(
+        echoed.get("https_proxy").and_then(Value::as_str),
+        Some("http://127.0.0.1:45123")
+    );
+    assert_eq!(
+        echoed.get("NO_PROXY").and_then(Value::as_str),
+        Some("localhost,127.0.0.1,::1")
+    );
+    assert_eq!(std::env::var("HTTPS_PROXY").ok(), host_proxy_before);
+}
+
+#[tokio::test]
 async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("deltas.log");

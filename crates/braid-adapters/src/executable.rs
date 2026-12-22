@@ -88,8 +88,12 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// Runs `<program> <args...> --version`-style probes and returns the first reported line.
-pub async fn probe_version(program: &str, args: &[String]) -> Option<String> {
-    let output = timed_output(program, args).await?;
+pub async fn probe_version(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Option<String> {
+    let output = timed_output(program, args, env).await?;
     if !output.status.success() {
         return None;
     }
@@ -102,9 +106,16 @@ pub async fn probe_version(program: &str, args: &[String]) -> Option<String> {
 }
 
 /// Runs one bounded probe process, killing it on timeout or when the future is dropped.
-async fn timed_output(program: &str, args: &[String]) -> Option<std::process::Output> {
+async fn timed_output(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Option<std::process::Output> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).kill_on_drop(true);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     tokio::time::timeout(PROBE_TIMEOUT, command.output())
         .await
         .ok()?
@@ -156,8 +167,8 @@ pub fn mentions_auth_failure(text: &str) -> bool {
 }
 
 /// Runs a provider login-status probe and reports whether the CLI is authenticated.
-pub async fn probe_login(program: &str, args: &[String]) -> Option<bool> {
-    let output = timed_output(program, args).await?;
+pub async fn probe_login(program: &str, args: &[String], env: &[(String, String)]) -> Option<bool> {
+    let output = timed_output(program, args, env).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         let flag = value

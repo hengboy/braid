@@ -24,6 +24,7 @@ use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
+use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::hooks::HookSpec;
 use braid_core::runtime::{RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
@@ -194,6 +195,8 @@ pub struct OpenedHostState {
     pub identity: HostIdentity,
     /// Host-level command hooks loaded from `<data dir>/hooks.toml`.
     pub hooks: Vec<HookSpec>,
+    /// Host-wide outbound proxy relay and resolved upstream state.
+    pub proxy: Arc<ProxyRuntime>,
 }
 
 /// The step of the host-state sequence that failed.
@@ -240,6 +243,9 @@ pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostSta
         .map_err(HostStateError::Configuration)?;
     let hooks = braid_core::runtime::hooks::load_hooks(&data_dir.join("hooks.toml"))
         .map_err(HostStateError::Configuration)?;
+    let proxy = ProxyRuntime::start(data_dir)
+        .await
+        .map_err(HostStateError::Configuration)?;
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.to_path_buf(),
         ..StorageConfig::default()
@@ -260,6 +266,7 @@ pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostSta
         blobs,
         identity,
         hooks,
+        proxy,
     })
 }
 
@@ -271,16 +278,21 @@ fn opencode_adapter(
     config: &HostConfig,
     managed_registry_dir: PathBuf,
     limits: AdapterRuntimeLimits,
+    proxy: Option<&Arc<ProxyRuntime>>,
 ) -> OpenCodeAdapter {
-    let adapter = OpenCodeAdapter::new()
-        .with_managed_registry_dir(managed_registry_dir)
-        .with_mcp_policy(config.opencode_mcp)
-        .with_watchdog_timeouts(
-            limits.watchdog.streaming,
-            limits.watchdog.reasoning,
-            limits.watchdog.tool_running,
-        )
-        .with_idle_reap_secs(limits.idle_reap);
+    let adapter = OpenCodeAdapter::new();
+    let adapter = match proxy {
+        Some(proxy) => adapter.with_proxy(Arc::clone(proxy)),
+        None => adapter,
+    }
+    .with_managed_registry_dir(managed_registry_dir)
+    .with_mcp_policy(config.opencode_mcp)
+    .with_watchdog_timeouts(
+        limits.watchdog.streaming,
+        limits.watchdog.reasoning,
+        limits.watchdog.tool_running,
+    )
+    .with_idle_reap_secs(limits.idle_reap);
     match &config.opencode_server_url {
         Some(url) => adapter.with_server_url(url.clone()),
         None => adapter,
@@ -308,6 +320,7 @@ pub async fn build_providers(
     config: &HostConfig,
     data_dir: &Path,
     limits: HostLimits,
+    proxy: &Arc<ProxyRuntime>,
 ) -> ProviderAssembly {
     let managed_registry_dir = data_dir.join("managed");
     let reap_dir = managed_registry_dir.clone();
@@ -329,15 +342,20 @@ pub async fn build_providers(
         config,
         managed_registry_dir,
         adapter_limits,
+        Some(proxy),
     ));
     let managed_ready = opencode.watch_managed_ready();
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = vec![
         opencode,
-        Arc::new(AntigravityAdapter::new().with_watchdog_timeouts(
-            watchdog.streaming,
-            watchdog.reasoning,
-            watchdog.tool_running,
-        )),
+        Arc::new(
+            AntigravityAdapter::new()
+                .with_proxy_env(&proxy.proxy_env())
+                .with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                ),
+        ),
     ];
     for agent in &config.acp_agents {
         // The registry keys a provider by a `'static` id, so each configured
@@ -363,6 +381,7 @@ pub async fn build_providers(
 
     let registry = Arc::new(
         AdapterRegistry::with_providers(adapters)
+            .with_proxy(Some(Arc::clone(proxy)))
             .with_sdk_bridge(config.sdk_bridge_enabled, Some(sdk_bridge_path))
             .with_runtime_limits(adapter_limits)
             .with_catalog_cache(data_dir.join(PROVIDER_CATALOG_FILE)),
@@ -415,9 +434,10 @@ pub async fn build_providers(
 
     let catalog_updates = registry.watch_catalog();
     ProviderAssembly {
-        maintenance: Arc::new(ProviderMaintenanceService::production(Arc::clone(
-            &providers,
-        ))),
+        maintenance: Arc::new(ProviderMaintenanceService::production_with_proxy(
+            Arc::clone(&providers),
+            proxy,
+        )),
         providers,
         supports_sdk_bridge,
         catalog_updates,
@@ -431,8 +451,10 @@ pub fn runtime_config(
     data_dir: &Path,
     host_id: String,
     hooks: Vec<HookSpec>,
+    proxy: &Arc<ProxyRuntime>,
 ) -> RuntimeConfig {
     RuntimeConfig {
+        proxy_env: proxy.proxy_env(),
         outbox_poll_interval: Duration::from_millis(limits.outbox_poll_interval_ms),
         maintenance_interval: Duration::from_secs(limits.maintenance_interval_secs),
         events_retention_days: config.events_retention_days,
@@ -453,11 +475,12 @@ pub fn runtime_config(
 }
 
 /// Build the terminal manager both entries serve interactive sessions from.
-pub fn pty_manager(config: &HostConfig) -> Arc<PtyManager> {
+pub fn pty_manager(config: &HostConfig, proxy: &Arc<ProxyRuntime>) -> Arc<PtyManager> {
     Arc::new(PtyManager::new(PtyManagerConfig {
         max_sessions: usize::try_from(config.max_pty_sessions)
             .unwrap_or(usize::MAX)
             .max(1),
+        proxy_env: proxy.proxy_env(),
         ..PtyManagerConfig::default()
     }))
 }
@@ -476,6 +499,7 @@ pub fn runtime_ports(
     config: &HostConfig,
     pty: Arc<PtyManager>,
     watcher: Arc<WorkspaceWatcher>,
+    proxy: &Arc<ProxyRuntime>,
 ) -> RuntimePorts {
     RuntimePorts {
         git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
@@ -484,8 +508,8 @@ pub fn runtime_ports(
         })),
         watcher,
         quick_action: pty,
-        pull_request: Arc::new(GitPullRequestService::new()),
-        forge: Arc::new(GitForgeReadService::new()),
+        pull_request: Arc::new(GitPullRequestService::new().with_proxy_env(proxy.proxy_env())),
+        forge: Arc::new(GitForgeReadService::new().with_proxy_env(proxy.proxy_env())),
     }
 }
 
@@ -788,6 +812,7 @@ mod tests {
                 &config,
                 PathBuf::from("/tmp/braid-managed"),
                 Default::default(),
+                None,
             );
             assert_eq!(
                 adapter.mcp_policy(),

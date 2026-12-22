@@ -331,6 +331,8 @@ pub struct RuntimeConfig {
     pub lightweight_generation_timeout: Duration,
     /// Shared endpoint/credential set after the listener binds, injected into provider children.
     pub cli_env: Option<Arc<std::sync::RwLock<Option<HostCliEnv>>>>,
+    /// Proxy environment pointing provider children and hooks at the host relay.
+    pub proxy_env: crate::proxy::ProxyEnv,
 }
 
 impl Default for RuntimeConfig {
@@ -364,6 +366,7 @@ impl Default for RuntimeConfig {
             // default budget falls back to local text after fifteen seconds.
             lightweight_generation_timeout: Duration::from_secs(15),
             cli_env: None,
+            proxy_env: crate::proxy::ProxyEnv::default(),
         }
     }
 }

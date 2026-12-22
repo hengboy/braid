@@ -52,6 +52,9 @@ pub struct LocalHostEndpoint {
     pub http_url: String,
     /// Ephemeral bearer credential; it lives only in process memory.
     pub session_token: String,
+    /// Loopback HTTP relay all non-loopback WebView requests must use.
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 /// Whether an exit request may proceed.
@@ -405,6 +408,7 @@ async fn start_host(
         blobs,
         identity,
         hooks,
+        proxy,
     } = assembly::open_host_state(&data_dir).await?;
     let limits = HostLimits::from_config(&config);
     let max_attachment_bytes = config.max_attachment_bytes;
@@ -418,22 +422,28 @@ async fn start_host(
     let session_token = TokenService::generate_token();
     let tokens = TokenService::with_memory_token(storage.clone(), &session_token);
 
-    let providers = assembly::build_providers(&config, &data_dir, limits).await;
+    let providers = assembly::build_providers(&config, &data_dir, limits, &proxy).await;
 
     // Provider maintenance shares the registry the runtime dispatches through, so a post-update
     // probe observes the CLI that was just replaced.
     let provider_maintenance = Arc::clone(&providers.maintenance);
 
     let trust_store_path = data_dir.join("trusted_actions.json");
-    let pty = assembly::pty_manager(&config);
+    let pty = assembly::pty_manager(&config, &proxy);
     let watcher = assembly::workspace_watcher(&config);
-    let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
+    let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher), &proxy);
 
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
-    let mut runtime_config =
-        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
+    let mut runtime_config = assembly::runtime_config(
+        &config,
+        limits,
+        &data_dir,
+        identity.host_id.clone(),
+        hooks,
+        &proxy,
+    );
     runtime_config.cli_env = Some(Arc::clone(&cli_env));
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
@@ -504,6 +514,7 @@ async fn start_host(
             supports_sdk_bridge: providers.supports_sdk_bridge,
             lightweight_generation_timeout,
             provider_maintenance: Some(provider_maintenance),
+            proxy: Some(Arc::clone(&proxy)),
             ..ServerCollaborators::default()
         },
     );
@@ -531,6 +542,7 @@ async fn start_host(
         ws_url: format!("ws://{addr}/ws/rpc"),
         http_url: format!("http://{addr}"),
         session_token,
+        proxy_url: proxy.relay_url().to_owned(),
     };
     let started = StartedHost {
         endpoint,
@@ -600,6 +612,26 @@ fn host_descriptor(
     }
 }
 
+/// Create the main workbench window routed through the host proxy relay.
+fn create_main_window(app: &tauri::App, proxy_url: &str) -> tauri::Result<()> {
+    let relay = url::Url::parse(proxy_url).expect("loopback relay URL is valid");
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("Braid")
+            .inner_size(1280.0, 832.0)
+            .resizable(true)
+            .proxy_url(relay);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(12.0, 14.0));
+    }
+    builder.build()?;
+    Ok(())
+}
+
 /// Run the Tauri application that hosts the embedded local server.
 pub fn run() {
     // A Finder-launched bundle inherits a minimal `PATH`; adopt the login shell's directories
@@ -635,6 +667,8 @@ pub fn run() {
     builder
         .setup(move |app| {
             let handle = start_local_host(data_dir.clone()).map_err(std::io::Error::other)?;
+            let proxy_url = handle.endpoint().proxy_url;
+            create_main_window(app, &proxy_url)?;
             let store = handle.secret_store();
             let runtime = handle.runtime();
             let storage = handle.storage();

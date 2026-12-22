@@ -24,6 +24,7 @@ type DesktopHostEndpoint = {
   ws_url: string;
   http_url: string;
   session_token: string;
+  proxy_url: string;
 };
 
 /** Payload the desktop shell returns from `desktop_environment`. */
@@ -42,6 +43,8 @@ export function createTauriAdapter(): Platform {
   // One checked update is reused until it installs, so the displayed version
   // and notes always describe the artifact that is downloaded.
   let pendingUpdate: Update | null = null;
+  // Loopback relay URL returned by the embedded host; updater traffic uses it too.
+  let proxyUrl: string | undefined;
 
   return {
     mode: "tauri",
@@ -49,6 +52,7 @@ export function createTauriAdapter(): Platform {
       const endpoint = await invoke<DesktopHostEndpoint>(
         "get_local_host_endpoint",
       );
+      proxyUrl = endpoint.proxy_url || undefined;
       return {
         host_id: endpoint.host_id,
         base_url: endpoint.http_url,
@@ -117,7 +121,7 @@ export function createTauriAdapter(): Platform {
       };
     },
     async checkAppUpdate(): Promise<AppUpdateInfo | null> {
-      const update = await check();
+      const update = await check(proxyUrl ? { proxy: proxyUrl } : undefined);
       pendingUpdate = update;
       if (!update) {
         return null;
@@ -130,7 +134,9 @@ export function createTauriAdapter(): Platform {
       };
     },
     async downloadAndInstallAppUpdate(onProgress) {
-      const update = pendingUpdate ?? (await check());
+      const update =
+        pendingUpdate ??
+        (await check(proxyUrl ? { proxy: proxyUrl } : undefined));
       if (!update) {
         throw new Error("no desktop update is available");
       }

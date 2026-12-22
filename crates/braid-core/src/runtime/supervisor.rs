@@ -295,6 +295,8 @@ pub struct ActiveRunSupervisor {
     process_slots: Mutex<Option<Arc<Semaphore>>>,
     /// Shared host CLI endpoint/credential populated once the listener is bound.
     cli_env: std::sync::RwLock<Option<Arc<std::sync::RwLock<Option<crate::runtime::HostCliEnv>>>>>,
+    /// Proxy environment overlaid on every provider turn child.
+    proxy_env: std::sync::RwLock<crate::proxy::ProxyEnv>,
 }
 
 impl ActiveRunSupervisor {
@@ -325,6 +327,7 @@ impl ActiveRunSupervisor {
             shutting_down: AtomicBool::new(false),
             process_slots: Mutex::new(None),
             cli_env: std::sync::RwLock::new(None),
+            proxy_env: std::sync::RwLock::new(crate::proxy::ProxyEnv::default()),
         })
     }
 
@@ -338,6 +341,13 @@ impl ActiveRunSupervisor {
     pub fn set_cli_env(&self, handle: Arc<std::sync::RwLock<Option<crate::runtime::HostCliEnv>>>) {
         if let Ok(mut slot) = self.cli_env.write() {
             *slot = Some(handle);
+        }
+    }
+
+    /// Share the proxy environment injected into every provider turn.
+    pub fn set_proxy_env(&self, env: crate::proxy::ProxyEnv) {
+        if let Ok(mut slot) = self.proxy_env.write() {
+            *slot = env;
         }
     }
 
@@ -644,6 +654,11 @@ impl ActiveRunSupervisor {
             .ok()
             .and_then(|guard| guard.clone())
             .and_then(|handle| handle.read().ok().and_then(|slot| slot.clone()));
+        let proxy_env = self
+            .proxy_env
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         let context = TurnContext {
             thread_id: thread.thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -659,6 +674,7 @@ impl ActiveRunSupervisor {
                 &thread.workspace_id,
                 &thread.project_id,
                 cli_env.as_ref(),
+                &proxy_env,
             ),
             resolved_attachments,
             session_instructions,
@@ -1732,6 +1748,7 @@ fn build_turn_env(
     workspace_id: &str,
     project_id: &str,
     cli_env: Option<&crate::runtime::HostCliEnv>,
+    proxy_env: &crate::proxy::ProxyEnv,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -1746,6 +1763,7 @@ fn build_turn_env(
         env.push(("BRAID_HOST_URL".to_owned(), cli.host_url.clone()));
         env.push(("BRAID_TOKEN".to_owned(), cli.token.clone()));
     }
+    proxy_env.extend_into(&mut env);
     env
 }
 
@@ -1756,11 +1774,17 @@ mod cli_env_tests {
 
     #[test]
     fn provider_turn_env_carries_cli_coordinates_and_optional_host_credential() {
-        let without = build_turn_env("t1", "w1", "p1", None);
+        let proxy = crate::proxy::ProxyEnv::for_relay("http://127.0.0.1:9999");
+        let without = build_turn_env("t1", "w1", "p1", None, &proxy);
         assert!(without.contains(&("BRAID_THREAD_ID".to_owned(), "t1".to_owned())));
         assert!(without.contains(&("BRAID_WORKSPACE_ID".to_owned(), "w1".to_owned())));
         assert!(without.contains(&("BRAID_PROJECT_ID".to_owned(), "p1".to_owned())));
         assert!(!without.iter().any(|(key, _)| key == "BRAID_TOKEN"));
+        assert!(without.contains(&("HTTPS_PROXY".to_owned(), "http://127.0.0.1:9999".to_owned())));
+        assert!(without.contains(&(
+            "NO_PROXY".to_owned(),
+            crate::proxy::LOOPBACK_NO_PROXY.to_owned()
+        )));
         let with = build_turn_env(
             "t1",
             "w1",
@@ -1769,6 +1793,7 @@ mod cli_env_tests {
                 host_url: "http://127.0.0.1:7420".to_owned(),
                 token: "secret".to_owned(),
             }),
+            &proxy,
         );
         assert!(with.contains(&(
             "BRAID_HOST_URL".to_owned(),

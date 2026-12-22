@@ -57,7 +57,11 @@ pub async fn run_tools(action: ToolsAction, data_dir: &Path) -> Result<()> {
             // leave a tool directory behind.
             let installed = match (manifest, file, sha256) {
                 (Some(manifest), None, None) => {
-                    tools::install_from_manifest(&manifest, &id, &tools_dir).await
+                    let proxy = braid_core::proxy::ProxyRuntime::start(data_dir)
+                        .await
+                        .context("start the network proxy relay")?;
+                    tools::install_from_manifest_with_proxy(&manifest, &id, &tools_dir, &proxy)
+                        .await
                 }
                 (None, Some(file), Some(sha256)) => {
                     tools::install_from_file(&file, &sha256, &id, &tools_dir).await

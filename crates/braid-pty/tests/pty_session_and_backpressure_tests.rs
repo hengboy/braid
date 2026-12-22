@@ -23,6 +23,7 @@ fn config(max_sessions: usize, exited_ttl: Duration, exited_capacity: usize) -> 
         max_sessions,
         exited_ttl,
         exited_capacity,
+        ..PtyManagerConfig::default()
     }
 }
 

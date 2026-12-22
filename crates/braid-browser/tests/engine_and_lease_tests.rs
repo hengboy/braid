@@ -9,8 +9,8 @@ use braid_browser::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTrans
 use braid_browser::engine::discovery::{BrowserInstallSource, cft_platform_identifier};
 use braid_browser::engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
-    BrowserSpaceRuntime, ChromiumEngine, ChromiumEngineConfig, EngineEvent, NavigationOutcome,
-    SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig, build_screencast_frame,
+    BrowserProxyConfig, BrowserSpaceRuntime, ChromiumEngine, ChromiumEngineConfig, EngineEvent,
+    NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig, build_screencast_frame,
 };
 use braid_browser::error::BrowserError;
 use braid_browser::lease::{BrowserLeaseManager, LeaseConfig};
@@ -1130,6 +1130,40 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
             .any(|arg| arg == "--remote-debugging-port=0")
     );
     assert!(loopback.iter().any(|arg| arg == "--remote-allow-origins=*"));
+
+    let mut proxied = ChromiumEngine::build_launch_args(&profile, BrowserDisplayMode::Headful);
+    ChromiumEngine::append_launch_overrides(
+        &mut proxied,
+        &[
+            "--no-proxy-server".to_owned(),
+            "--proxy-server=http://evil.example:1".to_owned(),
+            "--proxy-bypass-list=*".to_owned(),
+            "--disable-quic".to_owned(),
+            "--window-size=1200,800".to_owned(),
+        ],
+        Some(&BrowserProxyConfig {
+            relay_url: "http://127.0.0.1:45123".to_owned(),
+        }),
+    );
+    assert!(
+        proxied
+            .iter()
+            .any(|arg| arg == "--proxy-server=http://127.0.0.1:45123")
+    );
+    assert!(
+        proxied
+            .iter()
+            .any(|arg| arg == "--proxy-bypass-list=localhost;127.0.0.1;[::1]")
+    );
+    assert!(proxied.iter().any(|arg| arg == "--disable-quic"));
+    assert!(proxied.iter().any(|arg| arg == "--window-size=1200,800"));
+    assert!(!proxied.iter().any(|arg| arg == "--no-proxy-server"));
+    assert!(!proxied.iter().any(|arg| arg == "--proxy-bypass-list=*"));
+    assert!(
+        !proxied
+            .iter()
+            .any(|arg| arg == "--proxy-server=http://evil.example:1")
+    );
 }
 
 #[tokio::test]

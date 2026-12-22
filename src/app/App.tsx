@@ -45,6 +45,7 @@ import type {
   HealthResponse,
   InitProjectRequest,
   MergePullRequestResponse,
+  NetworkProxyStatus,
   OpenPreviewRequest,
   OpenPreviewResponse,
   PaginatedDiffResponse,
@@ -69,6 +70,7 @@ import type {
   ThreadSearchResult,
   ThreadSubscribeResult,
   Turn,
+  UpdateNetworkProxyRequest,
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
   UpdateWorktreeConfigRequest,
@@ -253,6 +255,11 @@ export type AppHttp = {
   getCliControl?: () => Promise<CliControlStatus>;
   updateCliControl?: (enabled: boolean) => Promise<CliControlStatus>;
   installBraidSkill?: () => Promise<CliControlStatus>;
+  /** Outbound network proxy mode and effective upstream of this host. */
+  getNetworkProxy?: () => Promise<NetworkProxyStatus>;
+  updateNetworkProxy?: (
+    body: UpdateNetworkProxyRequest,
+  ) => Promise<NetworkProxyStatus>;
   /** Live open pull requests of one project, or its unavailable state. */
   getProjectPullRequests?: (projectId: string) => Promise<ProjectPullRequests>;
   /** Live open issues of one project, or its unavailable state. */
@@ -4113,6 +4120,8 @@ function AppContent({
             onLoadCliControl={client.http.getCliControl}
             onSetCliControl={client.http.updateCliControl}
             onInstallBraidSkill={client.http.installBraidSkill}
+            onLoadNetworkProxy={client.http.getNetworkProxy}
+            onUpdateNetworkProxy={client.http.updateNetworkProxy}
             themePreference={theme.preference}
             onThemePreferenceChange={theme.setPreference}
             languagePreference={languagePreference}

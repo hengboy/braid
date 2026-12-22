@@ -216,6 +216,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         blobs,
         identity,
         hooks,
+        proxy,
     } = assembly::open_host_state(&data_dir).await?;
 
     let secrets = FileSecretStore::new(data_dir.join("secret"));
@@ -262,18 +263,24 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     listener.validate().context("refusing to bind")?;
 
     let limits = HostLimits::from_config(&config);
-    let providers = assembly::build_providers(&config, &data_dir, limits).await;
+    let providers = assembly::build_providers(&config, &data_dir, limits, &proxy).await;
 
     let trust_store_path = data_dir.join("trusted_actions.json");
-    let pty = assembly::pty_manager(&config);
+    let pty = assembly::pty_manager(&config, &proxy);
     let watcher = assembly::workspace_watcher(&config);
-    let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher));
+    let ports = assembly::runtime_ports(&config, Arc::clone(&pty), Arc::clone(&watcher), &proxy);
 
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
-    let mut runtime_config =
-        assembly::runtime_config(&config, limits, &data_dir, identity.host_id.clone(), hooks);
+    let mut runtime_config = assembly::runtime_config(
+        &config,
+        limits,
+        &data_dir,
+        identity.host_id.clone(),
+        hooks,
+        &proxy,
+    );
     runtime_config.cli_env = Some(Arc::clone(&cli_env));
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
@@ -332,6 +339,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             ),
             embedded_web,
             provider_maintenance: Some(provider_maintenance),
+            proxy: Some(Arc::clone(&proxy)),
             ..ServerCollaborators::default()
         },
     );

@@ -79,6 +79,7 @@ const CATEGORY_LABELS = [
   "Composer",
   "Shortcuts",
   "Notifications",
+  "Network",
   "Projects",
   "Providers",
   "Hosts",

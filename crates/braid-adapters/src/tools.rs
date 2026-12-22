@@ -144,14 +144,33 @@ pub async fn install_from_manifest(
     id: &str,
     tools_dir: &Path,
 ) -> Result<InstalledTool, ToolsError> {
-    let manifest_bytes = fetch(manifest_location, MANIFEST_MAX_BYTES).await?;
+    install_from_manifest_inner(manifest_location, id, tools_dir, None).await
+}
+
+/// Installs from a manifest while routing HTTP fetches through the host proxy relay.
+pub async fn install_from_manifest_with_proxy(
+    manifest_location: &str,
+    id: &str,
+    tools_dir: &Path,
+    proxy: &braid_core::proxy::ProxyRuntime,
+) -> Result<InstalledTool, ToolsError> {
+    install_from_manifest_inner(manifest_location, id, tools_dir, Some(proxy)).await
+}
+
+async fn install_from_manifest_inner(
+    manifest_location: &str,
+    id: &str,
+    tools_dir: &Path,
+    proxy: Option<&braid_core::proxy::ProxyRuntime>,
+) -> Result<InstalledTool, ToolsError> {
+    let manifest_bytes = fetch(manifest_location, MANIFEST_MAX_BYTES, proxy).await?;
     let manifest: ToolManifest = serde_json::from_slice(&manifest_bytes)?;
     let entry = manifest
         .tools
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| ToolsError::NotFound { id: id.to_owned() })?;
-    let archive = fetch(&entry.url, ARCHIVE_MAX_BYTES).await?;
+    let archive = fetch(&entry.url, ARCHIVE_MAX_BYTES, proxy).await?;
     let sha256 = entry.sha256;
     let id = entry.id;
     let version = entry.version;
@@ -721,15 +740,21 @@ fn validate_id(id: &str) -> Result<(), ToolsError> {
 }
 
 /// Reads a manifest or archive from an HTTP(S) URL, a `file://` URL or a filesystem path.
-async fn fetch(location: &str, max_bytes: usize) -> Result<Vec<u8>, ToolsError> {
+async fn fetch(
+    location: &str,
+    max_bytes: usize,
+    proxy: Option<&braid_core::proxy::ProxyRuntime>,
+) -> Result<Vec<u8>, ToolsError> {
     if location.starts_with("http://") || location.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(FETCH_TIMEOUT)
-            .build()
-            .map_err(|source| ToolsError::Fetch {
-                location: location.to_owned(),
-                source,
-            })?;
+        let builder = reqwest::Client::builder().timeout(FETCH_TIMEOUT);
+        let builder = match proxy {
+            Some(proxy) => proxy.configure_reqwest(builder),
+            None => builder,
+        };
+        let client = builder.build().map_err(|source| ToolsError::Fetch {
+            location: location.to_owned(),
+            source,
+        })?;
         let target = location.to_owned();
         let fetch = async move {
             let mut response =

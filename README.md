@@ -216,9 +216,9 @@ Assistant Markdown keeps its inert raw-HTML rule, with one narrow exception: a s
 `<details>`/`<summary>` disclosure is pre-parsed into a controlled disclosure and everything else
 stays text. Code blocks share one on-demand highlighter with copy and wrap controls, images open a
 shared lightbox, and a user message above 800 characters collapses. An `http`/`https` image loads
-directly with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' data: blob: https:`
-policy; Braid does not proxy it, so the remote origin still sees the reader's request without a
-referrer. A structured question answers one field at a time, each offered option on its own numbered row
+with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' data: blob: https:` policy;
+the desktop WebView routes through the host's loopback network relay, so the remote origin sees
+the proxy's request without a referrer (browser mode follows the browser's own proxy policy). A structured question answers one field at a time, each offered option on its own numbered row
 with a recommendation mark and a final custom-answer row, and a resolved question becomes the reader's
 own reply bubble at the end of that turn, below the assistant output, so it stays where the reader
 answered instead of jumping when the turn finishes.
@@ -706,6 +706,7 @@ Everything a host persists lives under `~/.braid` (created with owner-only permi
 | `loose/` | one folder per No Project thread; deleting a thread keeps its folder |
 | `tools/` | installed registry tools, each verified and extracted atomically |
 | `trusted_actions.json` | `0600` action digests, locked and replaced atomically |
+| `network-proxy.json` | `0600` outbound network proxy mode and optional manual proxy URL (auto by default) |
 
 Runtime state never enters Git. The headless host reads its credential from `BRAID_AUTH_TOKEN` for
 a single run, falling back to the `secret` document; the desktop shell keeps its session token in

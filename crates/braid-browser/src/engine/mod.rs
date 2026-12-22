@@ -15,7 +15,10 @@ use crate::error::{BrowserError, BrowserResult};
 pub mod chromium;
 pub mod discovery;
 
-pub use chromium::{ChromiumEngine, ChromiumEngineConfig, ScreencastFrame, build_screencast_frame};
+pub use chromium::{
+    BrowserProxyConfig, ChromiumEngine, ChromiumEngineConfig, ScreencastFrame,
+    build_screencast_frame,
+};
 pub use discovery::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserInstallSource, BrowserInstallation,
     DownloadProgressSink,

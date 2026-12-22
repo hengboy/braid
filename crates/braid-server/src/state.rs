@@ -12,6 +12,7 @@ use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
 use braid_core::ports::{ProviderMaintenance, ProviderRegistry};
+use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
@@ -81,6 +82,8 @@ pub struct ServerCollaborators {
     pub home_dir: Option<PathBuf>,
     /// Official-plan provider quota service, defaulting to local CLI probes.
     pub provider_quotas: Option<Arc<ProviderQuotaService>>,
+    /// Host-wide outbound proxy runtime, absent on fixtures that never configure one.
+    pub proxy: Option<Arc<ProxyRuntime>>,
 }
 
 impl Default for ServerCollaborators {
@@ -106,6 +109,7 @@ impl Default for ServerCollaborators {
             provider_maintenance: None,
             home_dir: None,
             provider_quotas: None,
+            proxy: None,
         }
     }
 }
@@ -162,6 +166,8 @@ pub struct ServerState {
     pub home_dir: PathBuf,
     /// Official-plan provider quota service shared by the local quota routes.
     pub provider_quotas: Arc<ProviderQuotaService>,
+    /// Host-wide outbound proxy runtime, absent on minimal fixtures.
+    pub proxy: Option<Arc<ProxyRuntime>>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -219,6 +225,12 @@ impl ServerState {
         config: ServerConfig,
         collaborators: ServerCollaborators,
     ) -> Arc<Self> {
+        let provider_quotas = collaborators
+            .provider_quotas
+            .unwrap_or_else(|| match collaborators.proxy.as_ref() {
+                Some(proxy) => ProviderQuotaService::local_with_proxy(proxy),
+                None => ProviderQuotaService::local(),
+            });
         Arc::new(Self {
             storage,
             tokens,
@@ -246,9 +258,8 @@ impl ServerState {
             home_dir: collaborators.home_dir.unwrap_or_else(|| {
                 braid_core::storage::default_home_directory().unwrap_or_else(|| PathBuf::from("."))
             }),
-            provider_quotas: collaborators
-                .provider_quotas
-                .unwrap_or_else(ProviderQuotaService::local),
+            provider_quotas,
+            proxy: collaborators.proxy,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),
