@@ -1,5 +1,35 @@
 use super::*;
 
+/// Resolve the model a submitted turn runs on.
+///
+/// An explicit submission model always wins, and any real thread model is kept. A thread still
+/// carrying the `imported` placeholder (or an empty model) from history import falls back to the
+/// running provider's first advertised model, and otherwise keeps the existing value.
+fn resolve_submit_model(
+    requested: Option<String>,
+    thread_model: &str,
+    provider: &str,
+    summaries: impl FnOnce() -> Vec<braid_protocol::host::ProviderSummary>,
+) -> String {
+    if let Some(model) = requested {
+        return model;
+    }
+    if !thread_model.is_empty() && thread_model != "imported" {
+        return thread_model.to_owned();
+    }
+    summaries()
+        .into_iter()
+        .find(|summary| summary.provider_id == provider)
+        .and_then(|summary| {
+            summary
+                .models
+                .into_iter()
+                .map(|model| model.model_id)
+                .find(|model_id| !model_id.is_empty())
+        })
+        .unwrap_or_else(|| thread_model.to_owned())
+}
+
 /// Why an active turn was interrupted; chooses the system-activity copy and payload reason.
 #[derive(Clone, Copy)]
 enum TurnInterruptReason {
@@ -821,7 +851,9 @@ impl Actor {
                 thread_after.title = derived;
             }
         }
-        let model = params.model.clone().unwrap_or_else(|| thread.model.clone());
+        let model = resolve_submit_model(params.model.clone(), &thread.model, &provider, || {
+            self.providers.summaries()
+        });
         let effort = params
             .reasoning_effort
             .clone()
@@ -2157,6 +2189,49 @@ mod tests {
         assert_eq!(
             restart_without_children.summary,
             "Turn interrupted to run the next message."
+        );
+    }
+
+    fn summary(provider_id: &str, models: &[&str]) -> braid_protocol::host::ProviderSummary {
+        braid_protocol::host::ProviderSummary {
+            provider_id: provider_id.to_owned(),
+            models: models
+                .iter()
+                .map(|model_id| braid_protocol::host::ModelDescriptor {
+                    model_id: (*model_id).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn submit_model_falls_back_from_imported_placeholder_to_provider_default() {
+        let catalog = || {
+            vec![
+                summary("other", &["other-model"]),
+                summary("codex", &["gpt-5", "gpt-5-mini"]),
+            ]
+        };
+        assert_eq!(
+            resolve_submit_model(None, "imported", "codex", catalog),
+            "gpt-5"
+        );
+        assert_eq!(resolve_submit_model(None, "", "codex", catalog), "gpt-5");
+        assert_eq!(
+            resolve_submit_model(Some("requested".to_owned()), "imported", "codex", catalog),
+            "requested"
+        );
+        assert_eq!(
+            resolve_submit_model(None, "gpt-5-mini", "codex", catalog),
+            "gpt-5-mini"
+        );
+
+        let unknown = || vec![summary("other", &["other-model"])];
+        assert_eq!(
+            resolve_submit_model(None, "imported", "codex", unknown),
+            "imported"
         );
     }
 }

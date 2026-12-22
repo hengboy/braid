@@ -1136,6 +1136,82 @@ pub struct AgentSessionsImportResult {
     pub skipped_threads: u32,
 }
 
+/// One text-only preview message of a discovered local agent session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionPreviewMessage {
+    pub role: String,
+    pub text: String,
+}
+
+/// One local agent session discovered across the supported histories.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionCandidate {
+    pub key: String,
+    pub source: String,
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    pub message_count: u32,
+    pub subagent_count: u32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub updated_at: Option<i64>,
+    pub file_path: String,
+    pub resume_command: String,
+    pub preview_messages: Vec<AgentSessionPreviewMessage>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub first_prompt: Option<String>,
+    pub resumable: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    pub already_imported: bool,
+    pub new_turns: u32,
+}
+
+/// Result of scanning local agent histories for individual sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsHistoryScanResult {
+    pub sessions: Vec<AgentSessionCandidate>,
+    pub truncated: bool,
+}
+
+/// Parameters for adopting one discovered local agent session into Braid.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsHistoryAdoptParams {
+    pub key: String,
+}
+
+/// Result of adopting one local agent session into Braid.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentSessionsHistoryAdoptResult {
+    pub project: Project,
+    pub thread_id: String,
+    pub created_thread: bool,
+    pub added_turns: u32,
+    pub total_turns: u32,
+}
+
 /// The heartbeat reply returned by `session_ping`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

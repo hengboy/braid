@@ -24,9 +24,10 @@ import {
 import type {
   Activity,
   AgentExtensionList,
-  AgentSessionProjectCandidate,
-  AgentSessionsImportResult,
-  AgentSessionsScanResult,
+  AgentSessionCandidate,
+  AgentSessionPreviewMessage,
+  AgentSessionsHistoryAdoptResult,
+  AgentSessionsHistoryScanResult,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -485,47 +486,87 @@ function isProviderSummaryList(value: unknown): value is ProviderSummary[] {
   return Array.isArray(value) && value.every(isProviderSummary);
 }
 
-/** Whether one scanned project candidate carries the fields the guide renders. */
-function isAgentSessionProjectCandidate(
-  value: unknown,
-): value is AgentSessionProjectCandidate {
-  const candidate = asRecord(value);
-  if (!candidate) {
-    return false;
+/** Merges one imported project row over the stored list by id or root path. */
+function mergeProjectRow(
+  projects: readonly Project[],
+  project: Project,
+): Project[] {
+  const merged = [...projects];
+  const index = merged.findIndex(
+    (entry) =>
+      entry.project_id === project.project_id ||
+      entry.root_path === project.root_path,
+  );
+  if (index >= 0) {
+    merged[index] = project;
+  } else {
+    merged.push(project);
   }
+  return merged;
+}
+
+/** Whether one preview message row carries a role and text the panel renders. */
+function isAgentSessionPreviewMessage(
+  value: unknown,
+): value is AgentSessionPreviewMessage {
+  const message = asRecord(value);
   return Boolean(
-    typeof candidate.path === "string" &&
-      typeof candidate.title === "string" &&
-      Array.isArray(candidate.sources) &&
-      candidate.sources.every((source) => typeof source === "string") &&
-      typeof candidate.thread_count === "number" &&
-      typeof candidate.already_imported === "boolean" &&
-      (candidate.project_id === undefined ||
-        candidate.project_id === null ||
-        typeof candidate.project_id === "string") &&
-      (candidate.last_active_at === undefined ||
-        candidate.last_active_at === null ||
-        typeof candidate.last_active_at === "number") &&
-      (candidate.repo === undefined ||
-        candidate.repo === null ||
-        typeof candidate.repo === "string"),
+    message &&
+      typeof message.role === "string" &&
+      typeof message.text === "string",
   );
 }
 
-/** Reads the agent history scan reply, rejecting malformed rows. */
-function readAgentSessionsScanResult(
+/** Whether one scanned native session carries the fields the guide renders. */
+function isAgentSessionCandidate(
   value: unknown,
-): AgentSessionsScanResult | null {
+): value is AgentSessionCandidate {
+  const session = asRecord(value);
+  if (!session) {
+    return false;
+  }
+  const optionalString = (field: unknown): boolean =>
+    field === undefined || field === null || typeof field === "string";
+  const optionalNumber = (field: unknown): boolean =>
+    field === undefined || field === null || typeof field === "number";
+  return Boolean(
+    typeof session.key === "string" &&
+      typeof session.source === "string" &&
+      typeof session.session_id === "string" &&
+      typeof session.title === "string" &&
+      typeof session.cwd === "string" &&
+      typeof session.message_count === "number" &&
+      typeof session.subagent_count === "number" &&
+      typeof session.file_path === "string" &&
+      typeof session.resume_command === "string" &&
+      Array.isArray(session.preview_messages) &&
+      session.preview_messages.every(isAgentSessionPreviewMessage) &&
+      typeof session.resumable === "boolean" &&
+      typeof session.already_imported === "boolean" &&
+      typeof session.new_turns === "number" &&
+      optionalString(session.branch) &&
+      optionalString(session.model) &&
+      optionalString(session.first_prompt) &&
+      optionalString(session.project_id) &&
+      optionalString(session.thread_id) &&
+      optionalNumber(session.updated_at),
+  );
+}
+
+/** Reads the native session history scan reply, rejecting malformed rows. */
+function readAgentSessionsHistoryScanResult(
+  value: unknown,
+): AgentSessionsHistoryScanResult | null {
   const record = asRecord(value);
   if (
     !record ||
-    !Array.isArray(record.candidates) ||
-    !record.candidates.every(isAgentSessionProjectCandidate)
+    !Array.isArray(record.sessions) ||
+    !record.sessions.every(isAgentSessionCandidate)
   ) {
     return null;
   }
   return {
-    candidates: record.candidates,
+    sessions: record.sessions,
     truncated: record.truncated === true,
   };
 }
@@ -544,29 +585,27 @@ function isImportedProject(value: unknown): value is Project {
   );
 }
 
-/** Reads the agent history import reply, rejecting malformed projects. */
-function readAgentSessionsImportResult(
+/** Reads the native session adopt reply, rejecting malformed rows. */
+function readAgentSessionsHistoryAdoptResult(
   value: unknown,
-): AgentSessionsImportResult | null {
+): AgentSessionsHistoryAdoptResult | null {
   const record = asRecord(value);
   if (
     !record ||
-    !Array.isArray(record.projects) ||
-    !record.projects.every(isImportedProject)
+    !isImportedProject(record.project) ||
+    typeof record.thread_id !== "string" ||
+    typeof record.created_thread !== "boolean" ||
+    typeof record.added_turns !== "number" ||
+    typeof record.total_turns !== "number"
   ) {
     return null;
   }
-  const count = (candidate: unknown, fallback: number): number =>
-    typeof candidate === "number" &&
-    Number.isFinite(candidate) &&
-    candidate >= 0
-      ? candidate
-      : fallback;
   return {
-    projects: record.projects,
-    imported_projects: count(record.imported_projects, record.projects.length),
-    imported_threads: count(record.imported_threads, 0),
-    skipped_threads: count(record.skipped_threads, 0),
+    project: record.project,
+    thread_id: record.thread_id,
+    created_thread: record.created_thread,
+    added_turns: record.added_turns,
+    total_turns: record.total_turns,
   };
 }
 
@@ -2469,29 +2508,31 @@ function AppContent({
     }
   }, [client]);
 
-  /** Scans local agent session histories for importable project folders. */
-  const scanAgentSessions =
-    useCallback(async (): Promise<AgentSessionsScanResult> => {
-      const result = await client.submit({ method: "agent_sessions_scan" });
-      const scan = readAgentSessionsScanResult(result);
+  /** Scans local native agent sessions for importable history. */
+  const scanAgentHistorySessions =
+    useCallback(async (): Promise<AgentSessionsHistoryScanResult> => {
+      const result = await client.submit({
+        method: "agent_sessions_history_scan",
+      });
+      const scan = readAgentSessionsHistoryScanResult(result);
       if (!scan) {
-        throw new Error("The project history scan returned an invalid result.");
+        throw new Error("The session history scan returned an invalid result.");
       }
       return scan;
     }, [client]);
 
-  /** Imports the selected history project paths into this host. */
-  const importAgentSessions = useCallback(
-    async (paths: string[]): Promise<AgentSessionsImportResult> => {
+  /** Imports or backfills one native agent session into this host. */
+  const adoptAgentHistorySession = useCallback(
+    async (key: string): Promise<AgentSessionsHistoryAdoptResult> => {
       const result = await client.submit({
-        method: "agent_sessions_import",
-        paths,
+        method: "agent_sessions_history_adopt",
+        key,
       });
-      const imported = readAgentSessionsImportResult(result);
-      if (!imported) {
-        throw new Error("The project import returned an invalid result.");
+      const adopted = readAgentSessionsHistoryAdoptResult(result);
+      if (!adopted) {
+        throw new Error("The session import returned an invalid result.");
       }
-      return imported;
+      return adopted;
     },
     [client],
   );
@@ -2536,18 +2577,9 @@ function AppContent({
         if (importedProjects.length > 0) {
           const currentProjects =
             client.store.getState().hosts[hostId]?.projects ?? [];
-          const merged = [...currentProjects];
+          let merged = [...currentProjects];
           for (const project of importedProjects) {
-            const index = merged.findIndex(
-              (entry) =>
-                entry.project_id === project.project_id ||
-                entry.root_path === project.root_path,
-            );
-            if (index >= 0) {
-              merged[index] = project;
-            } else {
-              merged.push(project);
-            }
+            merged = mergeProjectRow(merged, project);
           }
           client.store.setProjects(hostId, merged);
         }
@@ -2570,6 +2602,89 @@ function AppContent({
       setAgentSetupOpen({ open: false });
     },
     [client, hostId, queryClient],
+  );
+
+  /**
+   * Opens the thread a fresh history import created: records setup completion,
+   * merges the project, refreshes its keys, closes the guide and dialogs and
+   * selects the thread, holding a pending jump while its row is not loaded.
+   */
+  const openImportedHistoryThread = useCallback(
+    (result: AgentSessionsHistoryAdoptResult) => {
+      const state = client.store.getState();
+      const existingCompletedAt = state.preferences.agentSetup?.completedAt;
+      client.store.setPreferences({
+        agentSetup: { completedAt: existingCompletedAt ?? Date.now() },
+      });
+      const currentProjects = state.hosts[hostId]?.projects ?? [];
+      client.store.setProjects(
+        hostId,
+        mergeProjectRow(currentProjects, result.project),
+      );
+      void queryClient.invalidateQueries({
+        queryKey: projectKeys.all(hostId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: threadKeys.all(hostId),
+      });
+      setAgentSetupOpen({ open: false });
+      setSettingsOpen(false);
+      setHostDialog(null);
+      selectThread(result.thread_id, result.project.project_id);
+      if (selectedThreadId === result.thread_id) {
+        setThreadSyncNonce((nonce) => nonce + 1);
+      }
+      const current = client.store.getState().hosts[hostId];
+      const known = Boolean(
+        current?.threads.some(
+          (entry) => entry.thread_id === result.thread_id,
+        ) || current?.archivedThreads[result.thread_id],
+      );
+      setPendingJump(
+        known
+          ? null
+          : {
+              hostId,
+              threadId: result.thread_id,
+              workspaceId: null,
+              projectId: result.project.project_id,
+            },
+      );
+    },
+    [
+      client,
+      hostId,
+      queryClient,
+      selectThread,
+      selectedThreadId,
+      setPendingJump,
+    ],
+  );
+
+  /**
+   * Opens a session already imported into Braid and closes the setup surfaces.
+   * Selecting the thread that is already showing bumps the sync nonce so a
+   * backfill written by the guide becomes visible immediately.
+   */
+  const openHistoryThread = useCallback(
+    (threadId: string, projectId: string) => {
+      setAgentSetupOpen({ open: false });
+      setSettingsOpen(false);
+      setHostDialog(null);
+      selectThread(threadId, projectId);
+      if (selectedThreadId === threadId) {
+        setThreadSyncNonce((nonce) => nonce + 1);
+      }
+      const current = client.store.getState().hosts[hostId];
+      const known = Boolean(
+        current?.threads.some((entry) => entry.thread_id === threadId) ||
+          current?.archivedThreads[threadId],
+      );
+      setPendingJump(
+        known ? null : { hostId, threadId, workspaceId: null, projectId },
+      );
+    },
+    [client, hostId, selectThread, selectedThreadId, setPendingJump],
   );
 
   // The host hydrates its cached catalog before probing the CLIs out of band, so
@@ -4194,8 +4309,10 @@ function AppContent({
           initialProviderId={agentSetupOpen.providerId}
           onComplete={completeAgentSetup}
           onRefreshProviders={refreshProviders}
-          onScanAgentSessions={scanAgentSessions}
-          onImportAgentSessions={importAgentSessions}
+          onScanAgentSessions={scanAgentHistorySessions}
+          onAdoptAgentSession={adoptAgentHistorySession}
+          onOpenImportedThread={openImportedHistoryThread}
+          onOpenHistoryThread={openHistoryThread}
           onCancel={
             agentSetupOpen.open
               ? () => setAgentSetupOpen({ open: false })

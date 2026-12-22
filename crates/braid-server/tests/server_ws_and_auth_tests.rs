@@ -5229,3 +5229,319 @@ async fn agent_sessions_scan_and_import_round_trip_is_idempotent() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_sessions_history_scan_and_adopt_backfills_and_is_idempotent() {
+    let r = rig().await;
+    let home = TempDir::new().expect("home");
+    let project = home.path().join("adopt-project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let canonical_project = std::fs::canonicalize(&project).expect("canonical project");
+    std::fs::create_dir_all(canonical_project.join(".git")).expect("git dir");
+    std::fs::write(
+        canonical_project.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/owner/adopt-project.git\n",
+    )
+    .expect("git config");
+    let claude_dir = home.path().join(".claude/projects/-adopt-project");
+    std::fs::create_dir_all(&claude_dir).expect("claude dir");
+    let canonical_text = canonical_project.to_string_lossy().to_string();
+    let mut content = format!(
+        concat!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:16:05.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"Hello there\"}}}}\n",
+            "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:16:06.000Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-sonnet\",\"content\":[{{\"type\":\"text\",\"text\":\"Let me check\"}},{{\"type\":\"tool_use\",\"id\":\"toolu-1\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls -la\"}}}}]}}}}\n",
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:16:07.000Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"toolu-1\",\"content\":[{{\"type\":\"text\",\"text\":\"file.txt\"}}]}}]}}}}\n",
+            "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:16:08.000Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-sonnet\",\"content\":[{{\"type\":\"text\",\"text\":\"General Kenobi\"}}]}}}}\n"
+        ),
+        canonical_text, canonical_text, canonical_text, canonical_text
+    );
+    let session_file = claude_dir.join("sess-history.jsonl");
+    std::fs::write(&session_file, &content).expect("claude session");
+    let missing_file = claude_dir.join("sess-missing.jsonl");
+    std::fs::write(
+        &missing_file,
+        format!(
+            concat!(
+                "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"sess-missing\",\"timestamp\":\"2026-11-20T07:10:05.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"Temporary\"}}}}\n",
+                "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"sess-missing\",\"timestamp\":\"2026-11-20T07:10:06.000Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-sonnet\",\"content\":[{{\"type\":\"text\",\"text\":\"Gone soon\"}}]}}}}\n"
+            ),
+            canonical_text, canonical_text
+        ),
+    )
+    .expect("missing session");
+
+    let state = state_with(
+        &r,
+        r.state.config.clone(),
+        ServerCollaborators {
+            home_dir: Some(home.path().to_path_buf()),
+            ..ServerCollaborators::default()
+        },
+    );
+    let handle = serve(state).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let _ = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "agent-history-adopt-test",
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
+        }),
+    )
+    .await;
+
+    let scan = rpc(&mut ws, 2, "agent_sessions_history_scan", json!({})).await;
+    assert_eq!(scan["truncated"], json!(false));
+    let sessions = scan["sessions"].as_array().expect("sessions");
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session["key"] == json!("claude:sess-missing"))
+    );
+    let candidate = sessions
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("history session candidate");
+    assert_eq!(candidate["source"], json!("claude"));
+    assert_eq!(candidate["session_id"], json!("sess-history"));
+    assert_eq!(candidate["title"], json!("Hello there"));
+    assert_eq!(candidate["cwd"], json!(canonical_text));
+    assert_eq!(candidate["model"], json!("claude-sonnet"));
+    assert_eq!(candidate["message_count"], json!(1));
+    assert_eq!(candidate["first_prompt"], json!("Hello there"));
+    assert_eq!(candidate["resumable"], json!(true));
+    assert_eq!(
+        candidate["preview_messages"],
+        json!([
+            { "role": "user", "text": "Hello there" },
+            { "role": "assistant", "text": "Let me check" },
+            { "role": "assistant", "text": "General Kenobi" },
+        ])
+    );
+    let canonical_session_file = std::fs::canonicalize(&session_file).expect("canonical session");
+    assert_eq!(
+        candidate["file_path"],
+        json!(canonical_session_file.to_string_lossy())
+    );
+    assert_eq!(
+        candidate["resume_command"],
+        json!("claude --resume sess-history")
+    );
+    assert_eq!(candidate["already_imported"], json!(false));
+    assert_eq!(candidate["new_turns"], json!(0));
+    assert!(candidate["project_id"].is_null());
+    assert!(candidate["thread_id"].is_null());
+
+    let empty_key = rpc_frame(
+        &mut ws,
+        3,
+        "agent_sessions_history_adopt",
+        json!({ "key": "   " }),
+    )
+    .await;
+    assert_eq!(empty_key["error"]["code"], json!(-32602));
+
+    let adopted = rpc(
+        &mut ws,
+        4,
+        "agent_sessions_history_adopt",
+        json!({ "key": "claude:sess-history" }),
+    )
+    .await;
+    assert_eq!(adopted["created_thread"], json!(true));
+    assert_eq!(adopted["added_turns"], json!(1));
+    assert_eq!(adopted["total_turns"], json!(1));
+    assert_eq!(adopted["project"]["root_path"], json!(canonical_text));
+    let project_id = adopted["project"]["project_id"]
+        .as_str()
+        .expect("project id")
+        .to_owned();
+    let thread_id = adopted["thread_id"].as_str().expect("thread id").to_owned();
+
+    let threads = r.storage.list_threads(&project_id).await.expect("threads");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_id, thread_id);
+    assert_eq!(threads[0].provider, "claude");
+    assert_eq!(
+        threads[0].provider_session_id.as_deref(),
+        Some("sess-history")
+    );
+    assert_eq!(threads[0].model, "claude-sonnet");
+    let turns = r.storage.list_turns(&thread_id).await.expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].user_message.text, "Hello there");
+    assert_eq!(
+        turns[0].assistant_message.as_deref(),
+        Some("Let me check\nGeneral Kenobi")
+    );
+    assert_eq!(turns[0].tool_calls.len(), 1);
+    assert_eq!(turns[0].tool_calls[0].name, "Bash");
+    assert_eq!(
+        turns[0].tool_calls[0].status,
+        braid_protocol::domain::ToolCallStatus::Completed
+    );
+    assert_eq!(turns[0].tool_calls[0].input.as_deref(), Some("ls -la"));
+    assert_eq!(
+        turns[0].tool_calls[0].output_preview.as_deref(),
+        Some("file.txt")
+    );
+
+    let again = rpc(
+        &mut ws,
+        5,
+        "agent.sessions_history_adopt",
+        json!({ "key": "claude:sess-history" }),
+    )
+    .await;
+    assert_eq!(again["created_thread"], json!(false));
+    assert_eq!(again["added_turns"], json!(0));
+    assert_eq!(again["total_turns"], json!(1));
+    assert_eq!(again["thread_id"], json!(thread_id));
+    assert_eq!(again["project"]["project_id"], json!(project_id));
+
+    content.push_str(&format!(
+        concat!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:17:05.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"Second question\"}}}}\n",
+            "{{\"type\":\"assistant\",\"cwd\":\"{}\",\"sessionId\":\"sess-history\",\"timestamp\":\"2026-11-20T07:17:06.000Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-sonnet\",\"content\":[{{\"type\":\"text\",\"text\":\"Second answer\"}}]}}}}\n"
+        ),
+        canonical_text, canonical_text
+    ));
+    std::fs::write(&session_file, &content).expect("append session");
+
+    let pending_scan = rpc(&mut ws, 6, "agent_sessions_history_scan", json!({})).await;
+    let pending = pending_scan["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("history session candidate");
+    assert_eq!(pending["already_imported"], json!(true));
+    assert_eq!(pending["project_id"], json!(project_id));
+    assert_eq!(pending["thread_id"], json!(thread_id));
+    assert_eq!(pending["message_count"], json!(2));
+    assert_eq!(pending["new_turns"], json!(1));
+
+    let backfilled = rpc(
+        &mut ws,
+        7,
+        "agent_sessions_history_adopt",
+        json!({ "key": "claude:sess-history" }),
+    )
+    .await;
+    assert_eq!(backfilled["created_thread"], json!(false));
+    assert_eq!(backfilled["added_turns"], json!(1));
+    assert_eq!(backfilled["total_turns"], json!(2));
+    assert_eq!(backfilled["thread_id"], json!(thread_id));
+    let turns = r.storage.list_turns(&thread_id).await.expect("turns");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].user_message.text, "Second question");
+    assert_eq!(turns[1].assistant_message.as_deref(), Some("Second answer"));
+
+    let rescanned = rpc(&mut ws, 8, "agent_sessions_history_scan", json!({})).await;
+    let candidate = rescanned["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("history session candidate");
+    assert_eq!(candidate["already_imported"], json!(true));
+    assert_eq!(candidate["project_id"], json!(project_id));
+    assert_eq!(candidate["thread_id"], json!(thread_id));
+    assert_eq!(candidate["new_turns"], json!(0));
+
+    let unknown = rpc_frame(
+        &mut ws,
+        9,
+        "agent_sessions_history_adopt",
+        json!({ "key": "claude:unknown-session" }),
+    )
+    .await;
+    let unknown_error = unknown["error"]["message"].as_str().expect("error message");
+    assert!(
+        unknown_error.contains("transcriptNotFound"),
+        "{unknown_error}"
+    );
+
+    std::fs::remove_file(&missing_file).expect("delete missing session");
+    let missing = rpc_frame(
+        &mut ws,
+        10,
+        "agent_sessions_history_adopt",
+        json!({ "key": "claude:sess-missing" }),
+    )
+    .await;
+    let missing_error = missing["error"]["message"].as_str().expect("error message");
+    assert!(
+        missing_error.contains("transcriptNotFound")
+            || missing_error.contains("transcriptUnreadable"),
+        "{missing_error}"
+    );
+
+    let archived = r.storage.archive_thread(&thread_id).await.expect("archive");
+    assert!(archived.archived_at.is_some());
+    let archived_scan = rpc(&mut ws, 11, "agent_sessions_history_scan", json!({})).await;
+    let archived_candidate = archived_scan["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("archived history session candidate");
+    assert_eq!(archived_candidate["already_imported"], json!(true));
+    assert_eq!(archived_candidate["project_id"], json!(project_id));
+    assert_eq!(archived_candidate["thread_id"], json!(thread_id));
+    assert_eq!(archived_candidate["new_turns"], json!(0));
+    r.storage
+        .unarchive_thread(&thread_id)
+        .await
+        .expect("unarchive");
+
+    let newer_content = content.replace("2026-11-20T", "2099-01-01T");
+    std::fs::write(&session_file, &newer_content).expect("rewrite session with newer timestamps");
+
+    let newer_scan = rpc(&mut ws, 12, "agent_sessions_history_scan", json!({})).await;
+    let newer_candidate = newer_scan["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("history session candidate");
+    assert_eq!(newer_candidate["already_imported"], json!(true));
+    assert_eq!(newer_candidate["project_id"], json!(project_id));
+    assert_eq!(newer_candidate["thread_id"], json!(thread_id));
+    assert_eq!(newer_candidate["message_count"], json!(2));
+    assert_eq!(newer_candidate["new_turns"], json!(1));
+
+    let noop = rpc(
+        &mut ws,
+        13,
+        "agent_sessions_history_adopt",
+        json!({ "key": "claude:sess-history" }),
+    )
+    .await;
+    assert_eq!(noop["created_thread"], json!(false));
+    assert_eq!(noop["added_turns"], json!(0));
+    assert_eq!(noop["total_turns"], json!(2));
+    assert_eq!(noop["thread_id"], json!(thread_id));
+
+    let settled_scan = rpc(&mut ws, 14, "agent_sessions_history_scan", json!({})).await;
+    let settled_candidate = settled_scan["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["key"] == json!("claude:sess-history"))
+        .expect("history session candidate");
+    assert_eq!(settled_candidate["already_imported"], json!(true));
+    assert_eq!(settled_candidate["message_count"], json!(2));
+    assert_eq!(settled_candidate["new_turns"], json!(0));
+
+    handle.shutdown().await;
+}

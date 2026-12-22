@@ -1,7 +1,7 @@
 import type {
-  AgentSessionProjectCandidate,
-  AgentSessionsImportResult,
-  AgentSessionsScanResult,
+  AgentSessionCandidate,
+  AgentSessionsHistoryAdoptResult,
+  AgentSessionsHistoryScanResult,
   Project,
   ProviderHealthStatus,
   ProviderSummary,
@@ -18,11 +18,11 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AgentSetupPage,
-  defaultHistorySelection,
-  groupHistoryByRepo,
-  HISTORY_ACTIVE_WINDOW_MS,
-  MAX_HISTORY_IMPORT_PROJECTS,
-  selectedThreadCount,
+  type AgentSetupPageProps,
+  filterHistorySessions,
+  groupHistorySessions,
+  sessionAgentLabel,
+  sortHistorySessions,
 } from "../features/agent-setup";
 import { makeHostDescriptor } from "./host-fixtures";
 import type { FakeClient } from "./support/app-flow-harness";
@@ -71,21 +71,75 @@ function descriptorFor(providers: ProviderSummary[]) {
   });
 }
 
-function candidate(
-  overrides: Partial<AgentSessionProjectCandidate> & {
-    path: string;
-    title: string;
-  },
-): AgentSessionProjectCandidate {
+function historySession(
+  overrides: Partial<AgentSessionCandidate> = {},
+): AgentSessionCandidate {
   return {
-    path: overrides.path,
-    title: overrides.title,
+    key: overrides.key ?? "claude:abc",
+    source: overrides.source ?? "claude",
+    session_id: overrides.session_id ?? "abc",
+    title: overrides.title ?? "Auth refactor",
+    cwd: overrides.cwd ?? "/work/braid",
+    branch: overrides.branch ?? "feature/auth",
+    model: overrides.model ?? "claude-sonnet",
+    message_count: overrides.message_count ?? 4,
+    subagent_count: overrides.subagent_count ?? 2,
+    updated_at: overrides.updated_at ?? Date.now() - 60_000,
+    file_path:
+      overrides.file_path ?? "/home/dev/.claude/projects/braid/abc.jsonl",
+    resume_command: overrides.resume_command ?? "claude --resume abc",
+    preview_messages: overrides.preview_messages ?? [
+      { role: "user", text: "Refactor auth" },
+      { role: "assistant", text: "Done refactoring" },
+    ],
+    first_prompt: overrides.first_prompt ?? "Refactor the auth flow",
+    resumable: overrides.resumable ?? true,
     project_id: overrides.project_id ?? null,
-    sources: overrides.sources ?? ["claude", "codex"],
-    thread_count: overrides.thread_count ?? 1,
-    last_active_at: overrides.last_active_at ?? null,
+    thread_id: overrides.thread_id ?? null,
     already_imported: overrides.already_imported ?? false,
-    repo: overrides.repo ?? null,
+    new_turns: overrides.new_turns ?? 0,
+  };
+}
+
+function adoptResult(
+  overrides: {
+    project?: Partial<Project>;
+    thread_id?: string;
+    created_thread?: boolean;
+    added_turns?: number;
+    total_turns?: number;
+  } = {},
+): AgentSessionsHistoryAdoptResult {
+  return {
+    project: {
+      ...project(),
+      project_id: overrides.project?.project_id ?? "proj-imported",
+      name: overrides.project?.name ?? "Braid",
+      root_path: overrides.project?.root_path ?? "/work/braid",
+      ...overrides.project,
+    },
+    thread_id: overrides.thread_id ?? "thread-imported",
+    created_thread: overrides.created_thread ?? true,
+    added_turns: overrides.added_turns ?? 3,
+    total_turns: overrides.total_turns ?? 3,
+  };
+}
+
+function setupProps(
+  overrides: Partial<AgentSetupPageProps> = {},
+): AgentSetupPageProps {
+  return {
+    providers: [providerRow("codex", "ready")],
+    onComplete: vi.fn(),
+    onRefreshProviders: vi.fn(),
+    onScanAgentSessions: vi.fn(async () => ({
+      sessions: [],
+      truncated: false,
+    })),
+    onAdoptAgentSession: vi.fn(async () => adoptResult()),
+    onOpenImportedThread: vi.fn(),
+    onOpenHistoryThread: vi.fn(),
+    ...overrides,
   };
 }
 
@@ -93,8 +147,8 @@ function installRpc(
   client: FakeClient,
   handlers: {
     providers: () => ProviderSummary[];
-    scan?: () => AgentSessionsScanResult;
-    importSessions?: (paths: string[]) => AgentSessionsImportResult;
+    scan?: () => AgentSessionsHistoryScanResult;
+    adopt?: (key: string) => AgentSessionsHistoryAdoptResult;
   },
 ) {
   client.submit.mockImplementation(async (command: unknown) => {
@@ -103,19 +157,17 @@ function installRpc(
     if (method === "provider_refresh") {
       return { providers: handlers.providers() };
     }
-    if (method === "agent_sessions_scan") {
+    if (method === "agent_sessions_history_scan") {
       if (!handlers.scan) {
         throw new Error("scan handler missing");
       }
       return handlers.scan();
     }
-    if (method === "agent_sessions_import") {
-      if (!handlers.importSessions) {
-        throw new Error("import handler missing");
+    if (method === "agent_sessions_history_adopt") {
+      if (!handlers.adopt) {
+        throw new Error("adopt handler missing");
       }
-      return handlers.importSessions(
-        Array.isArray(record?.paths) ? (record.paths as string[]) : [],
-      );
+      return handlers.adopt(String(record?.key ?? ""));
     }
     return {
       command_id: "cmd-1",
@@ -137,85 +189,107 @@ beforeEach(() => {
   window.localStorage.clear();
 });
 
-describe("agent history selection helpers", () => {
+describe("agent session history helpers", () => {
   const now = 1_800_000_000_000;
+  const rows = [
+    historySession({
+      key: "claude:a",
+      source: "claude",
+      title: "Auth refactor",
+      cwd: "/work/braid",
+      preview_messages: [{ role: "user", text: "Extract token parser" }],
+      updated_at: now - DAY_MS,
+    }),
+    historySession({
+      key: "codex:b",
+      source: "codex",
+      title: "Docs pass",
+      cwd: "/work/docs",
+      branch: "docs",
+      model: "gpt-5",
+      preview_messages: [{ role: "user", text: "Rewrite README" }],
+      updated_at: now - 2 * DAY_MS,
+    }),
+    historySession({
+      key: "claude:c",
+      source: "claude",
+      title: "Empty session",
+      cwd: "/work/braid",
+      resumable: false,
+      message_count: 0,
+      preview_messages: [],
+      updated_at: now,
+    }),
+  ];
+  const allAgents = new Set(["claude", "codex"]);
 
-  it("preselects recent projects with at least three threads", () => {
-    const rows = [
-      candidate({
-        path: "/a",
-        title: "A",
-        thread_count: 3,
-        last_active_at: now - DAY_MS,
-      }),
-      candidate({
-        path: "/b",
-        title: "B",
-        thread_count: 2,
-        last_active_at: now - DAY_MS,
-      }),
-      candidate({
-        path: "/c",
-        title: "C",
-        thread_count: 8,
-        last_active_at: now - 40 * DAY_MS,
-      }),
-      candidate({
-        path: "/d",
-        title: "D",
-        thread_count: 12,
-        last_active_at: now - DAY_MS,
-        already_imported: true,
-      }),
-      candidate({
-        path: "/e",
-        title: "E",
-        thread_count: 5,
-        last_active_at: now - HISTORY_ACTIVE_WINDOW_MS,
-      }),
-    ];
-    expect(defaultHistorySelection(rows, now)).toEqual(["/a", "/e"]);
+  it("labels agents from their source id", () => {
+    expect(sessionAgentLabel("claude")).toBe("Claude Code");
+    expect(sessionAgentLabel("codex")).toBe("Codex");
   });
 
-  it("falls back to all not-imported and then all candidates", () => {
-    const notImported = [
-      candidate({
-        path: "/b",
-        title: "B",
-        thread_count: 2,
-        last_active_at: now - DAY_MS,
+  it("filters by query text, selected agents and hide-empty", () => {
+    expect(
+      filterHistorySessions(rows, {
+        query: "",
+        agents: allAgents,
+        hideEmpty: true,
+      }).map((session) => session.key),
+    ).toEqual(["claude:a", "codex:b"]);
+    expect(
+      filterHistorySessions(rows, {
+        query: "",
+        agents: allAgents,
+        hideEmpty: false,
       }),
-      candidate({
-        path: "/c",
-        title: "C",
-        thread_count: 1,
-        already_imported: true,
-      }),
-    ];
-    expect(defaultHistorySelection(notImported, now)).toEqual(["/b"]);
-    const allImported = [
-      candidate({ path: "/x", title: "X", already_imported: true }),
-      candidate({ path: "/y", title: "Y", already_imported: true }),
-    ];
-    expect(defaultHistorySelection(allImported, now)).toEqual(["/x", "/y"]);
+    ).toHaveLength(3);
+    for (const query of ["token parser", "braid", "feature/auth"]) {
+      expect(
+        filterHistorySessions(rows, {
+          query,
+          agents: allAgents,
+          hideEmpty: true,
+        }).map((session) => session.key),
+      ).toEqual(["claude:a"]);
+    }
+    expect(
+      filterHistorySessions(rows, {
+        query: "gpt-5",
+        agents: allAgents,
+        hideEmpty: true,
+      }).map((session) => session.key),
+    ).toEqual(["codex:b"]);
+    expect(
+      filterHistorySessions(rows, {
+        query: "",
+        agents: new Set(["codex"]),
+        hideEmpty: true,
+      }).map((session) => session.key),
+    ).toEqual(["codex:b"]);
   });
 
-  it("groups repos and counts selected threads", () => {
-    const rows = [
-      candidate({ path: "/1", title: "One", repo: "braid", thread_count: 4 }),
-      candidate({ path: "/2", title: "Two", repo: null, thread_count: 2 }),
-      candidate({
-        path: "/3",
-        title: "Three",
-        repo: "braid",
-        thread_count: 6,
-      }),
-    ];
-    expect(groupHistoryByRepo(rows).map((group) => group.repo)).toEqual([
-      "braid",
+  it("groups by project folder and by agent label", () => {
+    const byProject = groupHistorySessions(rows, "project");
+    expect(byProject.map((group) => group.label)).toEqual(["braid", "docs"]);
+    expect(byProject[0]?.sessions.map((session) => session.key)).toEqual([
+      "claude:a",
+      "claude:c",
     ]);
-    expect(groupHistoryByRepo(rows)[0]?.candidates).toHaveLength(2);
-    expect(selectedThreadCount(rows, new Set(["/1", "/3"]))).toBe(10);
+    const byAgent = groupHistorySessions(rows, "agent");
+    expect(byAgent.map((group) => group.label)).toEqual([
+      "Claude Code",
+      "Codex",
+    ]);
+    expect(byAgent[0]?.sessions).toHaveLength(2);
+  });
+
+  it("sorts newest updated first and falls back to oldest-first created order", () => {
+    expect(
+      sortHistorySessions(rows, "updated").map((session) => session.key),
+    ).toEqual(["claude:c", "claude:a", "codex:b"]);
+    expect(
+      sortHistorySessions(rows, "created").map((session) => session.key),
+    ).toEqual(["codex:b", "claude:a", "claude:c"]);
   });
 });
 
@@ -231,7 +305,7 @@ describe("AgentSetupPage component", () => {
         onComplete={vi.fn()}
         onRefreshProviders={onRefreshProviders}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -259,7 +333,7 @@ describe("AgentSetupPage component", () => {
         onComplete={vi.fn()}
         onRefreshProviders={onRefreshProviders}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -283,7 +357,7 @@ describe("AgentSetupPage component", () => {
         onComplete={vi.fn()}
         onRefreshProviders={vi.fn()}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -299,7 +373,7 @@ describe("AgentSetupPage component", () => {
         onComplete={vi.fn()}
         onRefreshProviders={vi.fn()}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -465,9 +539,7 @@ describe("first-run guide completion", () => {
     expect(
       await screen.findByText("Projects · after your first agent is ready"),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText("Bring in your projects"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Agent session history")).not.toBeInTheDocument();
     await user.click(
       screen.getByRole("button", { name: "Start without an agent" }),
     );
@@ -515,187 +587,568 @@ describe("first-run guide completion", () => {
     expect(
       await screen.findByRole("heading", { name: "Set up your agents." }),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText("Bring in your projects"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Agent session history")).not.toBeInTheDocument();
 
     providers = [ready];
     act(() => {
       client.store.setHostDescriptor(client.hostId, descriptorFor(providers));
     });
     expect(
-      await screen.findByText("Bring in your projects"),
+      await screen.findByRole("heading", { name: "Agent session history" }),
     ).toBeInTheDocument();
   });
 });
 
-describe("Projects history import", () => {
-  it("scans, defaults the selection, supports select all/none and imports on start", async () => {
+describe("Agent session history panel", () => {
+  it("renders the initial card, scans and lists session metadata and preview", async () => {
     const user = userEvent.setup();
-    const now = Date.now();
-    const scan: AgentSessionsScanResult = {
-      candidates: [
-        candidate({
-          path: "/work/alpha",
-          title: "Alpha",
-          sources: ["claude", "codex"],
-          thread_count: 5,
-          last_active_at: now - DAY_MS,
-          repo: "braid",
+    const onScanAgentSessions = vi.fn(async () => ({
+      sessions: [
+        historySession({
+          key: "claude:abc",
+          source: "claude",
+          title: "Auth refactor",
+          cwd: "/work/braid",
+          branch: "feature/auth",
+          model: "claude-sonnet",
+          message_count: 6,
+          subagent_count: 2,
+          preview_messages: [
+            { role: "user", text: "Refactor auth" },
+            { role: "assistant", text: "Done refactoring" },
+          ],
         }),
-        candidate({
-          path: "/work/beta",
-          title: "Beta",
-          sources: ["claude"],
-          thread_count: 2,
-          last_active_at: now - 2 * DAY_MS,
-          repo: "braid",
+        historySession({
+          key: "codex:def",
+          source: "codex",
+          session_id: "def",
+          title: "Docs pass",
+          cwd: "/work/docs",
+          branch: "main",
+          model: "gpt-5",
+          message_count: 2,
+          subagent_count: 0,
+          preview_messages: [{ role: "user", text: "Rewrite README" }],
         }),
-        candidate({
-          path: "/work/gamma",
-          title: "Gamma",
-          sources: ["codex"],
-          thread_count: 4,
-          last_active_at: now - 40 * DAY_MS,
-          repo: null,
-        }),
-        candidate({
-          path: "/work/delta",
-          title: "Delta",
-          sources: ["codex"],
-          thread_count: 10,
-          last_active_at: now - DAY_MS,
-          already_imported: true,
-          repo: null,
+      ],
+      truncated: true,
+    }));
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions })} />);
+
+    expect(
+      screen.getByRole("heading", { name: "Agent session history" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+
+    expect(await screen.findByText("Auth refactor")).toBeInTheDocument();
+    expect(onScanAgentSessions).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("2 shown · 2 recent")).toBeInTheDocument();
+    expect(screen.getByText("Done refactoring")).toBeInTheDocument();
+    expect(screen.getByText("6 messages")).toBeInTheDocument();
+    expect(screen.getByText("2 subagents")).toBeInTheDocument();
+    expect(screen.getByText("claude-sonnet")).toBeInTheDocument();
+    expect(
+      screen.getByText("Showing the most recent sessions."),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Not imported")).toHaveLength(2);
+    const braidGroup = screen.getByRole("button", { name: /braid/ });
+    expect(braidGroup).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(braidGroup);
+    expect(braidGroup).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Auth refactor")).not.toBeInTheDocument();
+    await user.click(braidGroup);
+    expect(screen.getByText("Auth refactor")).toBeInTheDocument();
+  });
+
+  it("filters live by search text and supports opening the view on a scan", async () => {
+    const user = userEvent.setup();
+    const onScan = vi.fn(async () => ({
+      sessions: [
+        historySession({ key: "claude:a", title: "Auth refactor" }),
+        historySession({
+          key: "codex:b",
+          source: "codex",
+          session_id: "b",
+          title: "Docs pass",
+          cwd: "/work/docs",
+          preview_messages: [{ role: "user", text: "Rewrite README" }],
         }),
       ],
       truncated: false,
-    };
-    const importedProjects: Project[] = [
-      {
-        ...project(),
-        project_id: "proj-alpha",
-        name: "Alpha",
-        root_path: "/work/alpha",
-      },
-      {
-        ...project(),
-        project_id: "proj-beta",
-        name: "Beta",
-        root_path: "/work/beta",
-      },
-    ];
-    const importResult: AgentSessionsImportResult = {
-      projects: importedProjects,
-      imported_projects: 2,
-      imported_threads: 5,
-      skipped_threads: 1,
-    };
+    }));
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+
+    const search = screen.getByRole("textbox", { name: "Search sessions" });
+    await user.type(search, "readme");
+    expect(screen.getByText("1 shown · 2 recent")).toBeInTheDocument();
+    expect(screen.queryByText("Auth refactor")).not.toBeInTheDocument();
+    expect(screen.getByText("Docs pass")).toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, "no-such-session");
+    expect(
+      screen.getByText("No sessions match your filters."),
+    ).toBeInTheDocument();
+  });
+
+  it("filters agents from the view menu and restores them from the empty state", async () => {
+    const user = userEvent.setup();
+    const onScan = vi.fn(async () => ({
+      sessions: [
+        historySession({ key: "claude:a", title: "Auth refactor" }),
+        historySession({
+          key: "codex:b",
+          source: "codex",
+          session_id: "b",
+          title: "Docs pass",
+          cwd: "/work/docs",
+          resumable: false,
+          message_count: 0,
+          preview_messages: [],
+        }),
+      ],
+      truncated: false,
+    }));
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+
+    // Hide empty sessions defaults on, so the empty Codex row stays hidden.
+    expect(screen.getByText("1 shown · 2 recent")).toBeInTheDocument();
+    expect(screen.queryByText("Docs pass")).not.toBeInTheDocument();
+    expect(screen.getByText("1 groups · 1 empty hidden")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "View" }));
+    const viewGroup = screen.getByRole("group", { name: "View options" });
+    await user.click(
+      within(viewGroup).getByRole("checkbox", {
+        name: "Hide empty sessions",
+      }),
+    );
+    expect(screen.getByText("Docs pass")).toBeInTheDocument();
+    expect(screen.getByText("2 shown · 2 recent")).toBeInTheDocument();
+
+    await user.click(
+      within(viewGroup).getByRole("checkbox", { name: "Codex" }),
+    );
+    expect(
+      within(viewGroup).getByRole("checkbox", { name: "Codex" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText("Docs pass")).not.toBeInTheDocument();
+    expect(screen.getByText("Auth refactor")).toBeInTheDocument();
+
+    await user.click(within(viewGroup).getByRole("button", { name: "Clear" }));
+    expect(screen.getByText("No agents selected")).toBeInTheDocument();
+    expect(
+      screen.queryByText("No sessions match your filters."),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "View" }));
+    expect(
+      screen.queryByRole("group", { name: "View options" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByText("Auth refactor")).toBeInTheDocument();
+    expect(screen.getByText("Docs pass")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "No messages to resume" }),
+    ).toBeDisabled();
+  });
+
+  it("regroups by agent and sorts by updated or created", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const onScan = vi.fn(async () => ({
+      sessions: [
+        historySession({
+          key: "claude:old",
+          title: "Older session",
+          updated_at: now - 5 * DAY_MS,
+        }),
+        historySession({
+          key: "codex:new",
+          source: "codex",
+          session_id: "new",
+          title: "Newer session",
+          cwd: "/work/docs",
+          updated_at: now - DAY_MS,
+        }),
+      ],
+      truncated: false,
+    }));
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Older session");
+
+    const titles = () =>
+      screen
+        .getAllByRole("button", { name: /Older session|Newer session/ })
+        .map((button) => button.textContent ?? "");
+    expect(titles()[0]).toContain("Newer session");
+
+    await user.click(screen.getByRole("button", { name: "Created" }));
+    expect(titles()[0]).toContain("Older session");
+
+    await user.click(screen.getByRole("button", { name: "View" }));
+    const viewGroup = screen.getByRole("group", { name: "View options" });
+    await user.click(within(viewGroup).getByRole("button", { name: "Agent" }));
+    expect(
+      within(viewGroup).getByRole("button", { name: "Agent" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getAllByRole("button", { name: /Claude Code|Codex/ }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("shows an empty state with rescan and an error state with retry", async () => {
+    const user = userEvent.setup();
+    let scans = 0;
+    const onScan = vi.fn(async () => {
+      scans += 1;
+      if (scans === 1) {
+        return { sessions: [], truncated: false };
+      }
+      if (scans === 2) {
+        throw new Error("boom");
+      }
+      return { sessions: [historySession()], truncated: false };
+    });
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    expect(
+      await screen.findByText("No session history found"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Scan again" }));
+    expect(
+      await screen.findByText("Could not read session history"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Auth refactor")).toBeInTheDocument();
+    expect(scans).toBe(3);
+  });
+
+  it("shows a scanning state while the scan is pending", async () => {
+    const user = userEvent.setup();
+    let resolveScan: (value: AgentSessionsHistoryScanResult) => void = () => {};
+    const onScan = vi.fn(
+      () =>
+        new Promise<AgentSessionsHistoryScanResult>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    expect(screen.getByText("Scanning sessions")).toBeInTheDocument();
+    await act(async () => {
+      resolveScan({ sessions: [historySession()], truncated: false });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Auth refactor")).toBeInTheDocument();
+  });
+
+  it("expands details with first prompt, recent turns, metadata and copy buttons", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const session = historySession({
+      key: "claude:abc",
+      session_id: "abc",
+      title: "Auth refactor",
+      cwd: "/work/braid",
+      branch: "feature/auth",
+      model: "claude-sonnet",
+      message_count: 6,
+      subagent_count: 2,
+      file_path: "/home/dev/.claude/projects/braid/abc.jsonl",
+      resume_command: "claude --resume abc",
+      first_prompt: "Refactor the auth flow",
+      preview_messages: [
+        { role: "user", text: "Oldest preview" },
+        { role: "user", text: "Second preview" },
+        { role: "assistant", text: "Third preview" },
+        { role: "assistant", text: "Latest preview" },
+      ],
+    });
+    const onScan = vi.fn(async () => ({
+      sessions: [session],
+      truncated: false,
+    }));
+    render(<AgentSetupPage {...setupProps({ onScanAgentSessions: onScan })} />);
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+
+    const row = document.querySelector(
+      '[data-session-key="claude:abc"]',
+    ) as HTMLElement;
+    expect(row).toBeTruthy();
+    const toggle = within(row).getByRole("button", { name: /Auth refactor/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    expect(within(row).getByText("Refactor the auth flow")).toBeInTheDocument();
+    expect(within(row).queryByText("Oldest preview")).not.toBeInTheDocument();
+    expect(within(row).getByText("Second preview")).toBeInTheDocument();
+    expect(within(row).getByText("Third preview")).toBeInTheDocument();
+    expect(within(row).getAllByText("Latest preview").length).toBeGreaterThan(
+      0,
+    );
+    expect(
+      within(row).getByText("Includes 2 subagent sessions."),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("/work/braid")).toBeInTheDocument();
+    expect(within(row).getByText("feature/auth")).toBeInTheDocument();
+    expect(within(row).getAllByText("claude-sonnet").length).toBeGreaterThan(0);
+    expect(
+      within(row).getByText("/home/dev/.claude/projects/braid/abc.jsonl"),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("claude --resume abc")).toBeInTheDocument();
+
+    await user.click(
+      within(row).getByRole("button", { name: "Copy resume command" }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("claude --resume abc"),
+    );
+    expect(
+      within(row).getByRole("button", { name: "Copy resume command" }),
+    ).toHaveTextContent("Copied");
+    await user.click(
+      within(row).getByRole("button", { name: "Copy session ID" }),
+    );
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("abc"));
+    await user.click(
+      within(row).getByRole("button", { name: "Copy log path" }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "/home/dev/.claude/projects/braid/abc.jsonl",
+      ),
+    );
+  });
+
+  it("continues a fresh session by adopting its key and opening the imported thread", async () => {
+    const user = userEvent.setup();
+    const result = adoptResult();
+    const onAdoptAgentSession = vi.fn(async () => result);
+    const onOpenImportedThread = vi.fn();
+    const onScan = vi.fn(async () => ({
+      sessions: [historySession({ key: "claude:abc", title: "Auth refactor" })],
+      truncated: false,
+    }));
+    render(
+      <AgentSetupPage
+        {...setupProps({
+          onScanAgentSessions: onScan,
+          onAdoptAgentSession,
+          onOpenImportedThread,
+          onOpenHistoryThread: vi.fn(),
+        })}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Continue in Braid" }));
+
+    await waitFor(() =>
+      expect(onAdoptAgentSession).toHaveBeenCalledWith("claude:abc"),
+    );
+    await waitFor(() =>
+      expect(onOpenImportedThread).toHaveBeenCalledWith(result),
+    );
+  });
+
+  it("backfills an imported session, updates its row and opens it afterwards", async () => {
+    const user = userEvent.setup();
+    const onAdoptAgentSession = vi.fn(async () =>
+      adoptResult({
+        project: { project_id: "proj-existing" },
+        thread_id: "thread-existing",
+        created_thread: false,
+        added_turns: 2,
+        total_turns: 6,
+      }),
+    );
+    const onOpenImportedThread = vi.fn();
+    const onOpenHistoryThread = vi.fn();
+    const onScan = vi.fn(async () => ({
+      sessions: [
+        historySession({
+          key: "claude:abc",
+          title: "Auth refactor",
+          already_imported: true,
+          new_turns: 2,
+          thread_id: "thread-existing",
+          project_id: "proj-existing",
+        }),
+      ],
+      truncated: false,
+    }));
+    render(
+      <AgentSetupPage
+        {...setupProps({
+          onScanAgentSessions: onScan,
+          onAdoptAgentSession,
+          onOpenImportedThread,
+          onOpenHistoryThread,
+        })}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Backfill +2" }));
+
+    await waitFor(() =>
+      expect(onAdoptAgentSession).toHaveBeenCalledWith("claude:abc"),
+    );
+    expect(onOpenImportedThread).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("Backfilled 2 messages, no duplicates"),
+    ).toBeInTheDocument();
+    const row = document.querySelector(
+      '[data-session-key="claude:abc"]',
+    ) as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(
+      within(row).getByText("Already in Braid · up to date"),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("6 messages")).toBeInTheDocument();
+    await user.click(within(row).getByRole("button", { name: "Open session" }));
+    expect(onOpenHistoryThread).toHaveBeenCalledWith(
+      "thread-existing",
+      "proj-existing",
+    );
+  });
+
+  it("opens an already imported session without calling adopt", async () => {
+    const user = userEvent.setup();
+    const onAdoptAgentSession = vi.fn();
+    const onOpenHistoryThread = vi.fn();
+    const onScan = vi.fn(async () => ({
+      sessions: [
+        historySession({
+          key: "claude:abc",
+          already_imported: true,
+          new_turns: 0,
+          thread_id: "thread-existing",
+          project_id: "proj-existing",
+        }),
+      ],
+      truncated: false,
+    }));
+    render(
+      <AgentSetupPage
+        {...setupProps({
+          onScanAgentSessions: onScan,
+          onAdoptAgentSession,
+          onOpenHistoryThread,
+        })}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+    expect(
+      screen.getByText("Already in Braid · up to date"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Open session" }));
+    expect(onOpenHistoryThread).toHaveBeenCalledWith(
+      "thread-existing",
+      "proj-existing",
+    );
+    expect(onAdoptAgentSession).not.toHaveBeenCalled();
+  });
+
+  it("shows an inline alert and resets the busy state when adopt fails", async () => {
+    const user = userEvent.setup();
+    const onAdoptAgentSession = vi.fn(async () => {
+      throw new Error("disk is busy");
+    });
+    const onScan = vi.fn(async () => ({
+      sessions: [historySession({ key: "claude:abc", title: "Auth refactor" })],
+      truncated: false,
+    }));
+    render(
+      <AgentSetupPage
+        {...setupProps({
+          onScanAgentSessions: onScan,
+          onAdoptAgentSession,
+        })}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Continue in Braid" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("disk is busy");
+    expect(
+      screen.getByRole("button", { name: "Continue in Braid" }),
+    ).not.toBeDisabled();
+  });
+
+  it("completes setup from the Start button without importing history", async () => {
+    const user = userEvent.setup();
+    const onComplete = vi.fn();
+    render(<AgentSetupPage {...setupProps({ onComplete })} />);
+    await user.click(screen.getByRole("button", { name: "Start with Codex" }));
+    expect(onComplete).toHaveBeenCalledWith({ providerId: "codex" });
+  });
+});
+
+describe("agent session history in the App", () => {
+  it("scans, adopts a fresh session, closes the guide and records completion", async () => {
+    const user = userEvent.setup();
     const client = createFakeClient();
     const providers = [providerRow("codex", "ready")];
     client.store.setHostDescriptor(client.hostId, descriptorFor(providers));
-    client.http.listProjects.mockResolvedValue(importedProjects);
+    const imported = adoptResult({
+      project: { project_id: "proj-imported", root_path: "/work/braid" },
+    });
+    client.http.listProjects.mockResolvedValue([imported.project]);
     installRpc(client, {
       providers: () => providers,
-      scan: () => scan,
-      importSessions: () => importResult,
+      scan: () => ({
+        sessions: [
+          historySession({ key: "claude:abc", title: "Auth refactor" }),
+        ],
+        truncated: false,
+      }),
+      adopt: () => imported,
     });
 
     renderApp(client);
-
     expect(
       await screen.findByRole("heading", { name: "You're set." }),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Find my projects" }));
-
-    expect(
-      await screen.findByText("Import 1 project and its threads"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "From your Claude Code and Codex history · 5 threads selected",
-      ),
-    ).toBeInTheDocument();
-    expect(dispatched(client, "agent_sessions_scan")).toHaveLength(1);
-
-    await user.click(screen.getByRole("button", { name: "Review all 4" }));
-    expect(screen.getByText("1 of 4 selected")).toBeInTheDocument();
-    const otherFolders = screen.getByRole("button", {
-      name: "Other folders (2) · 0 selected",
-    });
-    await user.click(otherFolders);
-    expect(screen.getByRole("checkbox", { name: "Alpha" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(screen.getByRole("checkbox", { name: "Beta" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-    expect(screen.getByRole("checkbox", { name: "Gamma" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-    expect(screen.getByRole("checkbox", { name: "Delta" })).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
-
-    await user.click(screen.getByRole("button", { name: "Select all" }));
-    expect(
-      screen.getByText("Import 4 projects and their threads"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "From your Claude Code and Codex history · 21 threads selected",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Import 4 projects and start" }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Select none" }));
-    expect(
-      screen.getByText("Import projects and their threads"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Start with Codex" }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("checkbox", { name: "Alpha" }));
-    await user.click(screen.getByRole("checkbox", { name: "Beta" }));
-    expect(
-      screen.getByRole("button", { name: "Import 2 projects and start" }),
-    ).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("button", { name: "Import 2 projects and start" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    expect(await screen.findByText("Auth refactor")).toBeInTheDocument();
+    expect(dispatched(client, "agent_sessions_history_scan")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Continue in Braid" }));
 
     await waitFor(() =>
       expect(screen.queryByTestId("agent-setup-page")).not.toBeInTheDocument(),
     );
-    expect(dispatched(client, "agent_sessions_import")).toEqual([
+    expect(dispatched(client, "agent_sessions_history_adopt")).toEqual([
       expect.objectContaining({
-        method: "agent_sessions_import",
-        paths: ["/work/alpha", "/work/beta"],
+        method: "agent_sessions_history_adopt",
+        key: "claude:abc",
       }),
     ]);
+    const state = client.store.getState();
+    expect(state.preferences.agentSetup?.completedAt).toEqual(
+      expect.any(Number),
+    );
     expect(
-      await screen.findByText("Imported 2 projects · 5 threads"),
-    ).toBeInTheDocument();
-    expect(client.store.getState().preferences.composerDefaults).toMatchObject({
-      providerId: "codex",
-      modelId: "codex-model-1",
-      reasoningEffort: "medium",
-    });
-    expect(
-      client.store
-        .getState()
-        .hosts[client.hostId]?.projects.map((entry) => entry.project_id),
-    ).toEqual(expect.arrayContaining(["proj-alpha", "proj-beta"]));
+      state.hosts[client.hostId]?.projects.map((entry) => entry.project_id),
+    ).toContain("proj-imported");
   });
 
-  it("shows an inline error and keeps the guide open when import fails", async () => {
+  it("keeps the guide open with an inline error when adopt fails", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     const providers = [providerRow("codex", "ready")];
@@ -703,58 +1156,23 @@ describe("Projects history import", () => {
     installRpc(client, {
       providers: () => providers,
       scan: () => ({
-        candidates: [
-          candidate({
-            path: "/work/alpha",
-            title: "Alpha",
-            thread_count: 4,
-            last_active_at: Date.now() - DAY_MS,
-          }),
+        sessions: [
+          historySession({ key: "claude:abc", title: "Auth refactor" }),
         ],
         truncated: false,
       }),
-      importSessions: () => {
+      adopt: () => {
         throw new Error("disk is busy");
       },
     });
 
     renderApp(client);
     await screen.findByRole("heading", { name: "You're set." });
-    await user.click(screen.getByRole("button", { name: "Find my projects" }));
-    await screen.findByText("Import 1 project and its threads");
-    await user.click(
-      screen.getByRole("button", { name: "Import 1 project and start" }),
-    );
-
+    await user.click(screen.getByRole("button", { name: "Find sessions" }));
+    await screen.findByText("Auth refactor");
+    await user.click(screen.getByRole("button", { name: "Continue in Braid" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("disk is busy");
     expect(screen.getByTestId("agent-setup-page")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Import 1 project and start" }),
-    ).not.toBeDisabled();
-  });
-
-  it("shows the no-project-history state with a rescan action", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    const providers = [providerRow("codex", "ready")];
-    client.store.setHostDescriptor(client.hostId, descriptorFor(providers));
-    let scans = 0;
-    installRpc(client, {
-      providers: () => providers,
-      scan: () => {
-        scans += 1;
-        return { candidates: [], truncated: false };
-      },
-    });
-
-    renderApp(client);
-    await screen.findByRole("heading", { name: "You're set." });
-    await user.click(screen.getByRole("button", { name: "Find my projects" }));
-    expect(
-      await screen.findByText("No project history found"),
-    ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Scan again" }));
-    await waitFor(() => expect(scans).toBe(2));
   });
 });
 
@@ -872,82 +1290,6 @@ describe("settings and workbench integration", () => {
 });
 
 describe("adversarial review repairs", () => {
-  it("caps default history selection and select-all at 100 projects", async () => {
-    const user = userEvent.setup();
-    const now = Date.now();
-    const candidates = Array.from(
-      { length: MAX_HISTORY_IMPORT_PROJECTS + 5 },
-      (_, index) =>
-        candidate({
-          path: `/work/project-${index + 1}`,
-          title: `Project ${index + 1}`,
-          thread_count: 4,
-          last_active_at: now - DAY_MS,
-          repo: "braid",
-        }),
-    );
-    expect(defaultHistorySelection(candidates, now)).toHaveLength(
-      MAX_HISTORY_IMPORT_PROJECTS,
-    );
-    expect(defaultHistorySelection(candidates, now)[0]).toBe("/work/project-1");
-    expect(defaultHistorySelection(candidates, now).at(-1)).toBe(
-      `/work/project-${MAX_HISTORY_IMPORT_PROJECTS}`,
-    );
-
-    const allImported = candidates.map((entry) => ({
-      ...entry,
-      already_imported: true,
-    }));
-    expect(defaultHistorySelection(allImported, now)).toHaveLength(
-      MAX_HISTORY_IMPORT_PROJECTS,
-    );
-
-    render(
-      <AgentSetupPage
-        providers={[providerRow("codex", "ready")]}
-        onComplete={vi.fn()}
-        onRefreshProviders={vi.fn()}
-        onScanAgentSessions={() => ({ candidates, truncated: false })}
-        onImportAgentSessions={vi.fn()}
-      />,
-    );
-
-    await user.click(screen.getByRole("button", { name: "Find my projects" }));
-    expect(
-      await screen.findByText("Import 100 projects and their threads"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Only the first 100 projects can be imported at a time.",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Import 100 projects and start" }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Review all 105" }));
-    expect(screen.getByText("100 of 105 selected")).toBeInTheDocument();
-
-    const overflow = screen.getByRole("checkbox", { name: "Project 101" });
-    expect(overflow).toHaveAttribute("aria-checked", "false");
-    await user.click(overflow);
-    expect(overflow).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByText("100 of 105 selected")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Select none" }));
-    expect(screen.getByText("0 of 105 selected")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Select all" }));
-    expect(screen.getByText("100 of 105 selected")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("checkbox", { name: "Project 1" }));
-    expect(screen.getByText("99 of 105 selected")).toBeInTheDocument();
-    await user.click(screen.getByRole("checkbox", { name: "Project 101" }));
-    expect(screen.getByText("100 of 105 selected")).toBeInTheDocument();
-    expect(
-      screen.getByRole("checkbox", { name: "Project 101" }),
-    ).toHaveAttribute("aria-checked", "true");
-  });
-
   it("includes error providers in Set up all and advances after retry succeeds", async () => {
     const onRefreshProviders = vi.fn();
     const codexError = providerRow("codex", "error", "probe failed");
@@ -958,7 +1300,7 @@ describe("adversarial review repairs", () => {
         onComplete={vi.fn()}
         onRefreshProviders={onRefreshProviders}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -980,7 +1322,7 @@ describe("adversarial review repairs", () => {
         onComplete={vi.fn()}
         onRefreshProviders={onRefreshProviders}
         onScanAgentSessions={vi.fn()}
-        onImportAgentSessions={vi.fn()}
+        onAdoptAgentSession={vi.fn()}
       />,
     );
 
@@ -1045,62 +1387,6 @@ describe("adversarial review repairs", () => {
       await screen.findByText(
         "No agent is ready. Set one up in Settings → Providers.",
       ),
-    ).toBeInTheDocument();
-  });
-
-  it("uses singular project and thread copy for one imported item", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    const providers = [providerRow("codex", "ready")];
-    client.store.setHostDescriptor(client.hostId, descriptorFor(providers));
-    const importedProject: Project = {
-      ...project(),
-      project_id: "proj-solo",
-      name: "Solo",
-      root_path: "/work/solo",
-    };
-    client.http.listProjects.mockResolvedValue([importedProject]);
-    installRpc(client, {
-      providers: () => providers,
-      scan: () => ({
-        candidates: [
-          candidate({
-            path: "/work/solo",
-            title: "Solo",
-            thread_count: 1,
-            last_active_at: Date.now() - DAY_MS,
-            repo: "solo",
-          }),
-        ],
-        truncated: false,
-      }),
-      importSessions: () => ({
-        projects: [importedProject],
-        imported_projects: 1,
-        imported_threads: 1,
-        skipped_threads: 0,
-      }),
-    });
-
-    renderApp(client);
-    await screen.findByRole("heading", { name: "You're set." });
-    await user.click(screen.getByRole("button", { name: "Find my projects" }));
-    expect(
-      await screen.findByText("Import 1 project and its threads"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "From your Claude Code and Codex history · 1 thread selected",
-      ),
-    ).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("button", { name: "Import 1 project and start" }),
-    );
-    await waitFor(() =>
-      expect(screen.queryByTestId("agent-setup-page")).not.toBeInTheDocument(),
-    );
-    expect(
-      await screen.findByText("Imported 1 project · 1 thread"),
     ).toBeInTheDocument();
   });
 

@@ -20,7 +20,9 @@ use braid_core::runtime::event_bus::{GlobalSubscription, Subscription, thread_st
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::{HostCapabilities, HostDescriptor};
 use braid_protocol::rpc::{
-    AgentSessionProjectCandidate, AgentSessionsImportParams, AgentSessionsImportResult,
+    AgentSessionCandidate, AgentSessionPreviewMessage, AgentSessionProjectCandidate,
+    AgentSessionsHistoryAdoptParams, AgentSessionsHistoryAdoptResult,
+    AgentSessionsHistoryScanResult, AgentSessionsImportParams, AgentSessionsImportResult,
     AgentSessionsScanResult, Command, CommandEnvelope, CommandStatus, EventEnvelope,
     GlobalSubscribeResult, HelloParams, HelloResult, PongResult, ProviderRefreshResult,
     ProviderUpdateCheckResult, ProviderUpdateStartParams, ProviderUpdateStatusParams,
@@ -65,6 +67,8 @@ const ORIGIN_COOLDOWN_MAX_MS: i64 = 300_000;
 const ORIGIN_THROTTLE_CAPACITY: usize = 512;
 /// Largest number of project paths one agent history import request may select.
 const MAX_AGENT_SESSION_IMPORT_PATHS: usize = 100;
+/// Largest accepted `source:session_id` key for one session adoption request.
+const MAX_AGENT_SESSION_ADOPT_KEY_LEN: usize = 512;
 
 static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
 static ORIGIN_THROTTLE: LazyLock<Mutex<OriginFailureThrottle>> =
@@ -665,6 +669,47 @@ async fn handle_request(
                 send(&out, frame).await;
             });
         }
+        "agent_sessions_history_scan" | "agent.sessions_history_scan" => {
+            let state = Arc::clone(state);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let frame = match agent_sessions_history_scan_result(&state).await {
+                    Ok(result) => success(id, json!(result)),
+                    Err(error) => error_frame(id, -32000, error),
+                };
+                send(&out, frame).await;
+            });
+        }
+        "agent_sessions_history_adopt" | "agent.sessions_history_adopt" => {
+            let Ok(params) = serde_json::from_value::<AgentSessionsHistoryAdoptParams>(params)
+            else {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid agent session adopt parameters"),
+                )
+                .await;
+                return;
+            };
+            let key = params.key.trim();
+            if key.is_empty() || key.len() > MAX_AGENT_SESSION_ADOPT_KEY_LEN {
+                send(
+                    out,
+                    error_frame(id, -32602, "invalid agent session adopt parameters"),
+                )
+                .await;
+                return;
+            }
+            let key = key.to_owned();
+            let state = Arc::clone(state);
+            let out = out.clone();
+            tokio::spawn(async move {
+                let frame = match agent_sessions_history_adopt_result(&state, key).await {
+                    Ok(result) => success(id, json!(result)),
+                    Err(error) => error_frame(id, -32000, error),
+                };
+                send(&out, frame).await;
+            });
+        }
         "provider_update_status" | "provider.update_status" => {
             let Some(maintenance) = state.provider_maintenance.as_deref() else {
                 send(
@@ -861,6 +906,219 @@ async fn agent_sessions_import_result(
         imported_projects,
         imported_threads,
         skipped_threads,
+    })
+}
+
+/// Scan local agent histories for individual sessions and annotate each with its Braid thread.
+async fn agent_sessions_history_scan_result(
+    state: &ServerState,
+) -> Result<AgentSessionsHistoryScanResult, String> {
+    let projects = state
+        .storage
+        .list_projects()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut known: HashMap<(String, String), (String, String, u32, i64)> = HashMap::new();
+    for project in projects {
+        let threads = state
+            .storage
+            .list_threads(&project.project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        for thread in threads {
+            let Some(session_id) = thread
+                .provider_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|session_id| !session_id.is_empty())
+            else {
+                continue;
+            };
+            let turns = state
+                .storage
+                .list_turns(&thread.thread_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let turn_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
+            known.insert(
+                (thread.provider.clone(), session_id.to_owned()),
+                (
+                    thread.thread_id.clone(),
+                    project.project_id.clone(),
+                    turn_count,
+                    thread.updated_at,
+                ),
+            );
+        }
+    }
+    let archived_threads = state
+        .storage
+        .list_archived_threads()
+        .await
+        .map_err(|error| error.to_string())?;
+    for thread in archived_threads {
+        let Some(session_id) = thread
+            .provider_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+        else {
+            continue;
+        };
+        let turns = state
+            .storage
+            .list_turns(&thread.thread_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let turn_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
+        known.insert(
+            (thread.provider.clone(), session_id.to_owned()),
+            (
+                thread.thread_id.clone(),
+                thread.project_id.clone(),
+                turn_count,
+                thread.updated_at,
+            ),
+        );
+    }
+    let home = state.home_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let scan = braid_adapters::agent_sessions::scan_agent_history_sessions(&home);
+        let sessions = scan
+            .sessions
+            .into_iter()
+            .map(|candidate| {
+                let known_entry =
+                    known.get(&(candidate.source.clone(), candidate.session_id.clone()));
+                let project_id = known_entry.map(|(_, project_id, _, _)| project_id.clone());
+                let thread_id = known_entry.map(|(thread_id, _, _, _)| thread_id.clone());
+                let already_imported = known_entry.is_some();
+                let new_turns = known_entry
+                    .map(|(_, _, turn_count, thread_updated_at)| {
+                        let diff = candidate.message_count.saturating_sub(*turn_count);
+                        if diff > 0 {
+                            diff
+                        } else if candidate.updated_at.unwrap_or(0) > *thread_updated_at {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                AgentSessionCandidate {
+                    key: candidate.key,
+                    source: candidate.source,
+                    session_id: candidate.session_id,
+                    title: candidate.title,
+                    cwd: candidate.cwd,
+                    branch: candidate.branch,
+                    model: candidate.model,
+                    message_count: candidate.message_count,
+                    subagent_count: candidate.subagent_count,
+                    updated_at: candidate.updated_at,
+                    file_path: candidate.file_path,
+                    resume_command: candidate.resume_command,
+                    preview_messages: candidate
+                        .preview_messages
+                        .into_iter()
+                        .map(|message| AgentSessionPreviewMessage {
+                            role: message.role,
+                            text: message.text,
+                        })
+                        .collect(),
+                    first_prompt: candidate.first_prompt,
+                    resumable: candidate.resumable,
+                    project_id,
+                    thread_id,
+                    already_imported,
+                    new_turns,
+                }
+            })
+            .collect();
+        AgentSessionsHistoryScanResult {
+            sessions,
+            truncated: scan.truncated,
+        }
+    })
+    .await
+    .map_err(|error| format!("agent session scan task failed: {error}"))
+}
+
+/// Adopt one discovered local agent session as a Braid thread, backfilling new turns.
+async fn agent_sessions_history_adopt_result(
+    state: &ServerState,
+    key: String,
+) -> Result<AgentSessionsHistoryAdoptResult, String> {
+    let Some((source, session_id)) = key.split_once(':') else {
+        return Err(format!("transcriptNotFound: invalid session key {key}"));
+    };
+    let source = source.trim();
+    let session_id = session_id.trim();
+    if source.is_empty() || session_id.is_empty() {
+        return Err(format!("transcriptNotFound: invalid session key {key}"));
+    }
+    let source_owned = source.to_owned();
+    let session_owned = session_id.to_owned();
+
+    let home = state.home_dir.clone();
+    let lookup_source = source_owned.clone();
+    let lookup_session = session_owned.clone();
+    let cwd = tokio::task::spawn_blocking(move || {
+        let scan = braid_adapters::agent_sessions::scan_agent_history_sessions(&home);
+        scan.sessions
+            .into_iter()
+            .find(|candidate| {
+                candidate.source == lookup_source && candidate.session_id == lookup_session
+            })
+            .map(|candidate| candidate.cwd)
+    })
+    .await
+    .map_err(|error| format!("agent session scan task failed: {error}"))?;
+    let Some(cwd) = cwd else {
+        return Err("transcriptNotFound: session not found in local history".to_owned());
+    };
+
+    let home = state.home_dir.clone();
+    let read_source = source_owned.clone();
+    let read_session_id = session_owned.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        braid_adapters::agent_sessions::read_agent_history_session(
+            &home,
+            &read_source,
+            &read_session_id,
+        )
+    })
+    .await
+    .map_err(|error| format!("agent session read task failed: {error}"))??;
+
+    let default_model = state
+        .providers
+        .summaries()
+        .into_iter()
+        .find(|summary| summary.provider_id == source_owned)
+        .and_then(|summary| {
+            summary
+                .models
+                .into_iter()
+                .find(|model| !model.model_id.trim().is_empty())
+        })
+        .map(|model| model.model_id.trim().to_owned());
+    let outcome = state
+        .storage
+        .import_agent_history_session(
+            &read.session,
+            &cwd,
+            read.branch.as_deref(),
+            default_model.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(AgentSessionsHistoryAdoptResult {
+        project: outcome.project,
+        thread_id: outcome.thread_id,
+        created_thread: outcome.created_thread,
+        added_turns: outcome.added_turns,
+        total_turns: outcome.total_turns,
     })
 }
 
