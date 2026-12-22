@@ -1436,3 +1436,25 @@ describe("session link interception", () => {
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 });
+
+describe("nested scroll containment", () => {
+  it("stops overscroll on the expanded ThoughtRow body", () => {
+    const { container } = render(
+      <ThoughtRow reasoning="Inspecting the layout." defaultExpanded />,
+    );
+    const body = container.querySelector("details > div");
+    expect(body).toHaveClass("overflow-auto");
+    expect(body).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+  });
+
+  it("stops overscroll on the markdown table wrapper", () => {
+    const { container } = render(
+      <MarkdownText
+        text={["| Name | Value |", "| --- | --- |", "| alpha | 1 |"].join("\n")}
+      />,
+    );
+    const wrapper = container.querySelector(".chat-markdown-table-container");
+    expect(wrapper).toHaveClass("overflow-x-auto");
+    expect(wrapper).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+  });
+});

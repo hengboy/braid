@@ -83,4 +83,97 @@ describe("CodeBlock highlighting", () => {
     expect(secondRequest?.id).not.toBe(firstRequest?.id);
     expect(highlighted()?.textContent).toBe("const a = 1;");
   });
+
+  it("renders one block row per source line before and after tokens arrive", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", ControlledWorker);
+    ControlledWorker.instances.length = 0;
+    const { CodeBlock } = await import("../components/agentic/code-block");
+    const { container } = render(
+      <CodeBlock code={"first line\n\nthird line\n"} language="ts" />,
+    );
+    const pre = container.querySelector("pre");
+    expect(pre).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+    const rowTexts = () =>
+      [...container.querySelectorAll("pre code > span.block")].map(
+        (row) => row.textContent,
+      );
+    expect(rowTexts()).toEqual(["first line", "\n", "third line"]);
+    expect(container.querySelectorAll("pre code > span.block")).toHaveLength(3);
+    const plainMarkup = container.querySelector("pre code")?.innerHTML;
+
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    const worker = ControlledWorker.instances[0];
+    const request = worker?.posted.at(-1);
+    await act(async () => {
+      worker?.onmessage?.({
+        data: {
+          id: request?.id,
+          lines: [
+            [{ content: "first line", color: "#123456" }],
+            [{ content: "" }],
+            [{ content: "third line", color: "#123456" }],
+          ],
+        },
+      } as MessageEvent);
+      await Promise.resolve();
+    });
+
+    expect(rowTexts()).toEqual(["first line", "\n", "third line"]);
+    const rows = [
+      ...container.querySelectorAll<HTMLElement>("pre code > span.block"),
+    ];
+    expect(rows).toHaveLength(3);
+    expect(rows[1]?.textContent).toBe("\n");
+    expect(rows[1]?.querySelector("span")).toBeNull();
+    expect(container.querySelector("pre code > span > span")?.textContent).toBe(
+      "first line",
+    );
+    expect(container.querySelector("pre code")?.innerHTML).not.toBe(
+      plainMarkup,
+    );
+  });
+
+  it("reuses highlighted tokens across remounts without a new worker request", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", ControlledWorker);
+    ControlledWorker.instances.length = 0;
+    const { CodeBlock } = await import("../components/agentic/code-block");
+    const first = render(<CodeBlock code={"const a = 1;\n"} language="ts" />);
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    const worker = ControlledWorker.instances[0];
+    const request = worker?.posted.at(-1);
+    expect(worker?.posted).toHaveLength(1);
+    await act(async () => {
+      worker?.onmessage?.({
+        data: {
+          id: request?.id,
+          lines: [[{ content: "const a = 1;", color: "#123456" }]],
+        },
+      } as MessageEvent);
+      await Promise.resolve();
+    });
+    expect(
+      first.container.querySelector("pre code > span > span")?.textContent,
+    ).toBe("const a = 1;");
+    first.unmount();
+
+    const second = render(<CodeBlock code={"const a = 1;\n"} language="ts" />);
+    expect(
+      second.container.querySelector("pre code > span > span")?.textContent,
+    ).toBe("const a = 1;");
+    expect(worker?.posted).toHaveLength(1);
+  });
+
+  it("renders no rows for an empty source", async () => {
+    const { CodeBlock } = await import("../components/agentic/code-block");
+    const { container } = render(<CodeBlock code={""} />);
+    expect(container.querySelectorAll("pre code > span.block")).toHaveLength(0);
+  });
 });

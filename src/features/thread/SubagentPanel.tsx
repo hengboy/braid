@@ -776,7 +776,7 @@ export function SubagentPanel({
               embedded ? "subagent-tab-scroll" : "virtual-timeline-scroll"
             }
             data-primary-scroll={embedded ? undefined : "true"}
-            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4 [overflow-anchor:none]"
           >
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
               {promptText ? (

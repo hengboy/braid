@@ -1022,10 +1022,36 @@ describe("review workbench, queue and attachments", () => {
     expect(
       container.querySelectorAll('[data-testid="virtual-timeline-scroll"]'),
     ).toHaveLength(1);
+    const scrollElement = screen.getByTestId("virtual-timeline-scroll");
     expect(
-      screen.getByTestId("virtual-timeline-scroll").className,
+      scrollElement.className,
       "the timeline suppresses its own vertical edge bounce",
     ).toContain("overscroll-y-none");
+    expect(
+      scrollElement.className,
+      "the timeline disables native scroll anchoring so the virtualizer owns the viewport",
+    ).toContain("[overflow-anchor:none]");
+  });
+
+  it("disables native scroll anchoring on both virtualized scroll containers", () => {
+    const timelineSources = import.meta.glob(
+      "../features/thread/VirtualTimeline.tsx",
+      { query: "?raw", import: "default", eager: true },
+    ) as Record<string, string>;
+    const subagentSources = import.meta.glob(
+      "../features/thread/SubagentPanel.tsx",
+      { query: "?raw", import: "default", eager: true },
+    ) as Record<string, string>;
+    const timelineSource = Object.values(timelineSources)[0] ?? "";
+    const subagentSource = Object.values(subagentSources)[0] ?? "";
+    expect(
+      timelineSource,
+      "the main timeline scroll element opts out of browser scroll anchoring",
+    ).toMatch(/overflow-y-auto[^"]*\[overflow-anchor:none\]/);
+    expect(
+      subagentSource,
+      "the subagent scroll element opts out of browser scroll anchoring",
+    ).toMatch(/overflow-y-auto[^"]*\[overflow-anchor:none\]/);
   });
 
   it("delegates following to the virtualizer instead of writing scrollTop", () => {
@@ -1491,6 +1517,98 @@ describe("review workbench, queue and attachments", () => {
         "an accepted send also glides to the newest row",
       ).toBe("smooth");
       expect(timeline.scrollTop).toBe(700);
+    } finally {
+      restore();
+    }
+  });
+
+  it("stops an in-flight smooth scroll before restoring or revealing the switched thread", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "stop-1",
+          user_message: { text: "first stop prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "stop-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second stop prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 1000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+
+      timeline.scrollTop = 300;
+      fireEvent.scroll(timeline);
+
+      // First visit to another thread: the instant stop write at the tracked
+      // offset supersedes the previous native glide, then the smooth reveal is
+      // still the final write.
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-b"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(
+        calls.length,
+        "the switch issues an instant stop before the reveal",
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        calls[0]?.behavior,
+        "the first write after the switch stops a native smooth scroll",
+      ).toBe("auto");
+      expect(
+        calls[0]?.top,
+        "the stop write re-issues the virtualizer's tracked offset",
+      ).toBe(300);
+      expect(
+        calls.at(-1)?.behavior,
+        "a first visit still glides to the newest row",
+      ).toBe("smooth");
+      expect(timeline.scrollTop).toBe(700);
+
+      // Returning to a remembered thread: the instant stop precedes the
+      // instant restore, leaving `auto` as the final behavior.
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(
+        calls.length,
+        "the switch issues an instant stop before the restore",
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        calls[0]?.behavior,
+        "the first write after the switch stops a native smooth scroll",
+      ).toBe("auto");
+      expect(
+        calls.at(-1)?.behavior,
+        "a returning thread still restores instantly",
+      ).toBe("auto");
+      expect(timeline.scrollTop).toBe(300);
     } finally {
       restore();
     }

@@ -124,7 +124,7 @@ export function ThoughtRow({
         </span>
       </summary>
       {mountBody ? (
-        <div className="ms-7.5 mt-1.5 mb-1 max-h-96 overflow-auto border-l border-border/50 py-1 pl-3 select-text">
+        <div className="ms-7.5 mt-1.5 mb-1 max-h-96 overflow-auto overscroll-x-contain overscroll-y-none border-l border-border/50 py-1 pl-3 select-text">
           <MarkdownText
             text={reasoning}
             className="text-xs leading-relaxed text-muted-foreground"

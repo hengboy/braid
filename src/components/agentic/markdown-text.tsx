@@ -735,7 +735,7 @@ function buildComponents(
       <InlineCode className={className}>{children}</InlineCode>
     ),
     table: ({ children }) => (
-      <div className="chat-markdown-table-container overflow-x-auto">
+      <div className="chat-markdown-table-container overflow-x-auto overscroll-x-contain overscroll-y-none">
         <table>{children}</table>
       </div>
     ),

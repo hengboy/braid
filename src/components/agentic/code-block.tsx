@@ -36,6 +36,33 @@ const FONT_STYLE_ITALIC = 1;
 const FONT_STYLE_BOLD = 2;
 const FONT_STYLE_UNDERLINE = 4;
 
+/** Bounded cache so remounted code blocks initialize highlighted immediately. */
+const HIGHLIGHT_CACHE_LIMIT = 64;
+const highlightCache = new Map<string, HighlightToken[][]>();
+
+function highlightCacheKey(
+  language: string,
+  source: string,
+  resolved: string,
+): string {
+  return `${resolved}\u0000${language}\u0000${source}`;
+}
+
+function readCachedHighlight(key: string): HighlightToken[][] | undefined {
+  return highlightCache.get(key);
+}
+
+function storeCachedHighlight(key: string, lines: HighlightToken[][]): void {
+  highlightCache.set(key, lines);
+  while (highlightCache.size > HIGHLIGHT_CACHE_LIMIT) {
+    const oldest = highlightCache.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    highlightCache.delete(oldest);
+  }
+}
+
 /** Renders one highlighted source row, falling back to its plain text. */
 export function HighlightedRow({ tokens }: { tokens: HighlightToken[] }) {
   return (
@@ -140,11 +167,15 @@ export function CodeBlock({
   const t = useT();
   const [wrap, setWrap] = useState(false);
   const [copyState, setCopyState] = useState<CopyState>("idle");
-  const [tokens, setTokens] = useState<HighlightToken[][] | null>(null);
   const resetTimerRef = useRef<number | null>(null);
   const resolved = useResolvedTheme();
   const source = useMemo(() => code.replace(/\n$/, ""), [code]);
   const blockKey = useId();
+  const [tokens, setTokens] = useState<HighlightToken[][] | null>(
+    () =>
+      readCachedHighlight(highlightCacheKey(language, source, resolved)) ??
+      null,
+  );
   const label =
     title?.trim() ||
     (language.trim() ? codeLanguageLabel(language) : t("code"));
@@ -159,6 +190,12 @@ export function CodeBlock({
 
   useEffect(() => {
     if (!language.trim() || !source) {
+      return;
+    }
+    const key = highlightCacheKey(language, source, resolved);
+    const cached = readCachedHighlight(key);
+    if (cached) {
+      setTokens(cached);
       return;
     }
     let cancelled = false;
@@ -176,6 +213,9 @@ export function CodeBlock({
         blockKey,
       );
       void request.result.then((lines) => {
+        if (lines) {
+          storeCachedHighlight(key, lines);
+        }
         if (!cancelled && lines) {
           setTokens(lines);
         }
@@ -212,15 +252,22 @@ export function CodeBlock({
   const rows: ReactNode = tokens
     ? tokens.map((line, index) => (
         <span key={index} className="block">
-          {line.length > 0 ? (
+          {line.some((token) => token.content.length > 0) ? (
             <HighlightedRow tokens={line} />
           ) : (
             // Keep one text node per empty row so a blank line still breaks.
+            // Shiki reports blank lines as `[{ content: "" }]` as well as `[]`.
             "\n"
           )}
         </span>
       ))
-    : source;
+    : source
+      ? source.split("\n").map((line, index) => (
+          <span key={index} className="block">
+            {line.length > 0 ? line : "\n"}
+          </span>
+        ))
+      : source;
 
   return (
     <div
@@ -276,7 +323,7 @@ export function CodeBlock({
       </div>
       <pre
         className={cn(
-          "chat-code-scroll bg-transparent px-3.5 py-3 font-mono text-[length:var(--font-size-code)] leading-[1.6] text-foreground/92",
+          "chat-code-scroll bg-transparent px-3.5 py-3 font-mono text-[length:var(--font-size-code)] leading-[1.6] text-foreground/92 overscroll-x-contain overscroll-y-none",
           wrap
             ? "break-words whitespace-pre-wrap"
             : "overflow-x-auto whitespace-pre",

@@ -979,8 +979,14 @@ export function VirtualTimeline({
       restoredThreadRef.current = key;
       // A glide the previous conversation started can still be animating; it
       // would fight the restore below and drag the new conversation to an end
-      // its reader never asked for.
+      // its reader never asked for. `cancelScroll` drops the virtualizer's
+      // reconcile loop, but the browser's native smooth animation keeps running
+      // until another write supersedes it, so re-issue the tracked offset with
+      // instant behavior before restoring or revealing the new thread.
       virtualizer.cancelScroll();
+      virtualizer.scrollToOffset(virtualizer.scrollOffset ?? 0, {
+        behavior: "auto",
+      });
       const memory = scrollMemoriesRef.current.get(key);
       if (memory) {
         lastRevealKeyRef.current = revealKey;
@@ -1673,7 +1679,7 @@ export function VirtualTimeline({
           <div
             ref={scrollRef}
             data-testid="virtual-timeline-scroll"
-            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 sm:px-4 [overflow-anchor:none]"
           >
             <div
               className="relative mx-auto w-full max-w-3xl"
