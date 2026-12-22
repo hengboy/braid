@@ -11,6 +11,7 @@ import { CopyButton } from "@/components/agentic/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -66,9 +67,9 @@ function SkeletonRows({ count = 4 }: { count?: number }) {
   return (
     <div className="flex flex-col gap-2" aria-hidden="true">
       {Array.from({ length: count }, (_, index) => (
-        <div
+        <Skeleton
           key={index}
-          className="h-[62px] animate-pulse rounded-card border border-border bg-surface-muted/60"
+          className="h-[62px] rounded-card border border-border bg-surface-muted/60"
         />
       ))}
     </div>
@@ -278,7 +279,7 @@ function ProviderSetupPanel({
           </Button>
         </div>
         <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Spinner className="size-3.5" />
+          <Spinner size="md" />
           {t("Checking…")}
         </span>
       </div>
@@ -658,7 +659,7 @@ export function AgentSetupPage({
                           {!isReady ? (
                             status === "unknown" ? (
                               <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                                <Spinner className="size-3.5" />
+                                <Spinner size="md" />
                                 {t("Checking…")}
                               </span>
                             ) : (

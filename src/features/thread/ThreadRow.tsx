@@ -414,7 +414,7 @@ export function ThreadRow({
                 ? "unknown"
                 : "idle";
   // A queued or drafted conversation may still be working, so those marks keep
-  // the breathing dot beside them; every other mark replaces it.
+  // the leading status signal beside them; every other mark replaces it.
   const showsLeadingStatusDot =
     mark === null || mark === "queued" || mark === "draft";
   // Running rows spin the same amber ring used everywhere else; stale warning
@@ -585,7 +585,7 @@ export function ThreadRow({
 
   // The leading status slot keeps the same width in every run state so titles
   // align, and holds the mark icon (conflict/waiting/done/interrupted), the
-  // breathing run signal, or a quiet check for idle rows.
+  // run signal, or a quiet check for idle rows.
   const leadingStatus = canPeekError ? null : mark !== null &&
     !showsLeadingStatusDot ? (
     <CardMarkChip

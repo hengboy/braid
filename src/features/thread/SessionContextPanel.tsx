@@ -10,10 +10,8 @@ import type {
 } from "@braid/protocol-ts";
 import {
   Archive,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Circle,
   CircleSlash,
   CloudUpload,
   Eraser,
@@ -37,13 +35,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
+import { StatusIcon } from "@/components/agentic/status-icon";
 import {
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
-import { TerminalRunningIcon } from "@/components/agentic/terminal-running-icon";
 import { Badge } from "@/components/ui/badge";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
@@ -357,10 +356,7 @@ function BackgroundTaskRow({
         className="flex min-w-0 flex-1 cursor-pointer items-start gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
         <span className="mt-0.5 flex shrink-0">
-          <BackgroundTaskStatusIcon
-            status={task.status}
-            className="size-3.5 shrink-0"
-          />
+          <BackgroundTaskStatusIcon status={task.status} size="sm" />
         </span>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex min-w-0 items-center gap-1.5">
@@ -855,7 +851,7 @@ export function SessionContextPanel({
                     data-testid="session-context-changes-loading"
                     className="inline-flex shrink-0"
                   >
-                    <Spinner className="size-3.5 shrink-0 text-accent" />
+                    <Spinner size="md" className="shrink-0" />
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
                     {t("Reading changes…")}
@@ -1134,13 +1130,10 @@ export function SessionContextPanel({
                 className="flex max-h-[176px] flex-col gap-1.5 overflow-hidden px-2.5 pb-1.5"
               >
                 {[84, 66, 73].map((width) => (
-                  <li
-                    key={width}
-                    className="flex animate-pulse items-center gap-1.5"
-                  >
-                    <span className="size-3.5 shrink-0 rounded-full bg-surface-muted" />
-                    <span
-                      className="h-3 rounded bg-surface-muted"
+                  <li key={width} className="flex items-center gap-1.5">
+                    <Skeleton className="size-3.5 shrink-0 rounded-full" />
+                    <Skeleton
+                      className="h-3 rounded"
                       style={{ width: `${width}%` }}
                     />
                   </li>
@@ -1150,7 +1143,7 @@ export function SessionContextPanel({
                 role="status"
                 className="flex items-center gap-1.5 px-2.5 pb-2 text-[0.7rem] text-muted-foreground"
               >
-                <Spinner className="size-3.5 shrink-0 text-accent" />
+                <Spinner size="md" className="shrink-0" />
                 {t("Reading steps…")}
               </p>
             </>
@@ -1200,30 +1193,20 @@ export function SessionContextPanel({
                         data-session-context-step-status={step.status}
                         className="flex min-w-0 items-start gap-1.5 rounded-sm px-1 py-1"
                       >
-                        {step.status === "completed" ? (
-                          <CheckCircle2
-                            role="img"
-                            aria-label={t(statusLabel)}
-                            className="mt-px size-3.5 shrink-0 text-success"
-                          />
-                        ) : step.status === "in_progress" ? (
-                          <Spinner
-                            label={t(statusLabel)}
-                            className="mt-px size-3.5 shrink-0 text-accent"
-                          />
-                        ) : step.status === "unknown" ? (
-                          <TriangleAlert
-                            role="img"
-                            aria-label={t(statusLabel)}
-                            className="mt-px size-3.5 shrink-0 text-warning"
-                          />
-                        ) : (
-                          <Circle
-                            role="img"
-                            aria-label={t(statusLabel)}
-                            className="mt-px size-3.5 shrink-0 text-muted-foreground/70"
-                          />
-                        )}
+                        <StatusIcon
+                          kind={
+                            step.status === "completed"
+                              ? "done"
+                              : step.status === "in_progress"
+                                ? "running"
+                                : step.status === "unknown"
+                                  ? "unknown"
+                                  : "draft"
+                          }
+                          size="sm"
+                          label={t(statusLabel)}
+                          className="mt-px"
+                        />
                         <span
                           className={cn(
                             "min-w-0 flex-1 text-xs font-medium break-words",
@@ -1463,7 +1446,7 @@ export function SessionContextPanel({
                 data-testid="session-context-background-tasks-running"
                 className="shrink-0 gap-1 px-1.5 py-0 text-[0.575rem] leading-[13px]"
               >
-                <TerminalRunningIcon className="size-3" />
+                <StatusIcon kind="running" size="xs" />
                 {t("{count} running", {
                   count: runningBackgroundTasks.length,
                 })}

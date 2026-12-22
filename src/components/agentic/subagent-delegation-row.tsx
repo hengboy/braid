@@ -4,6 +4,7 @@ import { useState } from "react";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { MarkdownText } from "./markdown-text";
+import { SubagentStatusDot, subagentStatusMeta } from "./subagent-row";
 
 function inferDelegationRole(
   title: string,
@@ -106,6 +107,24 @@ export function SubagentDelegationRow({
   const verb = delegationVerb(role, running, t);
   const duration = formatRunDuration(run.started_at, run.finished_at, t);
 
+  const status = subagentStatusMeta(run.status);
+  const statusText =
+    run.status === "completed"
+      ? duration
+        ? t("Done · {duration}", { duration })
+        : t("Done")
+      : t(status.label);
+  const statusClassName =
+    run.status === "running"
+      ? "rounded-full border border-warning/35 bg-warning-surface px-2 py-0.5 text-warning"
+      : run.status === "completed"
+        ? "tabular-nums text-success"
+        : run.status === "failed"
+          ? "text-danger"
+          : run.status === "cancelled"
+            ? "text-warning"
+            : "text-muted-foreground";
+
   const promptPreview =
     prompt.length > 420 ? `${prompt.slice(0, 420)}…` : prompt;
   const resultPreview = run.result_preview?.trim() ?? "";
@@ -155,27 +174,15 @@ export function SubagentDelegationRow({
         </button>
 
         <div className="flex shrink-0 items-center gap-2 pl-2">
-          {running ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/35 bg-accent/12 px-2 py-0.5 text-2xs font-medium text-accent">
-              <span
-                aria-hidden="true"
-                className="size-1.5 rounded-full bg-accent animate-pulse"
-              />
-              <span>{t("Running")}</span>
-            </span>
-          ) : failed ? (
-            <span className="text-2xs font-medium text-danger">
-              {t("Failed")}
-            </span>
-          ) : cancelled ? (
-            <span className="text-2xs font-medium text-warning">
-              {t("Cancelled")}
-            </span>
-          ) : (
-            <span className="text-2xs tabular-nums text-success">
-              {duration ? t("Done · {duration}", { duration }) : t("Done")}
-            </span>
-          )}
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 text-2xs font-medium",
+              statusClassName,
+            )}
+          >
+            <SubagentStatusDot run={run} decorative />
+            <span>{statusText}</span>
+          </span>
           {onOpenSubagent ? (
             <button
               type="button"

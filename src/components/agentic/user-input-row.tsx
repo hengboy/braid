@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
 import { formatMessageTime } from "./message-bubble";
 import { readQuestionnaire } from "./questionnaire-card";
+import { StatusIcon } from "./status-icon";
 
 export type QuestionAnswerItem = {
   text: string;
@@ -104,12 +105,9 @@ export function UserInputPendingRow({
             type="button"
             onClick={onFocusPanel}
             title={t("Focus the question panel below")}
-            className="inline-flex items-center gap-1.5 rounded-full border border-accent/35 bg-accent/12 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/20"
+            className="inline-flex items-center gap-1.5 rounded-full border border-warning/35 bg-warning-surface px-2 py-0.5 text-2xs font-medium text-warning transition-colors hover:bg-warning-surface/80"
           >
-            <span
-              aria-hidden="true"
-              className="size-1.5 rounded-full bg-accent animate-pulse"
-            />
+            <StatusIcon kind="waiting" size="xs" />
             <span>
               {fields.length > 0
                 ? t("Waiting · {count}", { count: fields.length })

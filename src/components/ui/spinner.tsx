@@ -1,30 +1,28 @@
-import { Loader2, LoaderCircle } from "lucide-react";
-import { cn } from "@/lib/utils";
+import {
+  StatusIcon,
+  type StatusIconSize,
+} from "@/components/agentic/status-icon";
 
 export type SpinnerProps = {
   className?: string;
+  /** Accepted for backward compatibility; the loading ring has one shape. */
   circle?: boolean;
   /** Accessible label turned into `role="img"`; omitted hides the spinner. */
   label?: string;
+  size?: StatusIconSize;
 };
 
 /**
- * Shared spinning indicator. The animation lives on the HTML wrapper span so
- * WebKit can composite it instead of repainting the SVG each frame.
+ * Shared loading indicator. It delegates to the unified loading status ring,
+ * which keeps the rotation on a compositor-only CSS transform.
  */
-export function Spinner({ className, circle = false, label }: SpinnerProps) {
-  const Icon = circle ? LoaderCircle : Loader2;
+export function Spinner({ className, label, size = "md" }: SpinnerProps) {
   return (
-    <span
-      aria-hidden={label ? undefined : "true"}
-      aria-label={label}
-      role="img"
-      className={cn(
-        "inline-flex shrink-0 animate-spin will-change-transform",
-        className,
-      )}
-    >
-      <Icon className="size-full" aria-hidden="true" />
-    </span>
+    <StatusIcon
+      kind="loading"
+      size={size}
+      label={label}
+      className={className}
+    />
   );
 }

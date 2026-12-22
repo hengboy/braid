@@ -109,7 +109,7 @@ function DesktopUpdateView({
       body = (
         <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface p-3">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Spinner className="size-4" />
+            <Spinner size="md" />
             <span>{t("Checking for updates…")}</span>
           </div>
           <Badge tone="neutral">{t("Checking")}</Badge>
@@ -185,7 +185,7 @@ function DesktopUpdateView({
         <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-3">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <Spinner className="size-4 text-muted-foreground" />
+              <Spinner size="md" className="text-muted-foreground" />
               <span className="truncate text-sm font-medium text-foreground">
                 {t("Downloading Braid {version}…", {
                   version: phase.info.version,

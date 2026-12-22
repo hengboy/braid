@@ -415,7 +415,7 @@ export function QueueBar({
             >
               {syncing ? (
                 <>
-                  <Spinner circle className="size-3.5" />
+                  <Spinner size="sm" className="shrink-0" />
                   {t("Saving order…")}
                 </>
               ) : (

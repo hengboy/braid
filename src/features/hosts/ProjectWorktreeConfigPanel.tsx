@@ -560,7 +560,7 @@ export function ProjectWorktreeConfigPanel({
 
       {loading ? (
         <p className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Spinner className="size-3.5" />
+          <Spinner size="md" />
           {t("Loading worktree settings…")}
         </p>
       ) : loadError ? (
@@ -760,7 +760,7 @@ export function ProjectWorktreeConfigPanel({
             >
               {saving ? (
                 <>
-                  <Spinner className="size-3" />
+                  <Spinner size="sm" />
                   {t("Saving…")}
                 </>
               ) : (

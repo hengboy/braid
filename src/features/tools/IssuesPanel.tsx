@@ -5,11 +5,11 @@ import { useEffect, useMemo, useState } from "react";
 import { useSessionLinkOpener } from "@/components/agentic/session-link-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
 import { describeError } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { isHttpUrl } from "@/lib/url";
-import { cn } from "@/lib/utils";
 import {
   type AnalysisRunnerResolution,
   parseResearchResponse,
@@ -1098,11 +1098,11 @@ export function IssuesPanel({
           disabled={!available || syncing}
           onClick={() => void sync()}
         >
-          <RefreshCw
-            aria-hidden="true"
-            data-spin={syncing ? "true" : undefined}
-            className={cn("size-3.5", syncing && "animate-spin")}
-          />
+          {syncing ? (
+            <Spinner size="md" />
+          ) : (
+            <RefreshCw aria-hidden="true" className="size-3.5" />
+          )}
           {t("Sync")}
         </Button>
       </div>

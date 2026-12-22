@@ -468,7 +468,7 @@ export function SidebarUpdateCenter({
         )}
       >
         {busy ? (
-          <Spinner className="size-4" />
+          <Spinner size="md" />
         ) : hasError ? (
           <CircleAlert aria-hidden="true" className="size-4" />
         ) : availableCount > 0 || appRestartPending ? (

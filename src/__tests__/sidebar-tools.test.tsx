@@ -2223,10 +2223,7 @@ describe("PR and issue workflow", () => {
     await waitFor(() =>
       expect(syncButton).toHaveAttribute("aria-busy", "true"),
     );
-    expect(syncButton.querySelector("svg")).toHaveAttribute(
-      "data-spin",
-      "true",
-    );
+    expect(syncButton.querySelector(".braid-status-spin")).not.toBeNull();
     release(pullRequests("proj-a", 1));
     await waitFor(() => expect(syncButton).not.toHaveAttribute("aria-busy"));
   });

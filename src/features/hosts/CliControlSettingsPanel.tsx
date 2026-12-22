@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Link2,
-  Loader2,
   Lock,
   ShieldAlert,
   Sparkles,
@@ -13,6 +12,8 @@ import {
 import { useEffect, useState } from "react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { failureOr } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -162,17 +163,17 @@ export function CliControlSettingsPanel({
     return (
       <div aria-busy="true" className="flex flex-col gap-3">
         <span className="sr-only">{t("Loading CLI settings…")}</span>
-        <div className="h-[58px] animate-pulse rounded-card border border-border bg-surface-muted" />
-        <div className="flex animate-pulse flex-col gap-2.5 rounded-card border border-border bg-surface p-3.5">
-          <div className="h-2.5 w-1/4 rounded bg-surface-muted" />
-          <div className="h-2.5 w-3/4 rounded bg-surface-muted" />
-          <div className="h-2.5 w-2/5 rounded bg-surface-muted" />
+        <Skeleton className="h-[58px] rounded-card border border-border bg-surface-muted" />
+        <div className="flex flex-col gap-2.5 rounded-card border border-border bg-surface p-3.5">
+          <Skeleton className="h-2.5 w-1/4 rounded bg-surface-muted" />
+          <Skeleton className="h-2.5 w-3/4 rounded bg-surface-muted" />
+          <Skeleton className="h-2.5 w-2/5 rounded bg-surface-muted" />
         </div>
-        <div className="flex animate-pulse flex-col gap-2.5 rounded-card border border-border bg-surface p-3.5">
-          <div className="h-2.5 w-1/4 rounded bg-surface-muted" />
-          <div className="h-2.5 w-1/2 rounded bg-surface-muted" />
-          <div className="h-2.5 w-3/4 rounded bg-surface-muted" />
-          <div className="h-2.5 w-2/5 rounded bg-surface-muted" />
+        <div className="flex flex-col gap-2.5 rounded-card border border-border bg-surface p-3.5">
+          <Skeleton className="h-2.5 w-1/4 rounded bg-surface-muted" />
+          <Skeleton className="h-2.5 w-1/2 rounded bg-surface-muted" />
+          <Skeleton className="h-2.5 w-3/4 rounded bg-surface-muted" />
+          <Skeleton className="h-2.5 w-2/5 rounded bg-surface-muted" />
         </div>
       </div>
     );
@@ -357,10 +358,7 @@ export function CliControlSettingsPanel({
               >
                 {busy && pendingAction === "disable" ? (
                   <>
-                    <Loader2
-                      aria-hidden="true"
-                      className="size-3.5 animate-spin"
-                    />
+                    <Spinner size="md" />
                     {t("Disabling…")}
                   </>
                 ) : (
@@ -379,10 +377,7 @@ export function CliControlSettingsPanel({
               >
                 {busy && pendingAction === "enable" ? (
                   <>
-                    <Loader2
-                      aria-hidden="true"
-                      className="size-3.5 animate-spin"
-                    />
+                    <Spinner size="md" />
                     {t("Enabling…")}
                   </>
                 ) : (
@@ -427,10 +422,7 @@ export function CliControlSettingsPanel({
                 >
                   {busy && pendingAction === "enable" ? (
                     <>
-                      <Loader2
-                        aria-hidden="true"
-                        className="size-3.5 animate-spin"
-                      />
+                      <Spinner size="md" />
                       {t("Enabling…")}
                     </>
                   ) : (
@@ -509,10 +501,7 @@ export function CliControlSettingsPanel({
             >
               {busy && pendingAction === "install" ? (
                 <>
-                  <Loader2
-                    aria-hidden="true"
-                    className="size-3.5 animate-spin"
-                  />
+                  <Spinner size="md" />
                   {t("Installing…")}
                 </>
               ) : (

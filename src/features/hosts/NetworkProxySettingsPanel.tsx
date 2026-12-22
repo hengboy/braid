@@ -6,13 +6,14 @@ import {
   AlertCircle,
   CheckCircle2,
   Globe,
-  Loader2,
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { failureOr } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -158,8 +159,8 @@ export function NetworkProxySettingsPanel({
         className="flex flex-col gap-3"
       >
         <span className="sr-only">{t("Loading network proxy settings…")}</span>
-        <div className="h-[70px] animate-pulse rounded-card border border-border bg-surface-muted" />
-        <div className="h-[150px] animate-pulse rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[70px] rounded-card border border-border bg-surface-muted" />
+        <Skeleton className="h-[150px] rounded-card border border-border bg-surface-muted" />
       </div>
     );
   }
@@ -264,7 +265,7 @@ export function NetworkProxySettingsPanel({
             onClick={() => void refresh()}
           >
             {busy === "refresh" ? (
-              <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+              <Spinner size="md" />
             ) : (
               <RefreshCw aria-hidden="true" className="size-3.5" />
             )}
@@ -384,9 +385,7 @@ export function NetworkProxySettingsPanel({
             disabled={busy !== null}
             onClick={() => void save()}
           >
-            {busy === "save" ? (
-              <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
-            ) : null}
+            {busy === "save" ? <Spinner size="md" /> : null}
             {t("Save proxy settings")}
           </Button>
         </div>

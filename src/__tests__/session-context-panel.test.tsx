@@ -590,9 +590,11 @@ describe("session context panel", () => {
     const activeText = within(section).getByText("Add the Tasks section");
     expect(activeText).toHaveClass("text-xs", "font-medium");
     expect(activeText).not.toHaveClass("line-through");
-    expect(
-      within(section).getByRole("img", { name: "in progress" }),
-    ).toHaveClass("animate-spin");
+    const activeTodoIcon = within(section).getByRole("img", {
+      name: "in progress",
+    });
+    expect(activeTodoIcon).toHaveAttribute("data-status-ring", "running");
+    expect(activeTodoIcon.querySelector(".braid-status-spin")).not.toBeNull();
     // The per-row status badges are gone; the icon and label carry the status.
     expect(within(section).queryByText("in progress")).toBeNull();
     expect(within(section).queryByText("pending")).toBeNull();
@@ -791,7 +793,7 @@ describe("session context panel", () => {
     );
     expect(
       within(staleActiveRow).getByRole("img", { name: "unknown" }),
-    ).toHaveClass("text-warning");
+    ).toHaveAttribute("data-status-ring", "unknown");
     expect(
       within(panel).queryByRole("img", { name: "in progress" }),
     ).toBeNull();
@@ -838,9 +840,13 @@ describe("session context panel", () => {
       "data-session-context-step-status",
       "in_progress",
     );
+    const retriedActiveIcon = within(activeRow).getByRole("img", {
+      name: "in progress",
+    });
+    expect(retriedActiveIcon).toHaveAttribute("data-status-ring", "running");
     expect(
-      within(activeRow).getByRole("img", { name: "in progress" }),
-    ).toHaveClass("animate-spin");
+      retriedActiveIcon.querySelector(".braid-status-spin"),
+    ).not.toBeNull();
     // The last good list stays visible and the retry never navigates away.
     expect(
       within(contextPanel()).getByTestId("session-context-tasks-count"),
@@ -915,9 +921,13 @@ describe("session context panel", () => {
       "data-session-context-step-status",
       "in_progress",
     );
+    const refreshedActiveIcon = within(activeRow).getByRole("img", {
+      name: "in progress",
+    });
+    expect(refreshedActiveIcon).toHaveAttribute("data-status-ring", "running");
     expect(
-      within(activeRow).getByRole("img", { name: "in progress" }),
-    ).toHaveClass("animate-spin");
+      refreshedActiveIcon.querySelector(".braid-status-spin"),
+    ).not.toBeNull();
     expect(within(activeRow).getByText("Step 6 running")).toBeInTheDocument();
     expect(
       within(contextPanel()).queryByTestId("session-context-tasks-retry"),
@@ -958,9 +968,11 @@ describe("session context panel", () => {
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
+    const tab = within(panel).getByRole("tab", { name: "Live audit" });
+    expect(tab).toBeInTheDocument();
     expect(
-      within(panel).getByRole("tab", { name: "Live audit" }),
-    ).toBeInTheDocument();
+      tab.querySelector('[data-status-ring="running"][data-running-marker]'),
+    ).not.toBeNull();
     expect(screen.getByText("Child evidence")).toBeInTheDocument();
   });
 
@@ -2061,8 +2073,12 @@ describe("session context panel", () => {
       "session-context-background-tasks-running",
     );
     expect(runningBadge).toHaveTextContent("1 running");
+    const runningBadgeRing = runningBadge.querySelector(
+      '[data-status-ring="running"]',
+    );
+    expect(runningBadgeRing).not.toBeNull();
     expect(
-      runningBadge.querySelector("[data-terminal-running-icon]"),
+      runningBadgeRing?.querySelector(".braid-status-spin"),
     ).not.toBeNull();
 
     const body = within(panel).getByTestId(
@@ -2125,7 +2141,11 @@ describe("session context panel", () => {
     expect(
       within(scroll).getByTestId("background-task-status"),
     ).toHaveTextContent("Running");
-    expect(scroll.querySelector("[data-terminal-running-icon]")).not.toBeNull();
+    const runningPaneRing = scroll.querySelector(
+      '[data-status-ring="running"]',
+    );
+    expect(runningPaneRing).not.toBeNull();
+    expect(runningPaneRing?.querySelector(".braid-status-spin")).not.toBeNull();
     expect(scroll).toHaveTextContent("$ pnpm test");
 
     // The completed CLI delegation defaults to the rendered Markdown view.

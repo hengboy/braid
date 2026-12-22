@@ -1,6 +1,7 @@
 import type { BackgroundTaskSummary } from "@braid/protocol-ts";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { BackgroundTaskPane } from "@/features/review/BackgroundTaskPane";
 import {
   backgroundTaskCategoryLabel,
@@ -92,5 +93,34 @@ describe("background task i18n", () => {
       "Script",
     );
     expect(backgroundTaskSourceLabel("provider_job")).toBe("Provider job");
+  });
+});
+
+describe("BackgroundTaskStatusIcon", () => {
+  it("maps every task status onto the shared status ring", () => {
+    const expected = [
+      ["running", "running", true],
+      ["completed", "done", false],
+      ["failed", "failed", false],
+      ["cancelled", "interrupted", false],
+      ["unknown", "unknown", false],
+    ] as const;
+    for (const [status, kind, spinning] of expected) {
+      const { container, unmount } = render(
+        <BackgroundTaskStatusIcon status={status} />,
+      );
+      const root = container.firstElementChild as HTMLElement;
+      expect(root).toHaveAttribute("data-status-ring", kind);
+      expect(root.style.width).toBe("12px");
+      expect(root.querySelector(".braid-status-spin") !== null).toBe(spinning);
+      unmount();
+    }
+
+    const { container } = render(
+      <BackgroundTaskStatusIcon status="running" size="xs" />,
+    );
+    expect((container.firstElementChild as HTMLElement).style.width).toBe(
+      "10px",
+    );
   });
 });
