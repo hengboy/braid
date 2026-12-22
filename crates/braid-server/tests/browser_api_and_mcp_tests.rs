@@ -239,6 +239,7 @@ impl BrowserEngine for FakeBrowserEngine {
                 ..Default::default()
             },
             snapshot: None,
+            effects: None,
         })
     }
 
@@ -2073,6 +2074,14 @@ async fn mcp_browser_act_broadcasts_agent_cursor_on_summary_stream() {
     )
     .await;
     assert_eq!(acted["result"]["isError"], json!(false), "{acted}");
+    let effects = &acted["result"]["structuredContent"]["effects"];
+    assert_eq!(effects["settled"], json!(true), "effects: {effects}");
+    assert_eq!(
+        effects["url"],
+        json!(format!("{BROWSER_ORIGIN}/cursor")),
+        "effects: {effects}"
+    );
+    assert!(effects["console_errors"].is_array(), "effects: {effects}");
 
     let cursor = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -2959,4 +2968,114 @@ async fn rest_browser_grab_and_console_clear_routes_validate_and_respond() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn rest_browser_prompts_memory_saver_and_restore_routes() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    let (status, first) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({ "space_id": space_id, "url": "https://example.com/first" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open first: {first}");
+    let first_id = first["session"]["session_id"]
+        .as_str()
+        .expect("first session")
+        .to_owned();
+    let (status, second) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({ "space_id": space_id, "url": "https://example.com/second" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open second: {second}");
+    let second_id = second["session"]["session_id"]
+        .as_str()
+        .expect("second session")
+        .to_owned();
+
+    // Unauthenticated prompt list is rejected like every other /api/browser route.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/sessions/{first_id}/prompts")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, prompts) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/sessions/{first_id}/prompts")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list prompts: {prompts}");
+    assert_eq!(prompts["prompts"], json!([]));
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{first_id}/prompts/missing/respond"),
+            json!({ "accept": true }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Backdate both tabs beyond four idle hours; only one non-last tab is discarded.
+    let old = braid_core::now_ms() - 5 * 60 * 60 * 1000;
+    for session_id in [&first_id, &second_id] {
+        let mut stored = rig
+            .storage
+            .get_browser_session(session_id)
+            .await
+            .expect("read session")
+            .expect("session exists");
+        stored.updated_at = old;
+        rig.storage
+            .upsert_browser_session(&stored)
+            .await
+            .expect("backdate session");
+    }
+    let (status, swept) = send(
+        &rig,
+        RequestSpec::post_empty(&format!(
+            "/api/browser/spaces/{space_id}/memory-saver/sweep"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sweep: {swept}");
+    let discarded = swept["discarded_session_ids"]
+        .as_array()
+        .expect("discarded ids")
+        .clone();
+    assert_eq!(discarded.len(), 1, "sweep: {swept}");
+    let discarded_id = discarded[0].as_str().expect("discarded id").to_owned();
+    assert!(discarded_id == first_id || discarded_id == second_id);
+
+    let (status, restored) = send(
+        &rig,
+        RequestSpec::post_empty(&format!("/api/browser/sessions/{discarded_id}/restore"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore: {restored}");
+    assert_eq!(restored["session"]["session_id"], json!(discarded_id));
+    assert_ne!(restored["session"]["discarded"], json!(true));
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post_empty("/api/browser/sessions/missing/restore").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

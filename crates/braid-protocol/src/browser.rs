@@ -219,6 +219,123 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Kind of one page-level prompt awaiting a human or agent decision.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserPromptKind {
+        Alert => "alert",
+        Confirm => "confirm",
+        Prompt => "prompt",
+        HttpAuth => "http_auth",
+        Permission => "permission",
+    }
+}
+
+wire_enum! {
+    /// Structured authentication or sign-in page notice detected after an action.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserAuthNoticeKind {
+        HttpAuthError => "http_auth_error",
+        SignInPage => "sign_in_page",
+        NotFoundSignInPrompt => "not_found_sign_in_prompt",
+    }
+}
+
+/// One pending page-level prompt such as a JavaScript dialog or site permission request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPagePrompt {
+    pub prompt_id: String,
+    pub session_id: String,
+    pub kind: BrowserPromptKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub permission: Option<String>,
+    pub created_at: i64,
+}
+
+/// Pending page-level prompts of one browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPromptsResponse {
+    pub prompts: Vec<BrowserPagePrompt>,
+}
+
+/// Response to one pending page-level prompt.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPromptRespondRequest {
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub remember_site: Option<bool>,
+}
+
+/// Idle memory-saver configuration for browser sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserMemorySaverConfig {
+    pub enabled: bool,
+    pub idle_timeout_ms: i64,
+}
+
+impl Default for BrowserMemorySaverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_ms: 4 * 60 * 60 * 1000,
+        }
+    }
+}
+
+/// Structured authentication or sign-in notice detected on a page.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAuthNotice {
+    pub kind: BrowserAuthNoticeKind,
+    pub url: String,
+    pub message: String,
+}
+
+/// Observable page effects summarized after one browser action settles.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserActionEffects {
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub auth_notice: Option<BrowserAuthNotice>,
+    pub console_errors: Vec<String>,
+    pub new_downloads: Vec<String>,
+    pub settled: bool,
+}
+
+wire_enum! {
     /// Structured classification of a browser navigation failure.
     #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
     BrowserNavigationErrorKind {
@@ -358,6 +475,9 @@ pub struct BrowserSession {
     pub muted: bool,
     #[serde(default)]
     pub loading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub discarded: Option<bool>,
     pub status: BrowserSessionStatus,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -919,6 +1039,13 @@ pub enum HostToClient {
         #[ts(optional = nullable)]
         max_height: Option<u32>,
     },
+    PagePrompt {
+        prompt: BrowserPagePrompt,
+    },
+    PagePromptResolved {
+        session_id: String,
+        prompt_id: String,
+    },
     Error {
         code: String,
         message: String,
@@ -1164,6 +1291,9 @@ pub struct BrowserActResponse {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub snapshot: Option<BrowserSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub effects: Option<BrowserActionEffects>,
 }
 
 /// Request body for waiting on a browser page condition.
@@ -1574,6 +1704,9 @@ pub struct BrowserSubagentStep {
     pub origin: String,
     pub status: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub console_errors: Option<Vec<String>>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub screenshot_blob_sha256: Option<String>,
@@ -1623,6 +1756,46 @@ pub struct BrowserSubagentRun {
     pub finished_at: Option<i64>,
 }
 
+/// One deterministic action in a scripted browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentAction {
+    #[serde(alias = "action", alias = "tool", alias = "type")]
+    pub kind: BrowserActionKind,
+    #[serde(
+        default,
+        rename = "ref",
+        alias = "node_ref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable)]
+    pub node_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub select_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub key: Option<String>,
+}
+
 /// Request body for starting one browser subagent run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -1647,7 +1820,16 @@ pub struct StartBrowserSubagentRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub steps: Option<Vec<BrowserSubagentAction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub actions: Option<Vec<BrowserSubagentAction>>,
 }
+
+/// Alias keeping the newer descriptive name usable without breaking existing callers.
+pub type BrowserSubagentStartRequest = StartBrowserSubagentRequest;
 
 /// Request body for sending a follow-up message to a browser subagent run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]

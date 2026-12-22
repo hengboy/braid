@@ -8,24 +8,27 @@ use braid_core::runtime::EventBus;
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode,
-    BrowserApproval, BrowserApprovalActionKind, BrowserApprovalRespondRequest,
-    BrowserApprovalResponse, BrowserApprovalStatus, BrowserApprovalsResponse, BrowserAuditResponse,
-    BrowserCapabilities, BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload,
+    BrowserActionEffects, BrowserActionKind, BrowserActionPermission, BrowserActionResult,
+    BrowserAppearanceMode, BrowserApproval, BrowserApprovalActionKind,
+    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
+    BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
+    BrowserCapabilitiesResponse, BrowserConsoleLevel, BrowserDisplayMode, BrowserDownload,
     BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
     BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
     BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
     BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry,
-    BrowserLocalServersResponse, BrowserNavigateResponse, BrowserNetworkResponse,
-    BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest, BrowserRuntimeInstallStatus,
-    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace,
-    BrowserSpaceResponse, BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
-    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
-    BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
-    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry,
-    BrowserVisitsResponse, BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest,
-    BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    BrowserLocalServersResponse, BrowserMemorySaverConfig, BrowserNavigateResponse,
+    BrowserNetworkResponse, BrowserPagePrompt, BrowserPrepareRuntimeRequest,
+    BrowserPromptRespondRequest, BrowserPromptsResponse, BrowserReleaseControlRequest,
+    BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse, BrowserSpaceStatus,
+    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
+    BrowserSubagentRun, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
+    BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse,
+    BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse,
+    CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind, NavigateBrowserRequest,
     OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
     UpdateBrowserPolicyRequest,
 };
@@ -39,7 +42,7 @@ use uuid::Uuid;
 use crate::audit::BrowserAudit;
 use crate::engine::{
     BrowserDiscovery, BrowserEngine, DownloadEvent, DownloadProgressSink, EngineEvent,
-    LocalCertificateTrustController, NativeWindowBounds, ScreencastConfig,
+    LocalCertificateTrustController, NativeWindowBounds, ScreencastConfig, site_permission_key,
 };
 use crate::error::{BrowserError, BrowserResult};
 use crate::lease::{BrowserLeaseManager, LeaseConfig};
@@ -47,9 +50,11 @@ use crate::local_servers::{
     LOCAL_SERVERS_CACHE_TTL, ProbedLocalServer, candidate_ports, detect_host_listen_ports,
     probe_local_servers, validate_allow_local_server,
 };
+use crate::memory_saver::{MemorySaverCandidate, MemorySaverDecision, MemorySaverPolicy};
 use crate::policy::PolicyEngine;
 use crate::sandbox::{BrowserSandbox, BrowserSandboxConfig};
 use crate::session::{BrowserSessionConfig, BrowserSessionManager};
+pub use crate::snapshot::detect_auth_notice;
 use crate::snapshot::{SnapshotConfig, SnapshotEngine, SnapshotRequest};
 use crate::space::{BrowserSpaceConfig, BrowserSpaceManager};
 
@@ -70,6 +75,7 @@ pub struct BrowserServiceConfig {
     pub lease: LeaseConfig,
     pub snapshot: SnapshotConfig,
     pub sandbox: BrowserSandboxConfig,
+    pub memory_saver: BrowserMemorySaverConfig,
 }
 
 /// In-memory wake-up routing between a persisted browser approval and the action waiting on it.
@@ -177,6 +183,15 @@ pub struct BrowserService {
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
     download_meta: Arc<std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>>,
     event_bus: Arc<std::sync::RwLock<Option<EventBus>>>,
+    memory_saver: MemorySaverPolicy,
+    discarded_sessions: std::sync::Mutex<HashMap<String, (String, String)>>,
+    pending_prompts: Arc<std::sync::Mutex<HashMap<String, Vec<BrowserPagePrompt>>>>,
+    site_permissions: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    prompt_events: tokio::sync::broadcast::Sender<HostToClient>,
+    audio_playing_sessions: std::sync::Mutex<HashSet<String>>,
+    unsaved_edit_sessions: std::sync::Mutex<HashSet<String>>,
+    devtools_sessions: std::sync::Mutex<HashSet<String>>,
+    subagent_step_console_errors: std::sync::Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl BrowserService {
@@ -202,6 +217,11 @@ impl BrowserService {
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let event_bus: Arc<std::sync::RwLock<Option<EventBus>>> =
             Arc::new(std::sync::RwLock::new(None));
+        let pending_prompts: Arc<std::sync::Mutex<HashMap<String, Vec<BrowserPagePrompt>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let site_permissions: Arc<std::sync::Mutex<HashMap<String, bool>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (prompt_events, _) = tokio::sync::broadcast::channel(128);
         if let Some(mut events) = engine.subscribe_events()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -213,6 +233,9 @@ impl BrowserService {
             let allowlist_events = Arc::clone(&session_allowlist);
             let cert_trust_events = Arc::clone(&cert_trust);
             let engine_events = Arc::clone(&engine);
+            let pending_prompts_events = Arc::clone(&pending_prompts);
+            let site_permissions_events = Arc::clone(&site_permissions);
+            let prompt_events_events = prompt_events.clone();
             handle.spawn(async move {
                 loop {
                     match events.recv().await {
@@ -256,6 +279,63 @@ impl BrowserService {
                             )
                             .await;
                         }
+                        Ok(EngineEvent::PagePrompt { prompt }) => {
+                            let remembered = if prompt.kind
+                                == braid_protocol::browser::BrowserPromptKind::Permission
+                            {
+                                let key = site_permission_key(
+                                    prompt.origin.as_deref().unwrap_or_default(),
+                                    prompt.permission.as_deref(),
+                                    prompt.kind,
+                                );
+                                site_permissions_events
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .get(&key)
+                                    .copied()
+                            } else {
+                                None
+                            };
+                            if let Some(accept) = remembered {
+                                let request = BrowserPromptRespondRequest {
+                                    accept,
+                                    ..Default::default()
+                                };
+                                let _ = engine_events
+                                    .respond_prompt(&prompt.session_id, &prompt.prompt_id, &request)
+                                    .await;
+                                let _ =
+                                    prompt_events_events.send(HostToClient::PagePromptResolved {
+                                        session_id: prompt.session_id.clone(),
+                                        prompt_id: prompt.prompt_id.clone(),
+                                    });
+                            } else {
+                                pending_prompts_events
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .entry(prompt.session_id.clone())
+                                    .or_default()
+                                    .push(prompt.clone());
+                                let _ =
+                                    prompt_events_events.send(HostToClient::PagePrompt { prompt });
+                            }
+                        }
+                        Ok(EngineEvent::PagePromptResolved {
+                            session_id,
+                            prompt_id,
+                        }) => {
+                            if let Some(prompts) = pending_prompts_events
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .get_mut(&session_id)
+                            {
+                                prompts.retain(|prompt| prompt.prompt_id != prompt_id);
+                            }
+                            let _ = prompt_events_events.send(HostToClient::PagePromptResolved {
+                                session_id,
+                                prompt_id,
+                            });
+                        }
                         Ok(EngineEvent::SessionClosed { session_id, .. })
                         | Ok(EngineEvent::TargetDestroyed {
                             session_id: Some(session_id),
@@ -265,6 +345,10 @@ impl BrowserService {
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner())
                                 .retain(|(sid, _, _)| sid != &session_id);
+                            pending_prompts_events
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .remove(&session_id);
                             if cert_trust_events.on_session_closed(&session_id) {
                                 let _ = engine_events
                                     .set_ignore_certificate_errors(&session_id, false)
@@ -278,6 +362,7 @@ impl BrowserService {
                 }
             });
         }
+        let memory_saver = MemorySaverPolicy::new(config.memory_saver.clone());
         Self {
             storage,
             engine,
@@ -299,6 +384,15 @@ impl BrowserService {
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
             download_meta,
             event_bus,
+            memory_saver,
+            discarded_sessions: std::sync::Mutex::new(HashMap::new()),
+            pending_prompts,
+            site_permissions,
+            prompt_events,
+            audio_playing_sessions: std::sync::Mutex::new(HashSet::new()),
+            unsaved_edit_sessions: std::sync::Mutex::new(HashSet::new()),
+            devtools_sessions: std::sync::Mutex::new(HashSet::new()),
+            subagent_step_console_errors: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -645,7 +739,8 @@ impl BrowserService {
 
     /// Look up one browser session.
     pub async fn get_session(&self, session_id: &str) -> BrowserResult<BrowserSession> {
-        self.sessions.get_session(session_id).await
+        let session = self.sessions.get_session(session_id).await?;
+        Ok(self.overlay_discarded(session))
     }
 
     /// List browser sessions.
@@ -653,7 +748,329 @@ impl BrowserService {
         &self,
         space_id: Option<&str>,
     ) -> BrowserResult<Vec<BrowserSession>> {
-        self.sessions.list_sessions(space_id).await
+        let sessions = self.sessions.list_sessions(space_id).await?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| self.overlay_discarded(session))
+            .collect())
+    }
+
+    fn overlay_discarded(&self, mut session: BrowserSession) -> BrowserSession {
+        let discarded = self
+            .discarded_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&session.session_id);
+        if discarded {
+            session.discarded = Some(true);
+        }
+        session
+    }
+
+    /// Pending page-level prompts of one session.
+    pub async fn list_prompts(&self, session_id: &str) -> BrowserResult<BrowserPromptsResponse> {
+        self.sessions.get_session(session_id).await?;
+        let prompts = self
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(BrowserPromptsResponse { prompts })
+    }
+
+    /// Respond to one pending page-level prompt and remember a site permission when asked.
+    pub async fn respond_prompt(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        request: &BrowserPromptRespondRequest,
+    ) -> BrowserResult<()> {
+        self.sessions.get_session(session_id).await?;
+        let prompt = {
+            let prompts = self
+                .pending_prompts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            prompts
+                .get(session_id)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.prompt_id == prompt_id)
+                        .cloned()
+                })
+                .ok_or_else(|| BrowserError::NotFound(format!("page prompt `{prompt_id}`")))?
+        };
+        self.engine
+            .respond_prompt(session_id, prompt_id, request)
+            .await?;
+        if request.remember_site.unwrap_or(false) {
+            let key = site_permission_key(
+                prompt.origin.as_deref().unwrap_or_default(),
+                prompt.permission.as_deref(),
+                prompt.kind,
+            );
+            self.site_permissions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(key, request.accept);
+        }
+        {
+            let mut prompts = self
+                .pending_prompts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(entries) = prompts.get_mut(session_id) {
+                entries.retain(|entry| entry.prompt_id != prompt_id);
+                if entries.is_empty() {
+                    prompts.remove(session_id);
+                }
+            }
+        }
+        let _ = self.prompt_events.send(HostToClient::PagePromptResolved {
+            session_id: session_id.to_owned(),
+            prompt_id: prompt_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Subscribe to browser WebSocket page-prompt frames emitted by this service.
+    pub fn subscribe_prompt_events(&self) -> tokio::sync::broadcast::Receiver<HostToClient> {
+        self.prompt_events.subscribe()
+    }
+
+    /// Look up one remembered site permission decision.
+    pub fn remembered_site_permission(
+        &self,
+        origin: &str,
+        permission: Option<&str>,
+        kind: braid_protocol::browser::BrowserPromptKind,
+    ) -> Option<bool> {
+        let key = site_permission_key(origin, permission, kind);
+        self.site_permissions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&key)
+            .copied()
+    }
+
+    /// Mark whether a session is currently playing unmuted audio.
+    pub fn set_audio_playing(&self, session_id: &str, playing: bool) {
+        let mut playing_set = self
+            .audio_playing_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if playing {
+            playing_set.insert(session_id.to_owned());
+        } else {
+            playing_set.remove(session_id);
+        }
+    }
+
+    /// Mark whether a session currently holds unsaved form edits.
+    pub fn set_unsaved_edits(&self, session_id: &str, unsaved: bool) {
+        let mut edits = self
+            .unsaved_edit_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if unsaved {
+            edits.insert(session_id.to_owned());
+        } else {
+            edits.remove(session_id);
+        }
+    }
+
+    /// Remember console errors observed for one subagent step in this process.
+    pub(crate) fn set_subagent_step_console_errors(&self, step_id: &str, errors: Vec<String>) {
+        if errors.is_empty() {
+            return;
+        }
+        self.subagent_step_console_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(step_id.to_owned(), errors);
+    }
+
+    /// Recover console errors recorded for one subagent step.
+    pub(crate) fn subagent_step_console_errors(&self, step_id: &str) -> Option<Vec<String>> {
+        self.subagent_step_console_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(step_id)
+            .cloned()
+    }
+
+    /// Mark whether DevTools is currently attached to a session.
+    pub fn set_devtools_attached(&self, session_id: &str, attached: bool) {
+        let mut sessions = self
+            .devtools_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if attached {
+            sessions.insert(session_id.to_owned());
+        } else {
+            sessions.remove(session_id);
+        }
+    }
+
+    fn session_has_pending_prompt(&self, session_id: &str) -> bool {
+        self.pending_prompts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .is_some_and(|prompts| !prompts.is_empty())
+    }
+
+    /// Discard every idle, unprotected session across all spaces.
+    pub async fn discard_idle_sessions(&self, now_ms: i64) -> BrowserResult<Vec<String>> {
+        self.discard_idle_sessions_in_space(None, now_ms).await
+    }
+
+    /// Discard every idle, unprotected session of one space (or the whole host when `None`).
+    pub async fn discard_idle_sessions_in_space(
+        &self,
+        space_id: Option<&str>,
+        now_ms: i64,
+    ) -> BrowserResult<Vec<String>> {
+        let sessions = self.sessions.list_sessions(space_id).await?;
+        let pending_approvals: HashSet<String> = self
+            .storage
+            .list_browser_approvals(None, Some(BrowserApprovalStatus::Pending))
+            .await?
+            .into_iter()
+            .map(|approval| approval.session_id)
+            .collect();
+        let mut active_counts: HashMap<String, usize> = HashMap::new();
+        for session in &sessions {
+            let already_discarded = self
+                .discarded_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains_key(&session.session_id);
+            if !already_discarded
+                && !matches!(
+                    session.status,
+                    BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+                )
+            {
+                *active_counts.entry(session.space_id.clone()).or_default() += 1;
+            }
+        }
+        let mut ordered = sessions;
+        ordered.sort_by_key(|session| (session.updated_at, session.session_id.clone()));
+        let mut discarded = Vec::new();
+        for session in ordered {
+            let already_discarded = self
+                .discarded_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains_key(&session.session_id);
+            if already_discarded
+                || matches!(
+                    session.status,
+                    BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+                )
+            {
+                continue;
+            }
+            let lease = self.leases.get_lease(&session.session_id).await?;
+            let active_agent_lease = lease.is_some_and(|lease| {
+                lease.owner_kind == LeaseOwnerKind::Agent
+                    && lease.status == braid_protocol::browser::LeaseStatus::Active
+                    && lease.expires_at > now_ms
+            });
+            let audio_playing = !session.muted
+                && self
+                    .audio_playing_sessions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .contains(&session.session_id);
+            let has_unsaved_edits = self
+                .unsaved_edit_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(&session.session_id);
+            let devtools_attached = self
+                .devtools_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(&session.session_id);
+            let active_tabs_in_space = active_counts.get(&session.space_id).copied().unwrap_or(0);
+            let candidate = MemorySaverCandidate {
+                session_id: session.session_id.clone(),
+                last_active_at: session.updated_at,
+                discarded: false,
+                active_agent_lease,
+                audio_playing,
+                pending_prompt: self.session_has_pending_prompt(&session.session_id),
+                pending_approval: pending_approvals.contains(&session.session_id),
+                has_unsaved_edits,
+                devtools_attached,
+                active_tabs_in_space,
+            };
+            match self.memory_saver.evaluate(&candidate, now_ms) {
+                MemorySaverDecision::Discard => {
+                    if let Err(error) = self.engine.discard_session(&session.session_id).await {
+                        tracing::debug!(%error, session_id = %session.session_id, "memory saver discard failed");
+                        continue;
+                    }
+                    self.discarded_sessions
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .insert(
+                            session.session_id.clone(),
+                            (session.url.clone(), session.title.clone()),
+                        );
+                    if let Some(count) = active_counts.get_mut(&session.space_id) {
+                        *count = count.saturating_sub(1);
+                    }
+                    let mut stored = session.clone();
+                    stored.updated_at = now_ms;
+                    let mut published = self
+                        .storage
+                        .upsert_browser_session(&stored)
+                        .await
+                        .unwrap_or(stored);
+                    published.discarded = Some(true);
+                    self.publish(ServerEvent::BrowserSessionUpdated { session: published });
+                    discarded.push(session.session_id);
+                }
+                MemorySaverDecision::Skip(_) => {}
+            }
+        }
+        Ok(discarded)
+    }
+
+    /// Restore a previously discarded session to its saved page.
+    pub async fn restore_session(&self, session_id: &str) -> BrowserResult<BrowserSession> {
+        let mut session = self.sessions.get_session(session_id).await?;
+        let saved = self
+            .discarded_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        let Some((url, _title)) = saved else {
+            return Ok(session);
+        };
+        let restore_url = if url.trim().is_empty() {
+            session.url.clone()
+        } else {
+            url
+        };
+        if !restore_url.is_empty() {
+            session.url = restore_url.clone();
+        }
+        session.status = BrowserSessionStatus::Active;
+        session.updated_at = braid_core::now_ms();
+        let mut restored = self.storage.upsert_browser_session(&session).await?;
+        let _ = self.engine.restore_session(session_id, &restore_url).await;
+        restored.discarded = Some(false);
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: restored.clone(),
+        });
+        Ok(restored)
     }
 
     /// Close one browser session and revoke its lease.
@@ -675,6 +1092,23 @@ impl BrowserService {
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(session_id);
         self.clear_session_allowlist(session_id);
+        self.discarded_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        self.pending_prompts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+        for set in [
+            &self.audio_playing_sessions,
+            &self.unsaved_edit_sessions,
+            &self.devtools_sessions,
+        ] {
+            set.lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(session_id);
+        }
         if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
             self.publish(ServerEvent::BrowserSessionUpdated { session });
         }
@@ -1560,6 +1994,20 @@ impl BrowserService {
             )
             .await?
         };
+        let before_console_ids: HashSet<String> = self
+            .audit
+            .list_console(session_id)
+            .into_iter()
+            .map(|entry| entry.entry_id)
+            .collect();
+        let before_download_ids: HashSet<String> = self
+            .storage
+            .list_browser_downloads(session_id, 200)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|download| download.download_id)
+            .collect();
         let mut response = self.sessions.act(session_id, request).await?;
         let origin = origin_of(&session.url);
         let facts = response.action.host_facts.clone();
@@ -1592,18 +2040,99 @@ impl BrowserService {
             });
         }
         response.action = audited;
+        let mut effective_session = session.clone();
         if let Some(final_url) = facts.final_url.clone()
             && !final_url.is_empty()
             && final_url != session.url
         {
             let mut updated = session.clone();
-            updated.url = final_url;
+            updated.url = final_url.clone();
             updated.updated_at = braid_core::now_ms();
             if let Ok(persisted) = self.storage.upsert_browser_session(&updated).await {
-                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+                self.publish(ServerEvent::BrowserSessionUpdated {
+                    session: persisted.clone(),
+                });
+                effective_session = persisted;
+            } else {
+                effective_session = updated;
             }
+        } else if let Ok(Some(persisted)) = self.storage.get_browser_session(session_id).await {
+            effective_session = persisted;
         }
+        response.effects = Some(
+            self.settle_action_effects(
+                session_id,
+                &effective_session,
+                &before_console_ids,
+                &before_download_ids,
+            )
+            .await,
+        );
         Ok(response)
+    }
+
+    async fn settle_action_effects(
+        &self,
+        session_id: &str,
+        session: &BrowserSession,
+        before_console_ids: &HashSet<String>,
+        before_download_ids: &HashSet<String>,
+    ) -> BrowserActionEffects {
+        // Let the engine event pump record console entries emitted right before the action
+        // returned so they are attributed to this action window.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let console_errors: Vec<String> = self
+            .audit
+            .list_console(session_id)
+            .into_iter()
+            .filter(|entry| {
+                entry.level == BrowserConsoleLevel::Error
+                    && !before_console_ids.contains(&entry.entry_id)
+            })
+            .map(|entry| entry.text)
+            .collect();
+        let new_downloads: Vec<String> = self
+            .storage
+            .list_browser_downloads(session_id, 200)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|download| download.download_id)
+            .filter(|download_id| !before_download_ids.contains(download_id))
+            .collect();
+        let network = self.audit.list_network(session_id);
+        let http_status = network
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.status.is_some()
+                    && (entry.url == session.url
+                        || entry.resource_type.eq_ignore_ascii_case("document"))
+            })
+            .and_then(|entry| entry.status);
+        let snapshot_text = self
+            .last_snapshots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .map(|snapshot| snapshot.text_excerpt.clone())
+            .unwrap_or_default();
+        let auth_notice = detect_auth_notice(
+            &session.url,
+            http_status,
+            &format!("{} {}", session.title, snapshot_text),
+        );
+        let pending_prompt = self.session_has_pending_prompt(session_id);
+        BrowserActionEffects {
+            url: session.url.clone(),
+            title: session.title.clone(),
+            http_status,
+            auth_notice,
+            console_errors,
+            new_downloads,
+            settled: !session.loading && !pending_prompt,
+        }
     }
 
     /// Execute one human pointer/keyboard input event coming from the workbench stream.

@@ -26,12 +26,13 @@ use braid_protocol::browser::{
     BrowserCapabilities, BrowserConsoleEntry, BrowserConsoleLevel, BrowserDisplayMode,
     BrowserDownloadStatus, BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
     BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse,
-    BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPolicy,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
+    BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPagePrompt,
+    BrowserPolicy, BrowserPromptKind, BrowserPromptRespondRequest, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
     BrowserUploadSubmitRequest, BrowserViewportRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    CreateBrowserSpaceRequest, HostToClient, NavigateBrowserRequest, OpenBrowserSessionRequest,
+    PolicyDecision, StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
@@ -68,6 +69,9 @@ struct FakeEngine {
     grab_png: Mutex<Option<Vec<u8>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     counter: AtomicUsize,
+    prompt_responses: Mutex<Vec<(String, String, BrowserPromptRespondRequest)>>,
+    act_final_url: Mutex<Option<String>>,
+    console_errors_on_act: Mutex<Vec<String>>,
 }
 
 impl Default for FakeEngine {
@@ -101,6 +105,9 @@ impl Default for FakeEngine {
             grab_png: Mutex::new(None),
             events_tx,
             counter: AtomicUsize::new(0),
+            prompt_responses: Mutex::new(Vec::new()),
+            act_final_url: Mutex::new(None),
+            console_errors_on_act: Mutex::new(Vec::new()),
         }
     }
 }
@@ -290,6 +297,35 @@ impl BrowserEngine for FakeEngine {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(text.clone());
         }
+        let console_errors = self
+            .console_errors_on_act
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        for (index, text) in console_errors.into_iter().enumerate() {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::ConsoleEntry(BrowserConsoleEntry {
+                    entry_id: format!("act-console-{index}-{}", braid_core::now_ms()),
+                    session_id: session_id.to_owned(),
+                    level: BrowserConsoleLevel::Error,
+                    text,
+                    url: None,
+                    line: None,
+                    column: None,
+                    timestamp: braid_core::now_ms(),
+                }));
+        }
+        let final_url = self
+            .act_final_url
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let facts = BrowserHostFacts {
+            facts: vec!["fake upload".to_owned()],
+            final_url: final_url.clone(),
+            ..Default::default()
+        };
         Ok(BrowserActResponse {
             action: BrowserAction {
                 action_id: "fake-action".to_owned(),
@@ -298,13 +334,11 @@ impl BrowserEngine for FakeEngine {
                 tool: "browser_act".to_owned(),
                 action_kind: request.kind,
                 result_status: BrowserActionResult::Ok,
-                host_facts: BrowserHostFacts {
-                    facts: vec!["fake upload".to_owned()],
-                    ..Default::default()
-                },
+                host_facts: facts,
                 ..Default::default()
             },
             snapshot: None,
+            effects: None,
         })
     }
 
@@ -561,6 +595,19 @@ impl BrowserEngine for FakeEngine {
     }
 
     async fn open_native_window(&self, _session_id: &str) -> braid_browser::BrowserResult<()> {
+        Ok(())
+    }
+
+    async fn respond_prompt(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        request: &BrowserPromptRespondRequest,
+    ) -> braid_browser::BrowserResult<()> {
+        self.prompt_responses
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), prompt_id.to_owned(), request.clone()));
         Ok(())
     }
 
@@ -1208,6 +1255,8 @@ async fn human_start_subagent_never_emits_agent_opened_signal() {
                 task: "Summarize the active page".to_owned(),
                 url: None,
                 max_steps: None,
+                steps: None,
+                actions: None,
             },
             "human",
         )
@@ -1268,6 +1317,8 @@ async fn agent_start_subagent_emits_agent_opened_signal_with_space_project_id() 
                 task: "Summarize the active page".to_owned(),
                 url: None,
                 max_steps: None,
+                steps: None,
+                actions: None,
             },
             "e2e-agent",
         )
@@ -2960,4 +3011,237 @@ async fn update_policy_refreshes_policy_and_space_updated_at() {
         .space;
     assert!(updated.policy.updated_at > 0);
     assert_eq!(updated.policy.updated_at, updated.updated_at);
+}
+
+#[tokio::test]
+async fn page_prompt_events_enqueue_respond_and_broadcast_resolution() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let mut prompt_frames = service.subscribe_prompt_events();
+    let prompt = BrowserPagePrompt {
+        prompt_id: "prompt-dialog-1".to_owned(),
+        session_id: session.session_id.clone(),
+        kind: BrowserPromptKind::Prompt,
+        message: "Your name?".to_owned(),
+        default_value: Some("Ada".to_owned()),
+        origin: Some("https://app.example.com".to_owned()),
+        permission: None,
+        created_at: braid_core::now_ms(),
+    };
+    let _ = engine.events_tx.send(EngineEvent::PagePrompt {
+        prompt: prompt.clone(),
+    });
+    let frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match prompt_frames.recv().await {
+                Ok(frame) => return frame,
+                Err(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("page prompt frame broadcast");
+    assert_eq!(
+        frame,
+        HostToClient::PagePrompt {
+            prompt: prompt.clone()
+        }
+    );
+    let listed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let response = service
+                .list_prompts(&session.session_id)
+                .await
+                .expect("list prompts");
+            if !response.prompts.is_empty() {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("prompt enqueued");
+    assert_eq!(listed.prompts, vec![prompt.clone()]);
+
+    service
+        .respond_prompt(
+            &session.session_id,
+            &prompt.prompt_id,
+            &BrowserPromptRespondRequest {
+                accept: true,
+                prompt_text: Some("Grace".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("respond prompt");
+    assert!(
+        service
+            .list_prompts(&session.session_id)
+            .await
+            .expect("list prompts")
+            .prompts
+            .is_empty()
+    );
+    let recorded = engine
+        .prompt_responses
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, session.session_id);
+    assert_eq!(recorded[0].1, prompt.prompt_id);
+    assert!(recorded[0].2.accept);
+    assert_eq!(recorded[0].2.prompt_text.as_deref(), Some("Grace"));
+    let resolved = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match prompt_frames.recv().await {
+                Ok(HostToClient::PagePromptResolved {
+                    session_id,
+                    prompt_id,
+                }) => return (session_id, prompt_id),
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("prompt resolved frame");
+    assert_eq!(resolved, (session.session_id.clone(), prompt.prompt_id));
+
+    let missing = service
+        .respond_prompt(
+            &session.session_id,
+            "missing-prompt",
+            &BrowserPromptRespondRequest::default(),
+        )
+        .await
+        .expect_err("missing prompt rejected");
+    assert!(matches!(missing, BrowserError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn act_as_returns_action_effects_with_auth_notice_and_console_errors() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let lease = service
+        .acquire_control(&session.session_id, "agent-1", false, Some(60_000))
+        .await
+        .expect("lease acquired")
+        .lease
+        .expect("lease present");
+    *engine
+        .act_final_url
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) =
+        Some("https://app.example.com/login?next=/dashboard".to_owned());
+    *engine
+        .console_errors_on_act
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) =
+        vec!["TypeError: cannot read properties of undefined".to_owned()];
+
+    let response = service
+        .act_as(
+            &session.session_id,
+            &BrowserActRequest {
+                fencing_token: lease.fencing_token,
+                kind: BrowserActionKind::Click,
+                x: Some(10.0),
+                y: Some(20.0),
+                ..Default::default()
+            },
+            "agent-1",
+            "mcp.browser_act",
+        )
+        .await
+        .expect("act succeeds");
+    let effects = response.effects.expect("effects populated");
+    assert_eq!(effects.url, "https://app.example.com/login?next=/dashboard");
+    assert!(effects.settled);
+    assert_eq!(effects.console_errors.len(), 1);
+    assert!(
+        effects.console_errors[0].contains("TypeError: cannot read properties of undefined"),
+        "console errors: {:?}",
+        effects.console_errors
+    );
+    let notice = effects.auth_notice.expect("login path auth notice");
+    assert_eq!(
+        notice.kind,
+        braid_protocol::browser::BrowserAuthNoticeKind::SignInPage
+    );
+    assert!(notice.url.contains("/login"));
+}
+
+#[tokio::test]
+async fn memory_saver_sweep_discards_only_old_non_last_tab_and_restores() {
+    let (_dir, service, engine, storage) = service_rig().await;
+    let policy = BrowserPolicy {
+        default_read: PolicyDecision::Allow,
+        default_execute: PolicyDecision::Allow,
+        default_upload: PolicyDecision::Allow,
+        ..Default::default()
+    };
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-memory".to_owned()),
+            name: "Memory".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: Some(policy),
+        })
+        .await
+        .expect("space")
+        .space;
+    let first = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            url: Some("https://app.example.com/first".to_owned()),
+        })
+        .await
+        .expect("first session");
+    let second = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            url: Some("https://app.example.com/second".to_owned()),
+        })
+        .await
+        .expect("second session");
+    let old = braid_core::now_ms() - 5 * 60 * 60 * 1000;
+    for session in [&first, &second] {
+        let mut stored = storage
+            .get_browser_session(&session.session_id)
+            .await
+            .expect("read")
+            .expect("exists");
+        stored.updated_at = old;
+        storage
+            .upsert_browser_session(&stored)
+            .await
+            .expect("backdate");
+    }
+    let now = braid_core::now_ms();
+    let discarded = service.discard_idle_sessions(now).await.expect("sweep");
+    assert_eq!(discarded.len(), 1, "only one of two idle tabs is discarded");
+    let kept_id = if discarded[0] == first.session_id {
+        second.session_id.clone()
+    } else {
+        first.session_id.clone()
+    };
+    let kept = service.get_session(&kept_id).await.expect("kept");
+    assert_ne!(kept.discarded, Some(true));
+    let discarded_session = service.get_session(&discarded[0]).await.expect("discarded");
+    assert_eq!(discarded_session.discarded, Some(true));
+    let restored = service
+        .restore_session(&discarded[0])
+        .await
+        .expect("restore");
+    assert_ne!(restored.discarded, Some(true));
+    let engine_sessions = engine
+        .sessions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .len();
+    assert_eq!(engine_sessions, 2);
 }

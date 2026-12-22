@@ -4,8 +4,9 @@
 use std::time::Instant;
 
 use braid_protocol::browser::{
-    BrowserActionPermission, BrowserHostFacts, BrowserScreenshotRequest, BrowserSessionStatus,
-    BrowserSpace, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRun,
+    BrowserActRequest, BrowserActionKind, BrowserActionPermission, BrowserHostFacts,
+    BrowserScreenshotRequest, BrowserSessionStatus, BrowserSpace, BrowserSubagentAction,
+    BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRun,
     BrowserSubagentRunsResponse, BrowserSubagentStatus, BrowserSubagentStep, LeaseOwnerKind,
     LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
     StartBrowserSubagentRequest,
@@ -111,7 +112,27 @@ impl BrowserSubagentManager {
         service.publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() });
 
         let target = target_url(request.url.as_deref(), &request.task);
-        let outcome = if target.is_some() {
+        let scripted = request
+            .steps
+            .clone()
+            .filter(|actions| !actions.is_empty())
+            .or_else(|| {
+                request
+                    .actions
+                    .clone()
+                    .filter(|actions| !actions.is_empty())
+            });
+        let outcome = if let Some(actions) = scripted {
+            run_steps(
+                service,
+                &mut run,
+                &space,
+                &actions,
+                target,
+                request.max_steps,
+            )
+            .await?
+        } else if target.is_some() {
             run_batch(service, &mut run, &space, target, request.max_steps, false).await?
         } else {
             BatchOutcome::default()
@@ -264,10 +285,15 @@ impl BrowserSubagentManager {
         run_id: &str,
     ) -> BrowserResult<BrowserSubagentDetailResponse> {
         let run = load_run(service, run_id).await?;
-        let steps = service
+        let mut steps = service
             .storage()
             .list_browser_subagent_steps(run_id)
             .await?;
+        for step in &mut steps {
+            if step.console_errors.is_none() {
+                step.console_errors = service.subagent_step_console_errors(&step.step_id);
+            }
+        }
         Ok(BrowserSubagentDetailResponse { run, steps })
     }
 
@@ -417,7 +443,7 @@ async fn run_batch(
             outcome.stopped = true;
         } else {
             remaining -= 1;
-            execute_snapshot(service, run, &owner, &mut outcome).await?;
+            let _ = execute_snapshot(service, run, &owner, &mut outcome).await?;
         }
     }
     if run.status == BrowserSubagentStatus::Cancelled {
@@ -432,6 +458,225 @@ async fn run_batch(
         }
     }
     Ok(outcome)
+}
+
+fn action_tool_name(kind: BrowserActionKind) -> &'static str {
+    match kind {
+        BrowserActionKind::Click => "click",
+        BrowserActionKind::Type => "type",
+        BrowserActionKind::Wait => "wait",
+        BrowserActionKind::Navigate => "navigate",
+        BrowserActionKind::Snapshot => "snapshot",
+        BrowserActionKind::Screenshot => "screenshot",
+        _ => "browser_act",
+    }
+}
+
+async fn run_steps(
+    service: &BrowserService,
+    run: &mut BrowserSubagentRun,
+    space: &BrowserSpace,
+    actions: &[BrowserSubagentAction],
+    target: Option<String>,
+    max_steps: Option<u32>,
+) -> BrowserResult<BatchOutcome> {
+    let mut outcome = BatchOutcome::default();
+    let limit = max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, MAX_STEPS) as usize;
+    let owner = owner_id(&run.run_id);
+    let mut last_snapshot_id: Option<String> = None;
+    for action in actions.iter().take(limit) {
+        if run.status == BrowserSubagentStatus::Cancelled {
+            outcome.stopped = true;
+            break;
+        }
+        if lease_state(service, &run.session_id, &owner).await? != LeaseState::Owned {
+            outcome.waiting_human = true;
+            outcome.stopped = true;
+            break;
+        }
+        match action.kind {
+            BrowserActionKind::Navigate => {
+                let url = action
+                    .url
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| target.clone());
+                if let Some(url) = url {
+                    execute_navigation(service, run, space, &url, &owner, &mut outcome).await?;
+                } else {
+                    let started = Instant::now();
+                    let session = service.get_session(&run.session_id).await?;
+                    let origin = origin_of(&session.url);
+                    record_error_step(
+                        service,
+                        run,
+                        ErrorStepInput {
+                            tool: "navigate",
+                            origin,
+                            attempted_url: None,
+                            error: BrowserError::InvalidRequest(
+                                "navigate step requires `url`".to_owned(),
+                            ),
+                            started,
+                        },
+                        &mut outcome,
+                    )
+                    .await?;
+                }
+            }
+            BrowserActionKind::Snapshot => {
+                last_snapshot_id = execute_snapshot(service, run, &owner, &mut outcome).await?;
+            }
+            BrowserActionKind::Screenshot => {
+                execute_screenshot(service, run, &owner, &mut outcome).await?;
+            }
+            BrowserActionKind::Click | BrowserActionKind::Type | BrowserActionKind::Wait => {
+                execute_scripted_act(
+                    service,
+                    run,
+                    action,
+                    &owner,
+                    last_snapshot_id.clone(),
+                    &mut outcome,
+                )
+                .await?;
+            }
+            other => {
+                let started = Instant::now();
+                let session = service.get_session(&run.session_id).await?;
+                let origin = origin_of(&session.url);
+                record_error_step(
+                    service,
+                    run,
+                    ErrorStepInput {
+                        tool: action_tool_name(other),
+                        origin,
+                        attempted_url: None,
+                        error: BrowserError::InvalidRequest(format!(
+                            "subagent action `{}` is not supported in scripted steps",
+                            other.as_str()
+                        )),
+                        started,
+                    },
+                    &mut outcome,
+                )
+                .await?;
+            }
+        }
+        if outcome.stopped || outcome.failure.is_some() {
+            break;
+        }
+    }
+    Ok(outcome)
+}
+
+async fn execute_scripted_act(
+    service: &BrowserService,
+    run: &mut BrowserSubagentRun,
+    action: &BrowserSubagentAction,
+    owner: &str,
+    last_snapshot_id: Option<String>,
+    outcome: &mut BatchOutcome,
+) -> BrowserResult<()> {
+    let started = Instant::now();
+    let session = service.get_session(&run.session_id).await?;
+    let tool = action_tool_name(action.kind);
+    let fencing_token = run.fencing_token.unwrap_or_default();
+    let snapshot_id = action
+        .snapshot_id
+        .clone()
+        .or(last_snapshot_id)
+        .unwrap_or_default();
+    let request = BrowserActRequest {
+        fencing_token,
+        snapshot_id,
+        node_ref: action.node_ref.clone().unwrap_or_default(),
+        kind: action.kind,
+        text: action.text.clone(),
+        url: action.url.clone(),
+        x: action.x,
+        y: action.y,
+        key: action.key.clone(),
+        select_values: action.select_values.clone(),
+        wait_ms: action.wait_ms,
+        ..Default::default()
+    };
+    match service
+        .act_as(
+            &run.session_id,
+            &request,
+            owner,
+            &format!("mcp.browser_{tool}"),
+        )
+        .await
+    {
+        Ok(response) => {
+            let effects = response.effects.clone().unwrap_or_default();
+            let mut facts = response.action.host_facts.clone();
+            let final_url = if effects.url.is_empty() {
+                facts
+                    .final_url
+                    .clone()
+                    .unwrap_or_else(|| session.url.clone())
+            } else {
+                effects.url.clone()
+            };
+            facts.final_url = if final_url.is_empty() {
+                None
+            } else {
+                Some(final_url.clone())
+            };
+            if let Some(notice) = &effects.auth_notice {
+                facts.facts.push(format!(
+                    "auth_notice: {} {}",
+                    notice.kind.as_str(),
+                    redact_url(&notice.url)
+                ));
+            }
+            if effects.settled {
+                facts.facts.push("action effects settled".to_owned());
+            }
+            let origin = origin_of(&final_url);
+            let console_errors =
+                (!effects.console_errors.is_empty()).then_some(effects.console_errors.clone());
+            record_step(
+                service,
+                run,
+                StepRecordInput {
+                    tool,
+                    origin: if origin.is_empty() {
+                        origin_of(&session.url)
+                    } else {
+                        origin
+                    },
+                    status: "ok",
+                    summary: format!("{tool} action completed"),
+                    console_errors,
+                    screenshot_blob_sha256: None,
+                    host_facts: facts,
+                    started,
+                },
+                outcome,
+            )
+            .await
+        }
+        Err(error) => {
+            let origin = origin_of(&session.url);
+            record_error_step(
+                service,
+                run,
+                ErrorStepInput {
+                    tool,
+                    origin,
+                    attempted_url: action.url.as_deref(),
+                    error,
+                    started,
+                },
+                outcome,
+            )
+            .await
+        }
+    }
 }
 
 async fn lease_state(
@@ -525,6 +770,7 @@ async fn execute_navigation(
                 origin,
                 status,
                 summary,
+                console_errors: None,
                 screenshot_blob_sha256: None,
                 host_facts: facts,
                 started,
@@ -601,6 +847,7 @@ async fn execute_navigation(
                     origin: actual_origin,
                     status: "ok",
                     summary: format!("navigated to {}", redact_url(&actual_url)),
+                    console_errors: None,
                     screenshot_blob_sha256: None,
                     host_facts: facts,
                     started,
@@ -632,7 +879,7 @@ async fn execute_snapshot(
     run: &mut BrowserSubagentRun,
     owner: &str,
     outcome: &mut BatchOutcome,
-) -> BrowserResult<()> {
+) -> BrowserResult<Option<String>> {
     let started = Instant::now();
     let session = service.get_session(&run.session_id).await?;
     match service
@@ -689,13 +936,15 @@ async fn execute_snapshot(
                     origin: step_origin,
                     status: "ok",
                     summary,
+                    console_errors: None,
                     screenshot_blob_sha256: snapshot.screenshot_blob_sha256.clone(),
                     host_facts: facts,
                     started,
                 },
                 outcome,
             )
-            .await
+            .await?;
+            Ok(Some(snapshot.snapshot_id))
         }
         Err(error) => {
             let origin = origin_of(&session.url);
@@ -711,7 +960,8 @@ async fn execute_snapshot(
                 },
                 outcome,
             )
-            .await
+            .await?;
+            Ok(None)
         }
     }
 }
@@ -766,6 +1016,7 @@ async fn execute_screenshot(
                     origin,
                     status: "ok",
                     summary,
+                    console_errors: None,
                     screenshot_blob_sha256: Some(response.blob_sha256),
                     host_facts: facts,
                     started,
@@ -806,6 +1057,7 @@ struct StepRecordInput<'a> {
     origin: String,
     status: &'a str,
     summary: String,
+    console_errors: Option<Vec<String>>,
     screenshot_blob_sha256: Option<String>,
     host_facts: BrowserHostFacts,
     started: Instant,
@@ -872,6 +1124,7 @@ async fn record_error_step(
             origin,
             status,
             summary,
+            console_errors: None,
             screenshot_blob_sha256: None,
             host_facts: facts,
             started,
@@ -892,10 +1145,19 @@ async fn record_step(
         origin,
         status,
         summary,
+        console_errors,
         screenshot_blob_sha256,
         mut host_facts,
         started,
     } = input;
+    if let Some(errors) = &console_errors {
+        for error in errors {
+            let entry = format!("console_error: {error}");
+            if !host_facts.facts.contains(&entry) {
+                host_facts.facts.push(entry);
+            }
+        }
+    }
     sanitize_host_facts(&mut host_facts);
     let origin = {
         let normalized = origin_of(&origin);
@@ -916,11 +1178,15 @@ async fn record_step(
         origin,
         status: status.to_owned(),
         summary: bounded_summary(&summary),
+        console_errors: console_errors.clone().filter(|errors| !errors.is_empty()),
         screenshot_blob_sha256,
         host_facts,
         created_at: now,
         duration_ms,
     };
+    if let Some(errors) = &step.console_errors {
+        service.set_subagent_step_console_errors(&step.step_id, errors.clone());
+    }
     service
         .storage()
         .insert_browser_subagent_step(&step)

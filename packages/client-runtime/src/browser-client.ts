@@ -29,7 +29,10 @@ import type {
   BrowserMuteRequest,
   BrowserNavigateResponse,
   BrowserNetworkResponse,
+  BrowserPagePrompt,
   BrowserPrepareRuntimeRequest,
+  BrowserPromptRespondRequest,
+  BrowserPromptsResponse,
   BrowserReleaseControlRequest,
   BrowserRuntimeStatusResponse,
   BrowserScreenshotRequest,
@@ -420,6 +423,26 @@ export function parseBrowserHostMessage(raw: string): HostToClient | null {
           typeof parsed.max_width === "number" ? parsed.max_width : null,
         max_height:
           typeof parsed.max_height === "number" ? parsed.max_height : null,
+      };
+    case "page_prompt":
+      if (!isRecord(parsed.prompt)) {
+        return null;
+      }
+      return {
+        type: "page_prompt",
+        prompt: parsed.prompt as BrowserPagePrompt,
+      };
+    case "page_prompt_resolved":
+      if (
+        typeof parsed.session_id !== "string" ||
+        typeof parsed.prompt_id !== "string"
+      ) {
+        return null;
+      }
+      return {
+        type: "page_prompt_resolved",
+        session_id: parsed.session_id,
+        prompt_id: parsed.prompt_id,
       };
     case "error":
       if (
@@ -1232,6 +1255,45 @@ export class BrowserClient {
       request,
     );
     return response.approval;
+  }
+
+  async listPrompts(sessionId: string): Promise<BrowserPagePrompt[]> {
+    const response = await this.send<BrowserPromptsResponse>(
+      "GET",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/prompts`,
+    );
+    return response.prompts;
+  }
+
+  async respondPrompt(
+    sessionId: string,
+    promptId: string,
+    request: BrowserPromptRespondRequest,
+  ): Promise<void> {
+    await this.send<unknown>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/prompts/${encodeURIComponent(promptId)}/respond`,
+      request,
+    );
+  }
+
+  async sweepMemorySaver(spaceId: string): Promise<string[]> {
+    const response = await this.send<{
+      discarded_session_ids?: string[];
+      discarded?: string[];
+    }>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/memory-saver/sweep`,
+    );
+    return response.discarded_session_ids ?? response.discarded ?? [];
+  }
+
+  async restoreSession(sessionId: string): Promise<BrowserSession> {
+    const response = await this.send<BrowserSessionResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/restore`,
+    );
+    return response.session;
   }
 
   async stageUpload(

@@ -372,6 +372,22 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             get(api_browser::history_state),
         )
         .route(
+            "/browser/sessions/{session_id}/prompts",
+            get(api_browser::list_prompts),
+        )
+        .route(
+            "/browser/sessions/{session_id}/prompts/{prompt_id}/respond",
+            post(api_browser::respond_prompt),
+        )
+        .route(
+            "/browser/sessions/{session_id}/restore",
+            post(api_browser::restore_session),
+        )
+        .route(
+            "/browser/spaces/{space_id}/memory-saver/sweep",
+            post(api_browser::sweep_memory_saver),
+        )
+        .route(
             "/browser/sessions/{session_id}/snapshot",
             post(api_browser::snapshot),
         )

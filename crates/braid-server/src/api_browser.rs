@@ -23,14 +23,15 @@ use braid_protocol::browser::{
     BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest,
     BrowserGrabHoverResponse, BrowserGrabRequest, BrowserGrabResponse, BrowserHistoryResponse,
     BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSessionResponse,
-    BrowserSessionsResponse, BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse,
-    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
-    BrowserSubagentRunResponse, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
-    BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse,
-    BrowserZoomRequest, BrowserZoomResponse, ClearBrowserVisitsRequest, CreateBrowserSpaceRequest,
+    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest,
+    BrowserPromptsResponse, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
+    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
+    BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
+    BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
+    BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse, BrowserZoomRequest,
+    BrowserZoomResponse, ClearBrowserVisitsRequest, CreateBrowserSpaceRequest,
     NavigateBrowserRequest, OpenBrowserSessionRequest, ReloadBrowserRequest,
     RestoreBrowserVisitsRequest, StartBrowserSubagentRequest, TrustLocalCertificateRequest,
     UpdateBrowserPolicyRequest,
@@ -257,6 +258,53 @@ pub(crate) async fn list_sessions(
         .filter(|value| !value.is_empty());
     let sessions = gateway.service().list_sessions(space_id).await?;
     Ok(Json(BrowserSessionsResponse { sessions }))
+}
+
+pub(crate) async fn list_prompts(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserPromptsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_prompts(&session_id).await?))
+}
+
+pub(crate) async fn respond_prompt(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((session_id, prompt_id)): Path<(String, String)>,
+    body: Result<Json<BrowserPromptRespondRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .respond_prompt(&session_id, &prompt_id, &request)
+        .await?;
+    Ok(Json(json!({
+        "prompt_id": prompt_id,
+        "session_id": session_id,
+        "resolved": true,
+    })))
+}
+
+pub(crate) async fn restore_session(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserSessionResponse>, ApiError> {
+    let session = gateway.service().restore_session(&session_id).await?;
+    Ok(Json(BrowserSessionResponse { session }))
+}
+
+pub(crate) async fn sweep_memory_saver(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    gateway.service().get_space(&space_id).await?;
+    let discarded = gateway
+        .service()
+        .discard_idle_sessions_in_space(Some(&space_id), braid_core::now_ms())
+        .await?;
+    Ok(Json(json!({
+        "discarded_session_ids": discarded,
+        "discarded": discarded,
+    })))
 }
 
 pub(crate) async fn open_session(

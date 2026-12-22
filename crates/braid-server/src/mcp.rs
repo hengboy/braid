@@ -673,6 +673,17 @@ fn forbidden(message: impl Into<String>) -> ToolFailure {
     }
 }
 
+fn subagent_actions(
+    arguments: &Value,
+    key: &str,
+) -> Option<Vec<braid_protocol::browser::BrowserSubagentAction>> {
+    let array = arguments.get(key)?.as_array()?.clone();
+    if array.is_empty() {
+        return None;
+    }
+    serde_json::from_value(Value::Array(array)).ok()
+}
+
 fn require_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolFailure> {
     arguments
         .get(key)
@@ -922,6 +933,7 @@ async fn call_tool(
             Ok(json!({
                 "action": response.action,
                 "snapshot": response.snapshot,
+                "effects": response.effects,
             }))
         }
         "browser_wait" => {
@@ -1217,6 +1229,8 @@ async fn call_tool(
                 },
             };
             let task = require_string(&arguments, "task")?.to_owned();
+            let steps = subagent_actions(&arguments, "steps");
+            let actions = subagent_actions(&arguments, "actions");
             let run = service
                 .start_agent_subagent(
                     &StartBrowserSubagentRequest {
@@ -1228,6 +1242,8 @@ async fn call_tool(
                         url: optional_string(&arguments, "url"),
                         max_steps: optional_u64(&arguments, "max_steps")
                             .and_then(|value| u32::try_from(value).ok()),
+                        steps,
+                        actions,
                     },
                     &token.actor,
                 )
@@ -1632,7 +1648,28 @@ pub fn tool_definitions() -> Vec<Value> {
                     "parent_turn_id": { "type": "string" },
                     "task": { "type": "string" },
                     "url": { "type": "string" },
-                    "max_steps": { "type": "integer" }
+                    "max_steps": { "type": "integer" },
+                    "steps": {
+                        "type": "array",
+                        "description": "Optional deterministic sequence of click/type/wait/navigate/snapshot/screenshot actions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "ref": { "type": "string" },
+                                "text": { "type": "string" },
+                                "url": { "type": "string" },
+                                "wait_ms": { "type": "integer" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" }
+                            }
+                        }
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "Alias for steps.",
+                        "items": { "type": "object" }
+                    }
                 }
             }),
         ),

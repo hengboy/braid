@@ -7,10 +7,10 @@ use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserAppearanceMode,
     BrowserCapabilities, BrowserConsoleEntry, BrowserDisplayMode, BrowserDownload,
     BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload, BrowserGrabRequest,
-    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSnapshot,
-    BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest,
-    PolicyDecision,
+    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPagePrompt,
+    BrowserPolicy, BrowserPromptRespondRequest, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 
 use crate::error::{BrowserError, BrowserResult};
@@ -19,6 +19,7 @@ pub mod certificate;
 pub mod chromium;
 pub mod discovery;
 pub mod grab;
+pub mod prompts;
 
 pub use certificate::{
     ApprovedCertificateChallenge, DEFAULT_CERT_CHALLENGE_TTL_MS, LocalCertificateTrustController,
@@ -31,6 +32,10 @@ pub use chromium::{
 pub use discovery::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserInstallSource, BrowserInstallation,
     DownloadProgressSink,
+};
+pub use prompts::{
+    http_auth_prompt, prompt_from_dialog_event, prompt_kind_from_dialog_type, site_permission_key,
+    site_permission_prompt,
 };
 
 /// Hard cap on screencast frames awaiting `Page.screencastFrameAck`.
@@ -118,6 +123,13 @@ pub enum EngineEvent {
     DownloadDenied { download: Box<BrowserDownload> },
     /// Lifecycle update for one tracked safe download.
     DownloadEvent(DownloadEvent),
+    /// A page-level JavaScript dialog is waiting for a decision.
+    PagePrompt { prompt: BrowserPagePrompt },
+    /// A previously reported page-level prompt was resolved or closed.
+    PagePromptResolved {
+        session_id: String,
+        prompt_id: String,
+    },
 }
 
 /// Configuration used to launch the managed browser process for one space.
@@ -227,6 +239,26 @@ pub trait BrowserEngine: Send + Sync {
         session_id: &str,
         request: &BrowserActRequest,
     ) -> BrowserResult<BrowserActResponse>;
+
+    /// Resolve one pending page-level prompt for a session.
+    async fn respond_prompt(
+        &self,
+        _session_id: &str,
+        _prompt_id: &str,
+        _request: &BrowserPromptRespondRequest,
+    ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Release renderer memory for an idle session while keeping its logical tab alive.
+    async fn discard_session(&self, _session_id: &str) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Restore a previously discarded session to its saved page.
+    async fn restore_session(&self, _session_id: &str, _url: &str) -> BrowserResult<()> {
+        Ok(())
+    }
 
     /// Resolve the viewport center point `(x, y)` of a snapshot node reference, when known.
     async fn resolve_ref_point(&self, _session_id: &str, _node_ref: &str) -> Option<(f64, f64)> {

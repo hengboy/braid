@@ -18,10 +18,11 @@ use braid_browser::{
 use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
-    BrowserDisplayMode, BrowserHostFacts, BrowserPolicy, BrowserReleaseControlRequest,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSubagentMessageRequest,
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind, BrowserActionResult,
+    BrowserCapabilities, BrowserDisplayMode, BrowserHostFacts, BrowserPolicy,
+    BrowserReleaseControlRequest, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
+    BrowserSnapshotNode, BrowserSubagentAction, BrowserSubagentMessageRequest,
     BrowserSubagentStatus, BrowserTakeoverRequest, CreateBrowserSpaceRequest,
     NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
 };
@@ -214,6 +215,7 @@ impl BrowserEngine for FakeEngine {
                 ..Default::default()
             },
             snapshot: None,
+            effects: None,
         })
     }
 
@@ -336,6 +338,8 @@ fn start_request(space_id: &str, task: String, url: Option<&str>) -> StartBrowse
         task,
         url: url.map(str::to_owned),
         max_steps: Some(10),
+        steps: None,
+        actions: None,
     }
 }
 
@@ -701,4 +705,64 @@ async fn sensitive_pages_are_intercepted_and_masked_with_independent_host_facts(
         .await
         .expect("session");
     assert_eq!(session.status, BrowserSessionStatus::WaitingHuman);
+}
+
+#[tokio::test]
+async fn scripted_steps_run_sequence_and_record_each_host_facts() {
+    let rig = rig().await;
+    let mut request = start_request(&rig.space_id, format!("Open {TEST_ORIGIN}/scripted"), None);
+    request.steps = Some(vec![
+        BrowserSubagentAction {
+            kind: BrowserActionKind::Navigate,
+            url: Some(format!("{TEST_ORIGIN}/scripted")),
+            ..Default::default()
+        },
+        BrowserSubagentAction {
+            kind: BrowserActionKind::Snapshot,
+            ..Default::default()
+        },
+        BrowserSubagentAction {
+            kind: BrowserActionKind::Click,
+            node_ref: Some("e1".to_owned()),
+            x: Some(20.0),
+            y: Some(30.0),
+            ..Default::default()
+        },
+        BrowserSubagentAction {
+            kind: BrowserActionKind::Wait,
+            wait_ms: Some(1),
+            ..Default::default()
+        },
+        BrowserSubagentAction {
+            kind: BrowserActionKind::Screenshot,
+            ..Default::default()
+        },
+    ]);
+    let run = rig
+        .service
+        .start_subagent(&request, "test-agent")
+        .await
+        .expect("scripted subagent starts");
+    assert_eq!(run.status, BrowserSubagentStatus::Idle);
+    assert_eq!(run.step_count, 5);
+    let detail = rig
+        .service
+        .get_subagent(&run.run_id)
+        .await
+        .expect("subagent detail");
+    let tools: Vec<&str> = detail.steps.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(
+        tools,
+        vec!["navigate", "snapshot", "click", "wait", "screenshot"]
+    );
+    assert!(detail.steps.iter().all(|step| step.status == "ok"));
+    assert!(
+        detail.steps[2].host_facts.facts.iter().any(|fact| {
+            fact.contains("action effects settled") || fact.contains("fake upload")
+        })
+    );
+    assert_eq!(
+        detail.steps[2].host_facts.final_url.as_deref(),
+        Some(format!("{TEST_ORIGIN}/scripted").as_str())
+    );
 }

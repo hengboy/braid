@@ -13,12 +13,17 @@ export type BrowserActRequest = { fencing_token: number, snapshot_id: string, re
 /**
  * Browser action result carrying the audited action and optional follow-up snapshot.
  */
-export type BrowserActResponse = { action: BrowserAction, snapshot?: BrowserSnapshot | null, };
+export type BrowserActResponse = { action: BrowserAction, snapshot?: BrowserSnapshot | null, effects?: BrowserActionEffects | null, };
 
 /**
  * One audited browser action with its computed result.
  */
 export type BrowserAction = { action_id: string, session_id: string, turn_id?: string | null, actor: string, tool: string, origin: string, action_kind: BrowserActionKind, input_digest: string, result_status: BrowserActionResult, host_facts: BrowserHostFacts, approval_id?: string | null, trace_id: string, started_at: number, finished_at?: number | null, };
+
+/**
+ * Observable page effects summarized after one browser action settles.
+ */
+export type BrowserActionEffects = { url: string, title: string, http_status?: number | null, auth_notice?: BrowserAuthNotice | null, console_errors: Array<string>, new_downloads: Array<string>, settled: boolean, };
 
 /**
  * Kind of one browser action recorded in the audit log.
@@ -79,6 +84,16 @@ export type BrowserApprovalsResponse = { approvals: Array<BrowserApproval>, };
  * Audited browser actions of a session.
  */
 export type BrowserAuditResponse = { actions: Array<BrowserAction>, };
+
+/**
+ * Structured authentication or sign-in notice detected on a page.
+ */
+export type BrowserAuthNotice = { kind: BrowserAuthNoticeKind, url: string, message: string, };
+
+/**
+ * Structured authentication or sign-in page notice detected after an action.
+ */
+export type BrowserAuthNoticeKind = "http_auth_error" | "sign_in_page" | "not_found_sign_in_prompt" | "unknown";
 
 /**
  * Browser-related capability bits advertised by a host.
@@ -210,6 +225,11 @@ export type BrowserLocalServerEntry = { port: number, url: string, origin: strin
 export type BrowserLocalServersResponse = { servers: Array<BrowserLocalServerEntry>, };
 
 /**
+ * Idle memory-saver configuration for browser sessions.
+ */
+export type BrowserMemorySaverConfig = { enabled: boolean, idle_timeout_ms: number, };
+
+/**
  * Request body for toggling tab audio mute on a browser session.
  */
 export type BrowserMuteRequest = { muted: boolean, };
@@ -240,6 +260,11 @@ export type BrowserNetworkEntry = { request_id: string, session_id: string, url:
 export type BrowserNetworkResponse = { entries: Array<BrowserNetworkEntry>, console: Array<BrowserConsoleEntry>, };
 
 /**
+ * One pending page-level prompt such as a JavaScript dialog or site permission request.
+ */
+export type BrowserPagePrompt = { prompt_id: string, session_id: string, kind: BrowserPromptKind, message: string, default_value?: string | null, origin?: string | null, permission?: string | null, created_at: number, };
+
+/**
  * URL policy applied to operations inside one browser space.
  */
 export type BrowserPolicy = { default_read: PolicyDecision, default_execute: PolicyDecision, default_download: PolicyDecision, default_upload: PolicyDecision, allow_script_evaluation: boolean, trusted_dev_origins: Array<string>, allowed_origins: Array<string>, blocked_origins: Array<string>, allowed_localhost_ports: Array<number>, rules: Array<UrlPolicyRule>, updated_at: number, };
@@ -248,6 +273,21 @@ export type BrowserPolicy = { default_read: PolicyDecision, default_execute: Pol
  * Request body for preparing the managed browser runtime.
  */
 export type BrowserPrepareRuntimeRequest = { version?: string | null, force: boolean, };
+
+/**
+ * Kind of one page-level prompt awaiting a human or agent decision.
+ */
+export type BrowserPromptKind = "alert" | "confirm" | "prompt" | "http_auth" | "permission" | "unknown";
+
+/**
+ * Response to one pending page-level prompt.
+ */
+export type BrowserPromptRespondRequest = { accept: boolean, prompt_text?: string | null, username?: string | null, password?: string | null, remember_site?: boolean | null, };
+
+/**
+ * Pending page-level prompts of one browser session.
+ */
+export type BrowserPromptsResponse = { prompts: Array<BrowserPagePrompt>, };
 
 /**
  * Request body for releasing control of a browser session.
@@ -282,7 +322,7 @@ export type BrowserScreenshotResponse = { blob_sha256: string, mime: string, wid
 /**
  * One live browser page inside a space.
  */
-export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, favicon_url?: string | null, muted: boolean, loading: boolean, status: BrowserSessionStatus, last_snapshot_id?: string | null, last_error?: BrowserNavigationError | null, created_at: number, updated_at: number, };
+export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, favicon_url?: string | null, muted: boolean, loading: boolean, discarded?: boolean | null, status: BrowserSessionStatus, last_snapshot_id?: string | null, last_error?: BrowserNavigationError | null, created_at: number, updated_at: number, };
 
 /**
  * One browser session response.
@@ -350,6 +390,11 @@ export type BrowserSpaceStatus = "active" | "idle" | "starting" | "crashed" | "c
 export type BrowserSpacesResponse = { spaces: Array<BrowserSpace>, };
 
 /**
+ * One deterministic action in a scripted browser subagent run.
+ */
+export type BrowserSubagentAction = { kind: BrowserActionKind, ref?: string | null, snapshot_id?: string | null, text?: string | null, url?: string | null, x?: number | null, y?: number | null, wait_ms?: number | null, select_values?: Array<string>, key?: string | null, };
+
+/**
  * One browser subagent run with its recorded steps.
  */
 export type BrowserSubagentDetailResponse = { run: BrowserSubagentRun, steps: Array<BrowserSubagentStep>, };
@@ -387,7 +432,7 @@ export type BrowserSubagentStatus = "running" | "waiting_human" | "idle" | "comp
 /**
  * One recorded step of a browser subagent run.
  */
-export type BrowserSubagentStep = { step_id: string, run_id: string, seq: number, tool: string, origin: string, status: string, summary: string, screenshot_blob_sha256?: string | null, host_facts: BrowserHostFacts, created_at: number, duration_ms: number, };
+export type BrowserSubagentStep = { step_id: string, run_id: string, seq: number, tool: string, origin: string, status: string, summary: string, console_errors?: Array<string> | null, screenshot_blob_sha256?: string | null, host_facts: BrowserHostFacts, created_at: number, duration_ms: number, };
 
 /**
  * Request body for taking over control of a browser session.
@@ -481,7 +526,7 @@ export type CreateBrowserSpaceRequest = { project_id?: string | null, name: stri
 /**
  * A browser control frame pushed from the host to a client.
  */
-export type HostToClient = { "type": "pong", server_time: number, } | { "type": "subscribed", session: BrowserSession, lease?: ControlLease | null, } | { "type": "session_updated", session: BrowserSession, } | { "type": "lease_changed", session_id: string, lease?: ControlLease | null, } | { "type": "approval_requested", approval: BrowserApproval, } | { "type": "approval_resolved", approval: BrowserApproval, } | { "type": "download_updated", download: BrowserDownload, } | { "type": "runtime_download_progress", progress: BrowserDownloadProgress, } | { "type": "screencast_state", session_id: string, active: boolean, max_width?: number | null, max_height?: number | null, } | { "type": "error", code: string, message: string, } | { "type": "subagent_updated", run: BrowserSubagentRun, } | { "type": "subagent_step_recorded", run_id: string, step: BrowserSubagentStep, } | { "type": "agent_cursor", session_id: string, x: number, y: number, action_kind?: BrowserActionKind | null, label?: string | null, timestamp_ms: number, } | { "type": "unknown" };
+export type HostToClient = { "type": "pong", server_time: number, } | { "type": "subscribed", session: BrowserSession, lease?: ControlLease | null, } | { "type": "session_updated", session: BrowserSession, } | { "type": "lease_changed", session_id: string, lease?: ControlLease | null, } | { "type": "approval_requested", approval: BrowserApproval, } | { "type": "approval_resolved", approval: BrowserApproval, } | { "type": "download_updated", download: BrowserDownload, } | { "type": "runtime_download_progress", progress: BrowserDownloadProgress, } | { "type": "screencast_state", session_id: string, active: boolean, max_width?: number | null, max_height?: number | null, } | { "type": "page_prompt", prompt: BrowserPagePrompt, } | { "type": "page_prompt_resolved", session_id: string, prompt_id: string, } | { "type": "error", code: string, message: string, } | { "type": "subagent_updated", run: BrowserSubagentRun, } | { "type": "subagent_step_recorded", run_id: string, step: BrowserSubagentStep, } | { "type": "agent_cursor", session_id: string, x: number, y: number, action_kind?: BrowserActionKind | null, label?: string | null, timestamp_ms: number, } | { "type": "unknown" };
 
 /**
  * Whether a control lease is held by a human or by an agent.
@@ -521,7 +566,7 @@ export type RestoreBrowserVisitsRequest = { visits: Array<BrowserVisitEntry>, };
 /**
  * Request body for starting one browser subagent run.
  */
-export type StartBrowserSubagentRequest = { project_id?: string | null, space_id?: string | null, thread_id?: string | null, parent_turn_id?: string | null, task: string, url?: string | null, max_steps?: number | null, };
+export type StartBrowserSubagentRequest = { project_id?: string | null, space_id?: string | null, thread_id?: string | null, parent_turn_id?: string | null, task: string, url?: string | null, max_steps?: number | null, steps?: Array<BrowserSubagentAction> | null, actions?: Array<BrowserSubagentAction> | null, };
 
 /**
  * Request body for temporarily approving a local loopback self-signed certificate challenge.
@@ -542,3 +587,5 @@ export type UrlPolicyRule = { rule_id: string, url_pattern: string, action: Brow
 export type BrowserWsClientMessage = ClientToHost;
 /** Canonical alias for browser control frames pushed from the host to a client. */
 export type BrowserWsServerMessage = HostToClient;
+/** Alias for the browser subagent start request. */
+export type BrowserSubagentStartRequest = StartBrowserSubagentRequest;

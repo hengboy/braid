@@ -8,6 +8,7 @@ import type {
   BrowserHostFacts,
   BrowserLocalServerEntry,
   BrowserNetworkResponse,
+  BrowserPagePrompt,
   BrowserPolicy,
   BrowserRuntimeStatusResponse,
   BrowserSession,
@@ -161,6 +162,22 @@ function sessionFixture(
     last_snapshot_id: null,
     created_at: 1,
     updated_at: 1,
+    ...overrides,
+  };
+}
+
+function promptFixture(
+  overrides: Partial<BrowserPagePrompt> = {},
+): BrowserPagePrompt {
+  return {
+    prompt_id: "prompt-1",
+    session_id: "session-1",
+    kind: "confirm",
+    message: "Leave site?",
+    default_value: null,
+    origin: "https://example.com",
+    permission: null,
+    created_at: 1,
     ...overrides,
   };
 }
@@ -2097,5 +2114,145 @@ describe("BrowserClient element grab, console clear and screenshot blob", () => 
       status: 404,
       code: "not_found",
     });
+  });
+});
+
+describe("page prompts, memory saver and restore client surface", () => {
+  it("parses page_prompt and page_prompt_resolved host frames", () => {
+    const prompt = promptFixture();
+    expect(
+      parseBrowserHostMessage(JSON.stringify({ type: "page_prompt", prompt })),
+    ).toEqual({ type: "page_prompt", prompt });
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({
+          type: "page_prompt_resolved",
+          session_id: "session-1",
+          prompt_id: "prompt-1",
+        }),
+      ),
+    ).toEqual({
+      type: "page_prompt_resolved",
+      session_id: "session-1",
+      prompt_id: "prompt-1",
+    });
+    expect(
+      parseBrowserHostMessage(JSON.stringify({ type: "page_prompt" })),
+    ).toBeNull();
+    expect(
+      parseBrowserHostMessage(
+        JSON.stringify({ type: "page_prompt_resolved", session_id: "s" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("calls listPrompts, respondPrompt, sweepMemorySaver and restoreSession", async () => {
+    const prompt = promptFixture();
+    const restored = sessionFixture({
+      session_id: "session/1",
+      url: "https://example.com/restored",
+    });
+    const { fetchImpl, calls } = requestRecorder((req) => {
+      if (req.url.endsWith("/prompts")) {
+        return jsonResponse({ prompts: [prompt] });
+      }
+      if (req.url.endsWith("/prompts/prompt%2F1/respond")) {
+        return jsonResponse({
+          session_id: "session/1",
+          prompt_id: "prompt/1",
+          resolved: true,
+        });
+      }
+      if (req.url.endsWith("/memory-saver/sweep")) {
+        return jsonResponse({
+          discarded_session_ids: ["session/1"],
+          discarded: ["session/1"],
+        });
+      }
+      if (req.url.endsWith("/restore")) {
+        return jsonResponse({ session: restored });
+      }
+      throw new Error(`unexpected request ${req.method} ${req.url}`);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "tok",
+      fetchImpl,
+    });
+
+    const prompts = await client.listPrompts("session/1");
+    expect(prompts).toEqual([prompt]);
+    await client.respondPrompt("session/1", "prompt/1", {
+      accept: true,
+      prompt_text: "Grace",
+      remember_site: true,
+    });
+    const discarded = await client.sweepMemorySaver("space/1");
+    expect(discarded).toEqual(["session/1"]);
+    const session = await client.restoreSession("session/1");
+    expect(session.session_id).toBe("session/1");
+
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "GET http://127.0.0.1:9000/api/browser/sessions/session%2F1/prompts",
+      "POST http://127.0.0.1:9000/api/browser/sessions/session%2F1/prompts/prompt%2F1/respond",
+      "POST http://127.0.0.1:9000/api/browser/spaces/space%2F1/memory-saver/sweep",
+      "POST http://127.0.0.1:9000/api/browser/sessions/session%2F1/restore",
+    ]);
+    expect(calls[1]?.body).toEqual({
+      accept: true,
+      prompt_text: "Grace",
+      remember_site: true,
+    });
+    expect(calls[2]?.body).toBeUndefined();
+    expect(calls[3]?.body).toBeUndefined();
+  });
+
+  it("projects page prompts into promptsBySessionId and resolves them", () => {
+    const store = createBraidStore();
+    const hostId = "host-prompts";
+    const prompt = promptFixture();
+    store.applyBrowserHostMessage(hostId, {
+      type: "page_prompt",
+      prompt,
+    });
+    let browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.promptsBySessionId["session-1"]).toEqual([prompt]);
+
+    const updated = promptFixture({ message: "Updated dialog" });
+    store.upsertBrowserPrompt(hostId, updated);
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.promptsBySessionId["session-1"]).toEqual([updated]);
+
+    store.handleBrowserHostMessage(hostId, {
+      type: "page_prompt_resolved",
+      session_id: "session-1",
+      prompt_id: prompt.prompt_id,
+    });
+    browser = store.getState().hosts[hostId]?.browser;
+    expect(browser?.promptsBySessionId["session-1"]).toBeUndefined();
+
+    store.setBrowserPrompts(hostId, "session-2", [
+      promptFixture({ session_id: "session-2" }),
+    ]);
+    expect(
+      store.getState().hosts[hostId]?.browser.promptsBySessionId["session-2"],
+    ).toHaveLength(1);
+    store.resolveBrowserPrompt(hostId, "session-2", "prompt-1");
+    expect(
+      store.getState().hosts[hostId]?.browser.promptsBySessionId["session-2"],
+    ).toBeUndefined();
+
+    // Raw page_prompt events also project through applyEvent for compatibility.
+    store.applyEvent(hostId, {
+      seq: 0,
+      stream_id: "browser",
+      event: {
+        type: "page_prompt",
+        prompt,
+      } as unknown as EventEnvelope["event"],
+    });
+    expect(
+      store.getState().hosts[hostId]?.browser.promptsBySessionId["session-1"],
+    ).toEqual([prompt]);
   });
 });

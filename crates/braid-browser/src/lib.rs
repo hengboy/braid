@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod lease;
 pub mod local_servers;
+pub mod memory_saver;
 pub mod policy;
 pub mod sandbox;
 pub mod service;
@@ -33,9 +34,12 @@ pub use engine::{
 };
 pub use error::{BrowserError, BrowserResult};
 pub use lease::{BrowserLeaseManager, LeaseAcquireResult, LeaseConfig};
+pub use memory_saver::{
+    MemorySaverCandidate, MemorySaverDecision, MemorySaverPolicy, MemorySaverSkipReason,
+};
 pub use policy::{PolicyEngine, PolicyEvaluation};
 pub use sandbox::{BrowserSandbox, BrowserSandboxConfig};
-pub use service::{BrowserService, BrowserServiceConfig};
+pub use service::{BrowserService, BrowserServiceConfig, detect_auth_notice};
 pub use session::{BrowserSessionConfig, BrowserSessionManager};
 pub use snapshot::{SnapshotConfig, SnapshotEngine, SnapshotRequest};
 pub use space::{BrowserSpaceConfig, BrowserSpaceManager};

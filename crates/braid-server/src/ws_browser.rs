@@ -63,6 +63,7 @@ async fn handle_socket(
 ) {
     let (mut sink, mut stream) = socket.split();
     let mut events = state.runtime.events();
+    let mut prompt_events = gateway.service().subscribe_prompt_events();
     let active = Arc::new(AtomicBool::new(false));
     let (latest_tx, mut latest_rx) =
         watch::channel::<Option<(u64, Arc<braid_browser::engine::ScreencastFrame>)>>(None);
@@ -125,6 +126,25 @@ async fn handle_socket(
                     && sink.send(Message::Binary(frame.bytes.clone().into())).await.is_err()
                 {
                     break;
+                }
+            }
+            prompt = prompt_events.recv() => {
+                match prompt {
+                    Ok(frame) => {
+                        let belongs = match &frame {
+                            HostToClient::PagePrompt { prompt } => prompt.session_id == session_id,
+                            HostToClient::PagePromptResolved {
+                                session_id: target,
+                                ..
+                            } => *target == session_id,
+                            _ => false,
+                        };
+                        if belongs && send_json(&mut sink, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                 }
             }
             event = events.recv() => {
