@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use braid_adapters::antigravity::AntigravityAdapter;
 use braid_core::ports::{
-    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
+    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalOutcome, InteractionMode, PermissionMode, ToolCallStatus, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
+    ToolCallStatus, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::{Value, json};
@@ -258,6 +259,132 @@ async fn antigravity_maps_auto_accept_edits_plan_and_full_access_modes() {
         argv.iter()
             .any(|arg| arg.as_str() == Some("--dangerously-skip-permissions")),
         "full access must pass --dangerously-skip-permissions: {argv:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_form_elicitation_surfaces_question_and_returns_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("question.log");
+    let adapter = fake_adapter(Vec::new());
+    let mut ctx = make_ctx(dir.path(), &log);
+    // The reproducing session ran in full access: a clarifying question must still reach the user
+    // instead of being auto-approved like a tool permission.
+    ctx.permission_mode = PermissionMode::FullAccess;
+    ctx.env
+        .push(("FAKE_AGY_QUESTION".to_owned(), "1".to_owned()));
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = adapter.start_turn(ctx, tx).await.expect("start agy turn");
+    let mut events = Vec::new();
+    let mut answered = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            if let NormalizedAgentEvent::ApprovalRequested {
+                request_id,
+                kind,
+                request,
+            } = &event
+                && *kind == ApprovalKind::UserInputQuestion
+            {
+                assert_eq!(request_id, "question-1");
+                assert_eq!(
+                    request.payload["message"],
+                    json!("The agent has 2 questions.")
+                );
+                let questions = request.payload["questions"]
+                    .as_array()
+                    .expect("question fields");
+                assert_eq!(
+                    questions
+                        .iter()
+                        .map(|question| question["id"].as_str().expect("question id"))
+                        .collect::<Vec<_>>(),
+                    vec!["q1", "q1_other", "q2", "q2_other"]
+                );
+                assert_eq!(questions[0]["text"], json!("Which architecture?"));
+                assert_eq!(questions[0]["multiSelect"], json!(false));
+                assert_eq!(
+                    questions[0]["options"][0],
+                    json!({ "value": "opt_a", "label": "Option A" })
+                );
+                assert_eq!(questions[2]["multiSelect"], json!(true));
+                assert_eq!(questions[2]["options"][1]["value"], json!("draw"));
+                assert_eq!(questions[1]["required"], json!(false));
+                assert_eq!(questions[3]["required"], json!(false));
+                adapter
+                    .respond_user_input(
+                        &handle,
+                        request_id,
+                        UserInputAnswers {
+                            answers: vec![
+                                "opt_a".into(),
+                                "custom note".into(),
+                                "grab".into(),
+                                String::new(),
+                            ],
+                            groups: vec![
+                                vec!["opt_a".into()],
+                                vec!["custom note".into()],
+                                vec!["grab".into(), "draw".into()],
+                                vec![String::new()],
+                            ],
+                        },
+                    )
+                    .await
+                    .expect("respond to question");
+                answered = true;
+            }
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("question turn should finish");
+    assert!(
+        answered,
+        "question must surface before completing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. }
+                if text == "answers:opt_a:custom note:grab+draw"
+        )),
+        "answers must reach the agent: {events:?}"
+    );
+
+    let entries = log_lines(&log);
+    let init = entries
+        .iter()
+        .find_map(|entry| entry.get("initialize_params"))
+        .expect("initialize params logged");
+    assert!(
+        init.pointer("/clientCapabilities/elicitation/form")
+            .is_some(),
+        "initialize must advertise form elicitation: {init}"
+    );
+    let result = entries
+        .iter()
+        .find_map(|entry| entry.get("elicitation_result"))
+        .expect("elicitation result logged");
+    assert_eq!(
+        result,
+        &json!({
+            "action": "accept",
+            "content": {
+                "q1": "opt_a",
+                "q1_other": "custom note",
+                "q2": ["grab", "draw"],
+            },
+        })
     );
 }
 

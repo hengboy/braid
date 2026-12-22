@@ -19,6 +19,7 @@ use agent_client_protocol::v1::schema::{
 };
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, SteerAck, SteerInput, TurnContext, TurnHandle,
+    UserInputAnswers,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
@@ -77,12 +78,19 @@ struct PendingPermission {
     options: Vec<PermissionOption>,
 }
 
+/// Stored metadata for one pending form elicitation awaiting a human answer.
+struct PendingElicitation {
+    raw_id: Value,
+    params: Value,
+}
+
 /// Per-turn state shared by the reader task, watchdog and public adapter methods.
 struct TurnRuntime {
     process: Arc<ManagedProcess>,
     stdin: AsyncMutex<ChildStdin>,
     session: Mutex<Option<String>>,
     pending: Mutex<HashMap<String, PendingPermission>>,
+    pending_elicitations: Mutex<HashMap<String, PendingElicitation>>,
     monitor: Arc<ActivityMonitor>,
     permission_mode: PermissionMode,
     supports_active_steering: bool,
@@ -383,6 +391,7 @@ impl AcpClientEngine {
             stdin: AsyncMutex::new(stdin),
             session: Mutex::new(Some(session.clone())),
             pending: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             permission_mode: ctx.permission_mode,
             supports_active_steering: launch.supports_active_steering,
@@ -526,6 +535,33 @@ impl AcpClientEngine {
                 &option_id,
             ))
             .await?;
+        runtime.monitor.resume();
+        Ok(())
+    }
+
+    /// Answers a pending `elicitation/create` form prompt with the submitted question answers.
+    pub(crate) async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        let runtime = self
+            .turns
+            .get(&handle.turn_id)
+            .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
+        let pending = runtime
+            .pending_elicitations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": pending.raw_id,
+            "result": protocol::elicitation_accept_result(&pending.params, &answers),
+        });
+        runtime.write(&reply).await?;
         runtime.monitor.resume();
         Ok(())
     }
@@ -817,7 +853,7 @@ async fn handle_frame(
                 }
             }
             REQUEST_PERMISSION => request_permission(runtime, frame, tx).await,
-            ELICITATION_CREATE => decline_elicitation(runtime, frame).await,
+            ELICITATION_CREATE => request_elicitation(runtime, frame, tx).await,
             _ => unknown_request(runtime, frame).await,
         }
         return false;
@@ -887,18 +923,54 @@ async fn request_permission(
     .await;
 }
 
-async fn decline_elicitation(runtime: &TurnRuntime, frame: &Value) {
+/// Publishes a form elicitation as a structured question and remembers the agent's JSON-RPC id.
+///
+/// Unsupported modes and unrenderable forms are declined immediately so the agent can fall back
+/// instead of waiting forever.
+async fn request_elicitation(
+    runtime: &TurnRuntime,
+    frame: &Value,
+    tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
     let Some(raw_id) = frame.get("id").cloned() else {
         return;
     };
+    let request_id = match &raw_id {
+        Value::String(id) => id.clone(),
+        other => other.to_string(),
+    };
+    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+    let Some(payload) = protocol::elicitation_payload(&params) else {
+        decline_elicitation(runtime, raw_id, frame).await;
+        return;
+    };
+    runtime
+        .pending_elicitations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(request_id.clone(), PendingElicitation { raw_id, params });
+    runtime.monitor.pause();
+    send(
+        tx,
+        NormalizedAgentEvent::ApprovalRequested {
+            request_id,
+            kind: ApprovalKind::UserInputQuestion,
+            request: ApprovalRequest {
+                tool_name: None,
+                command: None,
+                payload,
+            },
+        },
+    )
+    .await;
+}
+
+async fn decline_elicitation(runtime: &TurnRuntime, raw_id: Value, frame: &Value) {
     let mode = frame
         .pointer("/params/mode")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    tracing::debug!(
-        mode,
-        "declining an ACP elicitation this host does not support"
-    );
+    tracing::debug!(mode, "declining an ACP elicitation this host cannot render");
     let reply = json!({
         "jsonrpc": "2.0",
         "id": raw_id,
