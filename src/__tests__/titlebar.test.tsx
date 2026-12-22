@@ -258,9 +258,16 @@ describe("macOS titlebar row", () => {
     )) {
       expect(control).not.toHaveAttribute("data-tauri-drag-region");
     }
-    // History controls live in the sidebar footer and stay clickable.
-    within(sidebarSync()).getByRole("button", { name: "Back" }).click();
-    within(sidebarSync()).getByRole("button", { name: "Forward" }).click();
+    // History navigation is keyboard-only; the sidebar footer has no history
+    // buttons, so neither the footer nor the header offers Back/Forward.
+    expect(
+      within(sidebarSync()).queryByRole("button", { name: "Back" }),
+    ).toBeNull();
+    expect(
+      within(sidebarSync()).queryByRole("button", { name: "Forward" }),
+    ).toBeNull();
+    expect(within(bar).queryByRole("button", { name: "Back" })).toBeNull();
+    expect(within(bar).queryByRole("button", { name: "Forward" })).toBeNull();
 
     // draft workspace top bar drag region
     const ws = screen.getByRole("region", { name: "Thread workspace" });
