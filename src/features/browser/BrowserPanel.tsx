@@ -49,6 +49,7 @@ import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
 } from "./human-session";
+import { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
 
 export type BrowserPanelClient = {
   hostId: string;
@@ -83,6 +84,8 @@ export type BrowserPanelProps = {
   onTitleChange?: (title: string) => void;
   /** Reports the active browser session id, so a remount restores it. */
   onActiveSessionChange?: (sessionId: string | null) => void;
+  /** Whether this persistently mounted browser tab is currently visible. */
+  visible?: boolean;
 };
 
 function errorMessage(error: unknown): string {
@@ -129,6 +132,7 @@ export function BrowserPanel({
   onOpenUrlHandled,
   onTitleChange,
   onActiveSessionChange,
+  visible = true,
 }: BrowserPanelProps) {
   const { hostId, store } = client;
 
@@ -306,7 +310,7 @@ export function BrowserPanel({
           (item) => (item.project_id ?? null) === (projectId ?? null),
         ) ?? spaces[0];
       let storedSpaces = spaces;
-      if (!space || (projectId && space.display_mode !== "headless")) {
+      if (!space) {
         const request = {
           project_id: projectId ?? null,
           name: projectName?.trim() || "Browser",
@@ -491,8 +495,11 @@ export function BrowserPanel({
         : "Browser";
 
   useEffect(() => {
+    if (!activeSession) {
+      return;
+    }
     onTitleChangeRef.current?.(activeSessionTitle);
-  }, [activeSessionTitle]);
+  }, [activeSession, activeSessionTitle]);
 
   useEffect(() => {
     if (linkFlowGuardingSelection) {
@@ -717,12 +724,27 @@ export function BrowserPanel({
             message.session_id,
             message.lease ?? null,
           );
+          if (
+            message.lease?.owner_kind !== "agent" ||
+            message.lease?.status !== "active"
+          ) {
+            store.setBrowserAgentCursor(hostId, message.session_id, null);
+          }
           setLocalHumanSessionId((current) =>
             current === message.session_id &&
             message.lease?.owner_kind !== "human"
               ? null
               : current,
           );
+          break;
+        case "agent_cursor":
+          store.setBrowserAgentCursor(hostId, message.session_id, {
+            x: message.x,
+            y: message.y,
+            action_kind: message.action_kind ?? null,
+            label: message.label ?? null,
+            timestamp_ms: message.timestamp_ms,
+          });
           break;
         case "approval_requested":
         case "approval_resolved":
@@ -905,8 +927,9 @@ export function BrowserPanel({
     controlBusyRef.current = true;
     setControlBusy(true);
     setActionError(null);
-    // Remove the Agent activity overlay immediately while the lease commits.
+    // Remove the Agent activity banner and cursor immediately while the lease commits.
     setLocalHumanSessionId(sessionId);
+    store.setBrowserAgentCursor(hostId, sessionId, null);
     try {
       const response = await browser.takeover(sessionId);
       store.setBrowserLease(hostId, sessionId, response.lease ?? null);
@@ -1497,6 +1520,9 @@ export function BrowserPanel({
   const auditActions = effectiveSessionId
     ? (browserState.auditBySessionId[effectiveSessionId] ?? [])
     : [];
+  const agentCursor = effectiveSessionId
+    ? (browserState.agentCursorBySessionId[effectiveSessionId] ?? null)
+    : null;
   const visibleError = actionError ?? streamError;
   const activeHistory = effectiveSessionId
     ? (historyBySessionId[effectiveSessionId] ?? DEFAULT_HISTORY)
@@ -1605,10 +1631,6 @@ export function BrowserPanel({
           tabScope={tabScope}
           onToggleTabScope={toggleTabScope}
           agentSessionIds={agentSessionIds}
-          controlMode={controlMode}
-          controlBusy={controlBusy}
-          onTakeControl={() => void takeControl()}
-          onReturnControl={() => void returnControl()}
           nativeWindowSupported={nativeWindowSupported}
           onOpenNativeWindow={() => void openNativeWindow()}
           downloads={downloads}
@@ -1634,6 +1656,15 @@ export function BrowserPanel({
           onFindQueryChange={handleFindQueryChange}
           onFindNext={handleFindNext}
           onFindPrevious={handleFindPrevious}
+        />
+      ) : null}
+
+      {activeSpace && activeSession ? (
+        <BrowserActivityBanner
+          controlMode={controlMode}
+          controlBusy={controlBusy}
+          onTakeControl={() => void takeControl()}
+          onReturnControl={() => void returnControl()}
         />
       ) : null}
 
@@ -1757,6 +1788,7 @@ export function BrowserPanel({
             nativeWindowSupported={nativeWindowSupported}
             onOpenNativeWindow={() => void openNativeWindow()}
             onReturnControl={() => void returnControl()}
+            visible={visible}
           />
         ) : (
           <>
@@ -1773,11 +1805,13 @@ export function BrowserPanel({
               nativeWindowSupported={nativeWindowSupported}
               onOpenNativeWindow={() => void openNativeWindow()}
               onReturnControl={() => void returnControl()}
-              agentActivity={
-                activeSession?.status === "active"
-                  ? "Navigating…"
-                  : "Agent 正在操作…"
+              onImplicitTakeover={
+                effectiveSessionId
+                  ? () => void takeControl(effectiveSessionId)
+                  : undefined
               }
+              agentCursor={agentCursor}
+              visible={visible}
               error={null}
             />
             {startPageVisible ? (

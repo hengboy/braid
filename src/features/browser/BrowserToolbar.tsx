@@ -9,7 +9,6 @@ import {
   Ellipsis,
   ExternalLink,
   Globe,
-  Hand,
   Layers,
   Lock,
   MonitorUp,
@@ -31,7 +30,6 @@ import {
   useState,
 } from "react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
@@ -71,10 +69,6 @@ export type BrowserToolbarProps = {
   tabScope: BrowserTabScope;
   onToggleTabScope: () => void;
   agentSessionIds?: ReadonlySet<string>;
-  controlMode: BrowserControlMode;
-  controlBusy?: boolean;
-  onTakeControl: () => void;
-  onReturnControl: () => void;
   nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
   downloads: BrowserDownload[];
@@ -104,32 +98,6 @@ const iconButtonClass =
 
 const menuItemClass =
   "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
-
-const CONTROL_META: Record<
-  BrowserControlMode,
-  { label: string; pill: string; dot: string }
-> = {
-  agent: {
-    label: "Agent in control",
-    pill: "border-accent/40 bg-accent/10 text-accent",
-    dot: "bg-accent",
-  },
-  human: {
-    label: "Human in control",
-    pill: "border-success/40 bg-success-surface text-success",
-    dot: "bg-success",
-  },
-  waiting_human: {
-    label: "Waiting for human",
-    pill: "border-warning/50 bg-warning-surface text-warning",
-    dot: "bg-warning",
-  },
-  idle: {
-    label: "Idle",
-    pill: "border-border bg-surface-muted text-muted-foreground",
-    dot: "bg-muted-foreground",
-  },
-};
 
 /** Splits a URL into its highlighted origin and the rest of the address. */
 export function splitBrowserUrl(url: string): {
@@ -208,10 +176,10 @@ function isHttpUrl(url: string): boolean {
 
 /**
  * Browser chrome above the screencast canvas: single primary navigation row
- * with an origin-highlighting address bar, control ownership, a primary control
- * CTA and a `...` overflow menu; a second row holds the Space chip, tab scope
- * toggle and horizontally scrollable session tabs; the find bar appears below
- * only while open.
+ * with an origin-highlighting address bar, optional zoom chip and a `...`
+ * overflow menu; a second row holds the Space chip, tab scope toggle and
+ * horizontally scrollable session tabs; the find bar appears below only while
+ * open.
  */
 export function BrowserToolbar({
   sessionUrl,
@@ -233,10 +201,6 @@ export function BrowserToolbar({
   tabScope,
   onToggleTabScope,
   agentSessionIds,
-  controlMode,
-  controlBusy = false,
-  onTakeControl,
-  onReturnControl,
   nativeWindowSupported = true,
   onOpenNativeWindow,
   downloads,
@@ -324,7 +288,6 @@ export function BrowserToolbar({
   };
 
   const parts = splitBrowserUrl(sessionUrl ?? "");
-  const control = CONTROL_META[controlMode];
   const pendingDownloads = downloads.filter(
     (download) =>
       download.status === "downloading" ||
@@ -477,66 +440,6 @@ export function BrowserToolbar({
             {zoomPercent}%
           </button>
         ) : null}
-
-        <span
-          className={cn(
-            "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-medium",
-            control.pill,
-          )}
-          title={t(control.label)}
-          aria-live="polite"
-        >
-          <span className="relative flex size-1.5">
-            {controlMode === "agent" || controlMode === "waiting_human" ? (
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "absolute inline-flex h-full w-full animate-ping rounded-full opacity-70",
-                  control.dot,
-                )}
-              />
-            ) : null}
-            <span
-              aria-hidden="true"
-              className={cn(
-                "relative inline-flex size-1.5 rounded-full",
-                control.dot,
-              )}
-            />
-          </span>
-          <span className="hidden @min-[480px]:inline">{t(control.label)}</span>
-        </span>
-
-        {controlMode === "human" ? (
-          <Button
-            size="sm"
-            aria-label={t("Return control")}
-            title={t("Return control")}
-            disabled={controlBusy}
-            className="shrink-0 border-none bg-success text-accent-foreground hover:bg-success/90 active:bg-success/80"
-            onClick={onReturnControl}
-          >
-            <Hand aria-hidden="true" className="size-3.5" />
-            <span className="hidden @min-[460px]:inline">
-              {t("Return control")}
-            </span>
-          </Button>
-        ) : (
-          <Button
-            size="sm"
-            variant="danger"
-            aria-label={t("Stop and take over")}
-            title={t("Stop and take over")}
-            disabled={controlBusy}
-            className="shrink-0 shadow-[0_0_0_1px_rgba(255,255,255,0.08),0_4px_14px_-4px_rgba(220,70,50,0.7)]"
-            onClick={onTakeControl}
-          >
-            <Hand aria-hidden="true" className="size-3.5" />
-            <span className="hidden @min-[460px]:inline">
-              {t("Stop and take over")}
-            </span>
-          </Button>
-        )}
 
         <div className="relative shrink-0">
           {overflowOpen ? (

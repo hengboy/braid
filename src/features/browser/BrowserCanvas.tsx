@@ -1,4 +1,5 @@
 import type {
+  BrowserAgentCursorState,
   BrowserSessionStream,
   BrowserStreamStatus,
   ScreencastFrame,
@@ -49,7 +50,9 @@ export type BrowserCanvasProps = {
   nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
   onReturnControl: () => void;
-  agentActivity?: string;
+  onImplicitTakeover?: () => void;
+  agentCursor?: BrowserAgentCursorState | null;
+  visible?: boolean;
   error?: string | null;
 };
 
@@ -67,6 +70,8 @@ type FitRect = {
 };
 
 const EMPTY_FIT: FitRect = { offsetX: 0, offsetY: 0, width: 0, height: 0 };
+const AGENT_CURSOR_TTL_MS = 4000;
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 
 function scheduleAnimationFrame(callback: () => void): number {
   if (
@@ -175,7 +180,9 @@ export function BrowserCanvas({
   nativeWindowSupported = true,
   onOpenNativeWindow,
   onReturnControl,
-  agentActivity = "Agent 正在操作…",
+  onImplicitTakeover,
+  agentCursor = null,
+  visible = true,
   error = null,
 }: BrowserCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -193,6 +200,8 @@ export function BrowserCanvas({
   const frameViewportRef = useRef({ width: 0, height: 0 });
   const lastSentSizeRef = useRef("");
   const lastSentStreamRef = useRef<BrowserSessionStream | null>(null);
+  const syncSizeRef = useRef<((force?: boolean) => void) | null>(null);
+  const prevVisibleRef = useRef(visible);
 
   const moveRafRef = useRef<number | null>(null);
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
@@ -207,11 +216,61 @@ export function BrowserCanvas({
 
   const [imeBannerVisible, setImeBannerVisible] = useState(false);
   const [waitingCardDismissed, setWaitingCardDismissed] = useState(false);
+  const [cursorExpired, setCursorExpired] = useState(true);
+  const [, setFitVersion] = useState(0);
+
+  const controlModeRef = useRef(controlMode);
+  controlModeRef.current = controlMode;
+  const onImplicitTakeoverRef = useRef(onImplicitTakeover);
+  onImplicitTakeoverRef.current = onImplicitTakeover;
+  const implicitTakeoverFiredRef = useRef(false);
 
   const interactive =
-    controlMode === "human" || sessionStatus === "waiting_human";
+    controlMode !== "agent" || sessionStatus === "waiting_human";
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
+
+  useEffect(() => {
+    if (controlMode !== "agent") {
+      implicitTakeoverFiredRef.current = false;
+    }
+  }, [controlMode]);
+
+  useEffect(() => {
+    if (
+      controlMode !== "agent" ||
+      sessionStatus === "waiting_human" ||
+      !agentCursor
+    ) {
+      setCursorExpired(true);
+      return;
+    }
+    const ageMs = Math.max(0, Date.now() - agentCursor.timestamp_ms);
+    const remainingMs = AGENT_CURSOR_TTL_MS - ageMs;
+    if (remainingMs <= 0) {
+      setCursorExpired(true);
+      return;
+    }
+    setCursorExpired(false);
+    const timer = window.setTimeout(() => {
+      setCursorExpired(true);
+    }, remainingMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [agentCursor, controlMode, sessionStatus]);
+
+  const triggerImplicitTakeover = useCallback(() => {
+    if (controlModeRef.current !== "agent") {
+      return false;
+    }
+    interactiveRef.current = true;
+    if (!implicitTakeoverFiredRef.current) {
+      implicitTakeoverFiredRef.current = true;
+      onImplicitTakeoverRef.current?.();
+    }
+    return true;
+  }, []);
 
   const drawBitmap = useCallback((bitmap: ImageBitmap) => {
     const canvas = canvasRef.current;
@@ -235,7 +294,16 @@ export function BrowserCanvas({
     }
     const offsetX = (cssW - drawW) / 2;
     const offsetY = (cssH - drawH) / 2;
+    const previousFit = fitRef.current;
     fitRef.current = { offsetX, offsetY, width: drawW, height: drawH };
+    if (
+      previousFit.offsetX !== offsetX ||
+      previousFit.offsetY !== offsetY ||
+      previousFit.width !== drawW ||
+      previousFit.height !== drawH
+    ) {
+      setFitVersion((version) => version + 1);
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.imageSmoothingEnabled = true;
@@ -349,7 +417,7 @@ export function BrowserCanvas({
     }
     let debounceTimer: number | null = null;
 
-    const notifyHost = () => {
+    const notifyHost = (force = false) => {
       const currentStream = streamRef.current;
       const { cssW, cssH, dpr } = viewportRef.current;
       if (!currentStream || cssW <= 0 || cssH <= 0) {
@@ -357,6 +425,7 @@ export function BrowserCanvas({
       }
       const key = `${currentStream.sessionId}:${cssW}x${cssH}@${dpr}`;
       if (
+        !force &&
         key === lastSentSizeRef.current &&
         lastSentStreamRef.current === currentStream
       ) {
@@ -372,7 +441,7 @@ export function BrowserCanvas({
       currentStream.resize(cssW, cssH);
     };
 
-    const syncSize = () => {
+    const syncSize = (force = false) => {
       const rect = container.getBoundingClientRect();
       const cssW = Math.floor(rect.width);
       const cssH = Math.floor(rect.height);
@@ -394,9 +463,10 @@ export function BrowserCanvas({
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
       }
-      notifyHost();
+      notifyHost(force);
     };
 
+    syncSizeRef.current = syncSize;
     syncSize();
     const observer =
       typeof ResizeObserver !== "undefined"
@@ -422,6 +492,9 @@ export function BrowserCanvas({
     };
     window.addEventListener("resize", onWindowResize);
     return () => {
+      if (syncSizeRef.current === syncSize) {
+        syncSizeRef.current = null;
+      }
       observer?.disconnect();
       window.removeEventListener("resize", onWindowResize);
       if (debounceTimer !== null) {
@@ -429,6 +502,14 @@ export function BrowserCanvas({
       }
     };
   }, [live, stream]);
+
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (!wasVisible && visible) {
+      syncSizeRef.current?.(true);
+    }
+  }, [visible]);
 
   useEffect(() => {
     setWaitingCardDismissed(false);
@@ -474,6 +555,9 @@ export function BrowserCanvas({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.focus();
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -489,6 +573,12 @@ export function BrowserCanvas({
       y: point.y,
       button,
     });
+  };
+
+  const handleMouseDown = () => {
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -518,6 +608,9 @@ export function BrowserCanvas({
   };
 
   const handleWheel = (event: ReactWheelEvent<HTMLCanvasElement>) => {
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -554,6 +647,17 @@ export function BrowserCanvas({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    if (controlModeRef.current === "agent") {
+      const lower = event.key.toLowerCase();
+      const isToolbarShortcut =
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        (lower === "f" || lower === "l");
+      if (MODIFIER_KEYS.has(event.key) || isToolbarShortcut) {
+        return;
+      }
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -625,6 +729,34 @@ export function BrowserCanvas({
   const supportsCftDownload =
     runtime?.capabilities.supports_cft_download ?? false;
 
+  const showAgentCursor =
+    controlMode === "agent" &&
+    sessionStatus !== "waiting_human" &&
+    agentCursor !== null &&
+    !cursorExpired;
+
+  const agentCursorPos = (() => {
+    if (!showAgentCursor || !agentCursor) {
+      return null;
+    }
+    const fit = fitRef.current;
+    const viewport = frameViewportRef.current;
+    if (fit.width > 0 && fit.height > 0) {
+      const vpW = viewport.width > 0 ? viewport.width : fit.width;
+      const vpH = viewport.height > 0 ? viewport.height : fit.height;
+      const clampedX = Math.max(0, Math.min(vpW, agentCursor.x));
+      const clampedY = Math.max(0, Math.min(vpH, agentCursor.y));
+      return {
+        x: fit.offsetX + (clampedX / vpW) * fit.width,
+        y: fit.offsetY + (clampedY / vpH) * fit.height,
+      };
+    }
+    return {
+      x: Math.max(0, agentCursor.x),
+      y: Math.max(0, agentCursor.y),
+    };
+  })();
+
   return (
     <div
       ref={containerRef}
@@ -636,10 +768,10 @@ export function BrowserCanvas({
         aria-label="Browser viewport"
         tabIndex={0}
         className={cn(
-          "block h-full w-full bg-black/95 outline-none select-none",
-          interactive ? "cursor-default" : "cursor-not-allowed",
+          "block h-full w-full cursor-default bg-black/95 outline-none select-none",
         )}
         onPointerDown={handlePointerDown}
+        onMouseDown={handleMouseDown}
         onPointerMove={handlePointerMove}
         onDoubleClick={(event) => {
           if (!interactiveRef.current) {
@@ -725,16 +857,25 @@ export function BrowserCanvas({
         </div>
       ) : null}
 
-      {controlMode === "agent" && sessionStatus !== "waiting_human" ? (
-        <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex items-center gap-2 rounded-full border border-accent/35 bg-surface-raised/80 py-1 pr-3 pl-1.5 text-xs text-foreground shadow-lg backdrop-blur">
-          <span className="relative flex size-5 items-center justify-center rounded-full bg-accent/20 text-accent">
-            <span
-              aria-hidden="true"
-              className="absolute inset-0 animate-ping rounded-full bg-accent/30"
-            />
-            <MousePointer2 aria-hidden="true" className="relative size-3" />
+      {agentCursorPos && agentCursor ? (
+        <div
+          data-testid="browser-agent-cursor"
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-0 z-10 transition-[transform,opacity] duration-150 ease-out"
+          style={{
+            transform: `translate3d(${agentCursorPos.x}px, ${agentCursorPos.y}px, 0)`,
+          }}
+        >
+          <span className="relative flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center">
+            <span className="absolute inset-0 animate-ping rounded-full bg-accent/45" />
+            <span className="relative size-2.5 rounded-full border-2 border-white bg-accent shadow-md" />
           </span>
-          <span className="font-medium">{agentActivity}</span>
+          {agentCursor.label ? (
+            <span className="ml-2 inline-flex max-w-44 -translate-y-1/2 items-center gap-1 truncate rounded-full border border-accent/40 bg-surface-raised/95 px-2 py-0.5 text-[11px] font-medium text-foreground shadow-lg backdrop-blur">
+              <MousePointer2 className="size-3 shrink-0 text-accent" />
+              <span className="truncate">{agentCursor.label}</span>
+            </span>
+          ) : null}
         </div>
       ) : null}
 

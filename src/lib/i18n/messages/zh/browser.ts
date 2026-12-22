@@ -27,6 +27,13 @@ export const zhBrowser: Record<string, string> = {
   Idle: "空闲",
   "Stop and take over": "停止并接管",
   "Return control": "交还控制",
+  "Agent is driving this page · click or scroll anywhere to take over":
+    "Agent 正在自动操作页面 · 点击或滚动页面任意处即可自动接管",
+  Pause: "暂停",
+  "Pause agent": "暂停 Agent",
+  "Agent is waiting for you to sign in or confirm":
+    "Agent 正在等待你完成登录或确认",
+  "Done, resume Agent": "已完成，交还 Agent 继续",
   "More browser actions": "更多浏览器操作",
   "Find in page": "在页面中查找",
   Zoom: "缩放",

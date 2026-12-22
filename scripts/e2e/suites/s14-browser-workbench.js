@@ -1437,9 +1437,16 @@ export default defineSuite({
               `Agent action with the active fencing token failed: ${toolFailureText(action)}`,
             );
             await waitForControlMode(page, "agent");
+            const agentBanner = panel.getByTestId("browser-agent-banner");
+            await agentBanner.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
             check(
-              ((await panel.textContent()) ?? "").includes("Agent in control"),
-              "The toolbar did not switch to agent control.",
+              ((await agentBanner.textContent()) ?? "").includes(
+                "Agent is driving this page",
+              ),
+              "The agent activity banner did not appear while the agent held control.",
             );
           },
           { page },
@@ -1447,31 +1454,31 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S02",
-          "A human clicks Stop and take over and preempts the agent lease",
+          "A human clicks Pause on the agent banner and preempts the agent lease",
           async ({ check }) => {
-            const takeover = panel.getByRole("button", {
-              name: "Stop and take over",
+            const agentBanner = panel.getByTestId("browser-agent-banner");
+            const pauseButton = agentBanner.getByRole("button", {
+              name: "Pause agent",
               exact: true,
             });
-            await takeover.waitFor({
+            await pauseButton.waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
-            await takeover.click();
+            await pauseButton.click();
             await waitForControlMode(page, "human");
-            const panelText = (await panel.textContent()) ?? "";
+            await agentBanner.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
             check(
-              panelText.includes("Human in control"),
-              "The toolbar did not switch to human control.",
-            );
-            check(
-              await panel
+              (await panel
                 .getByRole("button", {
-                  name: "Return control",
+                  name: "Stop and take over",
                   exact: true,
                 })
-                .isVisible(),
-              "Return control was not offered after takeover.",
+                .count()) === 0,
+              "Legacy permanent takeover button should not exist on the toolbar.",
             );
             const lease = (
               await api(
@@ -1517,18 +1524,20 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S04",
-          "Returning control releases the human lease and a fresh agent token succeeds",
+          "Releasing the human lease returns to idle and a fresh agent token succeeds",
           async ({ check }) => {
-            await panel
-              .getByRole("button", {
-                name: "Return control",
-                exact: true,
-              })
-              .click();
+            await api(
+              ctx,
+              "POST",
+              `/api/browser/sessions/${encodeURIComponent(sessionId)}/release-control`,
+              { body: {} },
+            );
             await waitForControlMode(page, "idle");
             check(
-              ((await panel.textContent()) ?? "").includes("Idle"),
-              "The toolbar did not return to the idle control state.",
+              (await panel.getByTestId("browser-agent-banner").count()) === 0 &&
+                (await panel.getByTestId("browser-waiting-banner").count()) ===
+                  0,
+              "Activity banners should remain hidden in the idle control state.",
             );
             const released = (
               await api(
@@ -3011,15 +3020,22 @@ export default defineSuite({
                   toolError(fenced)?.code === "policy_denied",
                 `Restricted subagent kept acting after human takeover: ${toolFailureText(fenced)}`,
               );
-              const returnControl = panel.getByRole("button", {
-                name: "Return control",
-                exact: true,
-              });
-              await returnControl.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await returnControl.click();
+              const waitingBanner = panel.getByTestId("browser-waiting-banner");
+              if (await waitingBanner.isVisible().catch(() => false)) {
+                await waitingBanner
+                  .getByRole("button", {
+                    name: "Done, resume Agent",
+                    exact: true,
+                  })
+                  .click();
+              } else {
+                await api(
+                  ctx,
+                  "POST",
+                  `/api/browser/sessions/${encodeURIComponent(subagentSessionId)}/release-control`,
+                  { body: {} },
+                );
+              }
               await waitForCondition(async () => {
                 const lease = (
                   await api(

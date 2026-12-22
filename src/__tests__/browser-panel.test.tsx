@@ -52,6 +52,7 @@ import {
   pickHumanBrowserSession,
   splitBrowserUrl,
 } from "../features/browser";
+import { WorkbenchPanel, type WorkbenchTab } from "../features/review";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
 
 const HOST_ID = "host-browser";
@@ -155,6 +156,9 @@ function sessionFixture(
     target_id: "target-1",
     url: "https://example.com",
     title: "Example",
+    favicon_url: null,
+    muted: false,
+    loading: false,
     status: "active",
     last_snapshot_id: null,
     created_at: 1,
@@ -1020,7 +1024,7 @@ describe("BrowserPanel", () => {
     );
   });
 
-  it("resets a persisted headful project space to headless before opening a session", async () => {
+  it("preserves an existing headful project space instead of resetting it to headless on boot", async () => {
     const host = createHostFixture({
       spaces: [spaceFixture({ display_mode: "headful" })],
       sessions: [],
@@ -1031,36 +1035,70 @@ describe("BrowserPanel", () => {
       expect(
         view.calls.some(
           (call) =>
-            call.method === "POST" &&
-            call.path === "/api/browser/spaces/ensure",
-        ),
-      ).toBe(true),
-    );
-    const ensureIndex = view.calls.findIndex(
-      (call) =>
-        call.method === "POST" && call.path === "/api/browser/spaces/ensure",
-    );
-    const ensureCall = view.calls[ensureIndex];
-    expect(ensureCall?.body).toMatchObject({
-      project_id: "project-1",
-      display_mode: "headless",
-    });
-    await waitFor(() =>
-      expect(
-        view.calls.some(
-          (call) =>
             call.method === "POST" && call.path === "/api/browser/sessions",
         ),
       ).toBe(true),
     );
-    const sessionIndex = view.calls.findIndex(
-      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
-    );
-    expect(ensureIndex).toBeLessThan(sessionIndex);
-    expect(host.spaces[0]?.display_mode).toBe("headless");
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          (call.path === "/api/browser/spaces/ensure" ||
+            call.path === "/api/browser/spaces"),
+      ),
+    ).toBe(false);
+    expect(host.spaces[0]?.display_mode).toBe("headful");
   });
 
-  it("removes the agent overlay instantly on Take Control and returns control through the lease API", async () => {
+  it("keeps the toolbar free of control pills and hides banners while idle or human-controlled", async () => {
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    expect(screen.queryByText("Idle")).not.toBeInTheDocument();
+    expect(screen.queryByText("Human in control")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop and take over" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Return control" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      view.store.setBrowserLease(
+        HOST_ID,
+        "session-1",
+        leaseFixture({ owner_kind: "human" }),
+      );
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "human"),
+    );
+    expect(screen.queryByText("Human in control")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Return control" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the agent activity banner and live cursor overlay, and pauses instantly via the Pause button", async () => {
     const host = createHostFixture();
     const store = createBraidStore();
     store.setBrowserLease(
@@ -1096,51 +1134,52 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    expect(screen.getByText("Agent in control")).toBeInTheDocument();
-    expect(screen.getByText("Navigating…")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Stop and take over" }),
-    ).toBeInTheDocument();
+    const agentBanner = await screen.findByTestId("browser-agent-banner");
+    expect(agentBanner).toHaveTextContent(
+      "Agent is driving this page · click or scroll anywhere to take over",
+    );
+    const pauseButton = within(agentBanner).getByRole("button", {
+      name: "Pause agent",
+    });
 
     const socket = view.sockets[0];
     expect(socket).toBeDefined();
-    socket?.open();
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 240,
+        y: 160,
+        action_kind: "click",
+        label: "Clicking Sign in",
+        timestamp_ms: Date.now(),
+      });
+    });
 
-    fireEvent.click(screen.getByRole("button", { name: "Stop and take over" }));
-    // The overlay disappears before the lease round trip resolves.
-    expect(screen.queryByText("Navigating…")).not.toBeInTheDocument();
+    const cursor = await screen.findByTestId("browser-agent-cursor");
+    expect(cursor).toHaveTextContent("Clicking Sign in");
+
+    fireEvent.click(pauseButton);
+    // The banner and cursor disappear immediately before the lease round trip resolves.
     expect(
-      screen.getByRole("button", { name: "Return control" }),
-    ).toBeInTheDocument();
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
 
     releaseTakeover();
-    await waitFor(() =>
-      expect(screen.getByText("Human in control")).toBeInTheDocument(),
-    );
-    expect(
-      view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
-        "session-1"
-      ]?.owner_kind,
-    ).toBe("human");
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Return control" }));
     await waitFor(() =>
       expect(
         view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
           "session-1"
-        ],
-      ).toBeNull(),
+        ]?.owner_kind,
+      ).toBe("human"),
     );
-    await waitFor(() => expect(screen.getByText("Idle")).toBeInTheDocument());
     expect(
-      view.calls.some(
-        (call) =>
-          call.method === "POST" &&
-          call.path === "/api/browser/sessions/session-1/release-control",
-      ),
-    ).toBe(true);
+      view.container.querySelector("[data-browser-panel]"),
+    ).toHaveAttribute("data-browser-control-mode", "human");
 
     fireEvent.click(
       screen.getByRole("button", { name: "More browser actions" }),
@@ -1156,6 +1195,191 @@ describe("BrowserPanel", () => {
         main_window_bounds: { x: 120, y: 80, width: 1100, height: 800 },
       });
     });
+  });
+
+  it("implicitly takes over on canvas mousedown or wheel while ignoring plain mousemove", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const socket = view.sockets[0];
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 120,
+        y: 90,
+        action_kind: "click",
+        label: "Submitting form",
+        timestamp_ms: Date.now(),
+      });
+    });
+
+    await screen.findByTestId("browser-agent-banner");
+    await screen.findByTestId("browser-agent-cursor");
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.mouseMove(canvas, { clientX: 80, clientY: 80 });
+    fireEvent.pointerMove(canvas, { clientX: 90, clientY: 90 });
+
+    // Plain mouse movement must never interrupt the agent.
+    expect(screen.getByTestId("browser-agent-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("browser-agent-cursor")).toBeInTheDocument();
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/takeover",
+      ),
+    ).toBe(false);
+
+    // Clicking on the canvas immediately hides banner/cursor and claims takeover.
+    fireEvent.mouseDown(canvas, { clientX: 100, clientY: 100 });
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/takeover",
+        ),
+      ).toHaveLength(1),
+    );
+
+    // Return lease to agent and verify wheel also triggers implicit takeover.
+    act(() => {
+      socket?.pushJson({
+        type: "lease_changed",
+        session_id: "session-1",
+        lease: leaseFixture({ owner_kind: "agent", fencing_token: 9 }),
+      });
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 200,
+        y: 180,
+        action_kind: "scroll",
+        label: "Scrolling results",
+        timestamp_ms: Date.now(),
+      });
+    });
+    await screen.findByTestId("browser-agent-banner");
+    await screen.findByTestId("browser-agent-cursor");
+
+    fireEvent.wheel(canvas, { clientX: 120, clientY: 140, deltaY: 120 });
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/takeover",
+        ),
+      ).toHaveLength(2),
+    );
+  });
+
+  it("hides stale agent cursor frames older than 4 seconds", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const socket = view.sockets[0];
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 100,
+        y: 120,
+        action_kind: "click",
+        label: "Fresh cursor",
+        timestamp_ms: Date.now(),
+      });
+    });
+    expect(await screen.findByTestId("browser-agent-cursor")).toHaveTextContent(
+      "Fresh cursor",
+    );
+
+    act(() => {
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 100,
+        y: 120,
+        action_kind: "click",
+        label: "Expired cursor",
+        timestamp_ms: Date.now() - 5000,
+      });
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-agent-cursor"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows the waiting-human banner with Done, resume Agent button and releases control on click", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [sessionFixture({ status: "waiting_human" })],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const waitingBanner = await screen.findByTestId("browser-waiting-banner");
+    expect(waitingBanner).toHaveTextContent(
+      "Agent is waiting for you to sign in or confirm",
+    );
+    const resumeButton = within(waitingBanner).getByRole("button", {
+      name: "Done, resume Agent",
+    });
+
+    await user.click(resumeButton);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/release-control",
+        ),
+      ).toBe(true),
+    );
   });
 
   it("hydrates pending browser approvals and responds through the approval API", async () => {
@@ -3275,7 +3499,7 @@ describe("BrowserPanel", () => {
     ).toBe(false);
   });
 
-  it("folds the state pill text and primary CTA label at narrow container widths while keeping the tab strip scrollable", async () => {
+  it("keeps the toolbar minimal at narrow container widths with a scrollable tab strip", async () => {
     const host = createHostFixture();
     const view = renderPanel(host);
     await waitFor(() =>
@@ -3287,12 +3511,149 @@ describe("BrowserPanel", () => {
       "[data-browser-panel]",
     ) as HTMLElement;
     expect(panel.className).toContain("@container");
-    const cta = screen.getByRole("button", { name: "Stop and take over" });
-    expect(cta.querySelector("span")).toHaveClass("hidden");
-    expect(screen.getByText("Idle")).toHaveClass("hidden");
+    expect(
+      screen.queryByRole("button", { name: "Stop and take over" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Idle")).not.toBeInTheDocument();
     expect(screen.getByRole("tablist", { name: "Browser tabs" })).toHaveClass(
       "overflow-x-auto",
     );
+  });
+});
+
+describe("WorkbenchPanel persistent browser viewport", () => {
+  it("keeps browser tabs persistently mounted across tab switches and unmounts only on close", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    const { fetchImpl, calls } = installFetch(host);
+    const sockets: FakeSocket[] = [];
+    const browserClient = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "session-token",
+      fetchImpl,
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const browserTab: WorkbenchTab = {
+      id: "browser:thread:local:thread-1",
+      kind: "browser",
+      projectId: "project-1",
+      threadId: "thread-1",
+      title: "Browser",
+    };
+    const filesTab: WorkbenchTab = {
+      id: "files:workspace:ws-1",
+      kind: "files",
+      scope: "workspace",
+      scopeId: "ws-1",
+      title: "Files",
+    };
+    const reviewClient = {
+      hostId: HOST_ID,
+      store,
+      http: {
+        getDiff: vi.fn(),
+        listFs: vi.fn(),
+        getWorkspaceFile: vi.fn(),
+        searchWorkspaceFiles: vi.fn(),
+      },
+    } as unknown as Parameters<typeof WorkbenchPanel>[0]["client"];
+
+    const { container, rerender } = render(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={browserTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const initialListSpacesCount = calls.filter(
+      (call) => call.method === "GET" && call.path === "/api/browser/spaces",
+    ).length;
+    const slot = container.querySelector(
+      `[data-browser-tab-slot="${browserTab.id}"]`,
+    ) as HTMLElement;
+    expect(slot).not.toBeNull();
+    expect(slot).toHaveAttribute("data-browser-tab-active", "true");
+    expect(sockets).toHaveLength(1);
+
+    // Switch to Files tab: browser slot stays mounted, hidden via visibility:hidden (not display:none).
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={filesTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    const hiddenSlot = container.querySelector(
+      `[data-browser-tab-slot="${browserTab.id}"]`,
+    ) as HTMLElement;
+    expect(hiddenSlot).not.toBeNull();
+    expect(hiddenSlot).toHaveAttribute("data-browser-tab-active", "false");
+    expect(hiddenSlot.style.visibility).toBe("hidden");
+    expect(hiddenSlot.style.pointerEvents).toBe("none");
+    expect(hiddenSlot.style.position).toBe("absolute");
+    expect(hiddenSlot.style.display).not.toBe("none");
+    expect(hiddenSlot.querySelector("[data-browser-panel]")).not.toBeNull();
+    expect(sockets).toHaveLength(1);
+
+    // Switch back to Browser tab: reuses the exact mounted instance without re-booting.
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={browserTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    expect(
+      container.querySelector(`[data-browser-tab-slot="${browserTab.id}"]`),
+    ).toHaveAttribute("data-browser-tab-active", "true");
+    expect(
+      calls.filter(
+        (call) => call.method === "GET" && call.path === "/api/browser/spaces",
+      ),
+    ).toHaveLength(initialListSpacesCount);
+
+    // Closing the browser tab unmounts it cleanly.
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[filesTab]}
+        activeTabId={filesTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    expect(
+      container.querySelector(`[data-browser-tab-slot="${browserTab.id}"]`),
+    ).toBeNull();
+    expect(container.querySelector("[data-browser-panel]")).toBeNull();
   });
 });
 

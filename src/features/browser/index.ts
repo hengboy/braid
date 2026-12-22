@@ -34,3 +34,5 @@ export {
 } from "./BrowserToolbar";
 export type { HumanSessionCandidate } from "./human-session";
 export { pickHumanBrowserSession } from "./human-session";
+export type { BrowserActivityBannerProps } from "./viewport/BrowserActivityBanner";
+export { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
