@@ -4,6 +4,8 @@ import type {
   BrowserActionKind,
   BrowserActRequest,
   BrowserActResponse,
+  BrowserAppearanceMode,
+  BrowserAppearanceRequest,
   BrowserApproval,
   BrowserApprovalRespondRequest,
   BrowserApprovalResponse,
@@ -48,6 +50,7 @@ import type {
   BrowserUploadSubmitRequest,
   BrowserUploadSubmitResponse,
   BrowserUploadsResponse,
+  BrowserViewportRequest,
   BrowserVisitEntry,
   BrowserVisitsResponse,
   BrowserZoomRequest,
@@ -1060,6 +1063,29 @@ export class BrowserClient {
     );
   }
 
+  async setViewport(
+    sessionId: string,
+    request: BrowserViewportRequest,
+  ): Promise<void> {
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/viewport`,
+      request,
+    );
+  }
+
+  async setAppearance(
+    sessionId: string,
+    mode: BrowserAppearanceMode,
+  ): Promise<void> {
+    const body: BrowserAppearanceRequest = { mode };
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/appearance`,
+      body,
+    );
+  }
+
   getHistory(sessionId: string): Promise<BrowserHistoryResponse> {
     return this.send<BrowserHistoryResponse>(
       "GET",
@@ -1158,12 +1184,16 @@ export class BrowserClient {
 
   async stageUpload(
     sessionId: string,
-    request: BrowserUploadStageRequest,
+    request: BrowserUploadStageRequest | string,
   ): Promise<BrowserUploadsResponse> {
+    const body: BrowserUploadStageRequest =
+      typeof request === "string"
+        ? { filename: "", mime: "", source_path: request }
+        : request;
     return this.send<BrowserUploadsResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/uploads/stage`,
-      request,
+      body,
     );
   }
 
@@ -1202,6 +1232,17 @@ export class BrowserClient {
     const response = await this.send<BrowserDownloadResponse>(
       "GET",
       `/api/browser/downloads/${encodeURIComponent(downloadId)}`,
+    );
+    return response.download;
+  }
+
+  async cancelDownload(
+    sessionId: string,
+    downloadId: string,
+  ): Promise<BrowserDownload> {
+    const response = await this.send<BrowserDownloadResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}/cancel`,
     );
     return response.download;
   }

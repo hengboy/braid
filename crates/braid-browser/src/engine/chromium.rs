@@ -6,7 +6,7 @@
 //! pipe. Sessions map to flattened CDP targets; screencast frames are decoded, framed with the
 //! binary [`ScreencastFrameHeader`] and acknowledged with a bounded in-flight permit pool.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
-    BrowserActionPermission, BrowserActionResult, BrowserCapabilities, BrowserDisplayMode,
-    BrowserDownload, BrowserDownloadStatus, BrowserHostFacts, BrowserNavigateResponse,
-    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
+    BrowserDisplayMode, BrowserDownload, BrowserDownloadStatus, BrowserHostFacts,
+    BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
     SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
     SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
 };
@@ -37,12 +37,12 @@ use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
 use crate::engine::certificate::classify_navigation_error;
 use crate::engine::discovery::BrowserDiscovery;
 use crate::engine::{
-    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
-    NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
+    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, DownloadEvent, EngineEvent,
+    NativeWindowBounds, NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
 };
 use crate::error::{BrowserError, BrowserResult};
 use crate::policy::PolicyEngine;
-use crate::sandbox::ensure_private_dir_sync;
+use crate::sandbox::{BrowserSandbox, ensure_private_dir_sync};
 
 /// How long Chrome receives after `SIGTERM` before the process group is killed.
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -380,6 +380,29 @@ struct EngineState {
     spaces: HashMap<String, Arc<SpaceRuntime>>,
     sessions: HashMap<String, SessionRuntime>,
     screencasts: HashMap<String, ScreencastState>,
+    download_dirs: HashMap<String, PathBuf>,
+}
+
+struct TrackedDownload {
+    download_id: String,
+    session_id: String,
+    guid: String,
+    sandbox_path: String,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+fn cdp_byte_count(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(unsigned) = value.as_u64() {
+        return Some(unsigned);
+    }
+    let float = value.as_f64()?;
+    if float.is_finite() && float >= 0.0 {
+        Some(float.round() as u64)
+    } else {
+        None
+    }
 }
 
 /// Managed Chromium engine implementation.
@@ -777,6 +800,8 @@ impl ChromiumEngine {
         let mut events = client.subscribe_events();
         tokio::spawn(async move {
             let mut pending_network: HashMap<String, BrowserNetworkEntry> = HashMap::new();
+            let mut active_downloads: HashMap<String, TrackedDownload> = HashMap::new();
+            let mut denied_downloads: HashSet<String> = HashSet::new();
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -1364,7 +1389,7 @@ impl ChromiumEngine {
                             entry: Box::new(entry),
                         });
                     }
-                    "Page.downloadWillBegin" => {
+                    "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
                         let Some(params) = event.params.as_ref() else {
                             continue;
                         };
@@ -1376,24 +1401,16 @@ impl ChromiumEngine {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        if !PolicyEngine::new().is_executable_download(&filename, "") {
-                            continue;
-                        }
-                        let cancel_client = Arc::clone(&client);
-                        let cancel_guid = guid.to_owned();
-                        tokio::spawn(async move {
-                            let _ = cancel_client
-                                .send_command(
-                                    "Browser.cancelDownload",
-                                    json!({ "guid": cancel_guid }),
-                                    None,
-                                )
-                                .await;
-                        });
+                        let url = params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let frame_id = params.get("frameId").and_then(Value::as_str);
                         let cdp_session = event.session_id.clone();
-                        let our_session_id = {
+                        let (our_session_id, download_dir) = {
                             let guard = state.lock().await;
-                            guard
+                            let session_id = guard
                                 .sessions
                                 .values()
                                 .find(|session| {
@@ -1401,32 +1418,185 @@ impl ChromiumEngine {
                                         && cdp_session.as_deref()
                                             == Some(session.cdp_session_id.as_str())
                                 })
-                                .map(|session| session.session_id.clone())
+                                .or_else(|| {
+                                    frame_id.and_then(|fid| {
+                                        guard.sessions.values().find(|session| {
+                                            session.space_id == space_id
+                                                && session.main_frame_id.as_deref() == Some(fid)
+                                                && session.is_live()
+                                        })
+                                    })
+                                })
+                                .or_else(|| {
+                                    guard
+                                        .sessions
+                                        .values()
+                                        .filter(|session| {
+                                            session.space_id == space_id && session.is_live()
+                                        })
+                                        .max_by_key(|session| session.updated_at)
+                                })
+                                .map(|session| session.session_id.clone());
+                            (session_id, guard.download_dirs.get(&space_id).cloned())
                         };
+                        if PolicyEngine::new().is_executable_download(&filename, "") {
+                            if !denied_downloads.insert(guid.to_owned()) {
+                                continue;
+                            }
+                            let cancel_client = Arc::clone(&client);
+                            let cancel_guid = guid.to_owned();
+                            tokio::spawn(async move {
+                                let _ = cancel_client
+                                    .send_command(
+                                        "Browser.cancelDownload",
+                                        json!({ "guid": cancel_guid }),
+                                        None,
+                                    )
+                                    .await;
+                            });
+                            let Some(session_id) = our_session_id else {
+                                continue;
+                            };
+                            let now = braid_core::now_ms();
+                            let _ = engine_events.send(EngineEvent::DownloadDenied {
+                                download: Box::new(BrowserDownload {
+                                    download_id: guid.to_owned(),
+                                    session_id,
+                                    url,
+                                    redirect_origin: None,
+                                    filename,
+                                    mime: String::new(),
+                                    size_bytes: 0,
+                                    total_bytes: None,
+                                    received_bytes: None,
+                                    guid: Some(guid.to_owned()),
+                                    sandbox_path: String::new(),
+                                    status: BrowserDownloadStatus::Denied,
+                                    approval_id: None,
+                                    created_at: now,
+                                    updated_at: now,
+                                }),
+                            });
+                            continue;
+                        }
+                        if denied_downloads.contains(guid) || active_downloads.contains_key(guid) {
+                            continue;
+                        }
                         let Some(session_id) = our_session_id else {
                             continue;
                         };
-                        let now = braid_core::now_ms();
-                        let _ = engine_events.send(EngineEvent::DownloadDenied {
-                            download: Box::new(BrowserDownload {
+                        let safe_name = BrowserSandbox::sanitize_filename(&filename);
+                        let sandbox_path = download_dir
+                            .map(|dir| dir.join(&safe_name).to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        active_downloads.insert(
+                            guid.to_owned(),
+                            TrackedDownload {
+                                download_id: guid.to_owned(),
+                                session_id: session_id.clone(),
+                                guid: guid.to_owned(),
+                                sandbox_path: sandbox_path.clone(),
+                                received_bytes: 0,
+                                total_bytes: None,
+                            },
+                        );
+                        let _ = engine_events.send(EngineEvent::DownloadEvent(
+                            DownloadEvent::DownloadStarted {
                                 download_id: guid.to_owned(),
                                 session_id,
-                                url: params
-                                    .get("url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                redirect_origin: None,
+                                guid: guid.to_owned(),
+                                url,
                                 filename,
                                 mime: String::new(),
-                                size_bytes: 0,
-                                sandbox_path: String::new(),
-                                status: BrowserDownloadStatus::Denied,
-                                approval_id: None,
-                                created_at: now,
-                                updated_at: now,
-                            }),
-                        });
+                                sandbox_path,
+                                total_bytes: None,
+                            },
+                        ));
+                    }
+                    "Browser.downloadProgress" | "Page.downloadProgress" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(guid) = params.get("guid").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let progress_state = params
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("inProgress");
+                        if denied_downloads.contains(guid) {
+                            if matches!(progress_state, "completed" | "canceled") {
+                                denied_downloads.remove(guid);
+                            }
+                            continue;
+                        }
+                        let received = cdp_byte_count(params.get("receivedBytes"));
+                        let total =
+                            cdp_byte_count(params.get("totalBytes")).filter(|bytes| *bytes > 0);
+                        let file_path = params
+                            .get("filePath")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned);
+                        match progress_state {
+                            "completed" => {
+                                let Some(tracked) = active_downloads.remove(guid) else {
+                                    continue;
+                                };
+                                let total_bytes = total.or(tracked.total_bytes);
+                                let byte_size = received
+                                    .filter(|bytes| *bytes > 0)
+                                    .or(total_bytes)
+                                    .unwrap_or(tracked.received_bytes);
+                                let sandbox_path = file_path.or_else(|| {
+                                    (!tracked.sandbox_path.is_empty())
+                                        .then_some(tracked.sandbox_path)
+                                });
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadCompleted {
+                                        download_id: tracked.download_id,
+                                        session_id: tracked.session_id,
+                                        guid: tracked.guid,
+                                        sandbox_path,
+                                        byte_size,
+                                        total_bytes,
+                                    },
+                                ));
+                            }
+                            "canceled" => {
+                                let Some(tracked) = active_downloads.remove(guid) else {
+                                    continue;
+                                };
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadCanceled {
+                                        download_id: tracked.download_id,
+                                        session_id: tracked.session_id,
+                                        guid: tracked.guid,
+                                    },
+                                ));
+                            }
+                            _ => {
+                                let Some(tracked) = active_downloads.get_mut(guid) else {
+                                    continue;
+                                };
+                                if let Some(bytes) = received {
+                                    tracked.received_bytes = bytes;
+                                }
+                                if let Some(bytes) = total {
+                                    tracked.total_bytes = Some(bytes);
+                                }
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadProgress {
+                                        download_id: tracked.download_id.clone(),
+                                        session_id: tracked.session_id.clone(),
+                                        guid: tracked.guid.clone(),
+                                        received_bytes: tracked.received_bytes,
+                                        total_bytes: tracked.total_bytes,
+                                    },
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2728,6 +2898,98 @@ impl BrowserEngine for ChromiumEngine {
         Ok(())
     }
 
+    async fn clear_viewport_override(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.clearDeviceMetricsOverride",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": false }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_touch_emulation(&self, session_id: &str, enabled: bool) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": enabled }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_color_scheme(
+        &self,
+        session_id: &str,
+        mode: BrowserAppearanceMode,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let features = match mode {
+            BrowserAppearanceMode::Light => {
+                json!([{ "name": "prefers-color-scheme", "value": "light" }])
+            }
+            BrowserAppearanceMode::Dark => {
+                json!([{ "name": "prefers-color-scheme", "value": "dark" }])
+            }
+            BrowserAppearanceMode::System | BrowserAppearanceMode::Unknown => json!([]),
+        };
+        space
+            .client
+            .send_command(
+                "Emulation.setEmulatedMedia",
+                json!({ "features": features }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_download(&self, session_id: &str, guid: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let browser_context_id = space
+            .client
+            .send_command(
+                "Target.getTargetInfo",
+                json!({ "targetId": session.target_id }),
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/targetInfo/browserContextId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            });
+        let params = match browser_context_id {
+            Some(browser_context_id) => json!({
+                "guid": guid,
+                "browserContextId": browser_context_id,
+            }),
+            None => json!({ "guid": guid }),
+        };
+        space
+            .client
+            .send_command("Browser.cancelDownload", params, None)
+            .await?;
+        Ok(())
+    }
+
     async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
         let (space, session) = self.active_session(session_id).await?;
         space
@@ -2876,7 +3138,10 @@ impl BrowserEngine for ChromiumEngine {
     async fn set_download_behavior(&self, space_id: &str, directory: &Path) -> BrowserResult<()> {
         ensure_private_dir_sync(directory)?;
         let space = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state
+                .download_dirs
+                .insert(space_id.to_owned(), directory.to_path_buf());
             state.spaces.get(space_id).cloned().ok_or_else(|| {
                 BrowserError::NotFound(format!("running browser space `{space_id}`"))
             })?

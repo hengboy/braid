@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use braid_browser::engine::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
-    BrowserSpaceRuntime, EngineEvent, NavigationOutcome, ScreencastConfig,
+    BrowserSpaceRuntime, DownloadEvent, EngineEvent, NavigationOutcome, ScreencastConfig,
     classify_navigation_error,
 };
 use braid_browser::{
@@ -21,13 +21,14 @@ use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionResult, BrowserApprovalRespondRequest, BrowserCapabilities,
-    BrowserDisplayMode, BrowserFindRequest, BrowserHistoryResponse, BrowserHostFacts,
-    BrowserInputEvent, BrowserNavigationErrorKind, BrowserPolicy, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
+    BrowserCapabilities, BrowserDisplayMode, BrowserDownloadStatus, BrowserFindRequest,
+    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserNavigationErrorKind,
+    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
+    BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserViewportRequest,
+    BrowserZoomRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
@@ -46,6 +47,10 @@ struct FakeEngine {
     zoom_values: Mutex<Vec<u32>>,
     zoom_percent: AtomicUsize,
     viewport_calls: Mutex<Vec<ViewportCall>>,
+    clear_viewport_calls: Mutex<Vec<String>>,
+    touch_emulation_calls: Mutex<Vec<(String, bool)>>,
+    color_scheme_calls: Mutex<Vec<(String, BrowserAppearanceMode)>>,
+    cancel_download_calls: Mutex<Vec<(String, String)>>,
     stop_loading_calls: Mutex<Vec<String>>,
     reload_calls: Mutex<Vec<(String, bool)>>,
     mute_calls: Mutex<Vec<(String, bool)>>,
@@ -72,6 +77,10 @@ impl Default for FakeEngine {
             zoom_values: Mutex::new(Vec::new()),
             zoom_percent: AtomicUsize::new(0),
             viewport_calls: Mutex::new(Vec::new()),
+            clear_viewport_calls: Mutex::new(Vec::new()),
+            touch_emulation_calls: Mutex::new(Vec::new()),
+            color_scheme_calls: Mutex::new(Vec::new()),
+            cancel_download_calls: Mutex::new(Vec::new()),
             stop_loading_calls: Mutex::new(Vec::new()),
             reload_calls: Mutex::new(Vec::new()),
             mute_calls: Mutex::new(Vec::new()),
@@ -339,6 +348,50 @@ impl BrowserEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .push((session_id.to_owned(), width, height, dpr_x100, mobile));
+        Ok(())
+    }
+
+    async fn clear_viewport_override(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
+        self.clear_viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(session_id.to_owned());
+        Ok(())
+    }
+
+    async fn set_touch_emulation(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.touch_emulation_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), enabled));
+        Ok(())
+    }
+
+    async fn set_color_scheme(
+        &self,
+        session_id: &str,
+        mode: BrowserAppearanceMode,
+    ) -> braid_browser::BrowserResult<()> {
+        self.color_scheme_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), mode));
+        Ok(())
+    }
+
+    async fn cancel_download(
+        &self,
+        session_id: &str,
+        guid: &str,
+    ) -> braid_browser::BrowserResult<()> {
+        self.cancel_download_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), guid.to_owned()));
         Ok(())
     }
 
@@ -2260,4 +2313,362 @@ async fn local_servers_allow_updates_policy_broadcasts_and_discovers_listener() 
     assert_eq!(found.url, format!("http://localhost:{port}"));
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn safe_download_lifecycle_started_progress_completed_and_cancel() {
+    let dir = TempDir::new().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage opens");
+    let engine = Arc::new(FakeEngine::default());
+    let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        custom_path: None,
+        cft_root: dir.path().join("cft"),
+    });
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe_raw();
+    let service = BrowserService::new(
+        storage.clone(),
+        engine.clone(),
+        discovery,
+        BrowserServiceConfig {
+            spaces: BrowserSpaceConfig {
+                profiles_root: dir.path().join("profiles"),
+                ..Default::default()
+            },
+            sandbox: BrowserSandboxConfig {
+                root: dir.path().join("sandbox"),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .with_event_bus(bus);
+
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: None,
+            name: "Downloads".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("create space")
+        .space;
+    let session = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            url: Some("https://example.com".to_owned()),
+        })
+        .await
+        .expect("open session");
+    let other_session = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id: None,
+            url: Some("https://example.com/other".to_owned()),
+        })
+        .await
+        .expect("open second session");
+
+    // 1. Safe download: started -> progress -> completed.
+    let _ = engine
+        .events_tx
+        .send(EngineEvent::DownloadEvent(DownloadEvent::DownloadStarted {
+            download_id: "dl-pdf".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-pdf".to_owned(),
+            url: "https://example.com/report.pdf".to_owned(),
+            filename: "report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            sandbox_path: String::new(),
+            total_bytes: Some(2048),
+        }));
+
+    let started = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-pdf"
+                && download.status == BrowserDownloadStatus::Downloading
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("started download broadcast");
+    assert_eq!(started.guid.as_deref(), Some("guid-pdf"));
+    assert_eq!(started.total_bytes, Some(2048));
+    assert_eq!(started.received_bytes, Some(0));
+    assert!(started.sandbox_path.ends_with("report.pdf"));
+
+    let _ = engine.events_tx.send(EngineEvent::DownloadEvent(
+        DownloadEvent::DownloadProgress {
+            download_id: "dl-pdf".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-pdf".to_owned(),
+            received_bytes: 1024,
+            total_bytes: Some(2048),
+        },
+    ));
+    let progress = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-pdf"
+                && download.received_bytes == Some(1024)
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("progress broadcast");
+    assert_eq!(progress.size_bytes, 1024);
+    assert_eq!(progress.total_bytes, Some(2048));
+
+    let final_sandbox_path = dir
+        .path()
+        .join("sandbox")
+        .join("report-final.pdf")
+        .to_string_lossy()
+        .into_owned();
+    let _ = engine.events_tx.send(EngineEvent::DownloadEvent(
+        DownloadEvent::DownloadCompleted {
+            download_id: "dl-pdf".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-pdf".to_owned(),
+            sandbox_path: Some(final_sandbox_path.clone()),
+            byte_size: 2048,
+            total_bytes: Some(2048),
+        },
+    ));
+    let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-pdf"
+                && download.status == BrowserDownloadStatus::Completed
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("completed broadcast");
+    assert_eq!(completed.size_bytes, 2048);
+    assert_eq!(completed.sandbox_path, final_sandbox_path);
+
+    let fetched = service
+        .get_download("dl-pdf")
+        .await
+        .expect("get completed download")
+        .download;
+    assert_eq!(fetched.status, BrowserDownloadStatus::Completed);
+    assert_eq!(fetched.total_bytes, Some(2048));
+    assert_eq!(fetched.received_bytes, Some(2048));
+    assert_eq!(fetched.guid.as_deref(), Some("guid-pdf"));
+
+    // 2. Active download cancellation checks ownership, calls engine cancel and broadcasts.
+    let _ = engine
+        .events_tx
+        .send(EngineEvent::DownloadEvent(DownloadEvent::DownloadStarted {
+            download_id: "dl-cancel".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-cancel".to_owned(),
+            url: "https://example.com/archive.zip".to_owned(),
+            filename: "archive.zip".to_owned(),
+            mime: "application/zip".to_owned(),
+            sandbox_path: String::new(),
+            total_bytes: Some(9000),
+        }));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-cancel"
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("cancelable download started");
+
+    // Cross-session cancel is refused.
+    let cross_err = service
+        .cancel_download(&other_session.session_id, "dl-cancel")
+        .await
+        .expect_err("other session must not cancel download");
+    assert!(matches!(cross_err, BrowserError::NotFound(_)));
+
+    let canceled = service
+        .cancel_download(&session.session_id, "dl-cancel")
+        .await
+        .expect("cancel active download")
+        .download;
+    assert_eq!(canceled.status, BrowserDownloadStatus::Cancelled);
+    assert_eq!(canceled.guid.as_deref(), Some("guid-cancel"));
+
+    let cancel_calls = engine
+        .cancel_download_calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    assert_eq!(
+        cancel_calls,
+        vec![(session.session_id.clone(), "guid-cancel".to_owned())]
+    );
+
+    let cancel_broadcast = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-cancel"
+                && download.status == BrowserDownloadStatus::Cancelled
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("cancelled download broadcast");
+    assert_eq!(cancel_broadcast.status, BrowserDownloadStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn viewport_presets_reset_and_appearance_emulation() {
+    let dir = TempDir::new().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage opens");
+    let engine = Arc::new(FakeEngine::default());
+    let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        custom_path: None,
+        cft_root: dir.path().join("cft"),
+    });
+    let service = BrowserService::new(
+        storage,
+        engine.clone(),
+        discovery,
+        BrowserServiceConfig {
+            spaces: BrowserSpaceConfig {
+                profiles_root: dir.path().join("profiles"),
+                ..Default::default()
+            },
+            sandbox: BrowserSandboxConfig {
+                root: dir.path().join("sandbox"),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: None,
+            name: "Emulation".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("create space")
+        .space;
+    let session = service
+        .open_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id: None,
+            url: Some("https://example.com".to_owned()),
+        })
+        .await
+        .expect("open session");
+
+    // Out-of-bounds dimensions clamp to 240..=4096 and forward touch emulation.
+    service
+        .set_viewport(
+            &session.session_id,
+            &BrowserViewportRequest {
+                width: 100,
+                height: 9999,
+                dpr_x100: Some(300),
+                mobile: true,
+                touch: true,
+                reset: false,
+            },
+        )
+        .await
+        .expect("set clamped mobile viewport");
+    assert_eq!(
+        *engine
+            .viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        vec![(session.session_id.clone(), 240, 4096, Some(300), true)]
+    );
+    assert_eq!(
+        *engine
+            .touch_emulation_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        vec![(session.session_id.clone(), true)]
+    );
+
+    // Reset clears custom device metrics instead of applying width/height.
+    service
+        .set_viewport(
+            &session.session_id,
+            &BrowserViewportRequest {
+                reset: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reset viewport");
+    assert_eq!(
+        *engine
+            .clear_viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        vec![session.session_id.clone()]
+    );
+
+    // Appearance forwards Light / Dark / System and rejects Unknown.
+    service
+        .set_appearance(&session.session_id, BrowserAppearanceMode::Dark)
+        .await
+        .expect("set dark appearance");
+    service
+        .set_appearance(&session.session_id, BrowserAppearanceMode::Light)
+        .await
+        .expect("set light appearance");
+    service
+        .set_appearance(&session.session_id, BrowserAppearanceMode::System)
+        .await
+        .expect("reset system appearance");
+    let invalid = service
+        .set_appearance(&session.session_id, BrowserAppearanceMode::Unknown)
+        .await
+        .expect_err("unknown appearance rejected");
+    assert!(matches!(invalid, BrowserError::InvalidRequest(_)));
+    assert_eq!(
+        *engine
+            .color_scheme_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        vec![
+            (session.session_id.clone(), BrowserAppearanceMode::Dark),
+            (session.session_id.clone(), BrowserAppearanceMode::Light),
+            (session.session_id.clone(), BrowserAppearanceMode::System),
+        ]
+    );
 }

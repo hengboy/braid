@@ -1855,3 +1855,123 @@ describe("browser store event projection", () => {
     expect(browser?.agentCursorBySessionId["session-2"]).toBeUndefined();
   });
 });
+
+describe("BrowserClient viewport, appearance, download cancel and upload staging", () => {
+  it("calls setViewport, setAppearance, cancelDownload, stageUpload, listUploads and submitUpload", async () => {
+    const stagedFile = {
+      staged_file_id: "upload-1",
+      session_id: "session-1",
+      filename: "notes.txt",
+      mime: "text/plain",
+      size_bytes: 12,
+      sandbox_path: "/sandbox/session-1/uploads/upload-1-notes.txt",
+      sha256: "abc",
+      staged_at: 100,
+    };
+    const cancelledDownload = downloadFixture({
+      download_id: "dl-1",
+      status: "cancelled",
+      total_bytes: 2048,
+      received_bytes: 512,
+      guid: "guid-1",
+    });
+    const { fetchImpl, calls } = requestRecorder((req) => {
+      if (req.url.endsWith("/viewport") || req.url.endsWith("/appearance")) {
+        return {
+          ok: true,
+          status: 204,
+          json: async () => undefined,
+          text: async () => "",
+        } as unknown as Response;
+      }
+      if (req.url.endsWith("/downloads/dl-1/cancel")) {
+        return jsonResponse({ download: cancelledDownload });
+      }
+      if (req.url.endsWith("/uploads/stage") || req.url.endsWith("/uploads")) {
+        return jsonResponse({ files: [stagedFile] });
+      }
+      if (req.url.endsWith("/uploads/submit")) {
+        return jsonResponse({
+          action: {
+            action_id: "act-1",
+            session_id: "session-1",
+            actor: "agent",
+            tool: "mcp.browser_upload",
+            origin: "https://example.com",
+            action_kind: "upload",
+            input_digest: "sha256:1",
+            result_status: "ok",
+            host_facts: actionHostFactsFixture(),
+            trace_id: "trace-1",
+            started_at: 100,
+          },
+          approval_id: "approval-1",
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:7420",
+      token: "dev-token",
+      fetchImpl,
+    });
+
+    await client.setViewport("session-1", {
+      width: 390,
+      height: 844,
+      dpr_x100: 300,
+      mobile: true,
+      touch: true,
+      reset: false,
+    });
+    await client.setAppearance("session-1", "dark");
+    const cancelled = await client.cancelDownload("session-1", "dl-1");
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.total_bytes).toBe(2048);
+    expect(cancelled.received_bytes).toBe(512);
+    expect(cancelled.guid).toBe("guid-1");
+
+    const stagedFromPath = await client.stageUpload(
+      "session-1",
+      "/tmp/notes.txt",
+    );
+    expect(stagedFromPath.files).toEqual([stagedFile]);
+
+    const listed = await client.listUploads("session-1");
+    expect(listed.files).toEqual([stagedFile]);
+
+    const submitted = await client.submitUpload("session-1", {
+      staged_file_ids: ["upload-1"],
+      fencing_token: 7,
+    });
+    expect(submitted.approval_id).toBe("approval-1");
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST http://127.0.0.1:7420/api/browser/sessions/session-1/viewport",
+      "POST http://127.0.0.1:7420/api/browser/sessions/session-1/appearance",
+      "POST http://127.0.0.1:7420/api/browser/sessions/session-1/downloads/dl-1/cancel",
+      "POST http://127.0.0.1:7420/api/browser/sessions/session-1/uploads/stage",
+      "GET http://127.0.0.1:7420/api/browser/sessions/session-1/uploads",
+      "POST http://127.0.0.1:7420/api/browser/sessions/session-1/uploads/submit",
+    ]);
+    expect(calls[0]?.body).toEqual({
+      width: 390,
+      height: 844,
+      dpr_x100: 300,
+      mobile: true,
+      touch: true,
+      reset: false,
+    });
+    expect(calls[1]?.body).toEqual({ mode: "dark" });
+    expect(calls[3]?.body).toEqual({
+      filename: "",
+      mime: "",
+      source_path: "/tmp/notes.txt",
+    });
+    expect(calls[5]?.body).toEqual({
+      staged_file_ids: ["upload-1"],
+      fencing_token: 7,
+    });
+  });
+});

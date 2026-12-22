@@ -28,8 +28,8 @@ use braid_browser::{
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserReleaseControlRequest,
-    BrowserSubagentMessageRequest, BrowserSubagentRun, LeaseOwnerKind, LeaseStatus,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
+    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserUploadStageRequest, LeaseOwnerKind,
+    LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
 };
 use serde_json::{Value, json};
 
@@ -989,6 +989,50 @@ async fn call_tool(
                 "console": response.console,
             }))
         }
+        "browser_upload_stage" => {
+            require_writable(token)?;
+            let session_id = require_string(&arguments, "session_id")?;
+            gateway
+                .authorize_session(token, session_id)
+                .await
+                .map_err(ToolFailure::from)?;
+            let source_path = require_string(&arguments, "source_path")?;
+            let filename = optional_string(&arguments, "filename").unwrap_or_default();
+            let mime = optional_string(&arguments, "mime").unwrap_or_default();
+            let response = service
+                .stage_upload(
+                    session_id,
+                    &BrowserUploadStageRequest {
+                        filename,
+                        mime,
+                        source_path: source_path.to_owned(),
+                    },
+                )
+                .await
+                .map_err(ToolFailure::from)?;
+            let staged = response
+                .files
+                .into_iter()
+                .next()
+                .ok_or_else(|| ToolFailure {
+                    code: "internal".to_owned(),
+                    message: "upload staging returned no staged file".to_owned(),
+                })?;
+            Ok(json!({
+                "upload_id": staged.staged_file_id,
+                "staged_upload": {
+                    "upload_id": staged.staged_file_id,
+                    "staged_file_id": staged.staged_file_id,
+                    "session_id": staged.session_id,
+                    "filename": staged.filename,
+                    "mime": staged.mime,
+                    "size_bytes": staged.size_bytes,
+                    "sandbox_path": staged.sandbox_path,
+                    "sha256": staged.sha256,
+                    "staged_at": staged.staged_at,
+                },
+            }))
+        }
         "browser_upload" => {
             require_writable(token)?;
             let session_id = require_string(&arguments, "session_id")?;
@@ -996,8 +1040,9 @@ async fn call_tool(
                 .authorize_session(token, session_id)
                 .await
                 .map_err(ToolFailure::from)?;
-            let staged_file_ids = arguments
+            let mut staged_file_ids = arguments
                 .get("staged_file_ids")
+                .or_else(|| arguments.get("upload_ids"))
                 .and_then(Value::as_array)
                 .map(|values| {
                     values
@@ -1007,6 +1052,11 @@ async fn call_tool(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if staged_file_ids.is_empty()
+                && let Some(upload_id) = optional_string(&arguments, "upload_id")
+            {
+                staged_file_ids.push(upload_id);
+            }
             let fencing_token = arguments
                 .get("fencing_token")
                 .and_then(Value::as_u64)
@@ -1491,8 +1541,22 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "browser_upload_stage",
+            "Validate and stage a local file into the session upload sandbox before calling browser_upload.",
+            json!({
+                "type": "object",
+                "required": ["session_id", "source_path"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "mime": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
             "browser_upload",
-            "Submit already-staged sandbox files to the page after host approval.",
+            "Submit already-staged sandbox files (from browser_upload_stage) to the page after host approval.",
             json!({
                 "type": "object",
                 "required": ["session_id", "staged_file_ids", "fencing_token"],

@@ -233,6 +233,16 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Preferred color scheme emulated for a browser session.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserAppearanceMode {
+        System => "system",
+        Light => "light",
+        Dark => "dark",
+    }
+}
+
 /// Structured navigation failure captured when a browser page cannot load.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
@@ -506,6 +516,15 @@ pub struct BrowserDownload {
     pub filename: String,
     pub mime: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub received_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub guid: Option<String>,
     pub sandbox_path: String,
     pub status: BrowserDownloadStatus,
     #[serde(default)]
@@ -1444,6 +1463,32 @@ pub struct ReloadBrowserRequest {
 pub struct BrowserMuteRequest {
     #[serde(default)]
     pub muted: bool,
+}
+
+/// Request body for overriding or resetting the emulated viewport of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserViewportRequest {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub dpr_x100: Option<u32>,
+    #[serde(default)]
+    pub mobile: bool,
+    #[serde(default)]
+    pub touch: bool,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+/// Request body for setting the emulated site appearance mode of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAppearanceRequest {
+    pub mode: BrowserAppearanceMode,
 }
 
 /// One persisted page visit in a browser space's sanitized visit history.
@@ -2409,5 +2454,86 @@ mod tests {
         let trust_req: TrustLocalCertificateRequest =
             serde_json::from_value(json!({ "challenge_id": "chal-1" })).unwrap();
         assert_eq!(trust_req.challenge_id, "chal-1");
+    }
+
+    #[test]
+    fn viewport_appearance_and_additive_download_fields_round_trip() {
+        let unknown_mode: BrowserAppearanceMode =
+            serde_json::from_value(json!("high_contrast")).unwrap();
+        assert_eq!(unknown_mode, BrowserAppearanceMode::Unknown);
+        for (variant, wire) in [
+            (BrowserAppearanceMode::System, "system"),
+            (BrowserAppearanceMode::Light, "light"),
+            (BrowserAppearanceMode::Dark, "dark"),
+        ] {
+            assert_eq!(serde_json::to_value(variant).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<BrowserAppearanceMode>(json!(wire)).unwrap(),
+                variant
+            );
+        }
+
+        let viewport: BrowserViewportRequest = serde_json::from_value(
+            json!({ "width": 390, "height": 844, "mobile": true, "touch": true }),
+        )
+        .unwrap();
+        assert_eq!(viewport.width, 390);
+        assert_eq!(viewport.height, 844);
+        assert_eq!(viewport.dpr_x100, None);
+        assert!(viewport.mobile);
+        assert!(viewport.touch);
+        assert!(!viewport.reset);
+        let encoded_viewport = serde_json::to_value(&viewport).unwrap();
+        assert!(encoded_viewport.get("dpr_x100").is_none());
+
+        let reset_viewport: BrowserViewportRequest =
+            serde_json::from_value(json!({ "reset": true })).unwrap();
+        assert!(reset_viewport.reset);
+        assert_eq!(reset_viewport.width, 0);
+
+        let appearance = BrowserAppearanceRequest {
+            mode: BrowserAppearanceMode::Dark,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserAppearanceRequest>(
+                serde_json::to_value(&appearance).unwrap()
+            )
+            .unwrap(),
+            appearance
+        );
+
+        let legacy_download: BrowserDownload = serde_json::from_value(json!({
+            "download_id": "dl-1",
+            "session_id": "s-1",
+            "url": "https://example.com/a.pdf",
+            "filename": "a.pdf",
+            "mime": "application/pdf",
+            "size_bytes": 128,
+            "sandbox_path": "/sandbox/a.pdf",
+            "status": "completed"
+        }))
+        .unwrap();
+        assert_eq!(legacy_download.total_bytes, None);
+        assert_eq!(legacy_download.received_bytes, None);
+        assert_eq!(legacy_download.guid, None);
+        let legacy_json = serde_json::to_value(&legacy_download).unwrap();
+        assert!(legacy_json.get("total_bytes").is_none());
+        assert!(legacy_json.get("received_bytes").is_none());
+        assert!(legacy_json.get("guid").is_none());
+
+        let rich_download = BrowserDownload {
+            total_bytes: Some(1024),
+            received_bytes: Some(512),
+            guid: Some("guid-1".to_owned()),
+            ..legacy_download
+        };
+        let rich_json = serde_json::to_value(&rich_download).unwrap();
+        assert_eq!(rich_json["total_bytes"], json!(1024));
+        assert_eq!(rich_json["received_bytes"], json!(512));
+        assert_eq!(rich_json["guid"], json!("guid-1"));
+        assert_eq!(
+            serde_json::from_value::<BrowserDownload>(rich_json).unwrap(),
+            rich_download
+        );
     }
 }

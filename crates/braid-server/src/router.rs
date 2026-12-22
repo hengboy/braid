@@ -360,6 +360,14 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::set_zoom),
         )
         .route(
+            "/browser/sessions/{session_id}/viewport",
+            post(api_browser::set_viewport),
+        )
+        .route(
+            "/browser/sessions/{session_id}/appearance",
+            post(api_browser::set_appearance),
+        )
+        .route(
             "/browser/sessions/{session_id}/history",
             get(api_browser::history_state),
         )
@@ -415,6 +423,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/downloads",
             get(api_browser::downloads),
+        )
+        .route(
+            "/browser/sessions/{session_id}/downloads/{download_id}/cancel",
+            post(api_browser::cancel_download),
         )
         .route(
             "/browser/downloads/{download_id}",

@@ -8,23 +8,24 @@ use braid_core::runtime::EventBus;
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionPermission, BrowserActionResult, BrowserApproval,
-    BrowserApprovalActionKind, BrowserApprovalRespondRequest, BrowserApprovalResponse,
-    BrowserApprovalStatus, BrowserApprovalsResponse, BrowserAuditResponse, BrowserCapabilities,
-    BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload, BrowserDownloadProgress,
-    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
-    BrowserHistoryResponse, BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse,
-    BrowserLocalServerEntry, BrowserLocalServersResponse, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest,
-    BrowserRuntimeInstallStatus, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
-    BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse, BrowserSpaceStatus,
-    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
-    BrowserSubagentRun, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
-    BrowserUploadsResponse, BrowserVisitEntry, BrowserVisitsResponse, BrowserWaitRequest,
-    BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
+    BrowserActionKind, BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode,
+    BrowserApproval, BrowserApprovalActionKind, BrowserApprovalRespondRequest,
+    BrowserApprovalResponse, BrowserApprovalStatus, BrowserApprovalsResponse, BrowserAuditResponse,
+    BrowserCapabilities, BrowserCapabilitiesResponse, BrowserDisplayMode, BrowserDownload,
+    BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
+    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse,
+    BrowserHostFacts, BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry,
+    BrowserLocalServersResponse, BrowserNavigateResponse, BrowserNetworkResponse,
+    BrowserPrepareRuntimeRequest, BrowserReleaseControlRequest, BrowserRuntimeInstallStatus,
+    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotResponse, BrowserSpace,
+    BrowserSpaceResponse, BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
+    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
+    BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
+    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry,
+    BrowserVisitsResponse, BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest,
+    BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
     UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
@@ -36,7 +37,7 @@ use uuid::Uuid;
 
 use crate::audit::BrowserAudit;
 use crate::engine::{
-    BrowserDiscovery, BrowserEngine, DownloadProgressSink, EngineEvent,
+    BrowserDiscovery, BrowserEngine, DownloadEvent, DownloadProgressSink, EngineEvent,
     LocalCertificateTrustController, NativeWindowBounds, ScreencastConfig,
 };
 use crate::error::{BrowserError, BrowserResult};
@@ -113,6 +114,46 @@ struct LocalServersCacheEntry {
     servers: Vec<ProbedLocalServer>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct DownloadRuntimeMeta {
+    total_bytes: Option<u64>,
+    received_bytes: Option<u64>,
+    guid: Option<String>,
+}
+
+fn apply_download_meta(
+    mut download: BrowserDownload,
+    meta: &std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>,
+) -> BrowserDownload {
+    let entry = meta
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&download.download_id)
+        .cloned();
+    if let Some(entry) = entry {
+        if download.total_bytes.is_none() {
+            download.total_bytes = entry.total_bytes;
+        }
+        if download.received_bytes.is_none() {
+            download.received_bytes = entry.received_bytes;
+        }
+        if download.guid.is_none() {
+            download.guid = entry.guid;
+        }
+    }
+    download
+}
+
+fn publish_event_slot(slot: &std::sync::RwLock<Option<EventBus>>, event: ServerEvent) {
+    let bus = slot
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(bus) = bus {
+        publish_envelope(&bus, event);
+    }
+}
+
 /// Facade coordinating spaces, sessions, leases, snapshots, policy, sandbox and audit.
 pub struct BrowserService {
     storage: Storage,
@@ -133,7 +174,8 @@ pub struct BrowserService {
     local_servers_cache: Arc<Mutex<Option<LocalServersCacheEntry>>>,
     excluded_local_ports: HashSet<u16>,
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
-    event_bus: Option<EventBus>,
+    download_meta: Arc<std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>>,
+    event_bus: Arc<std::sync::RwLock<Option<EventBus>>>,
 }
 
 impl BrowserService {
@@ -155,11 +197,18 @@ impl BrowserService {
             std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>,
         > = Arc::new(std::sync::Mutex::new(HashSet::new()));
         let cert_trust = Arc::new(LocalCertificateTrustController::new());
+        let download_meta: Arc<std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let event_bus: Arc<std::sync::RwLock<Option<EventBus>>> =
+            Arc::new(std::sync::RwLock::new(None));
         if let Some(mut events) = engine.subscribe_events()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let audit_events = Arc::clone(&audit);
             let download_storage = storage.clone();
+            let download_sandbox = sandbox.clone();
+            let download_meta_events = Arc::clone(&download_meta);
+            let event_bus_events = Arc::clone(&event_bus);
             let allowlist_events = Arc::clone(&session_allowlist);
             let cert_trust_events = Arc::clone(&cert_trust);
             let engine_events = Arc::clone(&engine);
@@ -170,7 +219,38 @@ impl BrowserService {
                             audit_events.record_network_entry(*entry);
                         }
                         Ok(EngineEvent::DownloadDenied { download }) => {
+                            let download = *download;
+                            if download.guid.is_some()
+                                || download.total_bytes.is_some()
+                                || download.received_bytes.is_some()
+                            {
+                                download_meta_events
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .insert(
+                                        download.download_id.clone(),
+                                        DownloadRuntimeMeta {
+                                            total_bytes: download.total_bytes,
+                                            received_bytes: download.received_bytes,
+                                            guid: download.guid.clone(),
+                                        },
+                                    );
+                            }
                             let _ = download_storage.insert_browser_download(&download).await;
+                            publish_event_slot(
+                                &event_bus_events,
+                                ServerEvent::BrowserDownloadUpdated { download },
+                            );
+                        }
+                        Ok(EngineEvent::DownloadEvent(download_event)) => {
+                            handle_download_event(
+                                &download_storage,
+                                &download_sandbox,
+                                &download_meta_events,
+                                &event_bus_events,
+                                download_event,
+                            )
+                            .await;
                         }
                         Ok(EngineEvent::SessionClosed { session_id, .. })
                         | Ok(EngineEvent::TargetDestroyed {
@@ -213,7 +293,8 @@ impl BrowserService {
             local_servers_cache: Arc::new(Mutex::new(None)),
             excluded_local_ports: detect_host_listen_ports(),
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
-            event_bus: None,
+            download_meta,
+            event_bus,
         }
     }
 
@@ -224,8 +305,11 @@ impl BrowserService {
     }
 
     /// Attach the host event bus so browser events reach connected clients.
-    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
-        self.event_bus = Some(bus.clone());
+    pub fn with_event_bus(self, bus: EventBus) -> Self {
+        *self
+            .event_bus
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(bus.clone());
         self.sessions.set_event_bus(bus.clone());
         let mut changes = self.leases.subscribe();
         tokio::spawn(async move {
@@ -272,9 +356,7 @@ impl BrowserService {
     }
 
     fn publish(&self, event: ServerEvent) {
-        if let Some(bus) = &self.event_bus {
-            publish_envelope(bus, event);
-        }
+        publish_event_slot(&self.event_bus, event);
     }
 
     /// Publish one browser event on the host-wide browser stream.
@@ -325,7 +407,12 @@ impl BrowserService {
         &self,
         request: &BrowserPrepareRuntimeRequest,
     ) -> BrowserResult<BrowserRuntimeStatusResponse> {
-        let sink: Option<DownloadProgressSink> = self.event_bus.clone().map(|bus| {
+        let bus = self
+            .event_bus
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let sink: Option<DownloadProgressSink> = bus.map(|bus| {
             Arc::new(move |progress: BrowserDownloadProgress| {
                 publish_envelope(
                     &bus,
@@ -1168,6 +1255,55 @@ impl BrowserService {
         let percent = request.percent.clamp(25, 300);
         self.engine.set_zoom(session_id, percent).await?;
         Ok(BrowserZoomResponse { percent })
+    }
+
+    /// Override or reset the emulated viewport and touch simulation of one session.
+    pub async fn set_viewport(
+        &self,
+        session_id: &str,
+        request: &BrowserViewportRequest,
+    ) -> BrowserResult<()> {
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        if request.reset {
+            self.engine.clear_viewport_override(session_id).await?;
+            return Ok(());
+        }
+        let width = request.width.clamp(240, 4096);
+        let height = request.height.clamp(240, 4096);
+        self.engine
+            .set_viewport(session_id, width, height, request.dpr_x100, request.mobile)
+            .await?;
+        self.engine
+            .set_touch_emulation(session_id, request.touch)
+            .await?;
+        Ok(())
+    }
+
+    /// Emulate the preferred site color scheme for one session (`System` clears the override).
+    pub async fn set_appearance(
+        &self,
+        session_id: &str,
+        mode: BrowserAppearanceMode,
+    ) -> BrowserResult<()> {
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        if mode == BrowserAppearanceMode::Unknown {
+            return Err(BrowserError::InvalidRequest(
+                "unknown browser appearance mode".to_owned(),
+            ));
+        }
+        self.engine.set_color_scheme(session_id, mode).await
     }
 
     /// Navigation back/forward availability and zoom state for one session.
@@ -2407,12 +2543,14 @@ impl BrowserService {
                 "browser.download_list",
             )
             .await?;
-        Ok(BrowserDownloadsResponse {
-            downloads: self
-                .storage
-                .list_browser_downloads(session_id, limit.clamp(1, 200))
-                .await?,
-        })
+        let downloads = self
+            .storage
+            .list_browser_downloads(session_id, limit.clamp(1, 200))
+            .await?
+            .into_iter()
+            .map(|download| apply_download_meta(download, &self.download_meta))
+            .collect();
+        Ok(BrowserDownloadsResponse { downloads })
     }
 
     /// Look up one download.
@@ -2436,7 +2574,53 @@ impl BrowserService {
                 )
                 .await?;
         }
-        Ok(BrowserDownloadResponse { download })
+        Ok(BrowserDownloadResponse {
+            download: apply_download_meta(download, &self.download_meta),
+        })
+    }
+
+    /// Cancel an active download owned by `session_id`, persist its cancelled status and broadcast
+    /// `BrowserDownloadUpdated`.
+    pub async fn cancel_download(
+        &self,
+        session_id: &str,
+        download_id: &str,
+    ) -> BrowserResult<BrowserDownloadResponse> {
+        self.sessions.get_session(session_id).await?;
+        let mut download = self
+            .storage
+            .get_browser_download(download_id)
+            .await?
+            .ok_or_else(|| BrowserError::NotFound(format!("browser download `{download_id}`")))?;
+        if download.session_id != session_id {
+            return Err(BrowserError::NotFound(format!(
+                "browser download `{download_id}` in session `{session_id}`"
+            )));
+        }
+        let guid = self
+            .download_meta
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(download_id)
+            .and_then(|meta| meta.guid.clone())
+            .unwrap_or_else(|| download_id.to_owned());
+        if !matches!(
+            download.status,
+            BrowserDownloadStatus::Completed
+                | BrowserDownloadStatus::Denied
+                | BrowserDownloadStatus::Failed
+                | BrowserDownloadStatus::Cancelled
+        ) {
+            self.engine.cancel_download(session_id, &guid).await?;
+        }
+        download.status = BrowserDownloadStatus::Cancelled;
+        download.updated_at = braid_core::now_ms();
+        let persisted = self.storage.update_browser_download(&download).await?;
+        let updated = apply_download_meta(persisted, &self.download_meta);
+        self.publish(ServerEvent::BrowserDownloadUpdated {
+            download: updated.clone(),
+        });
+        Ok(BrowserDownloadResponse { download: updated })
     }
 
     /// Audit trail of one session.
@@ -2681,6 +2865,195 @@ fn origin_matches(origin: &str, pattern: &str) -> bool {
     let pattern = pattern.trim().trim_end_matches('/').to_ascii_lowercase();
     let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
     origin == pattern || origin.starts_with(&pattern)
+}
+
+async fn handle_download_event(
+    storage: &Storage,
+    sandbox: &BrowserSandbox,
+    download_meta: &std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>,
+    event_bus: &std::sync::RwLock<Option<EventBus>>,
+    event: DownloadEvent,
+) {
+    let now = braid_core::now_ms();
+    match event {
+        DownloadEvent::DownloadStarted {
+            download_id,
+            session_id,
+            guid,
+            url,
+            filename,
+            mime,
+            sandbox_path,
+            total_bytes,
+        } => {
+            let safe_name = BrowserSandbox::sanitize_filename(&filename);
+            let resolved_path = if sandbox_path.trim().is_empty() {
+                sandbox
+                    .downloads_dir(&session_id)
+                    .join(&safe_name)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                sandbox_path
+            };
+            {
+                let mut meta = download_meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                meta.insert(
+                    download_id.clone(),
+                    DownloadRuntimeMeta {
+                        total_bytes,
+                        received_bytes: Some(0),
+                        guid: Some(guid.clone()),
+                    },
+                );
+            }
+            let record = BrowserDownload {
+                download_id: download_id.clone(),
+                session_id,
+                url,
+                redirect_origin: None,
+                filename,
+                mime,
+                size_bytes: 0,
+                total_bytes,
+                received_bytes: Some(0),
+                guid: Some(guid),
+                sandbox_path: resolved_path,
+                status: BrowserDownloadStatus::Downloading,
+                approval_id: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let persisted = match storage.get_browser_download(&download_id).await {
+                Ok(Some(_)) => storage.update_browser_download(&record).await.ok(),
+                Ok(None) => storage
+                    .insert_browser_download(&record)
+                    .await
+                    .ok()
+                    .map(|()| record.clone()),
+                Err(_) => None,
+            };
+            if let Some(saved) = persisted {
+                let enriched = apply_download_meta(saved, download_meta);
+                publish_event_slot(
+                    event_bus,
+                    ServerEvent::BrowserDownloadUpdated { download: enriched },
+                );
+            }
+        }
+        DownloadEvent::DownloadProgress {
+            download_id,
+            guid,
+            received_bytes,
+            total_bytes,
+            ..
+        } => {
+            {
+                let mut meta = download_meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let entry = meta.entry(download_id.clone()).or_default();
+                entry.received_bytes = Some(received_bytes);
+                if total_bytes.is_some() {
+                    entry.total_bytes = total_bytes;
+                }
+                if !guid.is_empty() {
+                    entry.guid = Some(guid);
+                }
+            }
+            if let Ok(Some(mut download)) = storage.get_browser_download(&download_id).await
+                && matches!(
+                    download.status,
+                    BrowserDownloadStatus::Pending | BrowserDownloadStatus::Downloading
+                )
+            {
+                download.status = BrowserDownloadStatus::Downloading;
+                download.size_bytes = received_bytes;
+                download.updated_at = now;
+                if let Ok(saved) = storage.update_browser_download(&download).await {
+                    let enriched = apply_download_meta(saved, download_meta);
+                    publish_event_slot(
+                        event_bus,
+                        ServerEvent::BrowserDownloadUpdated { download: enriched },
+                    );
+                }
+            }
+        }
+        DownloadEvent::DownloadCompleted {
+            download_id,
+            guid,
+            sandbox_path,
+            byte_size,
+            total_bytes,
+            ..
+        } => {
+            {
+                let mut meta = download_meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let entry = meta.entry(download_id.clone()).or_default();
+                entry.received_bytes = Some(byte_size);
+                if total_bytes.is_some() {
+                    entry.total_bytes = total_bytes;
+                } else if entry.total_bytes.is_none() {
+                    entry.total_bytes = Some(byte_size);
+                }
+                if !guid.is_empty() {
+                    entry.guid = Some(guid);
+                }
+            }
+            if let Ok(Some(mut download)) = storage.get_browser_download(&download_id).await
+                && !matches!(
+                    download.status,
+                    BrowserDownloadStatus::Cancelled | BrowserDownloadStatus::Denied
+                )
+            {
+                download.status = BrowserDownloadStatus::Completed;
+                download.size_bytes = byte_size;
+                if let Some(path) = sandbox_path
+                    && !path.trim().is_empty()
+                {
+                    download.sandbox_path = path;
+                }
+                download.updated_at = now;
+                if let Ok(saved) = storage.update_browser_download(&download).await {
+                    let enriched = apply_download_meta(saved, download_meta);
+                    publish_event_slot(
+                        event_bus,
+                        ServerEvent::BrowserDownloadUpdated { download: enriched },
+                    );
+                }
+            }
+        }
+        DownloadEvent::DownloadCanceled {
+            download_id, guid, ..
+        } => {
+            if !guid.is_empty() {
+                let mut meta = download_meta
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                meta.entry(download_id.clone()).or_default().guid = Some(guid);
+            }
+            if let Ok(Some(mut download)) = storage.get_browser_download(&download_id).await
+                && !matches!(
+                    download.status,
+                    BrowserDownloadStatus::Completed | BrowserDownloadStatus::Denied
+                )
+            {
+                download.status = BrowserDownloadStatus::Cancelled;
+                download.updated_at = now;
+                if let Ok(saved) = storage.update_browser_download(&download).await {
+                    let enriched = apply_download_meta(saved, download_meta);
+                    publish_event_slot(
+                        event_bus,
+                        ServerEvent::BrowserDownloadUpdated { download: enriched },
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Whether this machine can display a native browser window.

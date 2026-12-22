@@ -32,7 +32,8 @@ use braid_core::runtime::{Runtime, RuntimeConfig};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult, BrowserCapabilities,
+    BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionResult,
+    BrowserAppearanceMode, BrowserCapabilities, BrowserDownload, BrowserDownloadStatus,
     BrowserHostFacts, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
     BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
     BrowserSnapshotNode, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
@@ -57,6 +58,11 @@ const BROWSER_PORT: u16 = 65_123;
 struct FakeBrowserEngine {
     sessions: Mutex<HashMap<String, BrowserSession>>,
     ignore_cert_sessions: Mutex<HashMap<String, bool>>,
+    viewport_calls: Mutex<Vec<(String, u32, u32, Option<u32>, bool)>>,
+    clear_viewport_calls: Mutex<Vec<String>>,
+    touch_calls: Mutex<Vec<(String, bool)>>,
+    appearance_calls: Mutex<Vec<(String, BrowserAppearanceMode)>>,
+    cancel_download_calls: Mutex<Vec<(String, String)>>,
     zoom_percent: AtomicUsize,
     counter: AtomicUsize,
 }
@@ -273,6 +279,65 @@ impl BrowserEngine for FakeBrowserEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(session_id.to_owned(), ignore);
+        Ok(())
+    }
+
+    async fn set_viewport(
+        &self,
+        session_id: &str,
+        width: u32,
+        height: u32,
+        dpr_x100: Option<u32>,
+        mobile: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), width, height, dpr_x100, mobile));
+        Ok(())
+    }
+
+    async fn clear_viewport_override(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
+        self.clear_viewport_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(session_id.to_owned());
+        Ok(())
+    }
+
+    async fn set_touch_emulation(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> braid_browser::BrowserResult<()> {
+        self.touch_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), enabled));
+        Ok(())
+    }
+
+    async fn set_color_scheme(
+        &self,
+        session_id: &str,
+        mode: BrowserAppearanceMode,
+    ) -> braid_browser::BrowserResult<()> {
+        self.appearance_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), mode));
+        Ok(())
+    }
+
+    async fn cancel_download(
+        &self,
+        session_id: &str,
+        guid: &str,
+    ) -> braid_browser::BrowserResult<()> {
+        self.cancel_download_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), guid.to_owned()));
         Ok(())
     }
 
@@ -939,7 +1004,7 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 17, "expected exactly 17 browser MCP tools");
+    assert_eq!(tools.len(), 18, "expected exactly 18 browser MCP tools");
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -953,6 +1018,7 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         "browser_wait",
         "browser_screenshot",
         "browser_network",
+        "browser_upload_stage",
         "browser_upload",
         "browser_download_list",
         "browser_control",
@@ -2329,4 +2395,388 @@ async fn browser_local_servers_and_trust_certificate_rest_endpoints() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn viewport_appearance_download_cancel_rest_routes_and_upload_stage_mcp_loop() {
+    let rig = rig().await;
+
+    let (status, space_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/spaces",
+            json!({
+                "project_id": rig.project_id,
+                "name": "M1U5 Space",
+                "display_mode": "headless"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create space: {space_body}");
+    let space_id = space_body["space"]["space_id"]
+        .as_str()
+        .expect("space_id")
+        .to_owned();
+
+    let (status, session_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": "https://example.com/upload"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {session_body}");
+    let session_id = session_body["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    let (status, other_session_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": "https://example.com/other"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let other_session_id = other_session_body["session"]["session_id"]
+        .as_str()
+        .expect("other session_id")
+        .to_owned();
+
+    // 1. Viewport preset + reset REST routes.
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/viewport"),
+            json!({
+                "width": 390,
+                "height": 844,
+                "dpr_x100": 300,
+                "mobile": true,
+                "touch": true,
+                "reset": false
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/viewport"),
+            json!({ "reset": true }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 2. Appearance REST route accepts dark/light/system and rejects unknown mode.
+    for mode in ["dark", "light", "system"] {
+        let (status, _) = send(
+            &rig,
+            RequestSpec::post(
+                &format!("/api/browser/sessions/{session_id}/appearance"),
+                json!({ "mode": mode }),
+            )
+            .bearer(DEVICE_TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "appearance mode {mode}");
+    }
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/appearance"),
+            json!({ "mode": "sepia" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Download cancel REST route enforces session ownership and updates status.
+    let now = braid_core::now_ms();
+    rig.storage
+        .insert_browser_download(&BrowserDownload {
+            download_id: "dl-rest-1".to_owned(),
+            session_id: session_id.clone(),
+            url: "https://example.com/archive.tar.gz".to_owned(),
+            redirect_origin: None,
+            filename: "archive.tar.gz".to_owned(),
+            mime: "application/gzip".to_owned(),
+            size_bytes: 512,
+            total_bytes: Some(2048),
+            received_bytes: Some(512),
+            guid: Some("dl-rest-1".to_owned()),
+            sandbox_path: "/sandbox/archive.tar.gz".to_owned(),
+            status: BrowserDownloadStatus::Downloading,
+            approval_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed active download");
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post_empty(&format!(
+            "/api/browser/sessions/{other_session_id}/downloads/dl-rest-1/cancel"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, cancel_body) = send(
+        &rig,
+        RequestSpec::post_empty(&format!(
+            "/api/browser/sessions/{session_id}/downloads/dl-rest-1/cancel"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cancel download: {cancel_body}");
+    assert_eq!(cancel_body["download"]["download_id"], json!("dl-rest-1"));
+    assert_eq!(cancel_body["download"]["status"], json!("cancelled"));
+
+    // 4. MCP browser_upload_stage -> browser_upload loop (and subagent restriction).
+    let (status, token_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens/mint",
+            json!({
+                "actor": "agent-upload",
+                "project_id": rig.project_id,
+                "role": "controller"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let controller_token = token_body["token"].as_str().expect("token").to_owned();
+
+    let (status, tools_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .bearer(&controller_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tool_names: Vec<&str> = tools_body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        tool_names.contains(&"browser_upload_stage"),
+        "tools/list must expose browser_upload_stage: {tool_names:?}"
+    );
+
+    let sample_file = rig._dir.path().join("upload-fixture.txt");
+    std::fs::write(&sample_file, b"hello upload sandbox").expect("write fixture");
+
+    // Stage through MCP browser_upload_stage.
+    let (status, stage_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_upload_stage",
+                    "arguments": {
+                        "session_id": session_id,
+                        "source_path": sample_file.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .bearer(&controller_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mcp upload stage: {stage_body}");
+    assert_eq!(stage_body["result"]["isError"], json!(false));
+    let upload_id = stage_body["result"]["structuredContent"]["staged_upload"]["upload_id"]
+        .as_str()
+        .expect("staged_upload.upload_id")
+        .to_owned();
+    assert_eq!(
+        stage_body["result"]["structuredContent"]["upload_id"],
+        json!(upload_id)
+    );
+    assert_eq!(
+        stage_body["result"]["structuredContent"]["staged_upload"]["filename"],
+        json!("upload-fixture.txt")
+    );
+
+    // Acquire control lease so browser_upload has a valid fencing token.
+    let (status, lease_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_control",
+                    "arguments": {
+                        "session_id": session_id,
+                        "action": "acquire"
+                    }
+                }
+            }),
+        )
+        .bearer(&controller_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fencing_token = lease_body["result"]["structuredContent"]["lease"]["fencing_token"]
+        .as_u64()
+        .expect("fencing_token");
+
+    // Approve the pending upload approval concurrently when browser_upload waits on it.
+    let router_for_approval = rig.router.clone();
+    let approval_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let list_req = Request::builder()
+                .method("GET")
+                .uri("/api/browser/approvals")
+                .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+                .body(Body::empty())
+                .expect("approvals req");
+            let response = router_for_approval
+                .clone()
+                .oneshot(list_req)
+                .await
+                .expect("approvals response");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("bytes");
+            let payload: Value = serde_json::from_slice(&bytes).expect("json");
+            if let Some(approval_id) = payload["approvals"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|item| item["approval_id"].as_str())
+            {
+                let approve_req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/browser/approvals/{approval_id}/respond"))
+                    .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "approved": true, "decided_by": "human" }).to_string(),
+                    ))
+                    .expect("approve req");
+                let _ = router_for_approval.clone().oneshot(approve_req).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("upload approval never appeared");
+    });
+
+    let (status, upload_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_upload",
+                    "arguments": {
+                        "session_id": session_id,
+                        "staged_file_ids": [upload_id],
+                        "fencing_token": fencing_token
+                    }
+                }
+            }),
+        )
+        .bearer(&controller_token),
+    )
+    .await;
+    approval_task.await.expect("approval resolved");
+    assert_eq!(status, StatusCode::OK, "mcp upload submit: {upload_body}");
+    assert_eq!(upload_body["result"]["isError"], json!(false));
+    assert!(
+        upload_body["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .is_some()
+    );
+
+    // Restricted browser_subagent token must still be denied browser_upload_stage.
+    let (status, subagent_token_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/tokens/mint",
+            json!({
+                "actor": "subagent:test",
+                "project_id": rig.project_id,
+                "session_ids": [session_id],
+                "role": "browser_subagent"
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let subagent_token = subagent_token_body["token"]
+        .as_str()
+        .expect("subagent token")
+        .to_owned();
+
+    let (status, denied_body) = send(
+        &rig,
+        RequestSpec::post(
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_upload_stage",
+                    "arguments": {
+                        "session_id": session_id,
+                        "source_path": sample_file.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .bearer(&subagent_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied_body["result"]["isError"], json!(true));
+    let error_text = denied_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        error_text.contains("policy_denied"),
+        "browser_subagent must receive policy_denied: {error_text}"
+    );
 }

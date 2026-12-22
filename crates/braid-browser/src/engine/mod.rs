@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserCapabilities,
-    BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse, BrowserNavigationError,
-    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSnapshot, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision,
+    BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserAppearanceMode,
+    BrowserCapabilities, BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse,
+    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 
 use crate::error::{BrowserError, BrowserResult};
@@ -42,6 +42,45 @@ pub struct NativeWindowBounds {
     pub height: u32,
 }
 
+/// Lifecycle events emitted by a browser engine for an active download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadEvent {
+    /// A non-executable download started in the browser sandbox.
+    DownloadStarted {
+        download_id: String,
+        session_id: String,
+        guid: String,
+        url: String,
+        filename: String,
+        mime: String,
+        sandbox_path: String,
+        total_bytes: Option<u64>,
+    },
+    /// Byte progress observed for an in-flight download.
+    DownloadProgress {
+        download_id: String,
+        session_id: String,
+        guid: String,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    /// A tracked download finished writing into the sandbox.
+    DownloadCompleted {
+        download_id: String,
+        session_id: String,
+        guid: String,
+        sandbox_path: Option<String>,
+        byte_size: u64,
+        total_bytes: Option<u64>,
+    },
+    /// A tracked download was canceled before completion.
+    DownloadCanceled {
+        download_id: String,
+        session_id: String,
+        guid: String,
+    },
+}
+
 /// Runtime events emitted by an engine when targets close or a browser process exits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -72,6 +111,8 @@ pub enum EngineEvent {
     NetworkEntry { entry: Box<BrowserNetworkEntry> },
     /// A high-risk executable download was cancelled before reaching disk.
     DownloadDenied { download: Box<BrowserDownload> },
+    /// Lifecycle update for one tracked safe download.
+    DownloadEvent(DownloadEvent),
 }
 
 /// Configuration used to launch the managed browser process for one space.
@@ -212,6 +253,30 @@ pub trait BrowserEngine: Send + Sync {
         _dpr_x100: Option<u32>,
         _mobile: bool,
     ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Clear any custom device metrics and touch emulation overrides for one session.
+    async fn clear_viewport_override(&self, _session_id: &str) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Enable or disable touch emulation for one session.
+    async fn set_touch_emulation(&self, _session_id: &str, _enabled: bool) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Emulate the `prefers-color-scheme` media feature for one session (`System` clears it).
+    async fn set_color_scheme(
+        &self,
+        _session_id: &str,
+        _mode: BrowserAppearanceMode,
+    ) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Cancel an in-flight download identified by its browser GUID.
+    async fn cancel_download(&self, _session_id: &str, _guid: &str) -> BrowserResult<()> {
         Ok(())
     }
 

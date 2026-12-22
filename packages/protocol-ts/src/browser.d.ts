@@ -36,6 +36,16 @@ export type BrowserActionPermission = "read_url" | "execute_url" | "download_url
 export type BrowserActionResult = "ok" | "denied" | "blocked" | "failed" | "waiting_approval" | "control_revoked" | "stale_snapshot" | "unknown";
 
 /**
+ * Preferred color scheme emulated for a browser session.
+ */
+export type BrowserAppearanceMode = "system" | "light" | "dark" | "unknown";
+
+/**
+ * Request body for setting the emulated site appearance mode of a browser session.
+ */
+export type BrowserAppearanceRequest = { mode: BrowserAppearanceMode, };
+
+/**
  * One browser approval request awaiting a human decision.
  */
 export type BrowserApproval = { approval_id: string, session_id: string, thread_id?: string | null, turn_id?: string | null, action_kind: BrowserApprovalActionKind, target_origin: string, payload_summary: unknown, status: BrowserApprovalStatus, decided_by?: string | null, created_at: number, decided_at?: number | null, };
@@ -98,7 +108,7 @@ export type BrowserDisplayMode = "headful" | "headless" | "unknown";
 /**
  * One download tracked by a browser session.
  */
-export type BrowserDownload = { download_id: string, session_id: string, url: string, redirect_origin?: string | null, filename: string, mime: string, size_bytes: number, sandbox_path: string, status: BrowserDownloadStatus, approval_id?: string | null, created_at: number, updated_at: number, };
+export type BrowserDownload = { download_id: string, session_id: string, url: string, redirect_origin?: string | null, filename: string, mime: string, size_bytes: number, total_bytes?: number | null, received_bytes?: number | null, guid?: string | null, sandbox_path: string, status: BrowserDownloadStatus, approval_id?: string | null, created_at: number, updated_at: number, };
 
 /**
  * Progress of the managed browser runtime download and install.
@@ -378,6 +388,11 @@ export type BrowserUploadSubmitResponse = { action: BrowserAction, approval_id?:
  * Staged upload file listing of one browser session.
  */
 export type BrowserUploadsResponse = { files: Array<BrowserUploadStagedFile>, };
+
+/**
+ * Request body for overriding or resetting the emulated viewport of a browser session.
+ */
+export type BrowserViewportRequest = { width: number, height: number, dpr_x100?: number | null, mobile: boolean, touch: boolean, reset: boolean, };
 
 /**
  * One persisted page visit in a browser space's sanitized visit history.

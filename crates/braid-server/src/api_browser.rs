@@ -17,21 +17,22 @@ use axum::response::{IntoResponse, Response};
 use braid_browser::{BrowserError, SnapshotRequest};
 use braid_core::error::CoreError;
 use braid_protocol::browser::{
-    AllowLocalServerRequest, BrowserActRequest, BrowserApprovalRespondRequest,
-    BrowserApprovalResponse, BrowserApprovalsResponse, BrowserAuditResponse as AuditResponse,
-    BrowserCapabilitiesResponse, BrowserDownloadResponse, BrowserDownloadsResponse,
-    BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse, BrowserLocalServersResponse,
-    BrowserMuteRequest, BrowserNavigateResponse, BrowserNetworkResponse,
-    BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
-    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
-    BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
-    BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
-    BrowserVisitEntry, BrowserVisitsResponse, BrowserZoomRequest, BrowserZoomResponse,
-    ClearBrowserVisitsRequest, CreateBrowserSpaceRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, ReloadBrowserRequest, RestoreBrowserVisitsRequest,
-    StartBrowserSubagentRequest, TrustLocalCertificateRequest, UpdateBrowserPolicyRequest,
+    AllowLocalServerRequest, BrowserActRequest, BrowserAppearanceRequest,
+    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalsResponse,
+    BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse, BrowserDownloadResponse,
+    BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse, BrowserHistoryResponse,
+    BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
+    BrowserNetworkResponse, BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSessionResponse,
+    BrowserSessionsResponse, BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse,
+    BrowserSpacesResponse, BrowserSubagentDetailResponse, BrowserSubagentMessageRequest,
+    BrowserSubagentRunResponse, BrowserSubagentRunsResponse, BrowserTakeoverRequest,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
+    BrowserUploadsResponse, BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse,
+    BrowserZoomRequest, BrowserZoomResponse, ClearBrowserVisitsRequest, CreateBrowserSpaceRequest,
+    NavigateBrowserRequest, OpenBrowserSessionRequest, ReloadBrowserRequest,
+    RestoreBrowserVisitsRequest, StartBrowserSubagentRequest, TrustLocalCertificateRequest,
+    UpdateBrowserPolicyRequest,
 };
 use braid_protocol::error::ErrorCode;
 use serde::Deserialize;
@@ -440,6 +441,32 @@ pub(crate) async fn set_zoom(
     ))
 }
 
+pub(crate) async fn set_viewport(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserViewportRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .set_viewport(&session_id, &request)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn set_appearance(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserAppearanceRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .set_appearance(&session_id, request.mode)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn history_state(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     Path(session_id): Path<String>,
@@ -723,6 +750,18 @@ pub(crate) async fn download(
     Path(download_id): Path<String>,
 ) -> Result<Json<BrowserDownloadResponse>, ApiError> {
     Ok(Json(gateway.service().get_download(&download_id).await?))
+}
+
+pub(crate) async fn cancel_download(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((session_id, download_id)): Path<(String, String)>,
+) -> Result<Json<BrowserDownloadResponse>, ApiError> {
+    Ok(Json(
+        gateway
+            .service()
+            .cancel_download(&session_id, &download_id)
+            .await?,
+    ))
 }
 
 pub(crate) async fn audit(
