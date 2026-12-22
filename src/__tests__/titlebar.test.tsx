@@ -117,8 +117,7 @@ async function sidebar(): Promise<HTMLElement> {
 }
 
 function hostActionBar(side: HTMLElement): HTMLElement {
-  const search = within(side).getByRole("button", { name: "Search threads" });
-  const bar = search.closest("header") ?? search.parentElement;
+  const bar = side.querySelector("header");
   if (!(bar instanceof HTMLElement)) {
     throw new Error("host action bar is missing");
   }
@@ -232,8 +231,18 @@ describe("macOS titlebar row", () => {
     const bar = hostActionBar(sidebarSync());
     expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
-    // The brand mark anchors the header without becoming a control.
-    expect(bar.querySelector("[data-brand-mark]")).not.toBeNull();
+    // The header centers the window title and keeps only the collapse control.
+    expect(within(bar).getByText("Braid")).toBeInTheDocument();
+    expect(
+      within(bar).getByRole("button", { name: "Collapse sidebar" }),
+    ).toBeInTheDocument();
+    expect(
+      within(bar).queryByRole("button", { name: "Search threads" }),
+    ).toBeNull();
+    // The search entry now sits full-width below the header in the sidebar.
+    expect(
+      within(sidebarSync()).getByRole("button", { name: "Search threads" }),
+    ).toBeInTheDocument();
     // AC-003 no host capsule/readiness dot/badge/switcher in header
     expect(within(bar).queryByText("Local Host")).not.toBeInTheDocument();
     expect(
@@ -247,9 +256,9 @@ describe("macOS titlebar row", () => {
     )) {
       expect(control).not.toHaveAttribute("data-tauri-drag-region");
     }
-    // clicking header controls still works
-    within(bar).getByRole("button", { name: "Back" }).click();
-    within(bar).getByRole("button", { name: "Forward" }).click();
+    // History controls live in the sidebar footer and stay clickable.
+    within(sidebarSync()).getByRole("button", { name: "Back" }).click();
+    within(sidebarSync()).getByRole("button", { name: "Forward" }).click();
 
     // draft workspace top bar drag region
     const ws = screen.getByRole("region", { name: "Thread workspace" });

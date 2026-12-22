@@ -6,6 +6,7 @@ import type {
   Project,
   ProviderSummary,
   Thread,
+  Turn,
   Workspace,
 } from "@braid/protocol-ts";
 import { FolderPlus } from "lucide-react";
@@ -42,6 +43,8 @@ export type ProjectSidebarProps = {
   workspacesById?: Readonly<Record<string, Workspace>>;
   /** Observed thread activities keyed by thread id, used for handoff origin badges. */
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
+  /** Loaded turns keyed by thread id, used to derive involved agents. */
+  turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
   /** Capabilities of the active host, which gate remote directory browsing. */
   capabilities?: HostCapabilities;
   /** Remote listing surface; present only when the host exposes `/api/fs/list`. */
@@ -107,6 +110,7 @@ export function ProjectSidebar({
   providers,
   workspacesById,
   activitiesByThread,
+  turnsByThread,
   capabilities,
   remoteFs,
   onSelectRemotePath,
@@ -225,11 +229,11 @@ export function ProjectSidebar({
   return (
     <section
       aria-label={t("Projects")}
-      className="flex h-full min-h-0 w-full flex-col gap-2 px-2.5 pt-1"
+      className="flex h-full min-h-0 w-full flex-col gap-1 px-0 pt-0"
     >
       {inlineForm ? (
-        <div className="flex shrink-0 items-center justify-between gap-2 px-1.5">
-          <span className="truncate text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-2.5 pt-1">
+          <span className="truncate text-[13px] font-semibold text-muted-foreground">
             {t("Projects")}
           </span>
           <Button
@@ -313,6 +317,7 @@ export function ProjectSidebar({
         providers={providers}
         workspacesById={workspacesById}
         activitiesByThread={activitiesByThread}
+        turnsByThread={turnsByThread}
         onSelectProject={onSelectProject}
         onSelectThread={onSelectThread}
         onNewThread={onNewThread}

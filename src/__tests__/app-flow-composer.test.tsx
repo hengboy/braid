@@ -156,11 +156,13 @@ describe("composer model cascade", () => {
     }
 
     await user.click(modelTrigger());
-    expect(screen.getByText("Agents")).toBeInTheDocument();
-    expect(screen.getByText("Models")).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Models" })).toBeInTheDocument();
     expect(screen.getByText("Thinking effort")).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    expect(screen.queryByText("Agents")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("listbox", { name: "Agents" }),
+    ).not.toBeInTheDocument();
 
     await user.click(permissionsTrigger());
     expect(screen.getByText("Local Permissions")).toBeInTheDocument();
@@ -169,6 +171,52 @@ describe("composer model cascade", () => {
     await choosePermissions(user, "Full Access");
     expect(permissionsTrigger()).toHaveTextContent("Full Access");
     expect(document.body.textContent).not.toMatch(/Plan mode|· Plan/);
+  });
+
+  it("searches the active group by label, id or provider, picks the first result on Enter, and resets on a group switch", async () => {
+    const user = userEvent.setup();
+    renderCascade({
+      favorites: [
+        { providerId: "codex", modelId: "codex-model-1" },
+        { providerId: "claude", modelId: "claude-model-1" },
+      ],
+    });
+    const { agents } = await openModels(user);
+    const search = screen.getByRole("searchbox", { name: "Search models…" });
+    expect(document.activeElement).toBe(search);
+
+    await user.click(favoritesOption(agents));
+    expect(search).toHaveValue("");
+    expect(document.activeElement).toBe(search);
+    const models = screen.getByRole("listbox", { name: "Models" });
+    expect(optionTitles(models)).toEqual(["codex model", "Sonnet"]);
+
+    // Provider name matches a favorite row from another agent.
+    await user.type(search, "Claude Code");
+    expect(optionTitles(models)).toEqual(["Sonnet"]);
+
+    // Model id matches as well.
+    await user.clear(search);
+    await user.type(search, "codex-model-1");
+    expect(optionTitles(models)).toEqual(["codex model"]);
+
+    // Enter selects the first visible result; a model with efforts keeps the
+    // picker open and applies its default effort.
+    await user.keyboard("{Enter}");
+    expect(modelTrigger()).toHaveTextContent("codex model");
+    expect(modelTrigger()).toHaveTextContent("Medium");
+    expect(screen.getByRole("listbox", { name: "Agents" })).toBeInTheDocument();
+
+    // Switching groups clears the query and returns focus to the search field.
+    await user.type(search, "no-such-model");
+    expect(within(models).queryAllByRole("option")).toHaveLength(0);
+    expect(screen.getByText(/No models match/)).toBeInTheDocument();
+    await user.click(
+      within(agents).getByRole("option", { name: "Claude Code" }),
+    );
+    expect(search).toHaveValue("");
+    expect(document.activeElement).toBe(search);
+    expect(optionTitles(models)).toEqual(["Sonnet"]);
   });
 
   it("shows the empty-favorites hint when no favorite is available", async () => {
@@ -1996,9 +2044,14 @@ describe("Step 3 draft landing and composer context", () => {
     expect(
       within(workspace).queryByText("Start a new thread"),
     ).not.toBeInTheDocument();
+    // Collapsed rail keeps New Thread, Search and Settings reachable while
+    // the workspace itself still owns no new-thread entry.
     expect(
-      screen.queryByRole("button", { name: "New Thread" }),
-    ).not.toBeInTheDocument();
+      within(screen.getByTestId("collapsed-sidebar-strip")).getByRole(
+        "button",
+        { name: "New Thread" },
+      ),
+    ).toBeInTheDocument();
     client.store.setPreferences({ layout: { sidebarCollapsed: false } });
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,

@@ -109,8 +109,12 @@ describe("Braid workbench app flow — part 1", () => {
     expect(
       within(header).queryByRole("button", { name: /switch host:/i }),
     ).not.toBeInTheDocument();
+    expect(within(header).getByText("Braid")).toBeInTheDocument();
     expect(
-      within(header).getByRole("button", { name: "Search threads" }),
+      within(header).getByRole("button", { name: "Collapse sidebar" }),
+    ).toBeInTheDocument();
+    expect(
+      within(sidebar).getByRole("button", { name: "Search threads" }),
     ).toBeInTheDocument();
 
     const workspace = await screen.findByRole("region", {
@@ -430,9 +434,16 @@ describe("Braid workbench app flow — part 1", () => {
     expect(
       within(card!).getByRole("button", { name: "Decorated" }),
     ).toHaveAttribute("aria-label", "Decorated");
+    // The approved card shows the branch and agent line but never the old
+    // workspace status, queue-held, pull-request or refresh decorations.
+    expect(card).toHaveTextContent("braid/decorated");
     expect(card).toHaveTextContent("now");
+    expect(
+      within(card!).getByRole("button", { name: "Copy branch name" }),
+    ).toBeInTheDocument();
+    expect(card!.querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card?.textContent).not.toMatch(
-      /working|queue held|queued|braid\/decorated|cleaned|#7|refresh/i,
+      /working|queue held|queued|cleaned|#7|refresh/i,
     );
   });
 

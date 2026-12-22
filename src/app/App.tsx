@@ -79,7 +79,7 @@ import type {
   WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, PanelLeft, SquarePen } from "lucide-react";
+import { FolderPlus, PanelLeft, Plus, Search, Settings } from "lucide-react";
 import {
   type ComponentType,
   lazy,
@@ -109,6 +109,7 @@ import {
 } from "../features/agent-setup";
 import type { BrowserOpenUrlRequest } from "../features/browser";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
+import { BrandMark } from "../features/host-status/BrandMark";
 import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
@@ -172,6 +173,8 @@ import { getPlatform, platformMode } from "../platform";
 import { createdThreadFromCommand, nextCommandId } from "./command-results";
 import {
   eventMatchesShortcut,
+  formatShortcut,
+  isMacPlatform,
   resolvedNewThreadShortcut,
 } from "./keyboard-shortcuts";
 import { planTrayAction } from "./tray-menu";
@@ -1109,9 +1112,6 @@ function AppContent({
     null,
   );
   const toolWorkflow = useToolWorkflowState(client.hostId);
-  // The header capsule and the panel beneath it; a pointer press outside one
-  // of them dismisses the popover.
-  const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
   /** Host the shell was last rendered for, so a switch runs its landing once. */
 
   // A tool page and the collapsed-project filter belong to the host that
@@ -1133,29 +1133,6 @@ function AppContent({
       client.store.setPreferences({ sidebar: { collapsedProjects: [] } });
     }
   }, [client.hostId]);
-
-  // A tool page owns the single workspace Back control, so the thread-history
-  // arrows in the brand row step aside while it is open. Alt+Arrow shortcuts
-  // still drive the same bounded history, and the arrows return on Back.
-  useEffect(() => {
-    const container = hostSwitcherRef.current;
-    if (!container) {
-      return;
-    }
-    const controls = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(
-        `button[aria-label="Back"], button[aria-label="${t("Back")}"], button[aria-label="Forward"], button[aria-label="${t("Forward")}"]`,
-      ),
-    );
-    for (const control of controls) {
-      control.hidden = toolPage !== null;
-    }
-    return () => {
-      for (const control of controls) {
-        control.hidden = false;
-      }
-    };
-  }, [toolPage, t]);
 
   /** Expands a project group so a target conversation becomes visible. */
   const revealProject = (projectId: string) => {
@@ -3162,8 +3139,8 @@ function AppContent({
   const desktopUpdate = useDesktopUpdate({ autoCheck: true });
 
   const projectsHeading = (
-    <div className="flex shrink-0 items-center gap-1">
-      <h2 className="min-w-0 flex-1 truncate px-2 text-[0.65rem] font-semibold tracking-widest text-muted-foreground uppercase">
+    <div className="flex shrink-0 items-center gap-1 px-2.5 pt-2 pb-1">
+      <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold text-muted-foreground">
         {t("Projects")}
       </h2>
       <SidebarProjectFilter
@@ -3193,11 +3170,16 @@ function AppContent({
         aria-label={t("Add project")}
         title={t("Add project")}
         onClick={() => setNewProjectOpen(true)}
-        className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
-        <FolderPlus aria-hidden="true" className="size-3.5" />
+        <FolderPlus aria-hidden="true" className="size-4" />
       </button>
     </div>
+  );
+
+  const newThreadShortcutLabel = formatShortcut(
+    resolvedNewThreadShortcut(preferences.shortcuts?.newThread),
+    isMacPlatform(),
   );
 
   const sidebarBody = (
@@ -3215,13 +3197,9 @@ function AppContent({
           {t("Hide sidebar")}
         </Button>
       </div>
-      <div className="relative shrink-0" ref={hostSwitcherRef}>
+      <div className="relative shrink-0">
         <HostHeader
           macTitlebar={macTitlebar}
-          canGoBack={historyAvailability.canBack}
-          canGoForward={historyAvailability.canForward}
-          onBack={navigateBack}
-          onForward={navigateForward}
           onCollapse={() => setSidebarCollapsed(true)}
           onSearch={() => setSearchOpen(true)}
         />
@@ -3229,18 +3207,24 @@ function AppContent({
       <div
         data-testid="sidebar-toolbar"
         data-fixed="true"
-        className="flex shrink-0 flex-col gap-1.5 px-3 pb-2"
+        className="flex shrink-0 flex-col px-2.5 pb-2"
       >
-        <Button
-          size="sm"
-          variant="secondary"
+        <button
+          type="button"
+          aria-label={t("New Thread")}
           title={t("New thread")}
           onClick={openNewThreadPicker}
-          className="w-full shrink-0 justify-start gap-1.5"
+          className="flex h-[35px] w-full items-center gap-2 rounded-lg border border-transparent px-2.5 text-left text-[12.5px] font-medium text-foreground/85 transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
-          <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-          {t("New Thread")}
-        </Button>
+          <Plus
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="min-w-0 flex-1 truncate">{t("New Thread")}</span>
+          <kbd className="shrink-0 font-mono text-[10px] leading-none text-muted-foreground/60">
+            {newThreadShortcutLabel}
+          </kbd>
+        </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>
@@ -3252,6 +3236,7 @@ function AppContent({
             selectedProjectId={selectedProjectId}
             selectedThreadId={selectedThreadId}
             threadsByProject={sidebarThreadsByProject}
+            turnsByThread={turnsByThread}
             onSelectProject={(projectId) => {
               // A header click only names the next New Thread and composer
               // target; it never opens, navigates or closes a conversation.
@@ -3303,6 +3288,10 @@ function AppContent({
         capabilities={descriptor?.capabilities}
         activeTool={toolPage}
         onOpenTool={openToolFromSidebar}
+        canGoBack={historyAvailability.canBack}
+        canGoForward={historyAvailability.canForward}
+        onBack={navigateBack}
+        onForward={navigateForward}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
         updateControl={
@@ -3832,17 +3821,46 @@ function AppContent({
     >
       {!sidebarVisible ? (
         <div
-          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1 py-2 text-muted-foreground shadow-lg"
+          className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1.5 py-2 text-muted-foreground shadow-lg"
           data-testid="collapsed-sidebar-strip"
           data-tauri-drag-region={macTitlebar ? "deep" : undefined}
         >
+          <BrandMark className="pointer-events-none mb-0.5 size-5 shrink-0 select-none text-foreground/90" />
           <button
             type="button"
             aria-label={t("Show sidebar")}
+            title={t("Show sidebar")}
             onClick={() => setSidebarCollapsed(false)}
             className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
             <PanelLeft aria-hidden="true" className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("New Thread")}
+            title={t("New thread")}
+            onClick={openNewThreadPicker}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <Plus aria-hidden="true" className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("Search threads")}
+            title={t("Search threads")}
+            onClick={() => setSearchOpen(true)}
+            className="flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <Search aria-hidden="true" className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("Settings")}
+            title={t("Settings")}
+            onClick={openSettings}
+            className="mt-1 flex size-6 items-center justify-center rounded-sm transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <Settings aria-hidden="true" className="size-4" />
           </button>
         </div>
       ) : null}

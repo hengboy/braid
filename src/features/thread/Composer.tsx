@@ -21,12 +21,12 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
-  ChevronRight,
   Folder,
   GitBranch,
   Monitor,
   Paperclip,
   Plus,
+  Search,
   Sparkles,
   Square,
   SquareSlash,
@@ -44,6 +44,7 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -451,22 +452,32 @@ function useCompactViewport(): boolean {
   return compact;
 }
 
-// One fixed panel height keeps the cascade steady while a click loads the
+// One fixed-height list area keeps the picker steady while a click loads the
 // effort column; each column scrolls inside that height.
-const CASCADE_PANEL =
-  "absolute bottom-full left-0 z-30 mb-1.5 flex h-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-border-strong bg-surface-raised shadow-2xl";
+const PICKER_PANEL =
+  "absolute right-0 bottom-full z-30 mb-1.5 flex w-[640px] max-w-[calc(100vw-4.5rem)] flex-col overflow-hidden rounded-[14px] border border-border-strong bg-surface-raised shadow-2xl";
 
-const CASCADE_HEADING =
-  "shrink-0 px-2 pt-1 pb-1.5 mb-1 border-b border-border text-[10px] font-semibold tracking-wider text-muted-foreground uppercase";
+const PICKER_RAIL =
+  "flex w-[54px] shrink-0 flex-col items-center gap-1 border-r border-border bg-surface-muted/40 px-0 py-2";
 
-const CASCADE_COLUMN = "flex min-h-0 min-w-0 flex-col";
+const PICKER_RAIL_OPTION =
+  "relative flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-[9px] transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 
-// The trailing padding keeps a row's star, count or chevron clear of the
-// column's overlay scrollbar, which otherwise paints over the last pixels.
-const CASCADE_SCROLL = "min-h-0 flex-1 overflow-y-auto py-1 pr-2.5";
+const PICKER_HEADING =
+  "flex shrink-0 items-center gap-1.5 px-3 pb-1.5 min-h-[26px]";
+
+const PICKER_COLUMNS = "flex h-[252px] min-h-0 border-t border-border";
+
+const PICKER_MODEL_LIST =
+  "flex min-h-0 min-w-0 flex-1 flex-col gap-px overflow-y-auto px-1.5 py-1.5";
+
+const PICKER_MODEL_OPTION =
+  "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus";
+
+const FORCE_SCROLL = "min-h-0 flex-1 overflow-y-auto";
 
 const CASCADE_OPTION =
-  "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
+  "flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
 
 const CONTEXT_BUTTON =
   "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
@@ -474,11 +485,10 @@ const CONTEXT_BUTTON =
 const CONTEXT_POPUP =
   "absolute bottom-full left-0 z-30 mb-1 min-w-48 rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl";
 
-// The permission trigger sits at the composer's right edge, so its panel is
-// anchored to that edge instead of to `left-0`, which would over-constrain it
-// and let the listed rows overflow the window.
+// The permission trigger sits at the composer's left edge, so its panel is
+// anchored to that edge and opens upward within the composer bounds.
 const PERMISSIONS_POPUP =
-  "absolute bottom-full right-0 z-30 mb-1 w-[22.5rem] max-w-[calc(100vw-2rem)] rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl";
+  "absolute bottom-full left-0 z-30 mb-1 w-[22.5rem] max-w-[calc(100vw-2rem)] rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl";
 
 const CONTEXT_OPTION =
   "flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs text-foreground hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:outline-none";
@@ -649,7 +659,8 @@ export function Composer({
   const [branchQuery, setBranchQuery] = useState("");
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelGroup, setModelGroup] = useState(thread.provider);
-  // The model whose effort list the third column shows. Only a click (or a
+  const [modelQuery, setModelQuery] = useState("");
+  // The model whose effort list the docked column shows. Only a click (or a
   // keyboard selection) sets it; pointer hover never changes it.
   const [effortModel, setEffortModel] = useState<{
     providerId: string;
@@ -674,6 +685,8 @@ export function Composer({
   const agentsRef = useRef<HTMLDivElement | null>(null);
   const modelsRef = useRef<HTMLDivElement | null>(null);
   const effortsRef = useRef<HTMLDivElement | null>(null);
+  const modelSearchRef = useRef<HTMLInputElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const extensionMenuRef = useRef<HTMLDivElement | null>(null);
   const extensionListRef = useRef<HTMLDivElement | null>(null);
   const permissionsListRef = useRef<HTMLDivElement | null>(null);
@@ -786,6 +799,14 @@ export function Composer({
     }
   }, [modelGroup]);
 
+  // Opening the picker puts the cursor in its search field so a model can be
+  // filtered straight away.
+  useEffect(() => {
+    if (modelOpen) {
+      modelSearchRef.current?.focus();
+    }
+  }, [modelOpen]);
+
   const agents = agentGroups(thread, descriptor);
   const selectedModelLabel =
     agents
@@ -813,6 +834,18 @@ export function Composer({
           agent: activeAgent as AgentGroup,
           model,
         }));
+  const normalizedQuery = modelQuery.trim().toLowerCase();
+  const visibleRows = normalizedQuery
+    ? groupRows.filter(({ agent, model }) =>
+        `${model.label} ${model.id} ${agent.label}`
+          .toLowerCase()
+          .includes(normalizedQuery),
+      )
+    : groupRows;
+  const groupLabel =
+    modelGroup === "favorites"
+      ? t("Favorite Models")
+      : (activeAgent?.label ?? t("Models"));
   const effortAgent = agents.find(
     (agent) => agent.id === effortModel?.providerId,
   );
@@ -1164,11 +1197,24 @@ export function Composer({
   const closeModelPicker = () => {
     setModelOpen(false);
     setEffortModel(null);
+    modelTriggerRef.current?.focus();
   };
 
-  const selectModelGroup = (group: string) => {
+  // Shared Escape-layer dismissal for the two upward picker popovers, so a
+  // focused popover still closes when its keydown is not handled by the form.
+  useEscapeDismiss(modelOpen, closeModelPicker);
+  useEscapeDismiss(permissionsOpen, () => setPermissionsOpen(false));
+
+  const selectModelGroup = (
+    group: string,
+    options?: { focusSearch?: boolean },
+  ) => {
     setModelGroup(group);
     setEffortModel(null);
+    setModelQuery("");
+    if (options?.focusSearch) {
+      modelSearchRef.current?.focus();
+    }
   };
 
   const applyModel = (
@@ -1459,6 +1505,9 @@ export function Composer({
     const planLabel = quotaActive
       ? quotaPickerPlanLabel(quotaSnapshot, t)
       : null;
+    const needsAttention =
+      !options.favorites &&
+      (options.health === "unauthenticated" || options.health === "error");
     return (
       <div
         key={options.id}
@@ -1467,8 +1516,12 @@ export function Composer({
         aria-selected={selected}
         tabIndex={0}
         title={options.label}
-        className={cn(CASCADE_OPTION, "py-1.5")}
-        onClick={() => selectModelGroup(options.id)}
+        className={cn(
+          PICKER_RAIL_OPTION,
+          selected &&
+            "bg-surface-muted ring-1 ring-inset ring-border-strong/60",
+        )}
+        onClick={() => selectModelGroup(options.id, { focusSearch: true })}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {
             event.preventDefault();
@@ -1476,13 +1529,13 @@ export function Composer({
             requestFocus("model");
           } else if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            selectModelGroup(options.id);
+            selectModelGroup(options.id, { focusSearch: true });
           }
         }}
       >
         {options.favorites ? (
           // The star keeps the brand mark's 20px leading slot so the icon
-          // column stays centred and every agent row shares one label edge.
+          // column stays centred and every agent tab shares one alignment.
           <span className="flex size-5 shrink-0 items-center justify-center">
             <Star
               aria-hidden="true"
@@ -1492,55 +1545,45 @@ export function Composer({
           </span>
         ) : (
           // The brand mark occupies the leading slot; the tint stays as a
-          // secondary cue while the dedicated dot below carries the health
-          // state on its own.
+          // secondary cue while the dedicated dot carries the health state.
           <AgentLogo
             providerId={options.id}
             className={cn(
               "size-5 shrink-0",
               options.health === "ready"
                 ? "text-foreground"
-                : options.health === "unauthenticated" ||
-                    options.health === "error"
+                : needsAttention
                   ? "text-danger"
                   : "text-muted-foreground",
             )}
           />
         )}
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-sm font-medium">
-              {options.label}
-            </span>
-            {planLabel ? (
-              <span
-                data-picker-plan-label={planLabel}
-                className="shrink-0 text-[10px] text-muted-foreground"
-              >
-                {planLabel}
-              </span>
-            ) : null}
-          </span>
-          {showQuotaLine ? (
-            <PickerQuotaSummary
-              snapshot={quotaSnapshot}
-              loading={quota.isLoading}
-              nowMs={quota.nowMs}
-            />
-          ) : null}
-        </span>
-        {!options.favorites &&
-        (options.health === "unauthenticated" || options.health === "error") ? (
+        <span className="sr-only">{options.label}</span>
+        {needsAttention ? (
           <span
             data-agent-health="error"
             aria-hidden="true"
             title={t("This agent needs attention")}
-            className="size-1.5 shrink-0 rounded-full bg-danger"
+            className="absolute right-0.5 bottom-0.5 size-1.5 rounded-full bg-danger"
           />
         ) : null}
         {options.favorites ? (
-          <span className="shrink-0 text-[10px] text-muted-foreground">
-            {favoriteRows.length}
+          <span className="sr-only">{favoriteRows.length}</span>
+        ) : null}
+        {!options.favorites && (planLabel || showQuotaLine) ? (
+          // The rail stays icon-only; the quota summary and plan stay in the
+          // accessibility tree (and drive the picker footer/status tests).
+          <span className="sr-only">
+            {planLabel ? (
+              <span data-picker-plan-label={planLabel}>{planLabel}</span>
+            ) : null}
+            {showQuotaLine ? (
+              <PickerQuotaSummary
+                snapshot={quotaSnapshot}
+                loading={quota.isLoading}
+                nowMs={quota.nowMs}
+              />
+            ) : null}
           </span>
         ) : null}
       </div>
@@ -1561,7 +1604,7 @@ export function Composer({
         ref={effortsRef}
         role="listbox"
         aria-label={t("Thinking effort")}
-        className={CASCADE_SCROLL}
+        className={cn(FORCE_SCROLL, "flex flex-col gap-px px-1.5 pt-0.5 pb-2")}
       >
         {efforts.map((value) => {
           const isDefault = value === defaultEffort;
@@ -1574,7 +1617,12 @@ export function Composer({
               role="option"
               aria-selected={active}
               tabIndex={0}
-              className={CASCADE_OPTION}
+              className={cn(
+                "flex min-h-[33px] w-full cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                active
+                  ? "bg-surface-muted text-foreground ring-1 ring-inset ring-border-strong/50"
+                  : "text-foreground/85 hover:bg-surface-muted hover:text-foreground",
+              )}
               onClick={() => applyModel(agent.id, model, value)}
               onKeyDown={(event) => {
                 if (event.key === "ArrowLeft") {
@@ -1587,22 +1635,25 @@ export function Composer({
                 }
               }}
             >
-              <span className="w-3 shrink-0">
-                {active ? (
-                  <Check aria-hidden="true" className="size-3 text-accent" />
-                ) : null}
-              </span>
-              <span className="truncate">
+              <span className="min-w-0 flex-1 truncate font-medium">
                 {formatReasoningEffortLabel(value, t)}
               </span>
               {isDefault ? (
                 <span
                   aria-hidden="true"
-                  className="ml-auto shrink-0 text-[10px] text-muted-foreground"
+                  className="shrink-0 text-[10px] text-muted-foreground"
                 >
                   {t("Default")}
                 </span>
               ) : null}
+              <span
+                aria-hidden="true"
+                className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground"
+              >
+                {active ? (
+                  <Check aria-hidden="true" className="size-3 text-accent" />
+                ) : null}
+              </span>
             </div>
           );
         })}
@@ -1629,17 +1680,24 @@ export function Composer({
       effortModel.modelId === model.id &&
       model.efforts.length > 0;
     return (
-      <fieldset
-        key={`${agent.id}|${model.id}`}
-        className="m-0 flex flex-col border-0 p-0"
-      >
-        <div className="flex items-center">
+      <div key={`${agent.id}|${model.id}`} className="flex flex-col">
+        <div
+          className={cn(
+            "flex items-center gap-0.5 rounded-lg pr-1 transition-colors",
+            selected
+              ? "bg-surface-muted ring-1 ring-inset ring-border-strong/45"
+              : "hover:bg-surface-muted/60",
+          )}
+        >
           <div
             role="option"
             aria-selected={selected}
             tabIndex={0}
             title={model.label}
-            className={cn(CASCADE_OPTION, "min-w-0 flex-1")}
+            className={cn(
+              PICKER_MODEL_OPTION,
+              selected ? "text-foreground" : "text-foreground/85",
+            )}
             onClick={() => pickModel(agent, model)}
             onKeyDown={(event) => {
               if (event.key === "ArrowRight" && model.efforts.length > 0) {
@@ -1655,25 +1713,21 @@ export function Composer({
               }
             }}
           >
-            <span className="w-3 shrink-0">
-              {selected ? (
-                <Check aria-hidden="true" className="size-3 text-accent" />
-              ) : null}
-            </span>
             <span className="flex min-w-0 flex-1 flex-col">
-              <span className="line-clamp-2 break-words">{model.label}</span>
+              <span
+                className={cn(
+                  "truncate text-xs",
+                  selected ? "font-semibold" : "font-medium",
+                )}
+              >
+                {model.label}
+              </span>
               {secondary ? (
-                <span className="line-clamp-2 break-words text-[10px] text-muted-foreground">
+                <span className="truncate font-mono text-[10px] text-muted-foreground">
                   {secondary}
                 </span>
               ) : null}
             </span>
-            {model.efforts.length > 0 ? (
-              <ChevronRight
-                aria-hidden="true"
-                className="size-3 shrink-0 text-muted-foreground"
-              />
-            ) : null}
           </div>
           <button
             type="button"
@@ -1686,7 +1740,7 @@ export function Composer({
             )}
             aria-pressed={saved}
             disabled={!onToggleFavoriteModel}
-            className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex size-[22px] shrink-0 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
             onClick={(event) => {
               event.stopPropagation();
               onToggleFavoriteModel?.(agent.id, model.id);
@@ -1698,9 +1752,17 @@ export function Composer({
               fill={saved ? "currentColor" : "none"}
             />
           </button>
+          <span
+            aria-hidden="true"
+            className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground"
+          >
+            {selected ? (
+              <Check aria-hidden="true" className="size-3 text-accent" />
+            ) : null}
+          </span>
         </div>
         {inlineEfforts ? renderEffortList(agent, model) : null}
-      </fieldset>
+      </div>
     );
   };
 
@@ -1723,8 +1785,11 @@ export function Composer({
           const menuWasOpen =
             menu !== null || modelOpen || permissionsOpen || extensionOpen;
           setMenu(null);
-          setModelOpen(false);
-          setEffortModel(null);
+          if (modelOpen) {
+            closeModelPicker();
+          } else {
+            setEffortModel(null);
+          }
           setPermissionsOpen(false);
           setExtensionOpen(false);
           // Consume the key only when a menu actually closed, so an Escape
@@ -2564,153 +2629,6 @@ export function Composer({
                 />
               </>
             ) : null}
-          </div>
-
-          <div className="relative" ref={modelMenuRef}>
-            <button
-              type="button"
-              id="composer-model"
-              aria-label={t("Models")}
-              title={t("Models")}
-              aria-haspopup="listbox"
-              aria-expanded={modelOpen}
-              className={cn(CONTEXT_BUTTON, "max-w-80 text-foreground")}
-              onClick={openModels}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  openModels();
-                }
-              }}
-            >
-              <AgentLogo
-                providerId={providerId}
-                labeled
-                className="size-4 shrink-0"
-              />
-              <span className="truncate">{selectedModelLabel}</span>
-              {showEffort ? (
-                <span
-                  data-composer-effort
-                  className="shrink-0 text-muted-foreground"
-                >
-                  · {formatReasoningEffortLabel(reasoning, t)}
-                </span>
-              ) : null}
-              <ChevronDown aria-hidden="true" className="size-3" />
-            </button>
-            {modelOpen ? (
-              <div className={cn(CASCADE_PANEL, quotaActive && "flex-col")}>
-                <div
-                  className={quotaActive ? "flex min-h-0 flex-1" : "contents"}
-                >
-                  <div
-                    className={cn(
-                      "w-48 shrink-0 border-r border-border sm:w-60",
-                      CASCADE_COLUMN,
-                    )}
-                  >
-                    <div className={CASCADE_HEADING}>{t("Agents")}</div>
-                    <div
-                      ref={agentsRef}
-                      role="listbox"
-                      aria-label={t("Agents")}
-                      className={CASCADE_SCROLL}
-                    >
-                      {renderAgentOption({
-                        id: "favorites",
-                        label: t("Favorites"),
-                        favorites: true,
-                      })}
-                      {agents.map((agent) =>
-                        renderAgentOption({
-                          id: agent.id,
-                          label: agent.label,
-                          health: agent.health,
-                        }),
-                      )}
-                    </div>
-                  </div>
-                  <div className={cn("w-60 shrink-0 sm:w-72", CASCADE_COLUMN)}>
-                    <div className={CASCADE_HEADING}>
-                      {modelGroup === "favorites"
-                        ? t("Favorite Models")
-                        : t("Models")}
-                    </div>
-                    <div
-                      ref={modelsRef}
-                      role="listbox"
-                      aria-label={t("Models")}
-                      className={CASCADE_SCROLL}
-                    >
-                      {groupRows.length === 0 && modelGroup === "favorites" ? (
-                        <p className="px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                          {t(
-                            "No favorite models yet. Click the star next to any model to pin it here.",
-                          )}
-                        </p>
-                      ) : (
-                        groupRows.map((row) =>
-                          renderModelRow(
-                            row.agent,
-                            row.model,
-                            modelGroup === "favorites",
-                          ),
-                        )
-                      )}
-                    </div>
-                  </div>
-                  {compact ? null : (
-                    <fieldset
-                      className={cn(
-                        "m-0 w-44 shrink-0 border-0 border-l border-border p-0",
-                        CASCADE_COLUMN,
-                      )}
-                    >
-                      <div className={CASCADE_HEADING}>
-                        {t("Thinking effort")}
-                      </div>
-                      {effortAgent &&
-                      effortModelRow &&
-                      effortValues.length > 0 ? (
-                        renderEffortList(effortAgent, effortModelRow)
-                      ) : (
-                        <p className="min-h-0 flex-1 overflow-y-auto px-2 py-1 text-[11px] leading-snug text-muted-foreground">
-                          {t("Click a model to choose its thinking effort.")}
-                        </p>
-                      )}
-                    </fieldset>
-                  )}
-                </div>
-                {quotaActive ? (
-                  <PickerQuotaFooter
-                    quota={quota}
-                    onOpenUsage={
-                      onOpenUsage
-                        ? () => {
-                            closeModelPicker();
-                            onOpenUsage();
-                          }
-                        : undefined
-                    }
-                  />
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="ml-auto flex items-center gap-1">
-            {running && stopping && onHoldQueue ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                onClick={onHoldQueue}
-              >
-                {t("Stop & hold queue")}
-              </Button>
-            ) : null}
             <div className="relative" ref={permissionsMenuRef}>
               <button
                 type="button"
@@ -2846,6 +2764,227 @@ export function Composer({
                         },
                       )}
                     </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="ml-auto flex items-center gap-1">
+            {running && stopping && onHoldQueue ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                onClick={onHoldQueue}
+              >
+                {t("Stop & hold queue")}
+              </Button>
+            ) : null}
+            <div className="relative" ref={modelMenuRef}>
+              <button
+                ref={modelTriggerRef}
+                type="button"
+                id="composer-model"
+                aria-label={t("Models")}
+                title={t("Models")}
+                aria-haspopup="listbox"
+                aria-expanded={modelOpen}
+                className={cn(
+                  CONTEXT_BUTTON,
+                  "h-7 max-w-80 gap-1.5 px-1.5 font-medium text-foreground",
+                  modelOpen && "bg-surface-muted",
+                )}
+                onClick={openModels}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openModels();
+                  }
+                }}
+              >
+                <AgentLogo
+                  providerId={providerId}
+                  labeled
+                  className="size-4 shrink-0"
+                />
+                <span className="truncate">{selectedModelLabel}</span>
+                {showEffort ? (
+                  <span
+                    data-composer-effort
+                    className="shrink-0 text-muted-foreground"
+                  >
+                    · {formatReasoningEffortLabel(reasoning, t)}
+                  </span>
+                ) : null}
+                <ChevronDown aria-hidden="true" className="size-3" />
+              </button>
+              {modelOpen ? (
+                <div className={PICKER_PANEL}>
+                  <div className="flex min-h-0">
+                    <div
+                      ref={agentsRef}
+                      role="listbox"
+                      aria-label={t("Agents")}
+                      className={PICKER_RAIL}
+                    >
+                      {renderAgentOption({
+                        id: "favorites",
+                        label: t("Favorites"),
+                        favorites: true,
+                      })}
+                      <span
+                        aria-hidden="true"
+                        className="my-0.5 h-px w-6 shrink-0 bg-border"
+                      />
+                      {agents.map((agent) =>
+                        renderAgentOption({
+                          id: agent.id,
+                          label: agent.label,
+                          health: agent.health,
+                        }),
+                      )}
+                    </div>
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <div className="flex shrink-0 items-center gap-1.5 px-2.5 pt-2.5 pb-1.5">
+                        <label className="flex h-[34px] min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-surface-muted/40 px-2 text-muted-foreground focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+                          <Search
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0"
+                          />
+                          <input
+                            ref={modelSearchRef}
+                            type="search"
+                            value={modelQuery}
+                            aria-label={t("Search models…")}
+                            placeholder={t("Search models…")}
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(event) =>
+                              setModelQuery(event.target.value)
+                            }
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault();
+                                const first = visibleRows[0];
+                                if (first) {
+                                  pickModel(first.agent, first.model);
+                                }
+                              }
+                            }}
+                            className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/70"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          aria-label={t("Close")}
+                          title={t("Close")}
+                          onClick={closeModelPicker}
+                          className="flex h-[34px] w-[30px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                        >
+                          <kbd className="rounded border border-border px-1 py-0.5 font-mono text-[9px] leading-none">
+                            Esc
+                          </kbd>
+                        </button>
+                      </div>
+                      <div className={PICKER_HEADING}>
+                        {modelGroup === "favorites" ? (
+                          <Star
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0 text-amber-400"
+                            fill="currentColor"
+                          />
+                        ) : (
+                          <AgentLogo
+                            providerId={modelGroup}
+                            className="size-4 shrink-0 text-foreground"
+                          />
+                        )}
+                        <span className="truncate text-[11.5px] font-semibold text-foreground">
+                          {groupLabel}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {groupRows.length === 1
+                            ? t("{count} model", { count: groupRows.length })
+                            : t("{count} models", { count: groupRows.length })}
+                          {normalizedQuery
+                            ? ` · ${t("Matching {count}", { count: visibleRows.length })}`
+                            : ""}
+                        </span>
+                        <span className="ml-auto min-w-0 truncate text-[10px] text-muted-foreground">
+                          {t("Current: {model}", {
+                            model: selectedModelLabel,
+                          })}
+                        </span>
+                      </div>
+                      <div className={PICKER_COLUMNS}>
+                        <div
+                          ref={modelsRef}
+                          role="listbox"
+                          aria-label={t("Models")}
+                          className={PICKER_MODEL_LIST}
+                        >
+                          {visibleRows.length === 0 ? (
+                            <p className="px-3 py-4 text-center text-[11px] leading-relaxed text-muted-foreground">
+                              {normalizedQuery
+                                ? t("No models match “{query}”.", {
+                                    query: modelQuery.trim(),
+                                  })
+                                : modelGroup === "favorites"
+                                  ? t(
+                                      "No favorite models yet. Click the star next to any model to pin it here.",
+                                    )
+                                  : t("This agent has no models yet.")}
+                            </p>
+                          ) : (
+                            visibleRows.map((row) =>
+                              renderModelRow(
+                                row.agent,
+                                row.model,
+                                modelGroup === "favorites",
+                              ),
+                            )
+                          )}
+                        </div>
+                        {compact ? null : (
+                          <div className="flex min-h-0 w-[164px] shrink-0 flex-col border-l border-border bg-surface-muted/30">
+                            <div className="flex shrink-0 items-baseline justify-between gap-1.5 px-2.5 pt-2.5 pb-1.5 text-[10.5px] font-semibold text-muted-foreground">
+                              <span>{t("Thinking effort")}</span>
+                              {effortModelRow ? (
+                                <span className="max-w-[88px] truncate text-[9.5px] font-normal text-muted-foreground/70">
+                                  {effortModelRow.label}
+                                </span>
+                              ) : null}
+                            </div>
+                            {effortAgent &&
+                            effortModelRow &&
+                            effortValues.length > 0 ? (
+                              renderEffortList(effortAgent, effortModelRow)
+                            ) : (
+                              <p className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 text-center text-[10.5px] leading-relaxed text-muted-foreground">
+                                {t(
+                                  "Click a model to choose its thinking effort.",
+                                )}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {quotaActive ? (
+                    <PickerQuotaFooter
+                      quota={quota}
+                      onOpenUsage={
+                        onOpenUsage
+                          ? () => {
+                              closeModelPicker();
+                              onOpenUsage();
+                            }
+                          : undefined
+                      }
+                    />
                   ) : null}
                 </div>
               ) : null}

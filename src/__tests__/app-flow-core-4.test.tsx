@@ -393,9 +393,10 @@ describe("Braid workbench app flow — part 4", () => {
     await openThread("Populated work");
     expect(screen.queryByLabelText("Branch")).not.toBeInTheDocument();
     const sidebar = screen.getByRole("complementary", { name: /projects/i });
+    // The approved sidebar card shows the resolved workspace branch itself.
     expect(
-      within(sidebar).queryByText("braid/fresh-thread"),
-    ).not.toBeInTheDocument();
+      within(sidebar).getAllByText("braid/fresh-thread").length,
+    ).toBeGreaterThan(0);
   });
 
   it("uploaded attachments appear immediately without refetching threads", async () => {
