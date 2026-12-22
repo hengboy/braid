@@ -131,6 +131,7 @@ impl BrowserEngine for MockEngine {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         })
     }
 

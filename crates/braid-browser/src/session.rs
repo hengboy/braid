@@ -236,6 +236,53 @@ impl BrowserSessionManager {
         self.engine.stop_loading(session_id).await
     }
 
+    /// Reload one session with optional cache bypass (`ignore_cache`).
+    pub async fn reload_with_options(
+        &self,
+        session_id: &str,
+        ignore_cache: bool,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        self.ensure_event_listener();
+        let response = self
+            .engine
+            .reload_with_options(session_id, ignore_cache)
+            .await?;
+        let mut session = self.get_session(session_id).await?;
+        let mut changed = false;
+        if !response.session.url.is_empty() && response.session.url != session.url {
+            session.url = response.session.url;
+            changed = true;
+        }
+        if !response.session.title.is_empty() && response.session.title != session.title {
+            session.title = response.session.title;
+            changed = true;
+        }
+        if response.session.favicon_url.is_some()
+            && response.session.favicon_url != session.favicon_url
+        {
+            session.favicon_url = response.session.favicon_url;
+            changed = true;
+        }
+        if session.loading {
+            session.loading = false;
+            changed = true;
+        }
+        if changed {
+            session.updated_at = braid_core::now_ms();
+            session = self.storage.upsert_browser_session(&session).await?;
+        }
+        Ok(BrowserNavigateResponse {
+            session,
+            snapshot: response.snapshot,
+        })
+    }
+
+    /// Mute or unmute audio playback for one session.
+    pub async fn set_muted(&self, session_id: &str, muted: bool) -> BrowserResult<()> {
+        self.ensure_event_listener();
+        self.engine.set_muted(session_id, muted).await
+    }
+
     fn ensure_event_listener(&self) {
         if self.listener_started.swap(true, Ordering::AcqRel) {
             return;
@@ -271,6 +318,8 @@ impl BrowserSessionManager {
                             session_id,
                             url,
                             title,
+                            favicon_url,
+                            loading,
                             ..
                         } => {
                             if let Ok(Some(mut session)) =
@@ -282,13 +331,60 @@ impl BrowserSessionManager {
                                 } else {
                                     url
                                 };
-                                if session.url != next_url || session.title != title {
+                                let url_changed = session.url != next_url;
+                                let next_title = if title.is_empty() && !url_changed {
+                                    session.title.clone()
+                                } else {
+                                    title
+                                };
+                                let next_favicon = if favicon_url.is_some() {
+                                    favicon_url
+                                } else if url_changed {
+                                    None
+                                } else {
+                                    session.favicon_url.clone()
+                                };
+                                let next_loading = loading.unwrap_or(session.loading);
+                                let title_changed = session.title != next_title;
+                                let favicon_changed = session.favicon_url != next_favicon;
+                                let loading_changed = session.loading != next_loading;
+                                if url_changed
+                                    || title_changed
+                                    || favicon_changed
+                                    || loading_changed
+                                {
                                     session.url = next_url;
-                                    session.title = title;
+                                    session.title = next_title;
+                                    session.favicon_url = next_favicon;
+                                    session.loading = next_loading;
                                     session.updated_at = braid_core::now_ms();
                                     if let Ok(persisted) =
                                         storage.upsert_browser_session(&session).await
                                     {
+                                        if let Some(sanitized_url) =
+                                            sanitize_visit_url(&persisted.url)
+                                        {
+                                            if url_changed {
+                                                let _ = storage
+                                                    .record_browser_visit(
+                                                        &persisted.space_id,
+                                                        &sanitized_url,
+                                                        &persisted.title,
+                                                        persisted.favicon_url.as_deref(),
+                                                        persisted.updated_at,
+                                                    )
+                                                    .await;
+                                            } else if title_changed || favicon_changed {
+                                                let _ = storage
+                                                    .update_browser_visit_metadata(
+                                                        &persisted.space_id,
+                                                        &sanitized_url,
+                                                        &persisted.title,
+                                                        persisted.favicon_url.as_deref(),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
                                         publish_session_updated(&event_bus, persisted);
                                     }
                                 }
@@ -346,4 +442,110 @@ fn is_live_session(session: &BrowserSession) -> bool {
         session.status,
         BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
     )
+}
+
+/// Sanitize a visited URL before storing it in `browser_visit_history`.
+///
+/// Only `http:` and `https:` URLs are recorded (`about:blank`, `data:`, `file:`, etc. return
+/// `None`). Credentials in userinfo are removed and sensitive query/fragment parameters
+/// (`token`, `key`, `secret`, `password`, `code`, and everything flagged by
+/// [`crate::audit::redact_url`]) are stripped completely.
+pub(crate) fn sanitize_visit_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return None;
+    }
+    let initial = url::Url::parse(trimmed).ok()?;
+    if !matches!(initial.scheme(), "http" | "https") || initial.host_str().is_none() {
+        return None;
+    }
+    let redacted = crate::audit::redact_url(trimmed);
+    let mut parsed = url::Url::parse(&redacted).ok()?;
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+
+    if parsed.query().is_some() {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(key, value)| {
+                value != crate::audit::REDACTED_PLACEHOLDER && !is_extra_sensitive_visit_param(key)
+            })
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            parsed.query_pairs_mut().clear().extend_pairs(kept);
+        }
+    }
+
+    if let Some(fragment) = parsed.fragment().map(str::to_owned)
+        && fragment.contains('=')
+    {
+        let kept: Vec<&str> = fragment
+            .split('&')
+            .filter(|pair| match pair.split_once('=') {
+                Some((key, value)) => {
+                    value != crate::audit::REDACTED_PLACEHOLDER
+                        && !is_extra_sensitive_visit_param(key)
+                }
+                None => true,
+            })
+            .collect();
+        if kept.is_empty() {
+            parsed.set_fragment(None);
+        } else {
+            parsed.set_fragment(Some(&kept.join("&")));
+        }
+    }
+
+    Some(parsed.to_string())
+}
+
+fn is_extra_sensitive_visit_param(key: &str) -> bool {
+    let lowered = key.trim().to_ascii_lowercase();
+    matches!(
+        lowered.as_str(),
+        "key"
+            | "auth"
+            | "authorization"
+            | "cookie"
+            | "credential"
+            | "credentials"
+            | "jwt"
+            | "bearer"
+    ) || lowered.ends_with("_key")
+        || lowered.ends_with("-key")
+        || lowered.contains("token")
+        || lowered.contains("secret")
+        || lowered.contains("password")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_visit_url;
+
+    #[test]
+    fn sanitize_visit_url_strips_sensitive_params_credentials_and_non_http_urls() {
+        assert_eq!(sanitize_visit_url("about:blank"), None);
+        assert_eq!(sanitize_visit_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_visit_url("data:text/html,hi"), None);
+        assert_eq!(sanitize_visit_url("file:///tmp/a.html"), None);
+
+        assert_eq!(
+            sanitize_visit_url(
+                "https://alice:hunter2@example.com/app?q=rust&token=t1&key=k1&secret=s1&password=p1&code=c1&api_key=ak1&page=2"
+            )
+            .as_deref(),
+            Some("https://example.com/app?q=rust&page=2")
+        );
+        assert_eq!(
+            sanitize_visit_url("https://example.com/oauth/callback?code=abc&state=xyz").as_deref(),
+            Some("https://example.com/oauth/callback")
+        );
+        assert_eq!(
+            sanitize_visit_url("https://example.com/spa#access_token=abc&tab=overview").as_deref(),
+            Some("https://example.com/spa#tab=overview")
+        );
+    }
 }

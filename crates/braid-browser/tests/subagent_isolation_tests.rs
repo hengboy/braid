@@ -106,6 +106,7 @@ impl BrowserEngine for FakeEngine {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         self.sessions
             .lock()

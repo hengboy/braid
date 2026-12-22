@@ -21,10 +21,10 @@ use braid_protocol::browser::{
     BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentDetailResponse,
     BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserSubagentRunsResponse,
     BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
-    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserWaitRequest, BrowserWaitResponse,
-    BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, StartBrowserSubagentRequest,
-    UpdateBrowserPolicyRequest,
+    BrowserUploadSubmitResponse, BrowserUploadsResponse, BrowserVisitEntry, BrowserVisitsResponse,
+    BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest, BrowserZoomResponse,
+    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::EventEnvelope;
@@ -583,6 +583,18 @@ impl BrowserService {
             approval_id,
         )
         .await?;
+        if let Some(sanitized_url) = crate::session::sanitize_visit_url(&updated.url) {
+            let _ = self
+                .storage
+                .record_browser_visit(
+                    &updated.space_id,
+                    &sanitized_url,
+                    &updated.title,
+                    updated.favicon_url.as_deref(),
+                    updated.updated_at,
+                )
+                .await;
+        }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
         });
@@ -606,8 +618,161 @@ impl BrowserService {
 
     /// Reload the current page.
     pub async fn reload(&self, session_id: &str) -> BrowserResult<BrowserNavigateResponse> {
-        self.history_action(session_id, BrowserActionKind::Reload)
-            .await
+        self.reload_with_options(session_id, false).await
+    }
+
+    /// Reload the current page, optionally bypassing the browser cache (hard reload).
+    pub async fn reload_with_options(
+        &self,
+        session_id: &str,
+        ignore_cache: bool,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let session = self.sessions.get_session(session_id).await?;
+        let space = self.spaces.get_space(&session.space_id).await?;
+        self.require_url_not_denied(&space, &session.url, BrowserActionPermission::ExecuteUrl)?;
+        let response = self
+            .sessions
+            .reload_with_options(session_id, ignore_cache)
+            .await?;
+        let mut updated = response.session;
+        if self.policy.is_sensitive_host(&updated.url)
+            && updated.status != BrowserSessionStatus::WaitingHuman
+        {
+            updated.status = BrowserSessionStatus::WaitingHuman;
+            updated.updated_at = braid_core::now_ms();
+            updated = self.storage.upsert_browser_session(&updated).await?;
+        }
+        let origin = origin_of(&updated.url);
+        let facts = BrowserHostFacts {
+            facts: vec![if ignore_cache {
+                "reloaded page bypassing cache".to_owned()
+            } else {
+                "reloaded page".to_owned()
+            }],
+            final_url: Some(updated.url.clone()),
+            origin: (!origin.is_empty()).then_some(origin.clone()),
+            navigation_hops: Vec::new(),
+            blocked_redirect_count: 0,
+            uploads_cleared: false,
+            masked: false,
+            download_path: None,
+            screenshot_blob_sha256: None,
+        };
+        self.record_action(
+            session_id,
+            updated.thread_id.clone(),
+            "human",
+            "browser.history",
+            origin,
+            BrowserActionKind::Reload,
+            if ignore_cache {
+                "Reload(ignore_cache=true)"
+            } else {
+                "Reload"
+            },
+            BrowserActionResult::Ok,
+            facts,
+            None,
+        )
+        .await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: updated.clone(),
+        });
+        Ok(BrowserNavigateResponse {
+            session: updated,
+            snapshot: response.snapshot,
+        })
+    }
+
+    /// Mute or unmute audio playback for one session, persisting and broadcasting the new state.
+    pub async fn set_muted(&self, session_id: &str, muted: bool) -> BrowserResult<BrowserSession> {
+        let mut session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        self.sessions.set_muted(session_id, muted).await?;
+        session.muted = muted;
+        session.updated_at = braid_core::now_ms();
+        let persisted = self.storage.upsert_browser_session(&session).await?;
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: persisted.clone(),
+        });
+        Ok(persisted)
+    }
+
+    /// List sanitized visit history entries for one browser space.
+    pub async fn list_visits(
+        &self,
+        space_id: &str,
+        query: Option<&str>,
+        limit: i64,
+    ) -> BrowserResult<BrowserVisitsResponse> {
+        self.spaces.get_space(space_id).await?;
+        let visits = self
+            .storage
+            .list_browser_visits(space_id, query, limit.clamp(1, 200))
+            .await?;
+        Ok(BrowserVisitsResponse { visits })
+    }
+
+    /// Delete one visit history entry in a browser space.
+    pub async fn delete_visit(
+        &self,
+        space_id: &str,
+        visit_id: &str,
+    ) -> BrowserResult<BrowserVisitEntry> {
+        self.spaces.get_space(space_id).await?;
+        self.storage
+            .delete_browser_visit(space_id, visit_id)
+            .await?
+            .ok_or_else(|| BrowserError::NotFound(format!("browser visit `{visit_id}`")))
+    }
+
+    /// Clear visit history entries in a browser space and return the removed entries for Undo.
+    pub async fn clear_visits(
+        &self,
+        space_id: &str,
+        since_ms: Option<i64>,
+    ) -> BrowserResult<BrowserVisitsResponse> {
+        self.spaces.get_space(space_id).await?;
+        let visits = self
+            .storage
+            .clear_browser_visits(space_id, since_ms)
+            .await?;
+        Ok(BrowserVisitsResponse { visits })
+    }
+
+    /// Restore previously cleared visit history entries into a browser space after URL sanitization.
+    pub async fn restore_visits(
+        &self,
+        space_id: &str,
+        visits: &[BrowserVisitEntry],
+    ) -> BrowserResult<BrowserVisitsResponse> {
+        self.spaces.get_space(space_id).await?;
+        let sanitized: Vec<BrowserVisitEntry> = visits
+            .iter()
+            .filter_map(|entry| {
+                let clean_url = crate::session::sanitize_visit_url(&entry.url)?;
+                Some(BrowserVisitEntry {
+                    visit_id: entry.visit_id.clone(),
+                    space_id: space_id.to_owned(),
+                    url: clean_url,
+                    title: entry.title.clone(),
+                    favicon_url: entry.favicon_url.clone(),
+                    visit_count: entry.visit_count.max(1),
+                    last_visited_at: entry.last_visited_at,
+                    created_at: entry.created_at,
+                })
+            })
+            .collect();
+        let restored = self
+            .storage
+            .restore_browser_visits(space_id, &sanitized)
+            .await?;
+        Ok(BrowserVisitsResponse { visits: restored })
     }
 
     /// Navigate browser history or reload on behalf of an agent with policy enforcement.

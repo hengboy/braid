@@ -292,6 +292,22 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             patch(api_browser::update_policy),
         )
         .route(
+            "/browser/spaces/{space_id}/visits",
+            get(api_browser::list_visits),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/{visit_id}",
+            delete(api_browser::delete_visit),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/clear",
+            post(api_browser::clear_visits),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/restore",
+            post(api_browser::restore_visits),
+        )
+        .route(
             "/browser/sessions",
             get(api_browser::list_sessions).post(api_browser::open_session),
         )
@@ -314,6 +330,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/reload",
             post(api_browser::reload),
+        )
+        .route(
+            "/browser/sessions/{session_id}/mute",
+            post(api_browser::mute),
         )
         .route(
             "/browser/sessions/{session_id}/stop",

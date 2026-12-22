@@ -17,6 +17,7 @@ import type {
   BrowserHistoryResponse,
   BrowserInputEvent,
   BrowserLeaseResponse,
+  BrowserMuteRequest,
   BrowserNavigateResponse,
   BrowserNetworkResponse,
   BrowserPrepareRuntimeRequest,
@@ -44,8 +45,11 @@ import type {
   BrowserUploadSubmitRequest,
   BrowserUploadSubmitResponse,
   BrowserUploadsResponse,
+  BrowserVisitEntry,
+  BrowserVisitsResponse,
   BrowserZoomRequest,
   BrowserZoomResponse,
+  ClearBrowserVisitsRequest,
   ClientToHost,
   ControlLease,
   CreateBrowserSpaceRequest,
@@ -54,6 +58,8 @@ import type {
   HostToClient,
   NavigateBrowserRequest,
   OpenBrowserSessionRequest,
+  ReloadBrowserRequest,
+  RestoreBrowserVisitsRequest,
   StartBrowserSubagentRequest,
   UpdateBrowserPolicyRequest,
 } from "@braid/protocol-ts";
@@ -918,11 +924,77 @@ export class BrowserClient {
     );
   }
 
-  reload(sessionId: string): Promise<BrowserNavigateResponse> {
+  reload(
+    sessionId: string,
+    options?: { ignoreCache?: boolean },
+  ): Promise<BrowserNavigateResponse> {
+    const body: ReloadBrowserRequest | undefined =
+      options?.ignoreCache !== undefined
+        ? { ignore_cache: Boolean(options.ignoreCache) }
+        : undefined;
     return this.send<BrowserNavigateResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/reload`,
+      body,
     );
+  }
+
+  async setMuted(sessionId: string, muted: boolean): Promise<BrowserSession> {
+    const body: BrowserMuteRequest = { muted: Boolean(muted) };
+    const response = await this.send<BrowserSessionResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/mute`,
+      body,
+    );
+    return response.session;
+  }
+
+  async listVisits(
+    spaceId: string,
+    options?: { query?: string; limit?: number },
+  ): Promise<BrowserVisitEntry[]> {
+    const response = await this.send<BrowserVisitsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits${browserQuery({
+        q: options?.query,
+        limit: options?.limit,
+      })}`,
+    );
+    return response.visits;
+  }
+
+  deleteVisit(spaceId: string, visitId: string): Promise<BrowserVisitEntry> {
+    return this.send<BrowserVisitEntry>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/${encodeURIComponent(visitId)}`,
+    );
+  }
+
+  async clearVisits(
+    spaceId: string,
+    sinceMs?: number | null,
+  ): Promise<BrowserVisitEntry[]> {
+    const body: ClearBrowserVisitsRequest =
+      sinceMs !== undefined ? { since_ms: sinceMs } : {};
+    const response = await this.send<BrowserVisitsResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/clear`,
+      body,
+    );
+    return response.visits;
+  }
+
+  async restoreVisits(
+    spaceId: string,
+    visits: BrowserVisitEntry[],
+  ): Promise<BrowserVisitEntry[]> {
+    const body: RestoreBrowserVisitsRequest = { visits };
+    const response = await this.send<BrowserVisitsResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/restore`,
+      body,
+    );
+    return response.visits;
   }
 
   async stop(sessionId: string): Promise<void> {

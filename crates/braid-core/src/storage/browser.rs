@@ -8,10 +8,11 @@
 use braid_protocol::browser::{
     BrowserAction, BrowserActionResult, BrowserApproval, BrowserApprovalStatus, BrowserDownload,
     BrowserHostFacts, BrowserSession, BrowserSnapshot, BrowserSnapshotFormat, BrowserSpace,
-    BrowserSubagentRun, BrowserSubagentStatus, BrowserSubagentStep, ControlLease, LeaseOwnerKind,
-    LeaseStatus,
+    BrowserSubagentRun, BrowserSubagentStatus, BrowserSubagentStep, BrowserVisitEntry,
+    ControlLease, LeaseOwnerKind, LeaseStatus,
 };
 use sqlx::Row;
+use uuid::Uuid;
 
 use super::{Storage, decode_wire_enum};
 use crate::error::CoreError;
@@ -19,8 +20,11 @@ use crate::error::CoreError;
 const SPACE_COLUMNS: &str = "space_id, project_id, name, profile_dir_name, display_mode, \
      policy_json, status, created_at, updated_at";
 
-const SESSION_COLUMNS: &str = "session_id, space_id, thread_id, target_id, url, title, status, \
-     last_snapshot_id, created_at, updated_at";
+const SESSION_COLUMNS: &str = "session_id, space_id, thread_id, target_id, url, title, \
+     favicon_url, muted, loading, status, last_snapshot_id, created_at, updated_at";
+
+const VISIT_HISTORY_COLUMNS: &str = "visit_id, space_id, url, title, favicon_url, visit_count, \
+     last_visited_at, created_at";
 
 const LEASE_COLUMNS: &str = "session_id, lease_id, owner_kind, owner_id, fencing_token, status, \
      acquired_at, expires_at, updated_at";
@@ -101,11 +105,43 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserSession, Cor
         target_id: row.try_get("target_id")?,
         url: row.try_get("url")?,
         title: row.try_get("title")?,
+        favicon_url: row.try_get("favicon_url")?,
+        muted: row.try_get::<i64, _>("muted")? != 0,
+        loading: row.try_get::<i64, _>("loading")? != 0,
         status: decode_wire_enum(&row.try_get::<String, _>("status")?)?,
         last_snapshot_id: row.try_get("last_snapshot_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+fn visit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserVisitEntry, CoreError> {
+    Ok(BrowserVisitEntry {
+        visit_id: row.try_get("visit_id")?,
+        space_id: row.try_get("space_id")?,
+        url: row.try_get("url")?,
+        title: row.try_get("title")?,
+        favicon_url: row.try_get("favicon_url")?,
+        visit_count: row.try_get("visit_count")?,
+        last_visited_at: row.try_get("last_visited_at")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn escape_like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 2);
+    escaped.push('%');
+    for ch in query.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 fn lease_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ControlLease, CoreError> {
@@ -324,10 +360,11 @@ impl Storage {
     ) -> Result<BrowserSession, CoreError> {
         let sql = format!(
             "INSERT INTO browser_sessions ({SESSION_COLUMNS}) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(session_id) DO UPDATE SET space_id = excluded.space_id, \
              thread_id = excluded.thread_id, target_id = excluded.target_id, \
-             url = excluded.url, title = excluded.title, status = excluded.status, \
+             url = excluded.url, title = excluded.title, favicon_url = excluded.favicon_url, \
+             muted = excluded.muted, loading = excluded.loading, status = excluded.status, \
              last_snapshot_id = excluded.last_snapshot_id, created_at = excluded.created_at, \
              updated_at = excluded.updated_at RETURNING {SESSION_COLUMNS}"
         );
@@ -338,6 +375,9 @@ impl Storage {
             .bind(&session.target_id)
             .bind(&session.url)
             .bind(&session.title)
+            .bind(&session.favicon_url)
+            .bind(i64::from(session.muted))
+            .bind(i64::from(session.loading))
             .bind(wire_string(&session.status)?)
             .bind(&session.last_snapshot_id)
             .bind(session.created_at)
@@ -1163,6 +1203,220 @@ impl Storage {
             .await?;
         rows.iter().map(subagent_step_from_row).collect()
     }
+
+    /// Record a sanitized page visit for one browser space, incrementing `visit_count` on
+    /// repeated visits to the same `(space_id, url)`.
+    pub async fn record_browser_visit(
+        &self,
+        space_id: &str,
+        url: &str,
+        title: &str,
+        favicon_url: Option<&str>,
+        now_ms: i64,
+    ) -> Result<BrowserVisitEntry, CoreError> {
+        let visit_id = Uuid::now_v7().to_string();
+        let sql = format!(
+            "INSERT INTO browser_visit_history ({VISIT_HISTORY_COLUMNS}) \
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?) \
+             ON CONFLICT(space_id, url) DO UPDATE SET \
+             title = CASE WHEN excluded.title != '' THEN excluded.title \
+                          ELSE browser_visit_history.title END, \
+             favicon_url = COALESCE(excluded.favicon_url, browser_visit_history.favicon_url), \
+             visit_count = browser_visit_history.visit_count + 1, \
+             last_visited_at = MAX(browser_visit_history.last_visited_at, excluded.last_visited_at) \
+             RETURNING {VISIT_HISTORY_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&visit_id)
+            .bind(space_id)
+            .bind(url)
+            .bind(title)
+            .bind(favicon_url)
+            .bind(now_ms)
+            .bind(now_ms)
+            .fetch_one(self.write_pool())
+            .await?;
+        visit_from_row(&row)
+    }
+
+    /// Refresh title/favicon metadata on an existing visit row without incrementing `visit_count`.
+    pub async fn update_browser_visit_metadata(
+        &self,
+        space_id: &str,
+        url: &str,
+        title: &str,
+        favicon_url: Option<&str>,
+    ) -> Result<Option<BrowserVisitEntry>, CoreError> {
+        let sql = format!(
+            "UPDATE browser_visit_history SET \
+             title = CASE WHEN ? != '' THEN ? ELSE title END, \
+             favicon_url = COALESCE(?, favicon_url) \
+             WHERE space_id = ? AND url = ? RETURNING {VISIT_HISTORY_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(title)
+            .bind(title)
+            .bind(favicon_url)
+            .bind(space_id)
+            .bind(url)
+            .fetch_all(self.write_pool())
+            .await?;
+        rows.first().map(visit_from_row).transpose()
+    }
+
+    /// List persisted visit history for one space, optionally filtered by a case-insensitive
+    /// substring query on URL or title, ordered by recency (or frecency when queried).
+    pub async fn list_browser_visits(
+        &self,
+        space_id: &str,
+        query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<BrowserVisitEntry>, CoreError> {
+        let limit = limit.clamp(1, 200);
+        let trimmed = query.map(str::trim).filter(|value| !value.is_empty());
+        let rows = match trimmed {
+            Some(term) => {
+                let pattern = escape_like_pattern(&term.to_lowercase());
+                let sql = format!(
+                    "SELECT {VISIT_HISTORY_COLUMNS} FROM browser_visit_history \
+                     WHERE space_id = ? AND (LOWER(url) LIKE ? ESCAPE '\\' \
+                     OR LOWER(title) LIKE ? ESCAPE '\\') \
+                     ORDER BY (last_visited_at + MIN(visit_count, 50) * 3600000) DESC, \
+                              visit_count DESC, last_visited_at DESC, visit_id DESC \
+                     LIMIT ?"
+                );
+                self.fetch_all_read(
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(space_id)
+                        .bind(&pattern)
+                        .bind(&pattern)
+                        .bind(limit),
+                )
+                .await?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {VISIT_HISTORY_COLUMNS} FROM browser_visit_history \
+                     WHERE space_id = ? \
+                     ORDER BY last_visited_at DESC, visit_count DESC, visit_id DESC \
+                     LIMIT ?"
+                );
+                self.fetch_all_read(
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(space_id)
+                        .bind(limit),
+                )
+                .await?
+            }
+        };
+        rows.iter().map(visit_from_row).collect()
+    }
+
+    /// Delete one visit row in a space and return the removed entry, when present.
+    pub async fn delete_browser_visit(
+        &self,
+        space_id: &str,
+        visit_id: &str,
+    ) -> Result<Option<BrowserVisitEntry>, CoreError> {
+        let sql = format!(
+            "DELETE FROM browser_visit_history WHERE space_id = ? AND visit_id = ? \
+             RETURNING {VISIT_HISTORY_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(space_id)
+            .bind(visit_id)
+            .fetch_all(self.write_pool())
+            .await?;
+        rows.first().map(visit_from_row).transpose()
+    }
+
+    /// Clear visit history for one space (all rows when `since_ms` is `None`, or rows with
+    /// `last_visited_at >= since_ms`) and return the removed entries for Undo.
+    pub async fn clear_browser_visits(
+        &self,
+        space_id: &str,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<BrowserVisitEntry>, CoreError> {
+        let rows = match since_ms {
+            Some(ts) => {
+                let sql = format!(
+                    "DELETE FROM browser_visit_history \
+                     WHERE space_id = ? AND last_visited_at >= ? \
+                     RETURNING {VISIT_HISTORY_COLUMNS}"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(space_id)
+                    .bind(ts)
+                    .fetch_all(self.write_pool())
+                    .await?
+            }
+            None => {
+                let sql = format!(
+                    "DELETE FROM browser_visit_history WHERE space_id = ? \
+                     RETURNING {VISIT_HISTORY_COLUMNS}"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(space_id)
+                    .fetch_all(self.write_pool())
+                    .await?
+            }
+        };
+        let mut removed: Vec<BrowserVisitEntry> =
+            rows.iter().map(visit_from_row).collect::<Result<_, _>>()?;
+        removed.sort_by(|left, right| {
+            right
+                .last_visited_at
+                .cmp(&left.last_visited_at)
+                .then_with(|| right.visit_id.cmp(&left.visit_id))
+        });
+        Ok(removed)
+    }
+
+    /// Restore previously cleared visit history rows into one space (e.g. Undo).
+    pub async fn restore_browser_visits(
+        &self,
+        space_id: &str,
+        visits: &[BrowserVisitEntry],
+    ) -> Result<Vec<BrowserVisitEntry>, CoreError> {
+        let mut tx = self.write_pool().begin().await?;
+        let sql = format!(
+            "INSERT INTO browser_visit_history ({VISIT_HISTORY_COLUMNS}) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(space_id, url) DO UPDATE SET \
+             title = CASE WHEN excluded.title != '' THEN excluded.title \
+                          ELSE browser_visit_history.title END, \
+             favicon_url = COALESCE(excluded.favicon_url, browser_visit_history.favicon_url), \
+             visit_count = MAX(browser_visit_history.visit_count, excluded.visit_count), \
+             last_visited_at = MAX(browser_visit_history.last_visited_at, excluded.last_visited_at), \
+             created_at = MIN(browser_visit_history.created_at, excluded.created_at) \
+             RETURNING {VISIT_HISTORY_COLUMNS}"
+        );
+        let mut restored = Vec::with_capacity(visits.len());
+        for visit in visits {
+            if visit.url.trim().is_empty() {
+                continue;
+            }
+            let visit_id = if visit.visit_id.trim().is_empty() {
+                Uuid::now_v7().to_string()
+            } else {
+                visit.visit_id.clone()
+            };
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(&visit_id)
+                .bind(space_id)
+                .bind(&visit.url)
+                .bind(&visit.title)
+                .bind(&visit.favicon_url)
+                .bind(visit.visit_count.max(1))
+                .bind(visit.last_visited_at)
+                .bind(visit.created_at)
+                .fetch_one(&mut *tx)
+                .await?;
+            restored.push(visit_from_row(&row)?);
+        }
+        tx.commit().await?;
+        Ok(restored)
+    }
 }
 
 #[cfg(test)]
@@ -1259,6 +1513,7 @@ mod tests {
             "browser_approvals",
             "browser_subagent_runs",
             "browser_subagent_steps",
+            "browser_visit_history",
         ] {
             assert!(
                 tables.iter().any(|name| name == table),
@@ -1286,6 +1541,7 @@ mod tests {
             "idx_browser_subagent_runs_project",
             "idx_browser_subagent_runs_thread",
             "idx_browser_subagent_steps_run",
+            "idx_browser_visit_history_space_recent",
         ] {
             assert!(
                 indexes.iter().any(|name| name == index),
@@ -1303,6 +1559,7 @@ mod tests {
             "browser_approvals",
             "browser_subagent_runs",
             "browser_subagent_steps",
+            "browser_visit_history",
         ] {
             let columns = storage
                 .read_string_column(&format!("SELECT name FROM pragma_table_info('{table}')"))
@@ -1322,6 +1579,220 @@ mod tests {
                 );
             }
         }
+
+        let session_columns = storage
+            .read_string_column("SELECT name FROM pragma_table_info('browser_sessions')")
+            .await
+            .expect("session columns");
+        for column in ["favicon_url", "muted", "loading"] {
+            assert!(
+                session_columns.iter().any(|name| name == column),
+                "missing browser_sessions.{column}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn visit_history_upsert_search_delete_clear_and_restore() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = open_storage(dir.path()).await;
+        let base = 1_700_000_000_000i64;
+
+        let first = storage
+            .record_browser_visit(
+                "space-1",
+                "https://docs.rs/tokio",
+                "Tokio Docs",
+                Some("https://docs.rs/favicon.ico"),
+                base,
+            )
+            .await
+            .expect("record first visit");
+        assert_eq!(first.visit_count, 1);
+        assert_eq!(first.title, "Tokio Docs");
+        assert_eq!(
+            first.favicon_url.as_deref(),
+            Some("https://docs.rs/favicon.ico")
+        );
+        assert_eq!(first.created_at, base);
+        assert_eq!(first.last_visited_at, base);
+
+        // Same (space_id, url) upserts, increments visit_count and preserves created_at.
+        let bumped = storage
+            .record_browser_visit(
+                "space-1",
+                "https://docs.rs/tokio",
+                "Tokio Runtime Docs",
+                None,
+                base + 5_000,
+            )
+            .await
+            .expect("upsert repeat visit");
+        assert_eq!(bumped.visit_id, first.visit_id);
+        assert_eq!(bumped.visit_count, 2);
+        assert_eq!(bumped.title, "Tokio Runtime Docs");
+        assert_eq!(
+            bumped.favicon_url.as_deref(),
+            Some("https://docs.rs/favicon.ico"),
+            "existing favicon should be preserved when update has None"
+        );
+        assert_eq!(bumped.created_at, base);
+        assert_eq!(bumped.last_visited_at, base + 5_000);
+
+        // Metadata refresh updates title/favicon without bumping visit_count.
+        let refreshed = storage
+            .update_browser_visit_metadata(
+                "space-1",
+                "https://docs.rs/tokio",
+                "Tokio API",
+                Some("https://docs.rs/icon2.png"),
+            )
+            .await
+            .expect("refresh metadata")
+            .expect("visit exists");
+        assert_eq!(refreshed.visit_count, 2);
+        assert_eq!(refreshed.title, "Tokio API");
+        assert_eq!(
+            refreshed.favicon_url.as_deref(),
+            Some("https://docs.rs/icon2.png")
+        );
+
+        let second = storage
+            .record_browser_visit(
+                "space-1",
+                "https://rust-lang.org/",
+                "Rust Programming Language",
+                None,
+                base + 10_000,
+            )
+            .await
+            .expect("record second visit");
+        let third = storage
+            .record_browser_visit(
+                "space-1",
+                "https://example.com/guide",
+                "Guide 100%",
+                None,
+                base + 20_000,
+            )
+            .await
+            .expect("record third visit");
+        // Another space stays isolated.
+        let other_space = storage
+            .record_browser_visit(
+                "space-2",
+                "https://docs.rs/tokio",
+                "Other Space Docs",
+                None,
+                base + 30_000,
+            )
+            .await
+            .expect("record other space visit");
+        assert_ne!(other_space.visit_id, first.visit_id);
+
+        // Listing without query returns newest first.
+        let recent = storage
+            .list_browser_visits("space-1", None, 10)
+            .await
+            .expect("list recent");
+        assert_eq!(
+            recent
+                .iter()
+                .map(|entry| entry.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://example.com/guide",
+                "https://rust-lang.org/",
+                "https://docs.rs/tokio",
+            ]
+        );
+
+        // Fuzzy search matches URL or title case-insensitively and escapes LIKE wildcards.
+        let by_title = storage
+            .list_browser_visits("space-1", Some("100%"), 10)
+            .await
+            .expect("search literal percent");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].visit_id, third.visit_id);
+
+        let by_url = storage
+            .list_browser_visits("space-1", Some("TOKIO"), 10)
+            .await
+            .expect("search tokio");
+        assert_eq!(by_url.len(), 1);
+        assert_eq!(by_url[0].visit_id, first.visit_id);
+
+        // Delete one visit and verify space isolation on delete.
+        assert!(
+            storage
+                .delete_browser_visit("space-2", &second.visit_id)
+                .await
+                .expect("wrong space delete")
+                .is_none()
+        );
+        let deleted = storage
+            .delete_browser_visit("space-1", &second.visit_id)
+            .await
+            .expect("delete visit")
+            .expect("deleted entry returned");
+        assert_eq!(deleted.visit_id, second.visit_id);
+
+        // Partial clear since_ms removes only recent rows and returns them for Undo.
+        let cleared_recent = storage
+            .clear_browser_visits("space-1", Some(base + 15_000))
+            .await
+            .expect("clear since");
+        assert_eq!(cleared_recent.len(), 1);
+        assert_eq!(cleared_recent[0].visit_id, third.visit_id);
+        let remaining = storage
+            .list_browser_visits("space-1", None, 10)
+            .await
+            .expect("remaining after partial clear");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].visit_id, first.visit_id);
+
+        // Full clear removes everything in space-1 without touching space-2.
+        let cleared_all = storage
+            .clear_browser_visits("space-1", None)
+            .await
+            .expect("clear all");
+        assert_eq!(cleared_all.len(), 1);
+        assert_eq!(cleared_all[0].visit_id, first.visit_id);
+        assert!(
+            storage
+                .list_browser_visits("space-1", None, 10)
+                .await
+                .expect("empty after clear")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .list_browser_visits("space-2", None, 10)
+                .await
+                .expect("space-2 untouched")
+                .len(),
+            1
+        );
+
+        // Restore cleared entries (Undo) brings back count and timestamps.
+        let mut to_restore = cleared_recent;
+        to_restore.extend(cleared_all);
+        let restored = storage
+            .restore_browser_visits("space-1", &to_restore)
+            .await
+            .expect("restore visits");
+        assert_eq!(restored.len(), 2);
+        let listed_after_restore = storage
+            .list_browser_visits("space-1", None, 10)
+            .await
+            .expect("list after restore");
+        assert_eq!(listed_after_restore.len(), 2);
+        let restored_tokio = listed_after_restore
+            .iter()
+            .find(|entry| entry.url == "https://docs.rs/tokio")
+            .expect("tokio restored");
+        assert_eq!(restored_tokio.visit_count, 2);
+        assert_eq!(restored_tokio.created_at, base);
     }
 
     #[tokio::test]
@@ -1366,7 +1837,10 @@ mod tests {
         assert_eq!(by_project.len(), 1);
         assert_eq!(by_project[0].space_id, "space-1");
 
-        let session = session_fixture("session-1", "space-1", now);
+        let mut session = session_fixture("session-1", "space-1", now);
+        session.favicon_url = Some("https://example.test/favicon.ico".to_owned());
+        session.muted = true;
+        session.loading = true;
         let saved_session = storage
             .upsert_browser_session(&session)
             .await
@@ -1375,6 +1849,12 @@ mod tests {
         assert_eq!(saved_session.space_id, "space-1");
         assert_eq!(saved_session.thread_id.as_deref(), Some("thread-1"));
         assert_eq!(saved_session.url, "https://example.test/");
+        assert_eq!(
+            saved_session.favicon_url.as_deref(),
+            Some("https://example.test/favicon.ico")
+        );
+        assert!(saved_session.muted);
+        assert!(saved_session.loading);
 
         let fetched = storage
             .get_browser_session("session-1")

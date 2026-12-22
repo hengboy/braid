@@ -113,6 +113,7 @@ impl BrowserEngine for FakeBrowserEngine {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         self.sessions
             .lock()
@@ -437,6 +438,30 @@ impl<'a> RequestSpec<'a> {
         }
     }
 
+    fn post_empty(path: &'a str) -> Self {
+        Self {
+            method: "POST",
+            path,
+            bearer: None,
+            cookie: None,
+            origin: None,
+            host: None,
+            body: None,
+        }
+    }
+
+    fn delete(path: &'a str) -> Self {
+        Self {
+            method: "DELETE",
+            path,
+            bearer: None,
+            cookie: None,
+            origin: None,
+            host: None,
+            body: None,
+        }
+    }
+
     fn bearer(mut self, token: &'a str) -> Self {
         self.bearer = Some(token);
         self
@@ -583,6 +608,7 @@ async fn seed_session(storage: &Storage, space_id: &str, session_id: &str) {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         })
         .await
         .expect("seed session");
@@ -1922,4 +1948,187 @@ async fn mcp_browser_act_broadcasts_agent_cursor_on_summary_stream() {
     );
     assert_eq!(cursor.4.as_deref(), Some("Click"));
     assert!(cursor.5 > 0);
+}
+
+#[tokio::test]
+async fn rest_reload_mute_and_visit_history_routes_preserve_legacy_history() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let (status, opened) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "url": format!("{BROWSER_ORIGIN}/start")
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {opened}");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    assert_eq!(opened["session"]["muted"], json!(false));
+    assert_eq!(opened["session"]["loading"], json!(false));
+
+    // 1. Reload accepts both empty body (legacy) and JSON body `{ "ignore_cache": true }`.
+    let (status, soft_reload) = send(
+        &rig,
+        RequestSpec::post_empty(&format!("/api/browser/sessions/{session_id}/reload"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty body reload: {soft_reload}");
+    assert_eq!(soft_reload["session"]["session_id"], json!(session_id));
+
+    let (status, hard_reload) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/reload"),
+            json!({ "ignore_cache": true }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "hard reload: {hard_reload}");
+    assert_eq!(hard_reload["session"]["session_id"], json!(session_id));
+
+    // 2. Mute toggles session.muted and persists it.
+    let (status, unauth_mute) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/mute"),
+            json!({ "muted": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth_mute}");
+
+    let (status, muted_resp) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/sessions/{session_id}/mute"),
+            json!({ "muted": true }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mute: {muted_resp}");
+    assert_eq!(muted_resp["session"]["muted"], json!(true));
+
+    // 3. Legacy GET /api/browser/sessions/{session_id}/history stays 100% compatible.
+    let (status, history_state) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/sessions/{session_id}/history"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "legacy history: {history_state}");
+    assert!(history_state.get("can_go_back").is_some());
+    assert!(history_state.get("can_go_forward").is_some());
+    assert!(history_state.get("zoom_percent").is_some());
+
+    // 4. Navigations record sanitized visits, and space visit CRUD + clear/restore work end-to-end.
+    for url in [
+        format!("{BROWSER_ORIGIN}/docs?q=rust&token=secret-t&key=secret-k&code=oauth"),
+        format!("{BROWSER_ORIGIN}/guide?tab=intro"),
+    ] {
+        let (status, nav) = send(
+            &rig,
+            RequestSpec::post(
+                &format!("/api/browser/sessions/{session_id}/navigate"),
+                json!({ "url": url }),
+            )
+            .bearer(DEVICE_TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "navigate: {nav}");
+    }
+
+    let (status, unauth_visits) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/visits")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth_visits}");
+
+    let (status, all_visits) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/visits?limit=10"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list visits: {all_visits}");
+    let visits = all_visits["visits"].as_array().expect("visits array");
+    assert_eq!(visits.len(), 2);
+    let docs_visit = visits
+        .iter()
+        .find(|v| v["url"].as_str().unwrap_or_default().contains("/docs"))
+        .expect("docs visit recorded");
+    assert_eq!(
+        docs_visit["url"],
+        json!(format!("{BROWSER_ORIGIN}/docs?q=rust"))
+    );
+
+    let (status, filtered) = send(
+        &rig,
+        RequestSpec::get(&format!(
+            "/api/browser/spaces/{space_id}/visits?q=guide&limit=5"
+        ))
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "filtered visits: {filtered}");
+    assert_eq!(filtered["visits"].as_array().expect("filtered").len(), 1);
+
+    // Delete single visit
+    let guide_id = filtered["visits"][0]["visit_id"]
+        .as_str()
+        .expect("visit_id")
+        .to_owned();
+    let (status, deleted) = send(
+        &rig,
+        RequestSpec::delete(&format!("/api/browser/spaces/{space_id}/visits/{guide_id}"))
+            .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete visit: {deleted}");
+    assert_eq!(deleted["visit_id"], json!(guide_id));
+
+    // Clear remaining visits and undo via restore
+    let (status, cleared) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/visits/clear"),
+            json!({ "since_ms": null }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear visits: {cleared}");
+    let cleared_items = cleared["visits"].as_array().expect("cleared visits");
+    assert_eq!(cleared_items.len(), 1);
+
+    let (status, empty) = send(
+        &rig,
+        RequestSpec::get(&format!("/api/browser/spaces/{space_id}/visits")).bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty visits: {empty}");
+    assert!(empty["visits"].as_array().expect("empty").is_empty());
+
+    let (status, restored) = send(
+        &rig,
+        RequestSpec::post(
+            &format!("/api/browser/spaces/{space_id}/visits/restore"),
+            json!({ "visits": cleared_items }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore visits: {restored}");
+    assert_eq!(restored["visits"].as_array().expect("restored").len(), 1);
 }

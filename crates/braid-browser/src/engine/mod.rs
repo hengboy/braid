@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActResponse, BrowserCapabilities, BrowserDisplayMode,
-    BrowserDownload, BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
-    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserActRequest, BrowserActResponse, BrowserActionKind, BrowserCapabilities,
+    BrowserDisplayMode, BrowserDownload, BrowserNavigateResponse, BrowserNetworkEntry,
+    BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession,
+    BrowserSnapshot, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision,
 };
 
 use crate::error::{BrowserError, BrowserResult};
@@ -45,12 +46,14 @@ pub enum EngineEvent {
         space_id: String,
         crashed: bool,
     },
-    /// A session's URL or title changed through target/navigation events.
+    /// A session's URL, title, favicon or loading state changed through target/navigation events.
     SessionUpdated {
         session_id: String,
         space_id: String,
         url: String,
         title: String,
+        favicon_url: Option<String>,
+        loading: Option<bool>,
     },
     /// A Chromium target was destroyed.
     TargetDestroyed {
@@ -208,6 +211,42 @@ pub trait BrowserEngine: Send + Sync {
 
     /// Stop an in-flight navigation or page load for one session.
     async fn stop_loading(&self, _session_id: &str) -> BrowserResult<()> {
+        Ok(())
+    }
+
+    /// Reload the current page of one session.
+    async fn reload(&self, session_id: &str) -> BrowserResult<BrowserNavigateResponse> {
+        let response = self
+            .act(
+                session_id,
+                &BrowserActRequest {
+                    kind: BrowserActionKind::Reload,
+                    ..BrowserActRequest::default()
+                },
+            )
+            .await?;
+        let url = response.action.host_facts.final_url.unwrap_or_default();
+        Ok(BrowserNavigateResponse {
+            session: BrowserSession {
+                session_id: session_id.to_owned(),
+                url,
+                ..BrowserSession::default()
+            },
+            snapshot: response.snapshot,
+        })
+    }
+
+    /// Reload the current page with optional cache-bypass (hard reload).
+    async fn reload_with_options(
+        &self,
+        session_id: &str,
+        _ignore_cache: bool,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        self.reload(session_id).await
+    }
+
+    /// Mute or unmute page audio playback for one session.
+    async fn set_muted(&self, _session_id: &str, _muted: bool) -> BrowserResult<()> {
         Ok(())
     }
 

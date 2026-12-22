@@ -307,6 +307,13 @@ pub struct BrowserSession {
     pub target_id: Option<String>,
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub favicon_url: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub loading: bool,
     pub status: BrowserSessionStatus,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -1338,6 +1345,67 @@ impl Default for BrowserHistoryResponse {
     }
 }
 
+/// Optional request body for reloading a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ReloadBrowserRequest {
+    #[serde(default)]
+    pub ignore_cache: bool,
+}
+
+/// Request body for toggling tab audio mute on a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserMuteRequest {
+    #[serde(default)]
+    pub muted: bool,
+}
+
+/// One persisted page visit in a browser space's sanitized visit history.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserVisitEntry {
+    pub visit_id: String,
+    pub space_id: String,
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub favicon_url: Option<String>,
+    pub visit_count: i64,
+    pub last_visited_at: i64,
+    pub created_at: i64,
+}
+
+/// Listing or deleted snapshot of browser space visit history entries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserVisitsResponse {
+    pub visits: Vec<BrowserVisitEntry>,
+}
+
+/// Request body for clearing browser space visit history.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ClearBrowserVisitsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub since_ms: Option<i64>,
+}
+
+/// Request body for restoring previously cleared browser space visit history entries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct RestoreBrowserVisitsRequest {
+    pub visits: Vec<BrowserVisitEntry>,
+}
+
 wire_enum! {
     /// Lifecycle of one isolated browser subagent run.
     #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
@@ -2062,6 +2130,115 @@ mod tests {
             )
             .unwrap(),
             history
+        );
+    }
+
+    #[test]
+    fn browser_session_additive_ux_fields_and_visit_dtos_round_trip() {
+        let legacy: BrowserSession = serde_json::from_value(json!({
+            "session_id": "s-legacy",
+            "space_id": "sp-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(legacy.favicon_url, None);
+        assert!(!legacy.muted);
+        assert!(!legacy.loading);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("favicon_url").is_none());
+        assert_eq!(legacy_json["muted"], json!(false));
+        assert_eq!(legacy_json["loading"], json!(false));
+
+        let rich = BrowserSession {
+            session_id: "s-rich".to_owned(),
+            space_id: "sp-1".to_owned(),
+            url: "https://example.com".to_owned(),
+            title: "Example".to_owned(),
+            favicon_url: Some("https://example.com/favicon.ico".to_owned()),
+            muted: true,
+            loading: true,
+            status: BrowserSessionStatus::Active,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&rich).unwrap();
+        assert_eq!(
+            encoded["favicon_url"],
+            json!("https://example.com/favicon.ico")
+        );
+        assert_eq!(encoded["muted"], json!(true));
+        assert_eq!(encoded["loading"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<BrowserSession>(encoded).unwrap(),
+            rich
+        );
+
+        let reload_default: ReloadBrowserRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(!reload_default.ignore_cache);
+        let reload_hard = ReloadBrowserRequest { ignore_cache: true };
+        assert_eq!(
+            serde_json::from_value::<ReloadBrowserRequest>(
+                serde_json::to_value(&reload_hard).unwrap()
+            )
+            .unwrap(),
+            reload_hard
+        );
+
+        let mute_req: BrowserMuteRequest =
+            serde_json::from_value(json!({ "muted": true })).unwrap();
+        assert!(mute_req.muted);
+
+        let visit = BrowserVisitEntry {
+            visit_id: "v-1".to_owned(),
+            space_id: "sp-1".to_owned(),
+            url: "https://example.com/docs".to_owned(),
+            title: "Docs".to_owned(),
+            favicon_url: Some("https://example.com/favicon.ico".to_owned()),
+            visit_count: 3,
+            last_visited_at: 2_000,
+            created_at: 1_000,
+        };
+        let visits_resp = BrowserVisitsResponse {
+            visits: vec![visit.clone()],
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserVisitsResponse>(
+                serde_json::to_value(&visits_resp).unwrap()
+            )
+            .unwrap(),
+            visits_resp
+        );
+
+        let clear_all: ClearBrowserVisitsRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(clear_all.since_ms, None);
+        assert!(
+            serde_json::to_value(&clear_all)
+                .unwrap()
+                .get("since_ms")
+                .is_none()
+        );
+
+        let clear_since = ClearBrowserVisitsRequest {
+            since_ms: Some(1_500),
+        };
+        assert_eq!(
+            serde_json::from_value::<ClearBrowserVisitsRequest>(
+                serde_json::to_value(&clear_since).unwrap()
+            )
+            .unwrap(),
+            clear_since
+        );
+
+        let restore = RestoreBrowserVisitsRequest {
+            visits: vec![visit],
+        };
+        assert_eq!(
+            serde_json::from_value::<RestoreBrowserVisitsRequest>(
+                serde_json::to_value(&restore).unwrap()
+            )
+            .unwrap(),
+            restore
         );
     }
 }

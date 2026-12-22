@@ -15,6 +15,7 @@ import type {
   BrowserSubagentHostFacts,
   BrowserSubagentRun,
   BrowserSubagentStep,
+  BrowserVisitEntry,
   ControlLease,
   EventEnvelope,
   StartBrowserSubagentRequest,
@@ -152,6 +153,9 @@ function sessionFixture(
     target_id: "target-1",
     url: "https://example.com",
     title: "Example",
+    favicon_url: null,
+    muted: false,
+    loading: false,
     status: "active",
     last_snapshot_id: null,
     created_at: 1,
@@ -1078,6 +1082,97 @@ describe("BrowserClient HTTP surface", () => {
     );
     expect(calls[2]?.body).toBeUndefined();
     expect(calls[2]?.headers["content-type"]).toBeUndefined();
+  });
+
+  it("serializes reload options, mute and visit history endpoints", async () => {
+    const visit: BrowserVisitEntry = {
+      visit_id: "visit-1",
+      space_id: "space/1",
+      url: "https://example.com/docs",
+      title: "Docs",
+      favicon_url: "https://example.com/favicon.ico",
+      visit_count: 3,
+      last_visited_at: 2000,
+      created_at: 1000,
+    };
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/reload")) {
+        return jsonResponse({ session: sessionFixture(), snapshot: null });
+      }
+      if (request.url.endsWith("/mute")) {
+        return jsonResponse({
+          session: sessionFixture({ muted: true }),
+        });
+      }
+      if (request.url.endsWith("/visits/clear")) {
+        return jsonResponse({ visits: [visit] });
+      }
+      if (request.url.endsWith("/visits/restore")) {
+        return jsonResponse({ visits: [visit] });
+      }
+      if (request.method === "DELETE" && request.url.includes("/visits/")) {
+        return jsonResponse(visit);
+      }
+      if (request.method === "GET" && request.url.includes("/visits")) {
+        return jsonResponse({ visits: [visit] });
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    await client.reload("session-1");
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[0]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/reload",
+    );
+    expect(calls[0]?.body).toBeUndefined();
+
+    await client.reload("session-1", { ignoreCache: true });
+    expect(calls[1]?.body).toEqual({ ignore_cache: true });
+
+    const muted = await client.setMuted("session/1", true);
+    expect(muted.muted).toBe(true);
+    expect(calls[2]?.method).toBe("POST");
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session%2F1/mute",
+    );
+    expect(calls[2]?.body).toEqual({ muted: true });
+
+    const visits = await client.listVisits("space/1", {
+      query: "docs",
+      limit: 25,
+    });
+    expect(visits).toEqual([visit]);
+    expect(calls[3]?.method).toBe("GET");
+    expect(calls[3]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/visits?q=docs&limit=25",
+    );
+
+    const deleted = await client.deleteVisit("space/1", "visit/1");
+    expect(deleted).toEqual(visit);
+    expect(calls[4]?.method).toBe("DELETE");
+    expect(calls[4]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/visits/visit%2F1",
+    );
+
+    const cleared = await client.clearVisits("space/1", 1500);
+    expect(cleared).toEqual([visit]);
+    expect(calls[5]?.method).toBe("POST");
+    expect(calls[5]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/visits/clear",
+    );
+    expect(calls[5]?.body).toEqual({ since_ms: 1500 });
+
+    const restored = await client.restoreVisits("space/1", [visit]);
+    expect(restored).toEqual([visit]);
+    expect(calls[6]?.method).toBe("POST");
+    expect(calls[6]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/spaces/space%2F1/visits/restore",
+    );
+    expect(calls[6]?.body).toEqual({ visits: [visit] });
   });
 
   it("rejects non-2xx responses with an HttpError carrying the host body", async () => {

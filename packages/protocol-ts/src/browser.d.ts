@@ -155,6 +155,11 @@ export type BrowserInputEvent = { "kind": "click", x: number, y: number, button?
 export type BrowserLeaseResponse = { session_id: string, lease?: ControlLease | null, };
 
 /**
+ * Request body for toggling tab audio mute on a browser session.
+ */
+export type BrowserMuteRequest = { muted: boolean, };
+
+/**
  * Navigation result carrying the updated session and optional snapshot.
  */
 export type BrowserNavigateResponse = { session: BrowserSession, snapshot?: BrowserSnapshot | null, };
@@ -212,7 +217,7 @@ export type BrowserScreenshotResponse = { blob_sha256: string, mime: string, wid
 /**
  * One live browser page inside a space.
  */
-export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, status: BrowserSessionStatus, last_snapshot_id?: string | null, created_at: number, updated_at: number, };
+export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, favicon_url?: string | null, muted: boolean, loading: boolean, status: BrowserSessionStatus, last_snapshot_id?: string | null, created_at: number, updated_at: number, };
 
 /**
  * One browser session response.
@@ -350,6 +355,16 @@ export type BrowserUploadSubmitResponse = { action: BrowserAction, approval_id?:
 export type BrowserUploadsResponse = { files: Array<BrowserUploadStagedFile>, };
 
 /**
+ * One persisted page visit in a browser space's sanitized visit history.
+ */
+export type BrowserVisitEntry = { visit_id: string, space_id: string, url: string, title: string, favicon_url?: string | null, visit_count: number, last_visited_at: number, created_at: number, };
+
+/**
+ * Listing or deleted snapshot of browser space visit history entries.
+ */
+export type BrowserVisitsResponse = { visits: Array<BrowserVisitEntry>, };
+
+/**
  * Request body for waiting on a browser page condition.
  */
 export type BrowserWaitRequest = { snapshot_id?: string | null, wait_for: string, timeout_ms?: number | null, };
@@ -368,6 +383,11 @@ export type BrowserZoomRequest = { percent: number, };
  * Effective page zoom percentage of a browser session.
  */
 export type BrowserZoomResponse = { percent: number, };
+
+/**
+ * Request body for clearing browser space visit history.
+ */
+export type ClearBrowserVisitsRequest = { since_ms?: number | null, };
 
 /**
  * A browser control frame sent from a client to the host.
@@ -417,6 +437,16 @@ export type OpenBrowserSessionRequest = { space_id: string, thread_id?: string |
  * Decision a URL policy returns for a browser operation.
  */
 export type PolicyDecision = "allow" | "ask" | "deny" | "unknown";
+
+/**
+ * Optional request body for reloading a browser session.
+ */
+export type ReloadBrowserRequest = { ignore_cache: boolean, };
+
+/**
+ * Request body for restoring previously cleared browser space visit history entries.
+ */
+export type RestoreBrowserVisitsRequest = { visits: Array<BrowserVisitEntry>, };
 
 /**
  * Request body for starting one browser subagent run.

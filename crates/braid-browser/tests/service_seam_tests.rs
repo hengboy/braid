@@ -45,6 +45,8 @@ struct FakeEngine {
     zoom_percent: AtomicUsize,
     viewport_calls: Mutex<Vec<ViewportCall>>,
     stop_loading_calls: Mutex<Vec<String>>,
+    reload_calls: Mutex<Vec<(String, bool)>>,
+    mute_calls: Mutex<Vec<(String, bool)>>,
     act_requests: Mutex<Vec<BrowserActRequest>>,
     ref_points: Mutex<HashMap<String, (f64, f64)>>,
     screenshot_png: Mutex<Option<Vec<u8>>>,
@@ -66,6 +68,8 @@ impl Default for FakeEngine {
             zoom_percent: AtomicUsize::new(0),
             viewport_calls: Mutex::new(Vec::new()),
             stop_loading_calls: Mutex::new(Vec::new()),
+            reload_calls: Mutex::new(Vec::new()),
+            mute_calls: Mutex::new(Vec::new()),
             act_requests: Mutex::new(Vec::new()),
             ref_points: Mutex::new(HashMap::new()),
             screenshot_png: Mutex::new(None),
@@ -134,6 +138,7 @@ impl BrowserEngine for FakeEngine {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         self.sessions
             .lock()
@@ -303,6 +308,44 @@ impl BrowserEngine for FakeEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .push(session_id.to_owned());
+        Ok(())
+    }
+
+    async fn reload_with_options(
+        &self,
+        session_id: &str,
+        ignore_cache: bool,
+    ) -> braid_browser::BrowserResult<braid_protocol::browser::BrowserNavigateResponse> {
+        self.reload_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), ignore_cache));
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
+        Ok(braid_protocol::browser::BrowserNavigateResponse {
+            session,
+            snapshot: None,
+        })
+    }
+
+    async fn set_muted(&self, session_id: &str, muted: bool) -> braid_browser::BrowserResult<()> {
+        self.mute_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((session_id.to_owned(), muted));
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get_mut(session_id)
+        {
+            session.muted = muted;
+        }
         Ok(())
     }
 
@@ -1293,6 +1336,8 @@ async fn engine_session_updated_persists_and_broadcasts_without_duplicates() {
             space_id: session.space_id.clone(),
             url: "https://app.example.com/spa-route".to_owned(),
             title: "SPA Route Title".to_owned(),
+            favicon_url: None,
+            loading: None,
         })
         .expect("send engine update");
 
@@ -1327,6 +1372,8 @@ async fn engine_session_updated_persists_and_broadcasts_without_duplicates() {
             space_id: session.space_id.clone(),
             url: "https://app.example.com/spa-route".to_owned(),
             title: "SPA Route Title".to_owned(),
+            favicon_url: None,
+            loading: None,
         })
         .expect("send duplicate engine update");
     let duplicate = tokio::time::timeout(Duration::from_millis(120), async {
@@ -1724,5 +1771,196 @@ async fn agent_act_emits_browser_agent_cursor_and_human_input_never_does() {
     assert!(
         unexpected.is_err(),
         "human input_event / human actor must never emit BrowserAgentCursor: {unexpected:?}"
+    );
+}
+
+#[tokio::test]
+async fn hard_reload_forwards_ignore_cache_and_mute_persists_and_broadcasts() {
+    let (_dir, service, engine, storage, bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+    let mut events = bus.subscribe_raw();
+
+    // 1. Default reload passes ignore_cache=false; hard reload passes ignore_cache=true.
+    service
+        .reload(&session.session_id)
+        .await
+        .expect("soft reload succeeds");
+    service
+        .reload_with_options(&session.session_id, true)
+        .await
+        .expect("hard reload succeeds");
+    assert_eq!(
+        engine
+            .reload_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_slice(),
+        &[
+            (session.session_id.clone(), false),
+            (session.session_id.clone(), true),
+        ]
+    );
+
+    // 2. Mute persists on the session row, invokes the engine and broadcasts BrowserSessionUpdated.
+    let muted = service
+        .set_muted(&session.session_id, true)
+        .await
+        .expect("mute succeeds");
+    assert!(muted.muted);
+
+    let broadcast_muted = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserSessionUpdated { session: updated } = envelope.event
+                && updated.session_id == session.session_id
+                && updated.muted
+            {
+                return updated;
+            }
+        }
+    })
+    .await
+    .expect("mute must broadcast BrowserSessionUpdated");
+    assert!(broadcast_muted.muted);
+
+    let persisted = storage
+        .get_browser_session(&session.session_id)
+        .await
+        .expect("read persisted session")
+        .expect("session exists");
+    assert!(persisted.muted);
+
+    let unmuted = service
+        .set_muted(&session.session_id, false)
+        .await
+        .expect("unmute succeeds");
+    assert!(!unmuted.muted);
+    assert_eq!(
+        engine
+            .mute_calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_slice(),
+        &[
+            (session.session_id.clone(), true),
+            (session.session_id.clone(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn navigation_and_session_updates_record_sanitized_visit_history_and_support_undo() {
+    let (_dir, service, engine, _storage, bus) = service_rig_with_bus().await;
+    let session = open_session(&service).await;
+    let mut events = bus.subscribe_raw();
+
+    // Navigation records a sanitized visit stripping sensitive query params.
+    service
+        .navigate(
+            &session.session_id,
+            &NavigateBrowserRequest {
+                url: "https://docs.example.com/search?q=braid&token=secret-tok&key=k1&secret=s1&password=pw1&code=oauth123".to_owned(),
+            },
+        )
+        .await
+        .expect("navigate succeeds");
+
+    let visits = service
+        .list_visits(&session.space_id, None, 20)
+        .await
+        .expect("list visits")
+        .visits;
+    assert_eq!(visits.len(), 1);
+    assert_eq!(visits[0].url, "https://docs.example.com/search?q=braid");
+    assert!(!visits[0].url.contains("secret-tok"));
+    assert!(!visits[0].url.contains("k1"));
+    assert!(!visits[0].url.contains("pw1"));
+    assert!(!visits[0].url.contains("oauth123"));
+    assert_eq!(visits[0].visit_count, 1);
+
+    // EngineEvent::SessionUpdated with a new http(s) URL, favicon and loading state records a visit
+    // and updates metadata on the session.
+    engine
+        .events_tx
+        .send(EngineEvent::SessionUpdated {
+            session_id: session.session_id.clone(),
+            space_id: session.space_id.clone(),
+            url: "https://app.example.com/dashboard?api_key=leak&tab=home".to_owned(),
+            title: "Dashboard".to_owned(),
+            favicon_url: Some("https://app.example.com/favicon.ico".to_owned()),
+            loading: Some(true),
+        })
+        .expect("send engine session updated");
+
+    let updated = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let envelope = events.recv().await.expect("event bus open");
+            if let ServerEvent::BrowserSessionUpdated { session: updated } = envelope.event
+                && updated.session_id == session.session_id
+                && updated.loading
+            {
+                return updated;
+            }
+        }
+    })
+    .await
+    .expect("must broadcast loading + favicon update");
+    assert_eq!(
+        updated.favicon_url.as_deref(),
+        Some("https://app.example.com/favicon.ico")
+    );
+    assert!(updated.loading);
+
+    // Clear all returns deleted entries, and restore brings them back (Undo).
+    let listed = service
+        .list_visits(&session.space_id, None, 20)
+        .await
+        .expect("list after engine update")
+        .visits;
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|v| v.url == "https://app.example.com/dashboard?tab=home"
+                && v.favicon_url.as_deref() == Some("https://app.example.com/favicon.ico"))
+    );
+
+    let cleared = service
+        .clear_visits(&session.space_id, None)
+        .await
+        .expect("clear visits")
+        .visits;
+    assert_eq!(cleared.len(), 2);
+    assert!(
+        service
+            .list_visits(&session.space_id, None, 20)
+            .await
+            .expect("empty visits")
+            .visits
+            .is_empty()
+    );
+
+    let restored = service
+        .restore_visits(&session.space_id, &cleared)
+        .await
+        .expect("restore visits")
+        .visits;
+    assert_eq!(restored.len(), 2);
+
+    // Single delete removes just one entry.
+    let target_id = restored[0].visit_id.clone();
+    let deleted = service
+        .delete_visit(&session.space_id, &target_id)
+        .await
+        .expect("delete single visit");
+    assert_eq!(deleted.visit_id, target_id);
+    assert_eq!(
+        service
+            .list_visits(&session.space_id, None, 20)
+            .await
+            .expect("remaining after single delete")
+            .visits
+            .len(),
+        1
     );
 }

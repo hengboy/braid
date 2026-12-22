@@ -298,8 +298,12 @@ struct SessionRuntime {
     thread_id: Option<String>,
     target_id: String,
     cdp_session_id: String,
+    main_frame_id: Option<String>,
     url: String,
     title: String,
+    favicon_url: Option<String>,
+    muted: bool,
+    loading: bool,
     status: BrowserSessionStatus,
     generation: u64,
     snapshot: Option<StoredSnapshot>,
@@ -307,6 +311,8 @@ struct SessionRuntime {
     zoom_percent: u32,
     /// CDP identifier of the new-document zoom script currently installed for this session.
     zoom_script_id: Option<String>,
+    /// CDP identifier of the new-document audio mute script currently installed for this session.
+    mute_script_id: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -320,6 +326,9 @@ impl SessionRuntime {
             target_id: Some(self.target_id.clone()),
             url: self.url.clone(),
             title: self.title.clone(),
+            favicon_url: self.favicon_url.clone(),
+            muted: self.muted,
+            loading: self.loading,
             status: self.status,
             last_snapshot_id: self
                 .snapshot
@@ -889,18 +898,22 @@ impl ChromiumEngine {
                                             session_id.clone(),
                                             session.url.clone(),
                                             session.title.clone(),
+                                            session.favicon_url.clone(),
+                                            session.loading,
                                         ));
                                         break;
                                     }
                                 }
                             }
                         }
-                        if let Some((session_id, url, title)) = updated {
+                        if let Some((session_id, url, title, favicon_url, loading)) = updated {
                             let _ = engine_events.send(EngineEvent::SessionUpdated {
                                 session_id,
                                 space_id: space_id.clone(),
                                 url,
                                 title,
+                                favicon_url,
+                                loading: Some(loading),
                             });
                         }
                     }
@@ -916,6 +929,7 @@ impl ChromiumEngine {
                         let Some(url) = frame.get("url").and_then(Value::as_str) else {
                             continue;
                         };
+                        let frame_id = frame.get("id").and_then(Value::as_str).map(str::to_owned);
                         let cdp_session = event.session_id.clone();
                         let mut updated = None;
                         {
@@ -926,23 +940,163 @@ impl ChromiumEngine {
                                         == Some(session.cdp_session_id.as_str())
                                     && session.is_live()
                                 {
+                                    if frame_id.is_some() {
+                                        session.main_frame_id = frame_id.clone();
+                                    }
+                                    if session.url != url {
+                                        session.favicon_url = None;
+                                    }
                                     session.url = url.to_owned();
                                     session.updated_at = braid_core::now_ms();
                                     updated = Some((
                                         session_id.clone(),
                                         session.url.clone(),
                                         session.title.clone(),
+                                        session.favicon_url.clone(),
+                                        session.loading,
                                     ));
                                     break;
                                 }
                             }
                         }
-                        if let Some((session_id, url, title)) = updated {
+                        if let Some((session_id, url, title, favicon_url, loading)) = updated {
                             let _ = engine_events.send(EngineEvent::SessionUpdated {
                                 session_id,
                                 space_id: space_id.clone(),
                                 url,
                                 title,
+                                favicon_url,
+                                loading: Some(loading),
+                            });
+                        }
+                    }
+                    "Page.frameStartedLoading" => {
+                        let frame_id = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("frameId"))
+                            .and_then(Value::as_str);
+                        let cdp_session = event.session_id.clone();
+                        let mut updated = None;
+                        {
+                            let mut guard = state.lock().await;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && cdp_session.as_deref()
+                                        == Some(session.cdp_session_id.as_str())
+                                    && session.is_live()
+                                {
+                                    let is_main = match (&session.main_frame_id, frame_id) {
+                                        (Some(main), Some(incoming)) => main == incoming,
+                                        _ => true,
+                                    };
+                                    if is_main && !session.loading {
+                                        session.loading = true;
+                                        session.updated_at = braid_core::now_ms();
+                                        updated = Some((
+                                            session_id.clone(),
+                                            session.url.clone(),
+                                            session.title.clone(),
+                                            session.favicon_url.clone(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((session_id, url, title, favicon_url)) = updated {
+                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                                session_id,
+                                space_id: space_id.clone(),
+                                url,
+                                title,
+                                favicon_url,
+                                loading: Some(true),
+                            });
+                        }
+                    }
+                    "Page.frameStoppedLoading" => {
+                        let frame_id = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("frameId"))
+                            .and_then(Value::as_str);
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let matched = {
+                            let mut guard = state.lock().await;
+                            let mut found = None;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && session.cdp_session_id == cdp_session
+                                    && session.is_live()
+                                {
+                                    let is_main = match (&session.main_frame_id, frame_id) {
+                                        (Some(main), Some(incoming)) => main == incoming,
+                                        _ => true,
+                                    };
+                                    if is_main {
+                                        session.loading = false;
+                                        session.updated_at = braid_core::now_ms();
+                                        found = Some((
+                                            session_id.clone(),
+                                            session.url.clone(),
+                                            session.title.clone(),
+                                            session.favicon_url.clone(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        if let Some((session_id, fallback_url, fallback_title, fallback_favicon)) =
+                            matched
+                        {
+                            let meta_client = Arc::clone(&client);
+                            let meta_state = Arc::clone(&state);
+                            let meta_events = engine_events.clone();
+                            let meta_space_id = space_id.clone();
+                            tokio::spawn(async move {
+                                let metadata =
+                                    refresh_session_metadata(&meta_client, &cdp_session).await;
+                                let (url, title, favicon_url) =
+                                    if let Some((url, title, favicon)) = metadata {
+                                        let mut guard = meta_state.lock().await;
+                                        if let Some(session) = guard.sessions.get_mut(&session_id)
+                                            && session.is_live()
+                                        {
+                                            if !url.is_empty() {
+                                                session.url = url.clone();
+                                            }
+                                            if !title.is_empty() {
+                                                session.title = title.clone();
+                                            }
+                                            if favicon.is_some() {
+                                                session.favicon_url = favicon.clone();
+                                            }
+                                            session.loading = false;
+                                            session.updated_at = braid_core::now_ms();
+                                            (
+                                                session.url.clone(),
+                                                session.title.clone(),
+                                                session.favicon_url.clone(),
+                                            )
+                                        } else {
+                                            (url, title, favicon)
+                                        }
+                                    } else {
+                                        (fallback_url, fallback_title, fallback_favicon)
+                                    };
+                                let _ = meta_events.send(EngineEvent::SessionUpdated {
+                                    session_id,
+                                    space_id: meta_space_id,
+                                    url,
+                                    title,
+                                    favicon_url,
+                                    loading: Some(false),
+                                });
                             });
                         }
                     }
@@ -1336,7 +1490,7 @@ impl ChromiumEngine {
             if space.display_mode == BrowserDisplayMode::Headful {
                 return Ok(());
             }
-            let sessions: Vec<(String, String, Option<String>, u32)> = state
+            let sessions: Vec<(String, String, Option<String>, u32, bool)> = state
                 .sessions
                 .values()
                 .filter(|session| session.space_id == space_id && session.is_live())
@@ -1346,6 +1500,7 @@ impl ChromiumEngine {
                         session.url.clone(),
                         session.thread_id.clone(),
                         session.zoom_percent,
+                        session.muted,
                     )
                 })
                 .collect();
@@ -1365,7 +1520,7 @@ impl ChromiumEngine {
             )
             .await?;
         let client = Arc::clone(&runtime.client);
-        for (session_id, url, _, zoom_percent) in saved_sessions {
+        for (session_id, url, _, zoom_percent, muted) in saved_sessions {
             let target_url = if url.is_empty() {
                 "about:blank".to_owned()
             } else {
@@ -1380,13 +1535,24 @@ impl ChromiumEngine {
             } else {
                 None
             };
+            let mute_script_id = if muted {
+                let _ = apply_mute_to_document(&client, &cdp_session_id, true).await;
+                replace_mute_persist_script(&client, &cdp_session_id, None, true)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let mut state = self.state.lock().await;
             if let Some(session) = state.sessions.get_mut(&session_id) {
                 session.target_id = target_id;
                 session.cdp_session_id = cdp_session_id;
+                session.main_frame_id = None;
                 session.url = target_url;
                 session.status = BrowserSessionStatus::Active;
                 session.zoom_script_id = zoom_script_id;
+                session.mute_script_id = mute_script_id;
                 session.updated_at = braid_core::now_ms();
             }
         }
@@ -1532,13 +1698,18 @@ impl BrowserEngine for ChromiumEngine {
             thread_id: request.thread_id.clone(),
             target_id,
             cdp_session_id,
+            main_frame_id: None,
             url,
             title: String::new(),
+            favicon_url: None,
+            muted: false,
+            loading: false,
             status: BrowserSessionStatus::Active,
             generation: 0,
             snapshot: None,
             zoom_percent: 100,
             zoom_script_id: None,
+            mute_script_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -1624,9 +1795,10 @@ impl BrowserEngine for ChromiumEngine {
             |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
         )
         .await;
-        let (final_url, title) = refresh_session_metadata(&space.client, &cdp_session_id)
-            .await
-            .unwrap_or_else(|| (request.url.clone(), session.title.clone()));
+        let (final_url, title, favicon_url) =
+            refresh_session_metadata(&space.client, &cdp_session_id)
+                .await
+                .unwrap_or_else(|| (request.url.clone(), session.title.clone(), None));
         let updated_session = {
             let mut state = self.state.lock().await;
             let Some(runtime) = state.sessions.get_mut(session_id) else {
@@ -1639,6 +1811,8 @@ impl BrowserEngine for ChromiumEngine {
             if !title.is_empty() {
                 runtime.title = title.clone();
             }
+            runtime.favicon_url = favicon_url.clone();
+            runtime.loading = false;
             runtime.status = BrowserSessionStatus::Active;
             runtime.updated_at = braid_core::now_ms();
             runtime.to_browser_session()
@@ -1648,6 +1822,8 @@ impl BrowserEngine for ChromiumEngine {
             space_id: session.space_id.clone(),
             url: final_url.clone(),
             title: updated_session.title.clone(),
+            favicon_url: updated_session.favicon_url.clone(),
+            loading: Some(false),
         });
         Ok(NavigationOutcome {
             session: updated_session,
@@ -2531,6 +2707,123 @@ impl BrowserEngine for ChromiumEngine {
             .client
             .send_command("Page.stopLoading", json!({}), Some(&session.cdp_session_id))
             .await?;
+        let updated = {
+            let mut state = self.state.lock().await;
+            if let Some(runtime) = state.sessions.get_mut(session_id)
+                && runtime.is_live()
+            {
+                runtime.loading = false;
+                runtime.updated_at = braid_core::now_ms();
+                Some((
+                    runtime.url.clone(),
+                    runtime.title.clone(),
+                    runtime.favicon_url.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((url, title, favicon_url)) = updated {
+            let _ = self.events.send(EngineEvent::SessionUpdated {
+                session_id: session_id.to_owned(),
+                space_id: session.space_id,
+                url,
+                title,
+                favicon_url,
+                loading: Some(false),
+            });
+        }
+        Ok(())
+    }
+
+    async fn reload_with_options(
+        &self,
+        session_id: &str,
+        ignore_cache: bool,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let (space, session) = self.active_session(session_id).await?;
+        let mut events = space.client.subscribe_events();
+        space
+            .client
+            .send_command(
+                "Page.reload",
+                json!({ "ignoreCache": ignore_cache }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let cdp_session_id = session.cdp_session_id.clone();
+        let _ = CdpClient::<EngineTransport>::wait_for_event_on(
+            &mut events,
+            "Page.loadEventFired",
+            LOAD_EVENT_TIMEOUT,
+            |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
+        )
+        .await;
+        let (final_url, title, favicon_url) =
+            refresh_session_metadata(&space.client, &cdp_session_id)
+                .await
+                .unwrap_or_else(|| {
+                    (
+                        session.url.clone(),
+                        session.title.clone(),
+                        session.favicon_url.clone(),
+                    )
+                });
+        let updated_session = {
+            let mut state = self.state.lock().await;
+            let Some(runtime) = state.sessions.get_mut(session_id) else {
+                return Err(BrowserError::SessionClosed);
+            };
+            if !runtime.is_live() {
+                return Err(BrowserError::SessionClosed);
+            }
+            if !final_url.is_empty() {
+                runtime.url = final_url.clone();
+            }
+            if !title.is_empty() {
+                runtime.title = title.clone();
+            }
+            if favicon_url.is_some() {
+                runtime.favicon_url = favicon_url.clone();
+            }
+            runtime.loading = false;
+            runtime.updated_at = braid_core::now_ms();
+            runtime.to_browser_session()
+        };
+        let _ = self.events.send(EngineEvent::SessionUpdated {
+            session_id: session_id.to_owned(),
+            space_id: session.space_id,
+            url: updated_session.url.clone(),
+            title: updated_session.title.clone(),
+            favicon_url: updated_session.favicon_url.clone(),
+            loading: Some(false),
+        });
+        Ok(BrowserNavigateResponse {
+            session: updated_session,
+            snapshot: None,
+        })
+    }
+
+    async fn set_muted(&self, session_id: &str, muted: bool) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let _ = apply_mute_to_document(&space.client, &session.cdp_session_id, muted).await;
+        let new_script_id = replace_mute_persist_script(
+            &space.client,
+            &session.cdp_session_id,
+            session.mute_script_id.as_deref(),
+            muted,
+        )
+        .await
+        .ok()
+        .flatten();
+        let mut state = self.state.lock().await;
+        let runtime = state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(BrowserError::SessionClosed)?;
+        runtime.muted = muted;
+        runtime.mute_script_id = new_script_id;
+        runtime.updated_at = braid_core::now_ms();
         Ok(())
     }
 
@@ -3100,15 +3393,155 @@ async fn viewport_dimensions(
     (width, height)
 }
 
+/// Maximum byte length accepted for a session favicon URL.
+const MAX_FAVICON_URL_BYTES: usize = 2048;
+
+/// Validate and bound a page favicon URL discovered in DOM `<link rel*="icon">`.
+///
+/// Accepts only `http(s):` URLs or small safe `data:image/` payloads up to 2048 bytes.
+fn sanitize_favicon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_FAVICON_URL_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return matches!(parsed.scheme(), "http" | "https").then(|| trimmed.to_owned());
+    }
+    if let Some(rest) = lowered.strip_prefix("data:image/") {
+        let (meta, _) = rest.split_once(',')?;
+        let mime_subtype = meta.split(';').next()?.trim();
+        let safe_raster = matches!(
+            mime_subtype,
+            "png"
+                | "x-icon"
+                | "vnd.microsoft.icon"
+                | "jpeg"
+                | "jpg"
+                | "webp"
+                | "gif"
+                | "avif"
+                | "bmp"
+        );
+        if safe_raster {
+            return Some(trimmed.to_owned());
+        }
+        if mime_subtype == "svg+xml"
+            && !lowered.contains("<script")
+            && !lowered.contains("javascript:")
+            && !lowered.contains("foreignobject")
+            && !lowered.contains("onload=")
+            && !lowered.contains("onerror=")
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Build the JS that mutes or unmutes all `<audio>` and `<video>` elements in the document.
+fn apply_mute_script(muted: bool) -> String {
+    let flag = if muted { "true" } else { "false" };
+    format!(
+        "(() => {{ \
+            const muted = {flag}; \
+            window.__braidMuted = muted; \
+            for (const el of document.querySelectorAll('audio, video')) {{ \
+                try {{ el.muted = muted; }} catch (_) {{}} \
+            }} \
+        }})()"
+    )
+}
+
+/// Build the new-document script that keeps `<audio>`/`<video>` elements muted across navigation.
+fn mute_persist_script() -> String {
+    "(() => { \
+        window.__braidMuted = true; \
+        const muteAll = (root) => { \
+            if (!root || typeof root.querySelectorAll !== 'function') return; \
+            for (const el of root.querySelectorAll('audio, video')) { \
+                try { el.muted = true; } catch (_) {} \
+            } \
+        }; \
+        const start = () => { \
+            muteAll(document); \
+            if (typeof MutationObserver === 'function' && document.documentElement) { \
+                new MutationObserver(() => { if (window.__braidMuted) muteAll(document); }) \
+                    .observe(document.documentElement, { childList: true, subtree: true }); \
+            } \
+        }; \
+        if (document.readyState === 'loading') { \
+            document.addEventListener('DOMContentLoaded', start, { once: true }); \
+        } else { \
+            start(); \
+        } \
+    })();"
+        .to_owned()
+}
+
+async fn apply_mute_to_document(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    muted: bool,
+) -> BrowserResult<()> {
+    client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": apply_mute_script(muted),
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn replace_mute_persist_script(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    previous_script_id: Option<&str>,
+    muted: bool,
+) -> BrowserResult<Option<String>> {
+    if let Some(identifier) = previous_script_id {
+        let _ = client
+            .send_command(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+                Some(cdp_session_id),
+            )
+            .await;
+    }
+    if !muted {
+        return Ok(None);
+    }
+    let result = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": mute_persist_script() }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    Ok(result
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 async fn refresh_session_metadata(
     client: &EngineClient,
     cdp_session_id: &str,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<String>)> {
     let result = client
         .send_command(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify({url: location.href, title: document.title})",
+                "expression": "(() => { const icon = document.querySelector('link[rel~=\"icon\"], link[rel*=\"icon\"]'); const href = icon && typeof icon.href === 'string' ? icon.href : ''; return JSON.stringify({ url: location.href, title: document.title, favicon_url: href || null }); })()",
                 "returnByValue": true,
             }),
             Some(cdp_session_id),
@@ -3123,7 +3556,11 @@ async fn refresh_session_metadata(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Some((url, title))
+    let favicon_url = parsed
+        .get("favicon_url")
+        .and_then(Value::as_str)
+        .and_then(sanitize_favicon_url);
+    Some((url, title, favicon_url))
 }
 
 fn restrict_file_permissions(path: &Path) {
@@ -3582,6 +4019,42 @@ mod find_and_zoom_script_tests {
         assert!(persist.contains("setProperty('zoom', '1.25')"));
         assert!(persist.contains("DOMContentLoaded"));
         assert!(persist.contains("apply();"));
+    }
+
+    #[test]
+    fn sanitize_favicon_url_allows_http_and_safe_small_data_images_only() {
+        assert_eq!(
+            sanitize_favicon_url("https://example.com/favicon.ico").as_deref(),
+            Some("https://example.com/favicon.ico")
+        );
+        assert_eq!(
+            sanitize_favicon_url("http://127.0.0.1:3000/icon.png").as_deref(),
+            Some("http://127.0.0.1:3000/icon.png")
+        );
+        assert_eq!(
+            sanitize_favicon_url("data:image/png;base64,iVBORw0KGgo=").as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(sanitize_favicon_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_favicon_url("file:///etc/passwd"), None);
+        assert_eq!(
+            sanitize_favicon_url("data:text/html,<script>1</script>"),
+            None
+        );
+        assert_eq!(
+            sanitize_favicon_url("data:image/svg+xml,<svg onload=alert(1)><script></script></svg>"),
+            None
+        );
+        let oversized = format!("https://example.com/{}", "a".repeat(2100));
+        assert_eq!(sanitize_favicon_url(&oversized), None);
+    }
+
+    #[test]
+    fn mute_scripts_toggle_audio_and_video_elements() {
+        assert!(apply_mute_script(true).contains("const muted = true;"));
+        assert!(apply_mute_script(false).contains("const muted = false;"));
+        assert!(apply_mute_script(true).contains("audio, video"));
+        assert!(mute_persist_script().contains("MutationObserver"));
     }
 }
 

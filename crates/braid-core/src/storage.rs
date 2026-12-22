@@ -4231,6 +4231,7 @@ mod browser_blob_purge_tests {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         };
         storage
             .upsert_browser_session(&session)
