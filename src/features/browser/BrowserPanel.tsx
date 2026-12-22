@@ -15,6 +15,8 @@ import type {
   BrowserGrabPayload,
   BrowserLocalServerEntry,
   BrowserNavigationError,
+  BrowserPolicy,
+  BrowserPromptRespondRequest,
   BrowserSession,
   BrowserSpace,
   BrowserSubagentRun,
@@ -22,7 +24,13 @@ import type {
   BrowserVisitEntry,
   HostToClient,
 } from "@braid/protocol-ts";
-import { AlertTriangle, ExternalLink, Globe, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  Moon,
+  RefreshCw,
+} from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -38,6 +46,7 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { requestComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
 import { getPlatform, platformMode } from "@/platform";
 import {
   appendBrowserAnnotation,
@@ -78,6 +87,11 @@ import {
   BrowserContextMenu,
   type BrowserContextMenuPosition,
 } from "./context-menu/BrowserContextMenu";
+import {
+  BrowserDevToolsDock,
+  type BrowserDevToolsDockPosition,
+  type BrowserDevToolsTab,
+} from "./devtools/BrowserDevToolsDock";
 import { BrowserDownloadShelf } from "./downloads/BrowserDownloadShelf";
 import { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
 import { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
@@ -85,6 +99,8 @@ import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
 } from "./human-session";
+import { BrowserPolicyDrawer } from "./policy/BrowserPolicyDrawer";
+import { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
 import { browserSessionLabel } from "./tabs/BrowserTabStrip";
 import { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
 import {
@@ -259,6 +275,17 @@ export function BrowserPanel({
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [devtoolsOpen, setDevtoolsOpen] = useState(false);
+  const [devtoolsTab, setDevtoolsTab] = useState<BrowserDevToolsTab>("console");
+  const [devtoolsPosition, setDevtoolsPosition] =
+    useState<BrowserDevToolsDockPosition>("bottom");
+  const [devtoolsRatio, setDevtoolsRatio] = useState(40);
+  const [inspectedElement, setInspectedElement] =
+    useState<BrowserGrabPayload | null>(null);
+  const [policyOpen, setPolicyOpen] = useState(false);
+  const [restoringMemorySessionId, setRestoringMemorySessionId] = useState<
+    string | null
+  >(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [closedTabs, setClosedTabs] = useState<ClosedBrowserTab[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
@@ -310,6 +337,10 @@ export function BrowserPanel({
   } | null>(null);
   const [contextMenu, setContextMenu] =
     useState<BrowserContextMenuPosition | null>(null);
+  const [contextMenuPagePoint, setContextMenuPagePoint] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
   const [shelfDismissed, setShelfDismissed] = useState(false);
   const [liveDownloadIds, setLiveDownloadIds] = useState<string[]>([]);
   const [dismissedDownloadAtById, setDismissedDownloadAtById] = useState<
@@ -1009,6 +1040,16 @@ export function BrowserPanel({
         case "screencast_state":
           setScreencastActive(message.active);
           break;
+        case "page_prompt":
+          store.upsertBrowserPrompt(hostId, message.prompt);
+          break;
+        case "page_prompt_resolved":
+          store.resolveBrowserPrompt(
+            hostId,
+            message.session_id,
+            message.prompt_id,
+          );
+          break;
         case "error":
           setStreamError(message.message);
           break;
@@ -1108,6 +1149,30 @@ export function BrowserPanel({
     void refreshAudit();
   }, [effectiveSessionId, refreshAudit, refreshDownloads]);
 
+  const clearConsoleLog = useCallback(async () => {
+    if (!browser || !effectiveSessionId) {
+      return;
+    }
+    try {
+      await browser.clearConsole(effectiveSessionId);
+      const current =
+        store.getState().hosts[hostId]?.browser?.networkBySessionId?.[
+          effectiveSessionId
+        ];
+      if (current) {
+        store.setBrowserNetwork(hostId, effectiveSessionId, {
+          ...current,
+          console: [],
+        });
+      }
+      await refreshAudit();
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  }, [browser, effectiveSessionId, hostId, refreshAudit, store]);
+
   useEffect(() => {
     if (downloadsOpen) {
       void refreshDownloads();
@@ -1120,6 +1185,12 @@ export function BrowserPanel({
       void refreshAudit();
     }
   }, [auditOpen, refreshAudit]);
+
+  useEffect(() => {
+    if (devtoolsOpen) {
+      void refreshAudit();
+    }
+  }, [devtoolsOpen, refreshAudit]);
 
   const activeLease = effectiveSessionId
     ? (browserState.leasesBySessionId[effectiveSessionId] ?? null)
@@ -2410,6 +2481,9 @@ export function BrowserPanel({
       if (interactModeRef.current !== mode) {
         return;
       }
+      if (mountedRef.current) {
+        setInspectedElement(response.payload);
+      }
       if (mode === "grab") {
         openGrabSheet(response.payload);
       } else {
@@ -2420,6 +2494,112 @@ export function BrowserPanel({
         setActionError(errorMessage(error));
       }
     }
+  };
+
+  const inspectElementAt = async (point: { x: number; y: number }) => {
+    const sessionId = effectiveSessionId;
+    if (!browser || !sessionId || typeof browser.grabElement !== "function") {
+      return;
+    }
+    setDevtoolsOpen(true);
+    setDevtoolsTab("elements");
+    setActionError(null);
+    try {
+      const response = await browser.grabElement(sessionId, {
+        x: point.x,
+        y: point.y,
+        include_screenshot: false,
+      });
+      if (mountedRef.current) {
+        setInspectedElement(response.payload);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const restoreDiscardedSession = async () => {
+    if (
+      !browser ||
+      !effectiveSessionId ||
+      restoringMemorySessionId === effectiveSessionId
+    ) {
+      return;
+    }
+    const sessionId = effectiveSessionId;
+    setRestoringMemorySessionId(sessionId);
+    setActionError(null);
+    try {
+      const restored = await browser.restoreSession(sessionId);
+      if (mountedRef.current) {
+        store.upsertBrowserSession(hostId, restored);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRestoringMemorySessionId((current) =>
+          current === sessionId ? null : current,
+        );
+      }
+    }
+  };
+
+  const saveSpacePolicy = async (spaceId: string, policy: BrowserPolicy) => {
+    if (!browser) {
+      throw new Error("browser unavailable");
+    }
+    const updated = await browser.updatePolicy(spaceId, policy);
+    const existing = store.getState().hosts[hostId]?.browser?.spaces ?? [];
+    store.setBrowserSpaces(
+      hostId,
+      existing.some((item) => item.space_id === updated.space_id)
+        ? existing.map((item) =>
+            item.space_id === updated.space_id ? updated : item,
+          )
+        : [...existing, updated],
+    );
+  };
+
+  const createBrowserSpace = async (
+    name: string,
+    targetProjectId: string | null,
+  ) => {
+    if (!browser) {
+      throw new Error("browser unavailable");
+    }
+    await browser.createSpace({
+      project_id: targetProjectId,
+      name,
+      display_mode: "headless",
+    });
+    const spaces = await browser.listSpaces(targetProjectId ?? undefined);
+    store.setBrowserSpaces(hostId, spaces);
+  };
+
+  const deleteBrowserSpace = async (spaceId: string) => {
+    if (!browser) {
+      throw new Error("browser unavailable");
+    }
+    await browser.deleteSpace(spaceId);
+    const spaces = await browser.listSpaces(projectId ?? undefined);
+    store.setBrowserSpaces(hostId, spaces);
+  };
+
+  const respondPagePrompt = async (
+    sessionId: string,
+    promptId: string,
+    request: BrowserPromptRespondRequest,
+  ) => {
+    if (!browser) {
+      throw new Error("browser unavailable");
+    }
+    await browser.respondPrompt(sessionId, promptId, request);
+    store.resolveBrowserPrompt(hostId, sessionId, promptId);
   };
 
   const persistAnnotations = (next: BrowserAnnotation[]) => {
@@ -2536,10 +2716,19 @@ export function BrowserPanel({
     if (event.defaultPrevented) {
       return;
     }
+    const key = event.key.toLowerCase();
+    if ((event.metaKey || event.ctrlKey) && event.altKey && key === "i") {
+      if (!effectiveSessionId) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setDevtoolsOpen((open) => !open);
+      return;
+    }
     if (!(event.metaKey || event.ctrlKey) || event.altKey) {
       return;
     }
-    const key = event.key.toLowerCase();
     if (event.shiftKey && key === "c") {
       if (!effectiveSessionId) {
         return;
@@ -2739,6 +2928,9 @@ export function BrowserPanel({
   const auditActions = effectiveSessionId
     ? (browserState.auditBySessionId[effectiveSessionId] ?? [])
     : [];
+  const pagePrompts = effectiveSessionId
+    ? (browserState.promptsBySessionId[effectiveSessionId] ?? [])
+    : [];
   const agentCursor = effectiveSessionId
     ? (browserState.agentCursorBySessionId[effectiveSessionId] ?? null)
     : null;
@@ -2871,6 +3063,9 @@ export function BrowserPanel({
           onToggleDownloads={() => setDownloadsOpen((open) => !open)}
           auditOpen={auditOpen}
           onToggleAudit={() => setAuditOpen((open) => !open)}
+          devtoolsOpen={devtoolsOpen}
+          onToggleDevTools={() => setDevtoolsOpen((open) => !open)}
+          onOpenPolicy={() => setPolicyOpen(true)}
           delegateOpen={delegateOpen}
           onToggleDelegate={() => {
             setDelegateOpen((open) => !open);
@@ -3064,226 +3259,303 @@ export function BrowserPanel({
             visible={visible}
           />
         ) : (
-          <>
-            <BrowserCanvas
-              stream={stream}
-              live={Boolean(activeSession)}
-              streamStatus={streamStatus}
-              controlMode={controlMode}
-              sessionStatus={activeSession?.status}
-              runtime={runtime}
-              runtimeProgress={runtimeProgress}
-              runtimeBusy={runtimeBusy}
-              onDownloadRuntime={() => void downloadRuntime()}
-              nativeWindowSupported={nativeWindowSupported}
-              onOpenNativeWindow={() => void openNativeWindow()}
-              onReturnControl={() => void returnControl()}
-              onImplicitTakeover={
-                effectiveSessionId
-                  ? () => void takeControl(effectiveSessionId)
-                  : undefined
-              }
-              agentCursor={agentCursor}
-              fitWidth={fitWidth}
-              emulatedViewport={emulatedViewport}
-              onContextMenu={(position) => setContextMenu(position)}
-              visible={visible}
-              error={null}
-              interactMode={interactMode}
-              grabHover={grabHover}
-              onGrabHover={(x, y) => void handleGrabHover(x, y)}
-              onGrabPick={(x, y) => void handleGrabPick(x, y)}
-              onViewportSizeChange={(width, height) => {
-                canvasViewportRef.current = { width, height };
-              }}
-              annotations={annotations}
-              selectedAnnotationId={selectedAnnotationId}
-              threadId={targetThreadId}
-              onSelectAnnotation={setSelectedAnnotationId}
-              onUpdateAnnotation={handleUpdateAnnotation}
-              onDeleteAnnotation={handleDeleteAnnotation}
-              onAnnotationsSent={handleAnnotationsSent}
-              onExitInteractMode={() => activateInteractMode(null)}
-              onAttachDrawToThread={handleAttachDrawToThread}
-              canAttachDrawToThread={Boolean(
-                targetThreadId && onUploadAttachment,
-              )}
-            />
-            {grabSheet ? (
-              <GrabConfirmationSheet
-                payload={grabSheet.payload}
-                screenshotUrl={grabSheet.screenshotUrl}
-                onClose={closeGrabSheet}
-                onCopyContext={handleCopyGrabContext}
-                onCopyScreenshot={
-                  grabSheet.screenshotBlob
-                    ? handleCopyGrabScreenshot
+          <div
+            className={cn(
+              "relative flex min-h-0 min-w-0 flex-1",
+              devtoolsPosition === "right" ? "flex-row" : "flex-col",
+            )}
+            data-browser-split-container=""
+          >
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              <BrowserCanvas
+                stream={stream}
+                live={Boolean(activeSession)}
+                streamStatus={streamStatus}
+                controlMode={controlMode}
+                sessionStatus={activeSession?.status}
+                runtime={runtime}
+                runtimeProgress={runtimeProgress}
+                runtimeBusy={runtimeBusy}
+                onDownloadRuntime={() => void downloadRuntime()}
+                nativeWindowSupported={nativeWindowSupported}
+                onOpenNativeWindow={() => void openNativeWindow()}
+                onReturnControl={() => void returnControl()}
+                onImplicitTakeover={
+                  effectiveSessionId
+                    ? () => void takeControl(effectiveSessionId)
                     : undefined
                 }
-                onAttachToThread={handleAttachGrabToThread}
-                canAttachToThread={Boolean(targetThreadId)}
-              />
-            ) : null}
-            {feedbackBadge ? (
-              <div
-                key={feedbackBadge.id}
-                role="status"
-                aria-live="polite"
-                data-testid="browser-feedback-badge"
-                className="pointer-events-none absolute top-3 right-3 z-30 rounded-full border border-border-strong bg-surface-raised/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg backdrop-blur"
-              >
-                {feedbackBadge.text}
-              </div>
-            ) : null}
-            {startPageVisible ? (
-              <BrowserStartPage
-                key={effectiveSessionId ?? "start-page"}
-                spaceId={activeSpaceId}
-                projectId={projectId}
-                apiBaseUrl={client.baseUrl ?? browser?.baseUrl}
-                apiToken={client.token}
-                quickLinks={quickLinks}
-                onNavigate={(url) => void navigate(url)}
-                onOpenSession={handleOpenQuickLink}
-                onListLocalServers={listSpaceLocalServers}
-                onAllowLocalServer={allowSpaceLocalServer}
-                onListVisits={listSpaceVisits}
-                onDeleteVisit={deleteSpaceVisit}
-                onRestoreVisits={restoreSpaceVisits}
-              />
-            ) : null}
-            {activeNavigationError && !linkOpenError ? (
-              <BrowserErrorOverlay
-                key={`${effectiveSessionId ?? "session"}-${activeNavigationError.occurred_at}`}
-                error={activeNavigationError}
-                proceedBusy={certTrustBusy}
-                proceedError={certTrustError}
-                onRetry={() => {
-                  if (activeNavigationError.url) {
-                    void navigate(activeNavigationError.url);
-                  } else {
-                    reloadSession(false);
-                  }
+                agentCursor={agentCursor}
+                fitWidth={fitWidth}
+                emulatedViewport={emulatedViewport}
+                onContextMenu={(position, pagePoint) => {
+                  setContextMenu(position);
+                  setContextMenuPagePoint(
+                    pagePoint ?? { x: position.x, y: position.y },
+                  );
                 }}
-                onProceedUnsafe={(challengeId) =>
-                  void handleProceedUnsafe(challengeId)
-                }
-                onOpenExternal={() =>
-                  void openLinkErrorInSystemBrowser(activeNavigationError.url)
-                }
-                onDismiss={() => {
-                  if (effectiveSessionId) {
-                    setDismissedErrorOccurredAtBySessionId((current) => ({
-                      ...current,
-                      [effectiveSessionId]: activeNavigationError.occurred_at,
-                    }));
-                  }
-                  setCertTrustError(null);
+                visible={visible}
+                error={null}
+                interactMode={interactMode}
+                grabHover={grabHover}
+                onGrabHover={(x, y) => void handleGrabHover(x, y)}
+                onGrabPick={(x, y) => void handleGrabPick(x, y)}
+                onViewportSizeChange={(width, height) => {
+                  canvasViewportRef.current = { width, height };
                 }}
+                annotations={annotations}
+                selectedAnnotationId={selectedAnnotationId}
+                threadId={targetThreadId}
+                onSelectAnnotation={setSelectedAnnotationId}
+                onUpdateAnnotation={handleUpdateAnnotation}
+                onDeleteAnnotation={handleDeleteAnnotation}
+                onAnnotationsSent={handleAnnotationsSent}
+                onExitInteractMode={() => activateInteractMode(null)}
+                onAttachDrawToThread={handleAttachDrawToThread}
+                canAttachDrawToThread={Boolean(
+                  targetThreadId && onUploadAttachment,
+                )}
               />
-            ) : null}
-            {linkOpening ? (
-              <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center">
+              {activeSession?.discarded ? (
                 <div
-                  role="status"
-                  className="flex max-w-full items-center gap-2 rounded-full border border-border/70 bg-surface-raised/90 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur"
+                  data-testid="browser-memory-saver-card"
+                  className="absolute inset-0 z-20 flex items-center justify-center bg-scrim/30 p-4 backdrop-blur-[1px]"
                 >
-                  <Spinner size="md" className="shrink-0 text-accent" />
-                  <span className="shrink-0">正在打开</span>
-                  <span className="min-w-0 truncate font-mono text-[11px] text-foreground">
-                    {linkOpening}
-                  </span>
-                </div>
-              </div>
-            ) : null}
-            {linkOpenError ? (
-              <div className="absolute inset-0 z-30 flex items-center justify-center bg-surface/85 p-4 backdrop-blur-sm">
-                <Card
-                  className="w-full max-w-md border-danger/40 shadow-2xl"
-                  data-testid="browser-link-error"
-                >
-                  <CardHeader>
-                    <div className="flex items-center gap-2">
-                      <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-danger-surface text-danger">
-                        <AlertTriangle aria-hidden="true" className="size-4" />
-                      </span>
-                      <CardTitle>页面加载失败</CardTitle>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="flex flex-col gap-2.5 text-xs">
-                    <p className="font-mono break-all text-muted-foreground">
-                      {linkOpenError.url}
-                    </p>
-                    <p role="alert" className="break-words text-danger">
-                      {linkOpenError.message}
-                    </p>
-                    {linkExternalError ? (
-                      <p role="alert" className="break-words text-danger">
-                        {linkExternalError}
+                  <Card className="w-full max-w-sm border-border-strong shadow-2xl">
+                    <CardHeader>
+                      <div className="flex items-center gap-2">
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
+                          <Moon aria-hidden="true" className="size-4" />
+                        </span>
+                        <CardTitle>{t("Memory Saver")}</CardTitle>
+                      </div>
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-3 text-xs">
+                      <p className="leading-relaxed text-muted-foreground">
+                        {t(
+                          "This tab is sleeping to save memory. Wake it to continue browsing.",
+                        )}
                       </p>
-                    ) : null}
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          setLinkOpenError(null);
-                          setLinkExternalError(null);
-                          void enqueueOpenUrl(linkOpenError.url);
-                        }}
-                      >
-                        <RefreshCw aria-hidden="true" className="size-3.5" />
-                        重试
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() =>
-                          void openLinkErrorInSystemBrowser(linkOpenError.url)
-                        }
-                      >
-                        <ExternalLink aria-hidden="true" className="size-3.5" />
-                        用系统浏览器打开
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          setLinkOpenError(null);
-                          setLinkExternalError(null);
-                        }}
-                      >
-                        关闭
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              </div>
-            ) : null}
-            {pendingApprovals.length > 0 ? (
-              <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 mx-auto flex max-h-[72%] max-w-md flex-col gap-2 overflow-y-auto">
-                {pendingApprovals.map((approval) => (
+                      <div>
+                        <Button
+                          size="sm"
+                          disabled={
+                            restoringMemorySessionId === effectiveSessionId
+                          }
+                          onClick={() => void restoreDiscardedSession()}
+                        >
+                          <Moon aria-hidden="true" className="size-3.5" />
+                          {t("Wake tab")}
+                        </Button>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </div>
+              ) : null}
+              {grabSheet ? (
+                <GrabConfirmationSheet
+                  payload={grabSheet.payload}
+                  screenshotUrl={grabSheet.screenshotUrl}
+                  onClose={closeGrabSheet}
+                  onCopyContext={handleCopyGrabContext}
+                  onCopyScreenshot={
+                    grabSheet.screenshotBlob
+                      ? handleCopyGrabScreenshot
+                      : undefined
+                  }
+                  onAttachToThread={handleAttachGrabToThread}
+                  canAttachToThread={Boolean(targetThreadId)}
+                />
+              ) : null}
+              {feedbackBadge ? (
+                <div
+                  key={feedbackBadge.id}
+                  role="status"
+                  aria-live="polite"
+                  data-testid="browser-feedback-badge"
+                  className="pointer-events-none absolute top-3 right-3 z-30 rounded-full border border-border-strong bg-surface-raised/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg backdrop-blur"
+                >
+                  {feedbackBadge.text}
+                </div>
+              ) : null}
+              {startPageVisible ? (
+                <BrowserStartPage
+                  key={effectiveSessionId ?? "start-page"}
+                  spaceId={activeSpaceId}
+                  projectId={projectId}
+                  apiBaseUrl={client.baseUrl ?? browser?.baseUrl}
+                  apiToken={client.token}
+                  quickLinks={quickLinks}
+                  onNavigate={(url) => void navigate(url)}
+                  onOpenSession={handleOpenQuickLink}
+                  onListLocalServers={listSpaceLocalServers}
+                  onAllowLocalServer={allowSpaceLocalServer}
+                  onListVisits={listSpaceVisits}
+                  onDeleteVisit={deleteSpaceVisit}
+                  onRestoreVisits={restoreSpaceVisits}
+                />
+              ) : null}
+              {activeNavigationError && !linkOpenError ? (
+                <BrowserErrorOverlay
+                  key={`${effectiveSessionId ?? "session"}-${activeNavigationError.occurred_at}`}
+                  error={activeNavigationError}
+                  proceedBusy={certTrustBusy}
+                  proceedError={certTrustError}
+                  onRetry={() => {
+                    if (activeNavigationError.url) {
+                      void navigate(activeNavigationError.url);
+                    } else {
+                      reloadSession(false);
+                    }
+                  }}
+                  onProceedUnsafe={(challengeId) =>
+                    void handleProceedUnsafe(challengeId)
+                  }
+                  onOpenExternal={() =>
+                    void openLinkErrorInSystemBrowser(activeNavigationError.url)
+                  }
+                  onDismiss={() => {
+                    if (effectiveSessionId) {
+                      setDismissedErrorOccurredAtBySessionId((current) => ({
+                        ...current,
+                        [effectiveSessionId]: activeNavigationError.occurred_at,
+                      }));
+                    }
+                    setCertTrustError(null);
+                  }}
+                />
+              ) : null}
+              {linkOpening ? (
+                <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center">
                   <div
-                    key={approval.approval_id}
-                    className="pointer-events-auto"
+                    role="status"
+                    className="flex max-w-full items-center gap-2 rounded-full border border-border/70 bg-surface-raised/90 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur"
                   >
-                    <BrowserApprovalCard
-                      approval={approval}
-                      busy={approvalBusyId === approval.approval_id}
-                      error={
-                        approvalError?.id === approval.approval_id
-                          ? approvalError.message
-                          : null
-                      }
-                      onDecide={(decision) =>
-                        void decideApproval(approval, decision)
-                      }
-                    />
+                    <Spinner size="md" className="shrink-0 text-accent" />
+                    <span className="shrink-0">正在打开</span>
+                    <span className="min-w-0 truncate font-mono text-[11px] text-foreground">
+                      {linkOpening}
+                    </span>
                   </div>
-                ))}
-              </div>
+                </div>
+              ) : null}
+              {linkOpenError ? (
+                <div className="absolute inset-0 z-30 flex items-center justify-center bg-surface/85 p-4 backdrop-blur-sm">
+                  <Card
+                    className="w-full max-w-md border-danger/40 shadow-2xl"
+                    data-testid="browser-link-error"
+                  >
+                    <CardHeader>
+                      <div className="flex items-center gap-2">
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-danger-surface text-danger">
+                          <AlertTriangle
+                            aria-hidden="true"
+                            className="size-4"
+                          />
+                        </span>
+                        <CardTitle>页面加载失败</CardTitle>
+                      </div>
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-2.5 text-xs">
+                      <p className="font-mono break-all text-muted-foreground">
+                        {linkOpenError.url}
+                      </p>
+                      <p role="alert" className="break-words text-danger">
+                        {linkOpenError.message}
+                      </p>
+                      {linkExternalError ? (
+                        <p role="alert" className="break-words text-danger">
+                          {linkExternalError}
+                        </p>
+                      ) : null}
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setLinkOpenError(null);
+                            setLinkExternalError(null);
+                            void enqueueOpenUrl(linkOpenError.url);
+                          }}
+                        >
+                          <RefreshCw aria-hidden="true" className="size-3.5" />
+                          重试
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() =>
+                            void openLinkErrorInSystemBrowser(linkOpenError.url)
+                          }
+                        >
+                          <ExternalLink
+                            aria-hidden="true"
+                            className="size-3.5"
+                          />
+                          用系统浏览器打开
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setLinkOpenError(null);
+                            setLinkExternalError(null);
+                          }}
+                        >
+                          关闭
+                        </Button>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </div>
+              ) : null}
+              {pendingApprovals.length > 0 ? (
+                <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 mx-auto flex max-h-[72%] max-w-md flex-col gap-2 overflow-y-auto">
+                  {pendingApprovals.map((approval) => (
+                    <div
+                      key={approval.approval_id}
+                      className="pointer-events-auto"
+                    >
+                      <BrowserApprovalCard
+                        approval={approval}
+                        busy={approvalBusyId === approval.approval_id}
+                        error={
+                          approvalError?.id === approval.approval_id
+                            ? approvalError.message
+                            : null
+                        }
+                        onDecide={(decision) =>
+                          void decideApproval(approval, decision)
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            {devtoolsOpen ? (
+              <BrowserDevToolsDock
+                open={devtoolsOpen}
+                onClose={() => setDevtoolsOpen(false)}
+                tab={devtoolsTab}
+                onTabChange={setDevtoolsTab}
+                dockPosition={devtoolsPosition}
+                dockRatio={devtoolsRatio}
+                onDockPositionChange={(position) => {
+                  setDevtoolsPosition(position);
+                  setDevtoolsRatio(position === "right" ? 45 : 40);
+                }}
+                onDockRatioChange={setDevtoolsRatio}
+                inspectedElement={inspectedElement}
+                network={auditNetwork}
+                actions={auditActions}
+                sessionId={effectiveSessionId}
+                threadId={targetThreadId}
+                onRefresh={() => void refreshAudit()}
+                onClearConsole={() => void clearConsoleLog()}
+              />
             ) : null}
-          </>
+          </div>
         )}
 
         <BrowserHistoryDialog
@@ -3340,6 +3612,15 @@ export function BrowserPanel({
           }
           onReload={() => reloadSession(false)}
           onHardReload={() => reloadSession(true)}
+          canInspect={Boolean(effectiveSessionId)}
+          onInspect={() => {
+            const point =
+              contextMenuPagePoint ??
+              (contextMenu
+                ? { x: contextMenu.x, y: contextMenu.y }
+                : { x: 0, y: 0 });
+            void inspectElementAt(point);
+          }}
           onCopyUrl={() => void copyPageUrl()}
           onOpenExternal={() => void openSessionInSystemBrowser()}
           onFindInPage={openFind}
@@ -3351,6 +3632,20 @@ export function BrowserPanel({
           network={auditNetwork}
           actions={auditActions}
           onRefresh={() => void refreshAudit()}
+        />
+        <BrowserPolicyDrawer
+          open={policyOpen}
+          onClose={() => setPolicyOpen(false)}
+          spaces={browserState.spaces}
+          activeSpaceId={activeSpaceId}
+          projectId={projectId}
+          onSavePolicy={saveSpacePolicy}
+          onCreateSpace={createBrowserSpace}
+          onDeleteSpace={deleteBrowserSpace}
+        />
+        <BrowserPagePromptDialog
+          prompts={pagePrompts}
+          onRespond={respondPagePrompt}
         />
       </div>
     </section>

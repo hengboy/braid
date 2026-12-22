@@ -1049,6 +1049,61 @@ function installFetch(host: HostFixture): {
       );
       return jsonResponse({ run: updated });
     }
+    const clearConsoleMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/console\/clear$/.exec(path);
+    if (method === "POST" && clearConsoleMatch) {
+      host.network = { ...host.network, console: [] };
+      return jsonResponse(undefined, 204);
+    }
+    const promptRespondMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/prompts\/([^/]+)\/respond$/.exec(
+        path,
+      );
+    if (method === "POST" && promptRespondMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const restoreMatch = /^\/api\/browser\/sessions\/([^/]+)\/restore$/.exec(
+      path,
+    );
+    if (method === "POST" && restoreMatch) {
+      const sessionId = decodeURIComponent(restoreMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const restored: BrowserSession = {
+        ...current,
+        discarded: false,
+        status: "active",
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? restored : session,
+      );
+      return jsonResponse({ session: restored });
+    }
+    const policyMatch = /^\/api\/browser\/spaces\/([^/]+)\/policy$/.exec(path);
+    if (method === "PATCH" && policyMatch) {
+      const spaceId = decodeURIComponent(policyMatch[1] ?? "");
+      const request = body as { policy?: BrowserPolicy };
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updated: BrowserSpace = {
+        ...existing,
+        policy: request?.policy ?? existing.policy,
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.map((space) =>
+        space.space_id === spaceId ? updated : space,
+      );
+      return jsonResponse({ space: updated });
+    }
+    const spaceDeleteMatch = /^\/api\/browser\/spaces\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && spaceDeleteMatch) {
+      const spaceId = decodeURIComponent(spaceDeleteMatch[1] ?? "");
+      host.spaces = host.spaces.filter((space) => space.space_id !== spaceId);
+      return jsonResponse(undefined, 204);
+    }
     return jsonResponse({ code: "not_found", message: path }, 404);
   };
   return { fetchImpl, calls };
@@ -5239,6 +5294,346 @@ describe("BrowserPanel", () => {
       "aria-pressed",
       "false",
     );
+  });
+
+  it("opens the DevTools dock, switches dock position, filters and clears console logs, and sends errors to the thread", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      network: {
+        entries: [
+          {
+            request_id: "req-console",
+            session_id: "session-1",
+            url: "https://example.com/api/data?redacted=***",
+            method: "GET",
+            resource_type: "fetch",
+            status: 200,
+            status_text: "OK",
+            mime_type: "application/json",
+            started_at: 1_700_000_000_000,
+            duration_ms: 42,
+            failed: false,
+            failure_reason: null,
+            redacted_headers: { authorization: "[redacted]" },
+          },
+        ],
+        console: [
+          {
+            entry_id: "console-error-1",
+            session_id: "session-1",
+            level: "error",
+            text: "TypeError: boom",
+            url: "https://example.com/app.js",
+            line: 42,
+            column: 7,
+            timestamp: 1_700_000_000_000,
+          },
+          {
+            entry_id: "console-info-1",
+            session_id: "session-1",
+            level: "info",
+            text: "hello from page",
+            url: "https://example.com/app.js",
+            line: 9,
+            column: 1,
+            timestamp: 1_700_000_001_000,
+          },
+        ],
+      },
+    });
+    const view = renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "More browser actions" }),
+      );
+      await user.click(screen.getByRole("menuitem", { name: "DevTools" }));
+      const dock = await screen.findByTestId("browser-devtools-dock");
+      expect(dock).toHaveAttribute("data-dock-position", "bottom");
+      expect(dock).toHaveAttribute("data-active-tab", "console");
+      expect(dock).toHaveStyle({ height: "40%" });
+
+      await user.click(within(dock).getByRole("button", { name: "Right" }));
+      expect(dock).toHaveAttribute("data-dock-position", "right");
+      expect(dock).toHaveStyle({ width: "45%" });
+      await user.click(within(dock).getByRole("button", { name: "Bottom" }));
+      expect(dock).toHaveAttribute("data-dock-position", "bottom");
+      expect(dock).toHaveStyle({ height: "40%" });
+
+      await user.click(within(dock).getByRole("tab", { name: /Console/ }));
+      expect(
+        await within(dock).findByText("TypeError: boom"),
+      ).toBeInTheDocument();
+      expect(
+        within(dock).getByText(/https:\/\/example\.com\/app\.js:42/),
+      ).toBeInTheDocument();
+      expect(within(dock).getByText("hello from page")).toBeInTheDocument();
+
+      await user.click(within(dock).getByRole("button", { name: "Error" }));
+      expect(
+        within(dock).queryByText("hello from page"),
+      ).not.toBeInTheDocument();
+      await user.click(within(dock).getByRole("button", { name: "All" }));
+      expect(within(dock).getByText("hello from page")).toBeInTheDocument();
+
+      await user.click(
+        within(dock).getByRole("button", { name: "Send errors to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("TypeError: boom");
+      expect(detail.text).toContain("https://example.com/app.js:42");
+
+      await user.click(within(dock).getByRole("button", { name: "Clear" }));
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/console/clear",
+          ),
+        ).toBe(true),
+      );
+      await waitFor(() =>
+        expect(
+          within(dock).queryByText("TypeError: boom"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("opens DevTools Elements from the canvas context menu Inspect action and grabs the element", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({ grabPayload: grabPayloadFixture() });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.contextMenu(canvas, { clientX: 200, clientY: 160 });
+    const menu = await screen.findByTestId("browser-context-menu");
+    await user.click(within(menu).getByRole("menuitem", { name: "Inspect" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/grab" &&
+            (call.body as { include_screenshot?: boolean })
+              ?.include_screenshot === false,
+        ),
+      ).toBe(true),
+    );
+    const dock = await screen.findByTestId("browser-devtools-dock");
+    await waitFor(() =>
+      expect(dock).toHaveAttribute("data-active-tab", "elements"),
+    );
+    const element = await within(dock).findByTestId(
+      "browser-devtools-inspected-element",
+    );
+    expect(element).toHaveTextContent("#save");
+    expect(element).toHaveTextContent("src/SaveButton.tsx");
+    expect(element).toHaveTextContent("App > SaveButton");
+    expect(element).toHaveTextContent("background-color:");
+    expect(element).toHaveTextContent("#2f6feb");
+    expect(element).toHaveTextContent('<button id="save">Save</button>');
+  });
+
+  it("opens the Space policy drawer from the Space chip, edits policy and saves it", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    expect(drawer).toHaveTextContent("Braid Project Space");
+
+    fireEvent.change(
+      within(drawer).getByTestId("browser-policy-default_execute"),
+      { target: { value: "allow" } },
+    );
+    await user.click(
+      within(drawer).getByRole("checkbox", {
+        name: "Allow script evaluation",
+      }),
+    );
+    await user.type(
+      within(drawer).getByLabelText("Add allowed origin"),
+      "https://trusted.example",
+    );
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: "Add Allowed origins",
+      }),
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "Save policy" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "PATCH" &&
+            call.path === "/api/browser/spaces/space-1/policy",
+        ),
+      ).toBe(true),
+    );
+    const patchCall = view.calls.find(
+      (call) =>
+        call.method === "PATCH" &&
+        call.path === "/api/browser/spaces/space-1/policy",
+    );
+    expect(
+      (patchCall?.body as { policy?: BrowserPolicy })?.policy,
+    ).toMatchObject({
+      default_execute: "allow",
+      allow_script_evaluation: true,
+      allowed_origins: ["https://trusted.example"],
+    });
+    await waitFor(() =>
+      expect(
+        view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
+          .default_execute,
+      ).toBe("allow"),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
+        .allow_script_evaluation,
+    ).toBe(true);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-policy-drawer"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("opens a page prompt dialog from a WS page_prompt frame and responds with input text", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await waitFor(() => expect(view.sockets.length).toBeGreaterThan(0));
+    const socket = view.sockets[view.sockets.length - 1];
+    if (!socket) {
+      throw new Error("browser socket unavailable");
+    }
+    act(() => {
+      socket.open();
+      socket.pushJson({
+        type: "page_prompt",
+        prompt: {
+          prompt_id: "prompt-1",
+          session_id: "session-1",
+          kind: "prompt",
+          message: "What is your name?",
+          default_value: "",
+          origin: "https://example.com",
+          permission: null,
+          created_at: 1,
+        },
+      });
+    });
+
+    const dialog = await screen.findByTestId("browser-page-prompt");
+    expect(dialog).toHaveTextContent("What is your name?");
+    await user.type(
+      within(dialog).getByTestId("browser-prompt-input"),
+      "Ada Lovelace",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path ===
+              "/api/browser/sessions/session-1/prompts/prompt-1/respond",
+        ),
+      ).toBe(true),
+    );
+    const responseCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path ===
+          "/api/browser/sessions/session-1/prompts/prompt-1/respond",
+    );
+    expect(responseCall?.body).toMatchObject({
+      accept: true,
+      prompt_text: "Ada Lovelace",
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-page-prompt"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows a Memory Saver card for discarded sessions and restores the tab on Wake tab", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [sessionFixture({ discarded: true, status: "idle" })],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-memory-saver-card");
+    expect(card).toHaveTextContent("Memory Saver");
+    await user.click(within(card).getByRole("button", { name: "Wake tab" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/restore",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-memory-saver-card"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.sessions[0]?.discarded,
+    ).toBe(false);
   });
 });
 

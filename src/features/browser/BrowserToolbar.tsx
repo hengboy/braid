@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Code,
   Crosshair,
   Download,
   Ellipsis,
@@ -25,6 +26,7 @@ import {
   RotateCcw,
   ScrollText,
   Search,
+  ShieldCheck,
   Square,
   Sun,
   X,
@@ -118,6 +120,9 @@ export type BrowserToolbarProps = {
   onToggleDownloads: () => void;
   auditOpen?: boolean;
   onToggleAudit: () => void;
+  devtoolsOpen?: boolean;
+  onToggleDevTools?: () => void;
+  onOpenPolicy?: () => void;
   delegateOpen?: boolean;
   onToggleDelegate?: () => void;
   onOpenExternal: () => void;
@@ -232,6 +237,9 @@ export function BrowserToolbar({
   onToggleDownloads,
   auditOpen = false,
   onToggleAudit,
+  devtoolsOpen = false,
+  onToggleDevTools,
+  onOpenPolicy,
   delegateOpen = false,
   onToggleDelegate,
   onOpenExternal,
@@ -315,6 +323,11 @@ export function BrowserToolbar({
               active: findResult.activeMatchOrdinal,
               total: findResult.matchesCount,
             });
+  const devtoolsShortcut =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/i.test(navigator.platform)
+      ? "⌘⌥I"
+      : "Ctrl+Alt+I";
 
   return (
     <div
@@ -847,6 +860,56 @@ export function BrowserToolbar({
                 <span className="truncate">{t("Audit & network")}</span>
               </button>
 
+              {onToggleDevTools ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label={t("DevTools")}
+                  title={`${t("DevTools")} (${devtoolsShortcut})`}
+                  aria-expanded={devtoolsOpen}
+                  data-testid="browser-devtools-menu-item"
+                  className={cn(
+                    menuItemClass,
+                    devtoolsOpen && "text-foreground",
+                  )}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onToggleDevTools();
+                  }}
+                >
+                  <Code aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("DevTools")}
+                  </span>
+                  <span className="shrink-0 rounded border border-border px-1 font-mono text-[9px] text-muted-foreground">
+                    {devtoolsShortcut}
+                  </span>
+                </button>
+              ) : null}
+
+              {onOpenPolicy ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label={t("Space policy & isolation")}
+                  title={t("Space policy & isolation")}
+                  data-testid="browser-space-policy-menu-item"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    onOpenPolicy();
+                  }}
+                >
+                  <ShieldCheck
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0"
+                  />
+                  <span className="truncate">
+                    {t("Space policy & isolation")}
+                  </span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
                 role="menuitem"
@@ -927,20 +990,40 @@ export function BrowserToolbar({
         </div>
       ) : null}
 
-      <BrowserTabStrip
-        spaceName={spaceName}
-        sessions={sessions}
-        activeSessionId={activeSessionId}
-        activeLoading={loading}
-        tabScope={tabScope}
-        onToggleTabScope={onToggleTabScope}
-        onActivateSession={onActivateSession}
-        onCloseSession={onCloseSession}
-        onNewSession={onNewSession}
-        onToggleMute={onToggleMute}
-        agentSessionIds={agentSessionIds}
-        attentionSessionIds={attentionSessionIds}
-      />
+      <div
+        className="min-w-0"
+        onClickCapture={(event) => {
+          if (!onOpenPolicy) {
+            return;
+          }
+          const target = event.target;
+          if (!(target instanceof Element)) {
+            return;
+          }
+          const chip = target.closest('[title^="项目隔离 Space"]');
+          if (!chip) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenPolicy();
+        }}
+      >
+        <BrowserTabStrip
+          spaceName={spaceName}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          activeLoading={loading}
+          tabScope={tabScope}
+          onToggleTabScope={onToggleTabScope}
+          onActivateSession={onActivateSession}
+          onCloseSession={onCloseSession}
+          onNewSession={onNewSession}
+          onToggleMute={onToggleMute}
+          agentSessionIds={agentSessionIds}
+          attentionSessionIds={attentionSessionIds}
+        />
+      </div>
     </div>
   );
 }

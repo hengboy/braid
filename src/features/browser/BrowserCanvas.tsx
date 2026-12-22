@@ -60,7 +60,10 @@ export type BrowserCanvasProps = {
   agentCursor?: BrowserAgentCursorState | null;
   fitWidth?: boolean;
   emulatedViewport?: { width: number; height: number } | null;
-  onContextMenu?: (position: { x: number; y: number }) => void;
+  onContextMenu?: (
+    position: { x: number; y: number },
+    pagePoint?: { x: number; y: number },
+  ) => void;
   visible?: boolean;
   error?: string | null;
   interactMode?: BrowserAiMode | null;
@@ -1034,7 +1037,10 @@ export function BrowserCanvas({
         }}
         onContextMenu={(event) => {
           event.preventDefault();
-          onContextMenu?.({ x: event.clientX, y: event.clientY });
+          const pagePoint =
+            toPagePoint(event.clientX, event.clientY) ??
+            toGrabPoint(event.clientX, event.clientY);
+          onContextMenu?.({ x: event.clientX, y: event.clientY }, pagePoint);
         }}
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}

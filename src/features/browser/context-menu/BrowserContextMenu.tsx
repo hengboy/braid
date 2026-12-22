@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Copy,
+  Crosshair,
   Download,
   ExternalLink,
   RefreshCw,
@@ -31,10 +32,12 @@ export type BrowserContextMenuProps = {
   canGoForward: boolean;
   canCopyUrl: boolean;
   canOpenExternal: boolean;
+  canInspect?: boolean;
   onBack: () => void;
   onForward: () => void;
   onReload: () => void;
   onHardReload: () => void;
+  onInspect?: () => void;
   onCopyUrl: () => void;
   onOpenExternal: () => void;
   onFindInPage: () => void;
@@ -43,7 +46,7 @@ export type BrowserContextMenuProps = {
 
 const VIEWPORT_PADDING = 8;
 const ESTIMATED_WIDTH = 224;
-const ESTIMATED_HEIGHT = 280;
+const ESTIMATED_HEIGHT = 320;
 
 const itemClass =
   "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:bg-surface-muted focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
@@ -83,10 +86,12 @@ export function BrowserContextMenu({
   canGoForward,
   canCopyUrl,
   canOpenExternal,
+  canInspect = true,
   onBack,
   onForward,
   onReload,
   onHardReload,
+  onInspect,
   onCopyUrl,
   onOpenExternal,
   onFindInPage,
@@ -240,6 +245,18 @@ export function BrowserContextMenu({
           <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
           <span className="truncate">{t("Hard reload")}</span>
         </button>
+        {onInspect ? (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canInspect}
+            className={itemClass}
+            onClick={() => runAndClose(onInspect)}
+          >
+            <Crosshair aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">{t("Inspect")}</span>
+          </button>
+        ) : null}
 
         <div className="my-0.5 h-px bg-border" />
 

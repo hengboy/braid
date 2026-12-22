@@ -81,6 +81,12 @@ export type {
   BrowserContextMenuProps,
 } from "./context-menu/BrowserContextMenu";
 export { BrowserContextMenu } from "./context-menu/BrowserContextMenu";
+export type {
+  BrowserDevToolsDockPosition,
+  BrowserDevToolsDockProps,
+  BrowserDevToolsTab,
+} from "./devtools/BrowserDevToolsDock";
+export { BrowserDevToolsDock } from "./devtools/BrowserDevToolsDock";
 export type { BrowserDownloadShelfProps } from "./downloads/BrowserDownloadShelf";
 export {
   BrowserDownloadShelf,
@@ -96,6 +102,10 @@ export type { BrowserNewTabPageProps } from "./new-tab/BrowserNewTabPage";
 export { BrowserNewTabPage } from "./new-tab/BrowserNewTabPage";
 export type { BrowserOmniboxProps } from "./omnibox/BrowserOmnibox";
 export { BrowserOmnibox } from "./omnibox/BrowserOmnibox";
+export type { BrowserPolicyDrawerProps } from "./policy/BrowserPolicyDrawer";
+export { BrowserPolicyDrawer } from "./policy/BrowserPolicyDrawer";
+export type { BrowserPagePromptDialogProps } from "./prompts/BrowserPagePromptDialog";
+export { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
 export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";
 export { BrowserTabStrip } from "./tabs/BrowserTabStrip";
 export type { BrowserActivityBannerProps } from "./viewport/BrowserActivityBanner";
