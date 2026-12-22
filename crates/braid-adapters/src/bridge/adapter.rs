@@ -1183,6 +1183,13 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
     /// Closes one provider session: cancels and forgets only that session's turns, leaving every
     /// other session's turns and the shared sidecar running. The idle reaper stops the sidecar once
     /// no turn needs it.
+    async fn generate_lightweight(
+        &self,
+        request: braid_core::ports::LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        crate::lightweight::generate_via_turn(self, request).await
+    }
+
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         let sidecar = self.sidecar.lock().await.clone();
         let Some(sidecar) = sidecar else {

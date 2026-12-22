@@ -833,7 +833,9 @@ async fn b3_thread_create_emits_one_worktree_setup_card_with_statuses_and_pty_id
     let payload = &cards[0]["activity"]["payload"];
     assert_eq!(
         payload["branch"],
-        json!(format!("braid/thread-{thread_id}"))
+        json!(braid_core::worktree_naming::placeholder_branch_name(
+            &thread_id
+        ))
     );
     assert_eq!(payload["base_branch"], json!("main"));
     assert_eq!(

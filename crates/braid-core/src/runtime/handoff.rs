@@ -64,7 +64,12 @@ async fn request(
     timeout: Duration,
 ) -> Option<String> {
     let provider = provider?;
-    let request = LightweightRequest { kind, prompt };
+    let request = LightweightRequest {
+        kind,
+        prompt,
+        model: None,
+        timeout,
+    };
     match tokio::time::timeout(timeout, provider.generate_lightweight(request)).await {
         Ok(Ok(text)) => {
             let trimmed = text.trim();

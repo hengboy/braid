@@ -74,7 +74,7 @@ async fn b1_worktree_thread_create_passes_thread_id_and_persists_branch() {
         .expect("persisted workspace");
     assert_eq!(
         workspace.branch_name,
-        format!("braid/thread-{tid}"),
+        braid_core::worktree_naming::placeholder_branch_name(&tid),
         "the composed path persists exactly the branch returned by the Git port"
     );
     handle.shutdown().await;
@@ -147,7 +147,10 @@ async fn b1_thread_create_worktree_uses_selected_base_branch() {
         .expect("persisted workspace");
     assert_eq!(workspace.kind, WorkspaceKind::Worktree);
     assert_eq!(workspace.base_branch.as_deref(), Some("release"));
-    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
+    assert_eq!(
+        workspace.branch_name,
+        braid_core::worktree_naming::placeholder_branch_name(&tid)
+    );
     assert_ne!(workspace.branch_name, "release");
     handle.shutdown().await;
 }
@@ -206,7 +209,10 @@ async fn b1_thread_create_worktree_publishes_workspace_updated() {
     assert_eq!(workspace.project_id, rig.pid);
     assert_eq!(workspace.kind, WorkspaceKind::Worktree);
     assert_eq!(workspace.status, WorkspaceStatus::Active);
-    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
+    assert_eq!(
+        workspace.branch_name,
+        braid_core::worktree_naming::placeholder_branch_name(&tid)
+    );
     assert_ne!(workspace.branch_name, "release");
     assert_eq!(workspace.base_branch.as_deref(), Some("release"));
     assert_eq!(
@@ -559,7 +565,10 @@ async fn b1_thread_isolate_binds_an_unstarted_thread_to_a_new_worktree() {
         .expect("persisted workspace");
     assert_eq!(workspace.kind, WorkspaceKind::Worktree);
     assert_eq!(workspace.status, WorkspaceStatus::Active);
-    assert_eq!(workspace.branch_name, format!("braid/thread-{tid}"));
+    assert_eq!(
+        workspace.branch_name,
+        braid_core::worktree_naming::placeholder_branch_name(&tid)
+    );
     assert_eq!(workspace.base_branch.as_deref(), Some("main"));
     assert_eq!(
         storage.list_threads(&pid).await.expect("threads").len(),
@@ -3193,4 +3202,138 @@ async fn b1_slow_git_worktree_and_merge_leave_control_and_queries_responsive() {
         .expect("slow merge response");
     assert_eq!(merged.status, CommandStatus::Accepted, "{merged:?}");
     rig.handle.shutdown().await;
+}
+
+// Worktree naming: after a turn completes on a placeholder worktree, the provider's lightweight
+// branch-name generation renames the workspace once and later turns do not rename it again.
+#[tokio::test]
+async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(root.join("worktree")).expect("usable worktree root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_lightweight(Ok("fix/login bug\n".to_owned()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider.clone()]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig {
+            outbox_poll_interval: Duration::from_millis(5),
+            ..RuntimeConfig::default()
+        },
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let response = handle
+        .submit(envelope(
+            "create-rename-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid.clone(),
+                title: "New Thread".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    let placeholder = storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("workspace")
+        .expect("persisted workspace")
+        .branch_name;
+    assert!(placeholder.starts_with("other/"));
+
+    let submitted = handle
+        .submit(envelope(
+            "send-first-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: tid.clone(),
+                message: UserMessage {
+                    text: "修复登录页面的 401 报错".to_owned(),
+                    attachments: vec![],
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        ))
+        .await
+        .expect("submit message");
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+
+    let storage_wait = storage.clone();
+    let thread_wait = thread.workspace_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_wait.clone();
+            let workspace_id = thread_wait.clone();
+            async move {
+                storage
+                    .get_workspace(&workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|workspace| workspace.branch_name == "fix/login-bug")
+            }
+        })
+        .await,
+        "the completed turn must rename the placeholder worktree"
+    );
+    let workspace = storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("workspace")
+        .expect("persisted workspace");
+    assert_eq!(workspace.branch_name, "fix/login-bug");
+    assert!(
+        workspace.worktree_path.ends_with("fix-login-bug"),
+        "directory follows the branch: {}",
+        workspace.worktree_path
+    );
+    let renamed = ports.calls().renamed;
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].branch_name, placeholder);
+    assert_eq!(renamed[0].proposed_branch, "fix/login-bug");
+    let requests = provider.lightweight_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].kind,
+        braid_core::ports::LightweightKind::BranchName
+    );
+    assert!(requests[0].prompt.contains("修复登录页面的 401 报错"));
+    handle.shutdown().await;
 }

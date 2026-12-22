@@ -126,7 +126,12 @@ async fn request_json<T: DeserializeOwned>(
     prompt: String,
 ) -> Option<(T, String)> {
     let (provider_id, provider) = candidate_provider(state, runner)?;
-    let request = LightweightRequest { kind, prompt };
+    let request = LightweightRequest {
+        kind,
+        prompt,
+        model: None,
+        timeout: state.lightweight_generation_timeout,
+    };
     match tokio::time::timeout(
         state.lightweight_generation_timeout,
         provider.generate_lightweight(request),

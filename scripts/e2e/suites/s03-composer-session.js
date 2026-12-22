@@ -386,7 +386,8 @@ export default defineSuite({
               (workspace) => !branchBaseline.has(workspace.branch_name),
             );
             check(
-              created.length === 1 && /^braid\//.test(created[0].branch_name),
+              created.length === 1 &&
+                /^other\/[0-9a-f]{6}$/.test(created[0].branch_name),
               `Unexpected worktree branch: ${created.map((workspace) => workspace.branch_name).join(", ")}`,
             );
           },
@@ -434,7 +435,7 @@ export default defineSuite({
             );
             check(
               created.every((workspace) =>
-                /^braid\//.test(workspace.branch_name),
+                /^other\/[0-9a-f]{6}$/.test(workspace.branch_name),
               ),
               `Unexpected worktree branches: ${created.map((workspace) => workspace.branch_name).join(", ")}`,
             );

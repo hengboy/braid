@@ -10,8 +10,8 @@ use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     GitWorkspacePort, PortError, QuickActionRunnerPort, QuickActionSpawnRequest,
     WorkspaceWatcherPort, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
-    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
-    WorktreeRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome, WorktreeRenameRequest,
+    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 
 use braid_core::runtime::RuntimePorts;
@@ -65,6 +65,7 @@ pub(super) struct PortCalls {
     pub(super) finished: Vec<WorktreeFinishRequest>,
     pub(super) removed: Vec<(String, PathBuf, bool)>,
     pub(super) reopened: Vec<WorktreeReopenRequest>,
+    pub(super) renamed: Vec<WorktreeRenameRequest>,
     pub(super) worktrees: Vec<WorktreeRequest>,
     pub(super) spawned: Vec<QuickActionSpawnRequest>,
     pub(super) closed: Vec<String>,
@@ -133,12 +134,30 @@ impl GitWorkspacePort for FakePorts {
         }
         self.calls.lock().unwrap().worktrees.push(request.clone());
         Ok(WorktreeCheckout {
-            branch_name: format!("braid/thread-{}", request.thread_id),
+            branch_name: braid_core::worktree_naming::placeholder_branch_name(&request.thread_id),
             worktree_path: request.repository_root.join("worktree"),
             base_branch: request
                 .base_branch
                 .clone()
                 .unwrap_or_else(|| "main".to_owned()),
+        })
+    }
+
+    async fn rename_worktree(
+        &self,
+        request: WorktreeRenameRequest,
+    ) -> Result<WorktreeRenameOutcome, PortError> {
+        self.calls.lock().unwrap().renamed.push(request.clone());
+        let directory =
+            braid_core::worktree_naming::worktree_directory_name(&request.proposed_branch);
+        let worktree_path = request
+            .worktree_path
+            .parent()
+            .map(|parent| parent.join(&directory))
+            .unwrap_or_else(|| PathBuf::from(&directory));
+        Ok(WorktreeRenameOutcome {
+            branch_name: request.proposed_branch,
+            worktree_path,
         })
     }
 

@@ -9,6 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
@@ -275,6 +276,8 @@ pub enum LightweightKind {
     HandoffSummary,
     /// A commit message derived from a working-tree diff.
     CommitMessage,
+    /// A readable Git branch name derived from the first task message.
+    BranchName,
     /// A structured pre-review assessment of one pull request.
     Prereview,
     /// A structured implementation research summary of one issue.
@@ -288,6 +291,10 @@ pub struct LightweightRequest {
     pub kind: LightweightKind,
     /// Instruction and source material handed to the fast model.
     pub prompt: String,
+    /// Model selected by the caller, or `None` to let the provider pick its default.
+    pub model: Option<String>,
+    /// Budget for the whole provider call, so an adapter can clean up before its caller gives up.
+    pub timeout: Duration,
 }
 
 /// Answers to a provider's structured question.
@@ -770,6 +777,32 @@ pub struct WorktreeCheckout {
     pub base_branch: String,
 }
 
+/// A managed worktree whose branch and directory should be renamed once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRenameRequest {
+    /// Project the worktree belongs to.
+    pub project_id: String,
+    /// Workspace that owns the recorded checkout and its lock reason.
+    pub workspace_id: String,
+    /// Repository root that owns the shared object database.
+    pub repository_root: PathBuf,
+    /// Exact managed directory the workspace currently records.
+    pub worktree_path: PathBuf,
+    /// Branch the checkout currently sits on.
+    pub branch_name: String,
+    /// Validated readable branch name to apply, with a collision suffix added by Git when needed.
+    pub proposed_branch: String,
+}
+
+/// A renamed managed worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRenameOutcome {
+    /// Final branch checked out in the worktree, including any collision suffix.
+    pub branch_name: String,
+    /// Final directory holding the working tree.
+    pub worktree_path: PathBuf,
+}
+
 /// A request to materialize gitignored bootstrap entries into a new worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeBootstrapRequest {
@@ -929,6 +962,17 @@ pub trait GitWorkspacePort: Send + Sync {
         _request: WorktreeBootstrapRequest,
     ) -> Result<WorktreeBootstrapOutcome, PortError> {
         Ok(WorktreeBootstrapOutcome::default())
+    }
+
+    /// Rename a managed worktree's branch and directory, adding a numeric suffix on collisions.
+    async fn rename_worktree(
+        &self,
+        _request: WorktreeRenameRequest,
+    ) -> Result<WorktreeRenameOutcome, PortError> {
+        Err(PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not support renaming worktrees",
+        ))
     }
 
     /// Remove a managed worktree, refusing a dirty tree unless `force` is set.

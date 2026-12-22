@@ -41,9 +41,10 @@ use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
     AdapterError, CheckpointDeletion, CheckpointRequest, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderAdapter,
-    ProviderRegistry, PullRequestPort, PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput,
-    WorktreeBootstrapOutcome, WorktreeBootstrapRequest, WorktreeReopenRequest, WorktreeRequest,
+    CheckpointSnapshot, GitWorkspacePort, LightweightKind, LightweightRequest,
+    NormalizedAgentEvent, PortError, ProviderAdapter, ProviderRegistry, PullRequestPort,
+    PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput, WorktreeBootstrapOutcome,
+    WorktreeBootstrapRequest, WorktreeRenameRequest, WorktreeReopenRequest, WorktreeRequest,
     worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
@@ -69,6 +70,9 @@ use crate::storage::{
 use crate::trust::{
     canonical_sha256, parse_workspace_config, validate_action_cwd, workspace_config_path,
 };
+use crate::worktree_naming::{
+    branch_name_prompt, is_placeholder_branch_name, normalize_branch_name,
+};
 
 mod agents;
 mod effects;
@@ -92,6 +96,8 @@ const OUTBOX_LEASE: Duration = Duration::from_secs(30);
 const NEW_THREAD_TITLE: &str = "New Thread";
 /// Retry budget of a title generation.
 const TITLE_RETRIES: u32 = 3;
+/// Retry budget of a generated worktree branch name.
+const BRANCH_NAME_RETRIES: u32 = 2;
 /// Retry budget of one pull request stack refresh.
 const PR_SYNC_RETRIES: u32 = 3;
 /// Completed turns of prior context a portable handoff carries.
@@ -157,6 +163,16 @@ impl Runtime {
                 handle: tokio::runtime::Handle::current(),
                 storage: storage.clone(),
                 requests: tx.clone(),
+            }),
+        );
+        outbox.register(
+            "gen_branch_name",
+            Arc::new(GenBranchNameHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                requests: tx.clone(),
+                providers: providers.clone(),
+                timeout: config.lightweight_generation_timeout,
             }),
         );
         let ports = Arc::new(ports);
@@ -801,6 +817,12 @@ enum RuntimeRequest {
     },
     /// Admit one pending provider background job after its 5 second threshold.
     PromoteBackgroundJob { job_id: String },
+    /// Apply a model-generated readable branch name to one placeholder worktree.
+    WorktreeRenameReady {
+        thread_id: String,
+        proposed_branch: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// Complete a thread creation whose worktree setup ran off the serial actor loop.
     ThreadCreateReady {
         command_id: String,
@@ -1406,6 +1428,23 @@ impl Actor {
                     if let Err(error) = self.promote_background_job(job_id).await {
                         tracing::warn!(%error, "promoting a provider background job failed");
                     }
+                }
+                RuntimeRequest::WorktreeRenameReady {
+                    thread_id,
+                    proposed_branch,
+                    reply,
+                } => {
+                    let result = self
+                        .apply_generated_worktree_branch(&thread_id, &proposed_branch)
+                        .await;
+                    if let Err(error) = &result {
+                        tracing::warn!(
+                            %thread_id,
+                            %error,
+                            "applying a generated worktree branch name failed"
+                        );
+                    }
+                    let _ = reply.send(result);
                 }
                 RuntimeRequest::ThreadCreateReady {
                     command_id,
@@ -2176,6 +2215,32 @@ impl Actor {
                         "text": turn.assistant_message.clone().unwrap_or_default(),
                     }),
                     TITLE_RETRIES,
+                )
+                .await?;
+        }
+        let placeholder_branch: Option<String> = sqlx::query_scalar(
+            "SELECT w.branch_name FROM proj_threads t \
+             JOIN proj_workspaces w ON w.workspace_id = t.workspace_id \
+             WHERE t.thread_id = ? AND w.kind = 'worktree' AND w.status = 'active'",
+        )
+        .bind(&turn.thread_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if placeholder_branch
+            .as_deref()
+            .is_some_and(|branch| is_placeholder_branch_name(&turn.thread_id, branch))
+        {
+            self.outbox
+                .enqueue_in_tx(
+                    transaction,
+                    "gen_branch_name",
+                    Some(&turn.turn_id),
+                    json!({
+                        "thread_id": turn.thread_id.clone(),
+                        "user_message": turn.user_message.text.clone(),
+                        "assistant_message": turn.assistant_message.clone().unwrap_or_default(),
+                    }),
+                    BRANCH_NAME_RETRIES,
                 )
                 .await?;
         }

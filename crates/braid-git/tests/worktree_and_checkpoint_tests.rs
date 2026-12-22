@@ -145,16 +145,19 @@ fn git_workspace(root: &Path) -> GitWorkspace {
 
 /// A deterministic thread id derived from the workspace id, so composed names stay stable.
 fn thread_id_for(workspace_id: &str) -> String {
-    let mut short: String = workspace_id
+    let short: String = workspace_id
         .chars()
         .filter(char::is_ascii_alphanumeric)
-        .take(8)
         .flat_map(char::to_lowercase)
+        .take(8)
         .collect();
-    while short.len() < 8 {
-        short.push('0');
+    let prefix = format!("{short:0<8}");
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in workspace_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{short}-0000-4000-8000-000000000000")
+    format!("{prefix}-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff)
 }
 
 fn request(repo: &Repo, workspace_id: &str) -> WorktreeRequest {
@@ -177,7 +180,7 @@ fn assert_layout(repo: &Repo, root: &Path, wt: &WorktreeCheckout, workspace_id: 
     let thread_id = thread_id_for(workspace_id);
     assert_eq!(
         wt.branch_name,
-        format!("braid/thread-{thread_id}"),
+        braid_core::worktree_naming::placeholder_branch_name(&thread_id),
         "branch is the braid namespace plus the full thread id"
     );
     assert!(
@@ -328,11 +331,12 @@ async fn branch_and_directory_embed_the_full_thread_id_verbatim() {
     req.thread_id = thread_id.to_owned();
 
     let wt = ws.create_worktree(req).await.expect("create worktree");
-    let expected_branch = format!("braid/thread-{thread_id}");
+    let expected_branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id);
     assert_eq!(wt.branch_name, expected_branch);
-    assert!(
-        wt.branch_name.contains(thread_id),
-        "branch embeds the full thread id"
+    assert_eq!(
+        wt.branch_name,
+        format!("other/{}", &thread_id[thread_id.len() - 6..]),
+        "branch is the placeholder derived from the thread id"
     );
     assert!(
         repo.git_result_at(
@@ -344,17 +348,13 @@ async fn branch_and_directory_embed_the_full_thread_id_verbatim() {
         "the full thread id is a valid Git ref component"
     );
 
-    let expected_directory = format!("braid-thread-{thread_id}");
+    let expected_directory = braid_core::worktree_naming::worktree_directory_name(&expected_branch);
     let name = wt
         .worktree_path
         .file_name()
         .expect("worktree name")
         .to_string_lossy();
     assert_eq!(name, expected_directory.as_str());
-    assert!(
-        name.contains(thread_id),
-        "directory embeds the full thread id"
-    );
     assert_eq!(
         name,
         wt.branch_name.replace('/', "-").as_str(),
@@ -416,7 +416,7 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
     );
 
     for (checkout, thread_id) in checkouts.iter().zip(ids.iter()) {
-        let expected_branch = format!("braid/thread-{thread_id}");
+        let expected_branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id);
         assert_eq!(
             checkout.branch_name, expected_branch,
             "branch is the braid namespace plus the full thread id"
@@ -437,7 +437,7 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
             .to_string_lossy();
         assert_eq!(
             name,
-            format!("braid-thread-{thread_id}").as_str(),
+            braid_core::worktree_naming::worktree_directory_name(&expected_branch).as_str(),
             "directory is exactly the branch name with `/` replaced by `-`"
         );
     }
@@ -1630,7 +1630,7 @@ async fn worktree_rejects_explicit_missing_base_branch_without_creating_worktree
     assert_port_error(result, ErrorCode::ValidationFailed);
 
     let thread_id = thread_id_for(workspace_id);
-    let branch_name = format!("braid/thread-{thread_id}");
+    let branch_name = braid_core::worktree_naming::placeholder_branch_name(&thread_id);
     let expected_path = root
         .join(repo.root.file_name().expect("repo basename"))
         .join(branch_name.replace('/', "-"));
@@ -2015,7 +2015,7 @@ async fn create_rejects_missing_base_and_rolls_back_partial_submodule_failure() 
     let root = root_for("sub-missing-parent");
     let ws = git_workspace(&root);
     let id = "ws-missing-parent";
-    let branch = format!("braid/thread-{}", thread_id_for(id));
+    let branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id_for(id));
     let expected = root
         .join(repo.root.file_name().expect("repo basename"))
         .join(branch.replace('/', "-"));
@@ -2070,7 +2070,7 @@ async fn create_rejects_missing_base_and_rolls_back_partial_submodule_failure() 
     let root = root_for("sub-missing-submodule-base");
     let ws = git_workspace(&root);
     let id = "ws-missing-sub-base";
-    let branch = format!("braid/thread-{}", thread_id_for(id));
+    let branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id_for(id));
     let expected = root
         .join(repo.root.file_name().expect("repo basename"))
         .join(branch.replace('/', "-"));
@@ -3082,7 +3082,7 @@ async fn checkpoint_captures_and_restores_nested_submodule_worktree_edits() {
 }
 
 fn expected_worktree_path(root: &Path, repo: &Repo, workspace_id: &str) -> (String, PathBuf) {
-    let branch = format!("braid/thread-{}", thread_id_for(workspace_id));
+    let branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id_for(workspace_id));
     let path = root
         .join(repo.root.file_name().expect("repo basename"))
         .join(branch.replace('/', "-"));
@@ -4031,5 +4031,71 @@ async fn worktree_bootstrap_copies_links_and_skips_with_reasons() {
         std::fs::read_to_string(wt.worktree_path.join("ignored.txt")).expect("copied file"),
         "primary-secret\n",
         "copied entries must be independent of the primary checkout"
+    );
+}
+
+#[tokio::test]
+async fn rename_worktree_moves_branch_directory_and_lock_with_collision_suffix() {
+    let repo = Repo::init("rename");
+    repo.write("f.txt", "base\n");
+    repo.commit("base");
+    let root = root_for("rename");
+    let ws = git_workspace(&root);
+
+    let first = checkout(&ws, &repo, "ws-rename-a").await;
+    let renamed = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: "project-ws-rename-a".to_owned(),
+            workspace_id: "ws-rename-a".to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: first.worktree_path.clone(),
+            branch_name: first.branch_name.clone(),
+            proposed_branch: "fix/login-bug".to_owned(),
+        })
+        .await
+        .expect("rename worktree");
+    assert_eq!(renamed.branch_name, "fix/login-bug");
+    assert_eq!(
+        renamed
+            .worktree_path
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("fix-login-bug")
+    );
+    assert!(!first.worktree_path.exists());
+    assert!(renamed.worktree_path.join("f.txt").is_file());
+    assert_eq!(
+        repo.stdout_at(&renamed.worktree_path, &["symbolic-ref", "--short", "HEAD"]),
+        "fix/login-bug"
+    );
+    let listing = repo.stdout(&["worktree", "list", "--porcelain"]);
+    let renamed_block = listing
+        .split("\n\n")
+        .find(|block| block.contains("fix-login-bug"))
+        .expect("renamed worktree listed");
+    assert!(
+        renamed_block.lines().any(|line| line.starts_with("locked")),
+        "renamed checkout stays locked: {renamed_block}"
+    );
+
+    let second = checkout(&ws, &repo, "ws-rename-b").await;
+    let collided = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: "project-ws-rename-b".to_owned(),
+            workspace_id: "ws-rename-b".to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: second.worktree_path.clone(),
+            branch_name: second.branch_name.clone(),
+            proposed_branch: "fix/login-bug".to_owned(),
+        })
+        .await
+        .expect("rename collided worktree");
+    assert_eq!(collided.branch_name, "fix/login-bug-2");
+    assert_eq!(
+        collided
+            .worktree_path
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("fix-login-bug-2")
     );
 }

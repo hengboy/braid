@@ -2804,6 +2804,13 @@ impl ProviderAdapter for OpenCodeAdapter {
         })
     }
 
+    async fn generate_lightweight(
+        &self,
+        request: braid_core::ports::LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        crate::lightweight::generate_via_turn(self, request).await
+    }
+
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         self.take_pending_interrupt(session_id);
         self.forget_session_setup(session_id);

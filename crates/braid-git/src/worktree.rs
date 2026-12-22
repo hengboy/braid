@@ -1,11 +1,11 @@
 //! External worktree creation, removal and merge lifecycle.
 //!
-//! A managed workspace lives at `{worktrees_root}/{repo_name}/braid-thread-{thread_id}` and sits
-//! on the branch `braid/thread-{thread_id}`. The directory name is exactly the branch name with
-//! `/` replaced by `-`, so the two names carry the same full thread id and neither a title slug,
-//! a digest, nor a truncation takes part in either. Two repositories that share a basename still
-//! receive distinct managed directories because their thread ids differ. A taken directory name
-//! gains a `-2`, `-3`, ... suffix; the branch name never changes for a collision.
+//! A managed workspace starts at `{worktrees_root}/{repo_name}/other-{short_thread_id}` and sits
+//! on the branch `other/{short_thread_id}`, derived deterministically from the thread id. After the
+//! first task message a readable `<category>/<slug>` name may be applied once through
+//! `rename_worktree`, which moves the directory to the branch name with `/` replaced by `-`. A
+//! taken branch or directory gains a `-2`, `-3`, ... suffix; the branch and directory keep the same
+//! suffix so the `/` to `-` relationship still holds.
 //!
 //! Every managed checkout is `git worktree lock`ed for as long as Braid owns it. Git then refuses
 //! an external `git worktree remove`, even with `--force`, and only `remove_worktree` releases the
@@ -25,9 +25,10 @@ use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeBootstrapOutcome,
     WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
-    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
-    WorktreeRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome, WorktreeRenameRequest,
+    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
+use braid_core::worktree_naming::{placeholder_branch_name, worktree_directory_name};
 
 /// Configuration for the managed worktree root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,10 +312,11 @@ impl GitWorkspace {
                 GitError::validation("repository has no local branch to use as a worktree base")
             })?,
         };
-        // Both names embed the full thread id verbatim: the branch under the one `braid/`
-        // namespace, the directory as that branch with `/` replaced by `-`.
-        let branch_name = format!("braid/thread-{}", thread_ref_component(&request.thread_id)?);
-        let directory_base = branch_name.replace('/', "-");
+        // The placeholder embeds a bounded suffix of the validated thread id so concurrent
+        // threads keep distinct names until a readable name is generated.
+        let _ = thread_ref_component(&request.thread_id)?;
+        let branch_name = placeholder_branch_name(&request.thread_id);
+        let directory_base = worktree_directory_name(&branch_name);
         let common = common_dir(&repository_root)?;
         let main_root = main_checkout_root(&common)?;
         let parent = self.config.worktrees_root.join(&repo_name);
@@ -826,6 +828,153 @@ impl GitWorkspace {
             branch_recreated: !branch_exists,
             branch_integrated,
             created: !adopted,
+        })
+    }
+
+    async fn rename_worktree_inner(
+        &self,
+        request: WorktreeRenameRequest,
+    ) -> Result<WorktreeRenameOutcome, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+        validate_branch_name(&request.branch_name)?;
+        validate_branch_name(&request.proposed_branch)?;
+
+        let repository_root = request.repository_root.canonicalize().map_err(|error| {
+            GitError::git_unavailable(format!(
+                "repository root is not usable: {} ({error})",
+                request.repository_root.display()
+            ))
+        })?;
+        if !crate::is_repository(&repository_root) {
+            return Err(GitError::git_unavailable(format!(
+                "project root is not a Git repository: {}",
+                repository_root.display()
+            )));
+        }
+        let canonical = self.managed_guard(&request.worktree_path)?;
+        if checkout_branch(&canonical).as_deref() != Some(request.branch_name.as_str()) {
+            return Err(GitError::worktree_conflict(format!(
+                "worktree is not on branch `{}`: {}",
+                request.branch_name,
+                canonical.display()
+            )));
+        }
+        if request.branch_name == request.proposed_branch {
+            return Ok(WorktreeRenameOutcome {
+                branch_name: request.branch_name,
+                worktree_path: canonical,
+            });
+        }
+        let common = common_dir(&canonical)?;
+        let main_root = main_checkout_root(&common)?;
+        if !initialized_submodules(&canonical, &main_root)?.is_empty() {
+            return Err(GitError::worktree_conflict(
+                "worktrees with initialized submodules cannot be renamed",
+            ));
+        }
+        let repo_name = repository_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| GitError::git_unavailable("repository root has no directory name"))?;
+        let parent = self.config.worktrees_root.join(&repo_name);
+        std::fs::create_dir_all(&parent)?;
+
+        let mut suffix = 1u32;
+        let (branch_name, worktree_path) = loop {
+            let candidate_branch = if suffix == 1 {
+                request.proposed_branch.clone()
+            } else {
+                format!("{}-{suffix}", request.proposed_branch)
+            };
+            let candidate_path = parent.join(worktree_directory_name(&candidate_branch));
+            let branch_exists = git_succeeds(
+                &repository_root,
+                &args(&[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate_branch}"),
+                ]),
+            );
+            let path_taken = match std::fs::symlink_metadata(&candidate_path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if !branch_exists && !path_taken {
+                break (candidate_branch, candidate_path);
+            }
+            suffix += 1;
+            if suffix > 1_000 {
+                return Err(GitError::validation(
+                    "no free managed worktree name was found",
+                ));
+            }
+        };
+
+        let was_locked = checkout_is_locked(&repository_root, &canonical)?;
+        if was_locked {
+            let output = git_capture(&repository_root, &unlock_args(&canonical))?;
+            if !output.status.success() {
+                return Err(GitError::git_unavailable(git_failure_message(
+                    &unlock_args(&canonical),
+                    &output,
+                )));
+            }
+        }
+        let relock_old = |this: &Self| -> Result<(), GitError> {
+            if was_locked {
+                this.lock_checkout(
+                    &repository_root,
+                    &canonical,
+                    &braid_core::ports::worktree_lock_reason(&request.workspace_id),
+                )?;
+            }
+            Ok(())
+        };
+        let mut move_args = args(&["worktree", "move"]);
+        move_args.push(canonical.to_string_lossy().into_owned());
+        move_args.push(worktree_path.to_string_lossy().into_owned());
+        let output = git_capture(&repository_root, &move_args)?;
+        if !output.status.success() {
+            let message = git_failure_message(&move_args, &output);
+            let _ = relock_old(self);
+            return Err(if looks_like_worktree_conflict(&message) {
+                GitError::worktree_conflict(message)
+            } else {
+                GitError::git_unavailable(message)
+            });
+        }
+        let branch_args = args(&["branch", "-m", "--", &request.branch_name, &branch_name]);
+        let output = git_capture(&repository_root, &branch_args)?;
+        if !output.status.success() {
+            let message = git_failure_message(&branch_args, &output);
+            let mut back = args(&["worktree", "move"]);
+            back.push(worktree_path.to_string_lossy().into_owned());
+            back.push(canonical.to_string_lossy().into_owned());
+            let _ = git_capture(&repository_root, &back);
+            let _ = relock_old(self);
+            return Err(GitError::git_unavailable(message));
+        }
+        let lock_reason = braid_core::ports::worktree_lock_reason(&request.workspace_id);
+        if let Err(error) = self.lock_checkout(&repository_root, &worktree_path, &lock_reason) {
+            let _ = git_capture(
+                &repository_root,
+                &args(&["branch", "-m", "--", &branch_name, &request.branch_name]),
+            );
+            let mut back = args(&["worktree", "move"]);
+            back.push(worktree_path.to_string_lossy().into_owned());
+            back.push(canonical.to_string_lossy().into_owned());
+            let _ = git_capture(&repository_root, &back);
+            let _ = relock_old(self);
+            return Err(error);
+        }
+        self.remember_repository(&request.project_id, &repository_root);
+        Ok(WorktreeRenameOutcome {
+            branch_name,
+            worktree_path,
         })
     }
 
@@ -1646,6 +1795,13 @@ impl GitWorkspacePort for GitWorkspace {
         request: WorktreeReopenRequest,
     ) -> Result<WorktreeReopenOutcome, PortError> {
         Ok(self.reopen_worktree_inner(request).await?)
+    }
+
+    async fn rename_worktree(
+        &self,
+        request: WorktreeRenameRequest,
+    ) -> Result<WorktreeRenameOutcome, PortError> {
+        Ok(self.rename_worktree_inner(request).await?)
     }
 
     async fn remove_worktree(

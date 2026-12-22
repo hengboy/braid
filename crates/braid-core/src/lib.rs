@@ -24,6 +24,7 @@ pub mod subagent_files;
 pub mod testing;
 pub mod text;
 pub mod trust;
+pub mod worktree_naming;
 
 pub use config::HostConfig;
 

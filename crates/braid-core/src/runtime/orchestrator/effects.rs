@@ -296,3 +296,108 @@ impl EffectHandler for SyncPullRequestsHandler {
         })
     }
 }
+
+/// Outbox effect that asks the thread's provider for a readable branch name and hands it to the
+/// actor. The placeholder check runs here again so a turn that completed after an earlier rename
+/// never triggers a second rename.
+pub(super) struct GenBranchNameHandler {
+    pub handle: tokio::runtime::Handle,
+    pub storage: Storage,
+    pub requests: mpsc::Sender<RuntimeRequest>,
+    pub providers: Arc<dyn ProviderRegistry>,
+    pub timeout: Duration,
+}
+
+impl EffectHandler for GenBranchNameHandler {
+    fn handle(&self, payload: &Value, _heartbeat: &Heartbeat) -> Result<(), String> {
+        let thread_id = payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "gen_branch_name payload has no thread_id".to_owned())?
+            .to_owned();
+        let user_message = payload
+            .get("user_message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let assistant_message = payload
+            .get("assistant_message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let storage = self.storage.clone();
+        let requests = self.requests.clone();
+        let providers = self.providers.clone();
+        let timeout = self.timeout;
+        self.handle.block_on(async move {
+            let Some(thread) = storage
+                .get_thread(&thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            let Some(workspace) = storage
+                .get_workspace(&thread.workspace_id)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            if workspace.kind != braid_protocol::domain::WorkspaceKind::Worktree
+                || workspace.status != braid_protocol::domain::WorkspaceStatus::Active
+                || !is_placeholder_branch_name(&thread_id, &workspace.branch_name)
+            {
+                return Ok(());
+            }
+            let Some(provider) = providers.get(&thread.provider) else {
+                return Ok(());
+            };
+            let prompt = branch_name_prompt(&user_message, Some(&assistant_message));
+            let request = LightweightRequest {
+                kind: LightweightKind::BranchName,
+                prompt,
+                model: Some(thread.model.clone()),
+                timeout,
+            };
+            let generated =
+                match tokio::time::timeout(timeout, provider.generate_lightweight(request)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            %thread_id,
+                            provider = %thread.provider,
+                            %error,
+                            "generating a branch name failed"
+                        );
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        tracing::warn!(%thread_id, "generating a branch name timed out");
+                        return Ok(());
+                    }
+                };
+            let Some(proposed_branch) = normalize_branch_name(&generated) else {
+                tracing::warn!(
+                    %thread_id,
+                    generated = %generated,
+                    "model did not return a usable branch name"
+                );
+                return Ok(());
+            };
+            let (reply, response) = oneshot::channel();
+            requests
+                .send(RuntimeRequest::WorktreeRenameReady {
+                    thread_id,
+                    proposed_branch,
+                    reply,
+                })
+                .await
+                .map_err(|_| "runtime stopped before applying the branch name".to_owned())?;
+            response
+                .await
+                .map_err(|_| "runtime stopped before applying the branch name".to_owned())?
+                .map_err(|error| error.to_string())
+        })
+    }
+}

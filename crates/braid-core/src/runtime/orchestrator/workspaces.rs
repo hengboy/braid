@@ -194,6 +194,111 @@ impl Actor {
         })
     }
 
+    /// Apply a model-generated readable name to a placeholder worktree while its thread is idle.
+    ///
+    /// The Git port adds a numeric suffix when the branch or directory is taken. The workspace row
+    /// and its watcher move together only after the Git rename succeeds; failures leave the
+    /// placeholder in place so a later completed turn can try again.
+    pub(super) async fn apply_generated_worktree_branch(
+        &self,
+        thread_id: &str,
+        proposed_branch: &str,
+    ) -> Result<(), CoreError> {
+        let Some(thread) = self.storage.get_thread(thread_id).await? else {
+            return Ok(());
+        };
+        if thread.status != ThreadStatus::Idle || thread.archived_at.is_some() {
+            return Ok(());
+        }
+        let Some(workspace) = self.storage.get_workspace(&thread.workspace_id).await? else {
+            return Ok(());
+        };
+        if workspace.kind != WorkspaceKind::Worktree
+            || workspace.status != WorkspaceStatus::Active
+            || !crate::worktree_naming::is_placeholder_branch_name(
+                thread_id,
+                &workspace.branch_name,
+            )
+        {
+            return Ok(());
+        }
+        if self.bus.buffer_for(thread_id).is_some() {
+            return Ok(());
+        }
+        let repository_root: Option<String> =
+            sqlx::query_scalar("SELECT root_path FROM proj_projects WHERE project_id = ?")
+                .bind(&workspace.project_id)
+                .fetch_optional(self.storage.read_pool())
+                .await?;
+        let Some(repository_root) = repository_root else {
+            return Ok(());
+        };
+        let renamed = match self
+            .ports
+            .git
+            .rename_worktree(WorktreeRenameRequest {
+                project_id: workspace.project_id.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                repository_root: PathBuf::from(repository_root),
+                worktree_path: PathBuf::from(&workspace.worktree_path),
+                branch_name: workspace.branch_name.clone(),
+                proposed_branch: proposed_branch.to_owned(),
+            })
+            .await
+        {
+            Ok(renamed) => renamed,
+            Err(error) => {
+                tracing::warn!(
+                    %thread_id,
+                    workspace_id = %workspace.workspace_id,
+                    %error,
+                    "renaming a worktree failed"
+                );
+                return Ok(());
+            }
+        };
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE proj_workspaces SET branch_name = ?, worktree_path = ?, updated_at = ? \
+             WHERE workspace_id = ? AND branch_name = ? AND status = 'active'",
+        )
+        .bind(&renamed.branch_name)
+        .bind(renamed.worktree_path.to_string_lossy().into_owned())
+        .bind(now)
+        .bind(&workspace.workspace_id)
+        .bind(&workspace.branch_name)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(());
+        }
+        transaction.commit().await.map_err(CoreError::Storage)?;
+        let mut active = workspace;
+        active.branch_name = renamed.branch_name;
+        active.worktree_path = renamed.worktree_path.to_string_lossy().into_owned();
+        active.updated_at = now;
+        self.publish_notices(vec![WorkspaceNotice {
+            workspace_id: active.workspace_id.clone(),
+            event: ServerEvent::WorkspaceUpdated {
+                workspace: active.clone(),
+            },
+        }])
+        .await;
+        self.execute(vec![
+            Action::UnwatchWorkspace {
+                workspace_id: active.workspace_id.clone(),
+            },
+            Action::WatchWorkspace {
+                workspace_id: active.workspace_id.clone(),
+                path: PathBuf::from(&active.worktree_path),
+            },
+        ])
+        .await;
+        Ok(())
+    }
+
     /// Start an explicit reopen command; Git and terminal work settles back to the actor.
     pub(super) async fn handle_workspace_reopen_command(
         &self,

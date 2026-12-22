@@ -15,6 +15,7 @@ pub mod claude_cli;
 pub mod codex;
 pub mod executable;
 pub mod extensions;
+pub mod lightweight;
 pub mod maintenance;
 pub mod opencode;
 pub mod process;

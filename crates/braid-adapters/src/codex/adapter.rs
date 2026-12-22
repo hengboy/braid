@@ -979,6 +979,13 @@ impl ProviderAdapter for CodexAdapter {
 
     /// Terminates every tracked child bound to `session_id`, active or idle, without waiting for
     /// the idle reaper.
+    async fn generate_lightweight(
+        &self,
+        request: braid_core::ports::LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        crate::lightweight::generate_via_turn(self, request).await
+    }
+
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         for runtime in self.turns.take_session(Some(session_id)) {
             runtime.monitor.cancel();

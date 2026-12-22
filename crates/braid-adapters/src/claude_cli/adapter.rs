@@ -1241,6 +1241,13 @@ impl ProviderAdapter for ClaudeCliAdapter {
         Ok(())
     }
 
+    async fn generate_lightweight(
+        &self,
+        request: braid_core::ports::LightweightRequest,
+    ) -> Result<String, AdapterError> {
+        crate::lightweight::generate_via_turn(self, request).await
+    }
+
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         // A finished turn leaves its child running so the provider session keeps its writer lock
         // until the next resume; an explicit close must therefore terminate idle turns too.
