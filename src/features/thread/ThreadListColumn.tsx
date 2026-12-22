@@ -131,8 +131,11 @@ export type ThreadListColumnProps = {
   archivedThreads?: Thread[];
   /** Locally committed archived rows when the host has no archive route. */
   storedArchivedThreads?: Thread[];
-  /** Thread ids whose last run finished and whose card has not been opened. */
-  doneThreadIds?: ReadonlySet<string>;
+  /**
+   * Thread ids whose last run finished and whose card has not been opened,
+   * keyed to their completion time in epoch milliseconds.
+   */
+  doneThreadTimes?: Readonly<Record<string, number>>;
   /** Thread ids whose turn ended but still have a running background task. */
   backgroundRunningThreadIds?: ReadonlySet<string>;
   /** Thread ids carrying browser-local unsent composer text. */
@@ -203,12 +206,14 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * for one fixed Pinned section outside the scroll area, above the projects
  * heading, newest pin first. Remaining active conversations are grouped under
  * collapsible project headers (with No Project
- * last only when non-empty) and ordered newest-first within each group.
+ * last only when non-empty); within each group non-done conversations keep
+ * newest-creation order and done conversations follow ordered by newest
+ * completion, so opening or refreshing a conversation never reshuffles it.
  * In-flight conversations and the conversations a host restart interrupted
- * stay inside their own project group in the same newest-activity order as
- * every other conversation, so an in-flight run never leaves the project the
- * reader is watching. Grouped cards omit the redundant project label while
- * cross-project Pinned cards retain full three-row cards and Archived rows collapse to one
+ * stay inside their own project group in that same order, so an in-flight run
+ * never leaves the project the reader is watching. Grouped cards omit the
+ * redundant project label while cross-project Pinned cards retain full
+ * three-row cards and Archived rows collapse to one
  * compact title row that still carries the in-flight running mark beside the
  * agent marks; every card's hover detail card shows its project, host, branch
  * and separate Model and Reasoning effort rows.
@@ -239,7 +244,7 @@ export function ThreadListColumn({
   noProjectProject,
   archivedThreads,
   storedArchivedThreads,
-  doneThreadIds,
+  doneThreadTimes,
   backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
@@ -340,8 +345,8 @@ export function ThreadListColumn({
   }, [flatThreads, workspacesById]);
 
   const projectGroups = useMemo(
-    () => buildProjectGroups(displayProjects, flatThreads, t),
-    [displayProjects, flatThreads, t, language],
+    () => buildProjectGroups(displayProjects, flatThreads, t, doneThreadTimes),
+    [displayProjects, flatThreads, t, language, doneThreadTimes],
   );
 
   const allActiveThreads = useMemo(
@@ -488,7 +493,7 @@ export function ThreadListColumn({
         nowMs={nowMs}
         statusDot={statusDot(thread)}
         errorHint={errorHints[thread.thread_id] ?? null}
-        done={doneThreadIds?.has(thread.thread_id) ?? false}
+        done={doneThreadTimes?.[thread.thread_id] !== undefined}
         backgroundRunning={
           backgroundRunningThreadIds?.has(thread.thread_id) ?? false
         }

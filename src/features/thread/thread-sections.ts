@@ -15,7 +15,10 @@ export const ARCHIVED_PAGE_SIZE = 25;
 export type ProjectGroup = {
   projectId: string;
   name: string;
-  /** Every non-archived, non-pinned thread of the project, newest first. */
+  /**
+   * Every non-archived, non-pinned thread of the project: non-done rows by
+   * newest creation first, then done rows by newest completion first.
+   */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
   count: number;
@@ -144,6 +147,63 @@ export function newestFirst(threads: Thread[]): Thread[] {
 }
 
 /**
+ * UUIDv7 epoch-millisecond timestamp carried by the identifier's first 48
+ * bits, or 0 for identifiers that do not encode a creation time.
+ */
+function threadCreatedAtMillis(threadId: string): number {
+  const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7/i.exec(threadId);
+  if (!match) {
+    return 0;
+  }
+  return Number.parseInt(`${match[1]}${match[2]}`, 16) || 0;
+}
+
+/**
+ * Newest creation first, independent of activity, so opening or refreshing a
+ * conversation never reshuffles its project's rows. Non-UUIDv7 identifiers
+ * carry no creation time and keep their arrival order.
+ */
+export function newestCreatedFirst(threads: Thread[]): Thread[] {
+  return [...threads].sort((left, right) => {
+    const leftCreated = threadCreatedAtMillis(left.thread_id);
+    const rightCreated = threadCreatedAtMillis(right.thread_id);
+    if (leftCreated !== rightCreated) {
+      return rightCreated - leftCreated;
+    }
+    if (leftCreated === 0 || left.thread_id === right.thread_id) {
+      return 0;
+    }
+    return left.thread_id < right.thread_id ? 1 : -1;
+  });
+}
+
+/**
+ * Orders one project group: conversations without a completion mark keep
+ * newest-creation order, followed by done conversations ordered by newest
+ * completion time.
+ */
+export function orderProjectThreads(
+  threads: Thread[],
+  doneThreadTimes?: Readonly<Record<string, number>>,
+): Thread[] {
+  const active: Thread[] = [];
+  const done: Thread[] = [];
+  for (const thread of threads) {
+    if (doneThreadTimes?.[thread.thread_id] !== undefined) {
+      done.push(thread);
+    } else {
+      active.push(thread);
+    }
+  }
+  done.sort(
+    (left, right) =>
+      (doneThreadTimes?.[right.thread_id] ?? 0) -
+      (doneThreadTimes?.[left.thread_id] ?? 0),
+  );
+  return [...newestCreatedFirst(active), ...done];
+}
+
+/**
  * Orders the one global Pinned list with the newest pin first, then newest
  * activity for rows that share a pin timestamp.
  */
@@ -269,11 +329,12 @@ function projectGroup(
   projectId: string,
   name: string,
   rows: Thread[],
+  doneThreadTimes?: Readonly<Record<string, number>>,
 ): ProjectGroup {
   return {
     projectId,
     name,
-    threads: newestFirst(rows),
+    threads: orderProjectThreads(rows, doneThreadTimes),
     count: rows.length,
     statusDot: highestPriorityDot(rows),
   };
@@ -284,12 +345,14 @@ function projectGroup(
  * listed conversations. Archived rows leave their project for one global
  * archived list, pinned rows leave their project for one top-most pinned list,
  * in-flight and restart-interrupted rows stay under their own project, and No
- * Project sorts last. Each project keeps its threads newest-activity-first.
+ * Project sorts last. Each project keeps its non-done threads newest-creation
+ * first and its done threads newest-completion first.
  */
 export function buildProjectGroups(
   projects: Project[],
   threads: Thread[],
   t?: Translate,
+  doneThreadTimes?: Readonly<Record<string, number>>,
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const pinned: Thread[] = [];
@@ -319,6 +382,7 @@ export function buildProjectGroups(
         project.project_id,
         projectName(project.project_id, project.name || undefined, t),
         byProject.get(project.project_id) ?? [],
+        doneThreadTimes,
       ),
     );
   }
@@ -330,6 +394,7 @@ export function buildProjectGroups(
         NO_PROJECT_ID,
         projectName(NO_PROJECT_ID, undefined, t),
         scratchRows,
+        doneThreadTimes,
       ),
     );
   }

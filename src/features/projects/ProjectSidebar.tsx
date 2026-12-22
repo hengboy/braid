@@ -59,8 +59,11 @@ export type ProjectSidebarProps = {
   /** Archived threads across every project and the hidden scratch space. */
   archivedThreads?: Thread[];
   storedArchivedThreads?: Thread[];
-  /** Thread ids whose last run finished and whose card has not been opened. */
-  doneThreadIds?: ReadonlySet<string>;
+  /**
+   * Thread ids whose last run finished and whose card has not been opened,
+   * keyed to their completion time in epoch milliseconds.
+   */
+  doneThreadTimes?: Readonly<Record<string, number>>;
   /** Thread ids whose turn ended but still have a running background task. */
   backgroundRunningThreadIds?: ReadonlySet<string>;
   /** Thread ids carrying browser-local unsent composer text. */
@@ -120,7 +123,7 @@ export function ProjectSidebar({
   noProjectProject,
   archivedThreads,
   storedArchivedThreads,
-  doneThreadIds,
+  doneThreadTimes,
   backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
@@ -335,7 +338,7 @@ export function ProjectSidebar({
         noProjectProject={noProjectProject}
         archivedThreads={archivedThreads}
         storedArchivedThreads={storedArchivedThreads}
-        doneThreadIds={doneThreadIds}
+        doneThreadTimes={doneThreadTimes}
         backgroundRunningThreadIds={backgroundRunningThreadIds}
         draftThreadIds={draftThreadIds}
         onDismissMergeConflict={onDismissMergeConflict}

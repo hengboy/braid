@@ -249,7 +249,7 @@ describe("Braid workbench app flow — part 1", () => {
     );
     const cards = sidebar.querySelectorAll("[data-thread-card]");
     // The in-flight row stays under its own project group in the same
-    // newest-activity order as every other project conversation.
+    // newest-creation order as every other project conversation.
     expect([...cards].map((card) => card.getAttribute("aria-label"))).toEqual([
       "Alpha one",
       "Alpha two",
@@ -451,19 +451,19 @@ describe("Braid workbench app flow — part 1", () => {
     );
   });
 
-  it("renders conversations newest first and selects the newest by default", async () => {
+  it("renders conversations newest-created first and selects the newest by default", async () => {
     const oldest = thread({
-      thread_id: "thread-old",
+      thread_id: "018f0b6e-1c00-7000-8000-000000000001",
       title: "Oldest",
       updated_at: 100,
     });
     const middle = thread({
-      thread_id: "thread-middle",
+      thread_id: "018f0b6e-1c01-7000-8000-000000000002",
       title: "Middle",
       updated_at: 200,
     });
     const newest = thread({
-      thread_id: "thread-newest",
+      thread_id: "018f0b6e-1c02-7000-8000-000000000003",
       title: "Newest",
       updated_at: 300,
     });

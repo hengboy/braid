@@ -918,10 +918,6 @@ function AppContent({
   );
   const { marksByHost, markSeen } = useThreadCompletion(completionHosts);
   const hostCompletionMarks = marksByHost[hostId];
-  const doneThreadIds = useMemo(
-    () => new Set(Object.keys(hostCompletionMarks ?? {})),
-    [hostCompletionMarks],
-  );
   // A finished turn whose background tasks are still running keeps its card's
   // running mark instead of Done until the last task ends; the host status and
   // sidebar group stay untouched.
@@ -3270,7 +3266,7 @@ function AppContent({
             noProjectProject={noProjectProject}
             archivedThreads={sidebarArchivedThreads}
             storedArchivedThreads={sidebarStoredArchivedThreads}
-            doneThreadIds={doneThreadIds}
+            doneThreadTimes={hostCompletionMarks}
             backgroundRunningThreadIds={backgroundRunningThreadIds}
             draftThreadIds={draftThreadIds}
             onDismissMergeConflict={dismissMergeConflict}

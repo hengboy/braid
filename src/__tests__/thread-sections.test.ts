@@ -119,9 +119,9 @@ describe("project-grouped thread sections", () => {
 
     expect(result.groups).toHaveLength(1);
     expect(ids(at(result.groups, 0).threads)).toEqual([
+      "run",
       "stopped",
       "ask",
-      "run",
       "failed",
       "idle",
     ]);
@@ -129,7 +129,7 @@ describe("project-grouped thread sections", () => {
     expect(at(result.groups, 0).statusDot).toBe("danger");
   });
 
-  it("orders in-flight conversations inside each project by newest activity", () => {
+  it("orders non-done conversations inside each project by newest creation regardless of activity", () => {
     const older = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
       status: "working",
       updated_at: 900,
@@ -138,7 +138,7 @@ describe("project-grouped thread sections", () => {
       status: "working",
       updated_at: 100,
     });
-    const idle = thread("idle", "proj-a", {
+    const idle = thread("018f0b6e-1bff-7000-8000-000000000000", "proj-a", {
       updated_at: 500,
     });
     const projects = [project("proj-a", "Alpha")];
@@ -148,19 +148,48 @@ describe("project-grouped thread sections", () => {
         at(buildProjectGroups(projects, [older, newer, idle]).groups, 0)
           .threads,
       ),
-    ).toEqual([older.thread_id, "idle", newer.thread_id]);
+    ).toEqual([newer.thread_id, older.thread_id, idle.thread_id]);
 
-    // The project group keeps its existing newest-activity ordering when a
-    // subscription refresh advances one conversation's updated_at.
+    // Opening or refreshing a conversation advances updated_at, but the
+    // creation-ordered project group keeps its arrangement.
     const refreshedNewer = { ...newer, updated_at: 9_000 };
+    const refreshedOlder = { ...older, updated_at: 10_000 };
     expect(
       ids(
         at(
-          buildProjectGroups(projects, [older, refreshedNewer, idle]).groups,
+          buildProjectGroups(projects, [refreshedOlder, refreshedNewer, idle])
+            .groups,
           0,
         ).threads,
       ),
-    ).toEqual([refreshedNewer.thread_id, older.thread_id, "idle"]);
+    ).toEqual([newer.thread_id, older.thread_id, idle.thread_id]);
+  });
+
+  it("orders done conversations after non-done ones by newest completion time", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const oldest = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a");
+    const middle = thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a");
+    const newest = thread("018f0b6e-1c02-7000-8000-000000000003", "proj-a");
+    const doneEarly = thread("018f0b6e-1c03-7000-8000-000000000004", "proj-a");
+    const doneLate = thread("018f0b6e-1c04-7000-8000-000000000005", "proj-a");
+
+    const result = buildProjectGroups(
+      projects,
+      [oldest, doneEarly, middle, doneLate, newest],
+      undefined,
+      {
+        [doneEarly.thread_id]: 1_000,
+        [doneLate.thread_id]: 2_000,
+      },
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      newest.thread_id,
+      middle.thread_id,
+      oldest.thread_id,
+      doneLate.thread_id,
+      doneEarly.thread_id,
+    ]);
   });
 
   it("keeps archived restart-interrupted conversations in Archived only", () => {
@@ -181,14 +210,14 @@ describe("project-grouped thread sections", () => {
   it("collects pinned conversations into one global Pinned list, newest pin first", () => {
     const projects = [project("proj-a", "Alpha"), project("proj-b", "Beta")];
     const result = buildProjectGroups(projects, [
-      thread("older", "proj-a", { updated_at: 100 }),
       thread("newest", "proj-a", { updated_at: 900 }),
-      thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
-      thread("pinned-new", "proj-b", { pinned_at: 500, updated_at: 250 }),
       thread("working", "proj-a", {
         status: "working",
         updated_at: 600,
       }),
+      thread("older", "proj-a", { updated_at: 100 }),
+      thread("pinned-old", "proj-a", { pinned_at: 200, updated_at: 300 }),
+      thread("pinned-new", "proj-b", { pinned_at: 500, updated_at: 250 }),
       thread("pinned-working", "proj-b", {
         status: "working",
         pinned_at: 600,

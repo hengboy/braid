@@ -1554,7 +1554,7 @@ describe("project groups, sections and row interactions", () => {
     const activeIds = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    // In-flight rows stay under their project header in newest-activity order.
+    // In-flight rows stay under their project header in creation order.
     expect(activeIds).toEqual(["a1", "a2", "b1", "s1"]);
     expect(screen.queryByRole("region", { name: "Working" })).toBeNull();
     expect(
@@ -1889,13 +1889,13 @@ describe("project groups, sections and row interactions", () => {
       if (projectId === "proj-a") {
         return [
           arranged({
-            thread_id: "a-old",
+            thread_id: "018f0b6e-1c00-7000-8000-000000000001",
             project_id: "proj-a",
             title: "old-one",
             updated_at: BASE - 200,
           }),
           arranged({
-            thread_id: "a-new",
+            thread_id: "018f0b6e-1c01-7000-8000-000000000002",
             project_id: "proj-a",
             title: "new-alpha",
             updated_at: BASE + 200,
@@ -1905,7 +1905,7 @@ describe("project groups, sections and row interactions", () => {
       if (projectId === "proj-b") {
         return [
           arranged({
-            thread_id: "b-new",
+            thread_id: "018f0b6e-1c02-7000-8000-000000000003",
             project_id: "proj-b",
             title: "new-one",
             updated_at: BASE,
@@ -1915,7 +1915,7 @@ describe("project groups, sections and row interactions", () => {
       if (projectId === "proj-c") {
         return [
           arranged({
-            thread_id: "c-mid",
+            thread_id: "018f0b6e-1c03-7000-8000-000000000004",
             project_id: "proj-c",
             title: "mid-one",
             updated_at: BASE - 100,
@@ -1934,7 +1934,12 @@ describe("project groups, sections and row interactions", () => {
     const renderedOrder = [
       ...list.querySelectorAll("#sidebar-threads-list [data-thread-card]"),
     ].map((row) => row.getAttribute("data-thread-id"));
-    expect(renderedOrder).toEqual(["a-new", "a-old", "b-new", "c-mid"]);
+    expect(renderedOrder).toEqual([
+      "018f0b6e-1c01-7000-8000-000000000002",
+      "018f0b6e-1c00-7000-8000-000000000001",
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "018f0b6e-1c03-7000-8000-000000000004",
+    ]);
     const headerNames = [...list.querySelectorAll("[data-folder-header]")].map(
       (header) => header.getAttribute("aria-label"),
     );
@@ -1947,7 +1952,12 @@ describe("project groups, sections and row interactions", () => {
         header?.querySelector(`[data-project-badge="${projectId}"]`),
       ).not.toBeNull();
     }
-    for (const id of ["a-new", "a-old", "b-new", "c-mid"]) {
+    for (const id of [
+      "018f0b6e-1c01-7000-8000-000000000002",
+      "018f0b6e-1c00-7000-8000-000000000001",
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "018f0b6e-1c03-7000-8000-000000000004",
+    ]) {
       expect(card(id).querySelector("[data-project-badge]")).toBeNull();
       expect(card(id)).not.toHaveTextContent("Local Host");
       expect(card(id).querySelector("[data-agent-logo]")).not.toBeNull();
@@ -2041,7 +2051,7 @@ describe("project groups, sections and row interactions", () => {
       [
         ...list.querySelectorAll("#project-threads-proj-a [data-thread-card]"),
       ].map((row) => row.getAttribute("data-thread-id")),
-    ).toEqual(["run", "ask", "idle"]);
+    ).toEqual(["ask", "idle", "run"]);
     const doneChip = card("run").querySelector(
       '[data-thread-run-state="done"]',
     );
@@ -2412,7 +2422,7 @@ describe("project groups, sections and row interactions", () => {
     );
   });
 
-  it("keeps in-flight project cards in newest-activity order when a run refreshes", async () => {
+  it("keeps project cards in newest-creation order when a run refreshes or is opened", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -2474,11 +2484,11 @@ describe("project groups, sections and row interactions", () => {
           ?.getAttribute("aria-current"),
       ).toBe("true"),
     );
-    // The refreshed activity moves the older run to the top of its project
-    // group, matching every other project conversation's ordering.
-    await waitFor(() => expect(order()).toEqual([olderId, newerId]));
+    // The refreshed activity does not move the older run: project cards keep
+    // their creation order while the conversation is opened.
+    expect(order()).toEqual([newerId, olderId]);
 
-    // A run created afterwards sorts by its own newest activity time.
+    // A conversation created afterwards sorts ahead by its UUIDv7 time.
     const freshId = "018f0b6e-1c02-7000-8000-000000000003";
     act(() => {
       client.store.applyEvent(HOST_ID, {
@@ -2496,7 +2506,7 @@ describe("project groups, sections and row interactions", () => {
         },
       });
     });
-    await waitFor(() => expect(order()).toEqual([freshId, olderId, newerId]));
+    await waitFor(() => expect(order()).toEqual([freshId, newerId, olderId]));
   });
 
   it("keeps a Done mark across a remount until the row is opened", async () => {
@@ -2542,6 +2552,46 @@ describe("project groups, sections and row interactions", () => {
     expect(
       card("run").querySelector('[data-thread-run-state="done"]'),
     ).not.toBeNull();
+  });
+
+  it("orders done cards after active ones by newest completion time", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const activeOlder = "018f0b6e-1c00-7000-8000-000000000001";
+    const activeNewer = "018f0b6e-1c01-7000-8000-000000000002";
+    const doneEarly = "018f0b6e-1c02-7000-8000-000000000003";
+    const doneLate = "018f0b6e-1c03-7000-8000-000000000004";
+    localStorage.setItem(
+      "braid.thread-run-completions",
+      JSON.stringify({
+        [HOST_ID]: {
+          [doneEarly]: BASE + 100,
+          [doneLate]: BASE + 500,
+        },
+      }),
+    );
+    seedRows(client, [
+      arranged({ thread_id: doneEarly, project_id: "proj-a" }),
+      arranged({ thread_id: activeOlder, project_id: "proj-a" }),
+      arranged({ thread_id: doneLate, project_id: "proj-a" }),
+      arranged({ thread_id: activeNewer, project_id: "proj-a" }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card(activeOlder)).not.toBeNull();
+      expect(card(activeNewer)).not.toBeNull();
+      expect(card(doneEarly)).not.toBeNull();
+      expect(card(doneLate)).not.toBeNull();
+    });
+
+    expect(
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual([activeNewer, activeOlder, doneLate, doneEarly]);
   });
 
   it("keeps brand colors on the card agent marks", async () => {
