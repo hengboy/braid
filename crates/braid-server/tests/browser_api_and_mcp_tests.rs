@@ -56,11 +56,13 @@ const BAD_ORIGIN: &str = "https://evil.example";
 const BROWSER_ORIGIN: &str = "http://localhost:65123";
 const BROWSER_PORT: u16 = 65_123;
 
+type ViewportCall = (String, u32, u32, Option<u32>, bool);
+
 #[derive(Default)]
 struct FakeBrowserEngine {
     sessions: Mutex<HashMap<String, BrowserSession>>,
     ignore_cert_sessions: Mutex<HashMap<String, bool>>,
-    viewport_calls: Mutex<Vec<(String, u32, u32, Option<u32>, bool)>>,
+    viewport_calls: Mutex<Vec<ViewportCall>>,
     clear_viewport_calls: Mutex<Vec<String>>,
     touch_calls: Mutex<Vec<(String, bool)>>,
     appearance_calls: Mutex<Vec<(String, BrowserAppearanceMode)>>,

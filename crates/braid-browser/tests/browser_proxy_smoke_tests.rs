@@ -197,18 +197,19 @@ async fn real_chromium_navigation_proxies_external_and_keeps_loopback_direct() {
         "title={:?}",
         response.session
     );
-    let entries = proxy_log.lock().unwrap();
-    let leaked_loopback: Vec<_> = entries[proxied_before..]
-        .iter()
-        .filter(|head| {
-            let lower = head.to_ascii_lowercase();
-            lower.contains("127.0.0.1") || lower.contains("localhost")
-        })
-        .collect();
-    assert!(
-        leaked_loopback.is_empty(),
-        "loopback page must not hit the proxy: {leaked_loopback:?}"
-    );
-    drop(entries);
+    {
+        let entries = proxy_log.lock().unwrap();
+        let leaked_loopback: Vec<_> = entries[proxied_before..]
+            .iter()
+            .filter(|head| {
+                let lower = head.to_ascii_lowercase();
+                lower.contains("127.0.0.1") || lower.contains("localhost")
+            })
+            .collect();
+        assert!(
+            leaked_loopback.is_empty(),
+            "loopback page must not hit the proxy: {leaked_loopback:?}"
+        );
+    }
     service.shutdown().await;
 }
