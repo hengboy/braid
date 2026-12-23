@@ -214,8 +214,9 @@ function mergeHostCompletions(
  * when the thread starts another run, is restart-interrupted, fails into
  * `error` or requires `auth_required`, and `markSeen` clears the local mark and
  * records the host completion timestamp as seen when the conversation is
- * opened. Seen timestamps have no size cap: stale entries are pruned from the
- * current host rows instead. Persisting both maps keeps a reload from
+ * opened (the sidebar still orders the row by its host `completed_at` after the
+ * Done mark clears). Seen timestamps have no size cap: stale entries are pruned
+ * from the current host rows instead. Persisting both maps keeps a reload from
  * resurrecting work the reader already saw.
  */
 export function useThreadCompletion(hosts: CompletionHosts): {

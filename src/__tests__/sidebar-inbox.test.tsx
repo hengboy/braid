@@ -2679,6 +2679,56 @@ describe("project groups, sections and row interactions", () => {
     ).toEqual([activeNewer, activeOlder, doneLate, doneEarly]);
   });
 
+  it("orders opened completed rows by host completion time and hides unstarted drafts", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    const doneEarly = "018f0b6e-1c00-7000-8000-000000000001";
+    const doneLate = "018f0b6e-1c02-7000-8000-000000000003";
+    const draftId = "018f0b6e-1c03-7000-8000-000000000004";
+    localStorage.setItem(
+      "braid.thread-run-completions-seen",
+      JSON.stringify({
+        [HOST_ID]: {
+          [doneEarly]: BASE + 100,
+          [doneLate]: BASE + 500,
+        },
+      }),
+    );
+    seedRows(client, [
+      arranged({
+        thread_id: doneEarly,
+        project_id: "proj-a",
+        title: "Done early",
+        completed_at: BASE + 100,
+      }),
+      arranged({
+        thread_id: doneLate,
+        project_id: "proj-a",
+        title: "Done late",
+        completed_at: BASE + 500,
+      }),
+      arranged({
+        thread_id: draftId,
+        project_id: "proj-a",
+        title: "New Thread",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => {
+      expect(card(doneEarly)).not.toBeNull();
+      expect(card(doneLate)).not.toBeNull();
+    });
+    expect(card(draftId)).toBeNull();
+    expect(
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id")),
+    ).toEqual([doneLate, doneEarly]);
+  });
+
   it("clears a host-completed thread's Done mark and remembers the seen timestamp across remounts", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
