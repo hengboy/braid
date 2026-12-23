@@ -11,24 +11,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  isFrozen,
+  listFixtureIds,
+  messageOf,
+  utcToday,
+} from "./lib/check-util.js";
 
 const root = path.resolve(import.meta.dirname, "..");
 const registryPath = path.join(root, "checks", "registry.json");
 const fixturesDir = path.join(root, "checks", "fixtures");
 const incidentsDir = path.join(root, "checks", "incidents");
 const MAX_BUFFER = 64 * 1024 * 1024;
-
-function utcToday() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function isFrozen(check, today) {
-  return typeof check.frozen_until === "string" && check.frozen_until >= today;
-}
-
-function messageOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function loadRegistry() {
   let parsed;
@@ -56,19 +50,6 @@ function loadRegistry() {
     }
   }
   return { checks: parsed.checks, byId };
-}
-
-function listFixtureIds() {
-  let entries;
-  try {
-    entries = fs.readdirSync(fixturesDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
 }
 
 function listIncidentDirectories() {
@@ -417,7 +398,7 @@ export async function runSuite() {
     incidents: 0,
   };
 
-  const fixtureIds = listFixtureIds();
+  const fixtureIds = listFixtureIds(root);
   for (const fixtureId of fixtureIds) {
     if (!byId.has(fixtureId)) {
       failures.push(

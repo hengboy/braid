@@ -1,6 +1,7 @@
 import { asRecord, type BraidStoreApi } from "@braid/client-runtime";
 import type { Thread } from "@braid/protocol-ts";
 import { useEffect, useRef, useState } from "react";
+import { isRejectedCommandResult } from "@/lib/errors";
 import { useT } from "../lib/i18n";
 import {
   type ArrangementMethod,
@@ -13,16 +14,6 @@ type ArrangementClient = {
   hostId: string;
   store: BraidStoreApi;
 };
-
-/** `runCommand` returns this marker (or a rejected receipt) when the host rejected the command. */
-function commandRejected(result: unknown): boolean {
-  const record = asRecord(result);
-  return (
-    record?.ok === false ||
-    record?.status === "rejected" ||
-    record?.status === "failed"
-  );
-}
 
 export type ThreadArrangements = {
   undoNotice: UndoNotice | null;
@@ -176,7 +167,7 @@ export function useThreadArrangements(input: {
     setUndoNotice(null);
     for (const command of commands) {
       void runCommand({ ...command }).then((result) => {
-        if (!commandRejected(result)) {
+        if (!isRejectedCommandResult(result)) {
           applyArrangement(command.method, command.thread_id);
         }
       });
@@ -233,7 +224,7 @@ export function useThreadArrangements(input: {
   const pinThread = (threadId: string) => {
     void runCommand({ method: "thread_pin", thread_id: threadId }).then(
       (result) => {
-        if (!commandRejected(result)) {
+        if (!isRejectedCommandResult(result)) {
           applyArrangement("thread_pin", threadId);
           queueArrangement("thread_pin", threadId);
         }
@@ -244,7 +235,7 @@ export function useThreadArrangements(input: {
   const unpinThread = (threadId: string) => {
     void runCommand({ method: "thread_unpin", thread_id: threadId }).then(
       (result) => {
-        if (!commandRejected(result)) {
+        if (!isRejectedCommandResult(result)) {
           applyArrangement("thread_unpin", threadId);
           queueArrangement("thread_unpin", threadId);
         }
@@ -255,7 +246,7 @@ export function useThreadArrangements(input: {
   const archiveThread = (threadId: string) => {
     void runCommand({ method: "thread_archive", thread_id: threadId }).then(
       (result) => {
-        if (!commandRejected(result)) {
+        if (!isRejectedCommandResult(result)) {
           applyArrangement("thread_archive", threadId);
           queueArrangement("thread_archive", threadId);
         }
@@ -266,7 +257,7 @@ export function useThreadArrangements(input: {
   const unarchiveThread = (threadId: string) => {
     void runCommand({ method: "thread_unarchive", thread_id: threadId }).then(
       (result) => {
-        if (!commandRejected(result)) {
+        if (!isRejectedCommandResult(result)) {
           applyArrangement("thread_unarchive", threadId);
           queueArrangement("thread_unarchive", threadId);
         }

@@ -17,15 +17,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { messageOf } from "./lib/check-util.js";
 
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const COMMENT_LINE = /^\s*#/;
 const SCISSORS_LINE = /^\s*-{2,}\s*>\s*8\s*-{2,}\s*$/;
 const ZERO_SHA = /^0+$/;
-
-function messageOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /**
  * Return the first non-comment, non-blank line of a commit message, or `null`

@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { listFixtureIds, utcToday } from "./lib/check-util.js";
 
 const REQUIRED_FIELDS = [
   "id",
@@ -87,10 +88,6 @@ class UsageError extends Error {}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function utcToday() {
-  return new Date().toISOString().slice(0, 10);
 }
 
 function isIsoDate(value) {
@@ -1452,20 +1449,6 @@ function parseArgs(argv) {
     }
   }
   return { today };
-}
-
-function listFixtureIds(root) {
-  const directory = path.join(root, "checks", "fixtures");
-  let entries;
-  try {
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
 }
 
 function listUnitTestFiles(root) {

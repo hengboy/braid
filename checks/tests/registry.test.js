@@ -1090,6 +1090,11 @@ test("CLI exits 0 when all wiring files exist and 1 when required files or execu
 
     const scriptCopy = path.join(tempRoot, "scripts", "check-registry.js");
     fs.copyFileSync(CHECK_REGISTRY_SCRIPT, scriptCopy);
+    fs.mkdirSync(path.join(tempRoot, "scripts", "lib"), { recursive: true });
+    fs.copyFileSync(
+      path.resolve(import.meta.dirname, "../../scripts/lib/check-util.js"),
+      path.join(tempRoot, "scripts", "lib", "check-util.js"),
+    );
     fs.writeFileSync(
       path.join(tempRoot, "checks", "registry.json"),
       JSON.stringify(validRegistry(), null, 2),

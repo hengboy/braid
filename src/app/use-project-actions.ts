@@ -14,6 +14,7 @@ import type {
 } from "@braid/protocol-ts";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useRef, useState } from "react";
+import { isRejectedCommandResult } from "@/lib/errors";
 import type { ComposerDraft } from "../features/thread/Composer";
 import { collabTargetsForMessage } from "../features/thread/collab-runs";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
@@ -622,12 +623,7 @@ export function useProjectActions(input: {
             trigger_source: "user_mention",
             targets: collabTargets,
           });
-          const record = asRecord(result);
-          if (
-            record?.ok === false ||
-            record?.status === "rejected" ||
-            record?.status === "failed"
-          ) {
+          if (isRejectedCommandResult(result)) {
             setCommandError(
               failureOf(result, t) ??
                 t("The collaboration run could not be started."),
@@ -746,12 +742,7 @@ export function useProjectActions(input: {
               model: draft.model,
               reasoning_effort: draft.reasoningEffort,
             });
-      const submittedRecord = asRecord(submitted);
-      if (
-        submittedRecord?.ok === false ||
-        submittedRecord?.status === "rejected" ||
-        submittedRecord?.status === "failed"
-      ) {
+      if (isRejectedCommandResult(submitted)) {
         setCommandError(
           failureOf(submitted, t) ??
             describeError(

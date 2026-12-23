@@ -34,6 +34,16 @@ export function failureOr(error: unknown, fallback: string): string {
   return typeof error === "string" && error.length > 0 ? error : fallback;
 }
 
+/** Whether a command result reports rejection or failure. */
+export function isRejectedCommandResult(value: unknown): boolean {
+  const record = asRecord(value);
+  return (
+    record?.ok === false ||
+    record?.status === "rejected" ||
+    record?.status === "failed"
+  );
+}
+
 /**
  * The structured failure a command result carries, if any.
  *

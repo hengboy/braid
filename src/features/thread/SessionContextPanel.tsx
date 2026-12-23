@@ -52,6 +52,7 @@ import {
   backgroundTaskCategoryLabel,
   isHostServiceTask,
 } from "@/lib/background-tasks";
+import { isRejectedCommandResult } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
@@ -309,22 +310,6 @@ function backgroundTaskCommandPreview(
   return command ? command : null;
 }
 
-/**
- * Whether a command result reports that the host refused it, matching the
- * rejection tests `App`'s own command channel applies to a stop request.
- */
-function commandRejected(result: unknown): boolean {
-  if (typeof result !== "object" || result === null) {
-    return false;
-  }
-  const record = result as Record<string, unknown>;
-  return (
-    record.ok === false ||
-    record.status === "rejected" ||
-    record.status === "failed"
-  );
-}
-
 function BackgroundTaskRow({
   task,
   running,
@@ -553,7 +538,7 @@ export function SessionContextPanel({
     const settle = (result: unknown) => {
       // An accepted command stays disabled until the task row itself changes;
       // a refusal, thrown or settled, hands the control back for a retry.
-      if (commandRejected(result)) {
+      if (isRejectedCommandResult(result)) {
         release();
       }
     };

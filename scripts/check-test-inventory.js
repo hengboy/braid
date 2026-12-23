@@ -14,12 +14,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { messageOf } from "./lib/check-util.js";
 
 const MAX_BUFFER = 64 * 1024 * 1024;
-
-function messageOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isNonNegativeInt(value) {
   return Number.isInteger(value) && value >= 0;

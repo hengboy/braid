@@ -191,7 +191,11 @@ import {
   useToolWorkflowState,
   WorktreeResourcesPanel,
 } from "../features/tools";
-import { describeError, failureOf } from "../lib/errors";
+import {
+  describeError,
+  failureOf,
+  isRejectedCommandResult,
+} from "../lib/errors";
 import {
   I18nProvider,
   type Language,
@@ -2878,20 +2882,12 @@ function AppContent({
         );
       }
     }
-    const reject = (result: unknown): boolean => {
-      const record = asRecord(result);
-      return (
-        record?.ok === false ||
-        record?.status === "rejected" ||
-        record?.status === "failed"
-      );
-    };
     try {
       const result = await client.submit({
         ...command,
         command_id: nextCommandId(),
       });
-      const rejected = reject(result);
+      const rejected = isRejectedCommandResult(result);
       if (rejected || command.method === "message_submit") {
         // A send's placeholder lives only for the round trip; the committed
         // turn event owns the real row once the host has accepted it.
