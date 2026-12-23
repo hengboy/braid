@@ -9,8 +9,10 @@ import { formatElapsed } from "@/components/agentic/subagent-row";
 import { Badge } from "@/components/ui/badge";
 import {
   backgroundTaskCategoryLabel,
+  backgroundTaskClassName,
   backgroundTaskSourceLabel,
   backgroundTaskStatusSummary,
+  backgroundTaskWakePolicyLabel,
 } from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -64,8 +66,11 @@ export function BackgroundTaskPane({
   const status = backgroundTaskStatusSummary(task, t);
   const category = backgroundTaskCategoryLabel(task, t);
   const source = backgroundTaskSourceLabel(task.source, t);
+  const taskClass = backgroundTaskClassName(task.class, t);
+  const wakePolicy = backgroundTaskWakePolicyLabel(task.wake_policy, t);
   const command = task.command?.trim() ?? "";
   const cwd = task.cwd?.trim() ?? "";
+  const serviceUrl = task.service_url?.trim() ?? "";
   const outputText = task.output_preview ?? "";
   const hasOutput = outputText.trim().length > 0;
   const defaultView: OutputView =
@@ -108,6 +113,19 @@ export function BackgroundTaskPane({
               >
                 {category}
               </Badge>
+              <Badge
+                tone="neutral"
+                data-testid="background-task-class"
+                className="px-1.5 py-0 text-[0.6rem]"
+              >
+                {taskClass}
+              </Badge>
+              <span
+                data-testid="background-task-wake-policy"
+                className="text-[0.7rem] text-muted-foreground"
+              >
+                {wakePolicy}
+              </span>
               <span
                 data-testid="background-task-elapsed"
                 className="text-[0.7rem] text-muted-foreground tabular-nums"
@@ -121,6 +139,15 @@ export function BackgroundTaskPane({
                 {source}
               </span>
             </div>
+            {serviceUrl ? (
+              <p
+                data-testid="background-task-service-url"
+                title={serviceUrl}
+                className="mt-1 min-w-0 truncate font-mono text-[0.7rem] text-muted-foreground"
+              >
+                {serviceUrl}
+              </p>
+            ) : null}
           </div>
         </div>
 

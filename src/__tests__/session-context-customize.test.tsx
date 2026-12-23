@@ -76,6 +76,10 @@ const backgroundTask: BackgroundTaskSummary = {
   output_truncated: false,
   returned_to_session: false,
   can_cancel: false,
+  class: "task",
+  wake_policy: "on_completion",
+  service_url: null,
+  service_ready: false,
   started_at: 1,
   updated_at: 2,
 };

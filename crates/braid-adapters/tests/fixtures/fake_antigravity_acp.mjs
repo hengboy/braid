@@ -356,6 +356,38 @@ rl.on("line", async (line) => {
       return;
     }
 
+    const serviceCommandWaitMs = envMs("FAKE_AGY_SERVICE_COMMAND_WAIT_MS");
+    if (serviceCommandWaitMs > 0) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-svc",
+        name: "run_command",
+        title: "pnpm dev",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { CommandLine: "pnpm dev" },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-svc-ack",
+        content: { type: "text", text: "service command started" },
+      });
+      await sleep(serviceCommandWaitMs);
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-svc",
+        status: "completed",
+        rawOutput: { output: "ready", exit_code: 0 },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-svc-done",
+        content: { type: "text", text: "service command done" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
     const subagentWaitMs = envMs("FAKE_AGY_SUBAGENT_WAIT_MS");
     if (subagentWaitMs > 0) {
       update({

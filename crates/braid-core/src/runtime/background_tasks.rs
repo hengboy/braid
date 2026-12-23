@@ -7,7 +7,8 @@
 //! before it can reach SQLite or the wire.
 
 use braid_protocol::domain::{
-    BackgroundTaskKind, BackgroundTaskStatus, ToolCallCategory, ToolCallStatus,
+    BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskWakePolicy,
+    ToolCallCategory, ToolCallStatus,
 };
 use serde_json::Value;
 
@@ -95,6 +96,10 @@ pub struct TaskCandidate {
     pub command: Option<String>,
     /// Working directory the provider declared, when any.
     pub cwd: Option<String>,
+    /// How the tracked work relates to the work that spawned it.
+    pub class: BackgroundTaskClass,
+    /// Which cross-turn wake this task may trigger.
+    pub wake_policy: BackgroundTaskWakePolicy,
 }
 
 /// Classify one tool call into a background task candidate.
@@ -107,19 +112,98 @@ pub fn classify_tool_call(name: &str, input: &Value) -> Option<TaskCandidate> {
         return None;
     }
     let facts = command_facts(input)?;
+    classify_facts(&facts)
+}
+
+/// Classify a shell command as if the provider started it in the background.
+///
+/// Service commands keep their [`BackgroundTaskClass::Service`] classification; every other
+/// non-empty command becomes a plain [`BackgroundTaskKind::ProviderJob`] candidate.
+pub fn classify_command_text(command: &str, cwd: Option<&str>) -> Option<TaskCandidate> {
+    let facts = CommandFacts {
+        command: command.to_owned(),
+        cwd: cwd.map(str::to_owned),
+        run_in_background: true,
+    };
+    classify_facts(&facts)
+}
+
+/// Whether one shell command launches a local service.
+pub fn command_is_service(command: &str) -> bool {
+    classify_command_text(command, None)
+        .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service)
+}
+
+/// Wake policy of a task derived from its command text.
+pub fn wake_policy_for_command(command: Option<&str>) -> BackgroundTaskWakePolicy {
+    match command {
+        Some(command) if command_is_service(command) => BackgroundTaskWakePolicy::NotifyOnly,
+        _ => BackgroundTaskWakePolicy::OnCompletion,
+    }
+}
+
+fn classify_facts(facts: &CommandFacts) -> Option<TaskCandidate> {
     let core = core_words(&facts.command);
     let first_word = core.first()?;
     let executable = executable_name(first_word);
     match specific_class(first_word, &executable, &core[1..]) {
-        Some((kind, title)) => Some(task_candidate(kind, title, None, &facts)),
+        Some((kind, title)) => Some(task_candidate(kind, title, None, facts)),
         None if facts.run_in_background => Some(task_candidate(
             BackgroundTaskKind::ProviderJob,
             &shell_title(&executable),
             Some("Background"),
-            &facts,
+            facts,
         )),
         None => None,
     }
+}
+
+/// Extract the first local service URL (`http://localhost:<port>`, `http://127.0.0.1:<port>` or
+/// `http://0.0.0.0:<port>`) from provider output, trimming surrounding punctuation.
+pub fn service_url_from_output(text: &str) -> Option<String> {
+    for (index, _) in text.match_indices("http://") {
+        let Some(token) = service_url_token(&text[index..]) else {
+            continue;
+        };
+        if is_local_service_url(token) {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn service_url_token(tail: &str) -> Option<&str> {
+    let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let token = tail[..end].trim_end_matches(|character: char| {
+        matches!(
+            character,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
+        )
+    });
+    (!token.is_empty()).then_some(token)
+}
+
+fn is_local_service_url(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("http://") else {
+        return false;
+    };
+    let Some((host, after_host)) = rest.split_once(':') else {
+        return false;
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0") {
+        return false;
+    }
+    let port_end = after_host
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(after_host.len());
+    if port_end == 0 {
+        return false;
+    }
+    let remainder = &after_host[port_end..];
+    remainder.is_empty()
+        || remainder.starts_with('/')
+        || remainder.starts_with('?')
+        || remainder.starts_with('#')
 }
 
 /// Semantic title of an explicitly backgrounded plain command, named by its executable.
@@ -216,12 +300,24 @@ fn task_candidate(
     badge: Option<&str>,
     facts: &CommandFacts,
 ) -> TaskCandidate {
+    let (class, wake_policy) = match kind {
+        BackgroundTaskKind::LocalService => (
+            BackgroundTaskClass::Service,
+            BackgroundTaskWakePolicy::NotifyOnly,
+        ),
+        _ => (
+            BackgroundTaskClass::Task,
+            BackgroundTaskWakePolicy::OnCompletion,
+        ),
+    };
     TaskCandidate {
         kind,
         badge: badge.map(str::to_owned),
         title: bounded_title(title),
         command: Some(bounded_command(&facts.command).0),
         cwd: facts.cwd.clone(),
+        class,
+        wake_policy,
     }
 }
 
@@ -821,6 +917,84 @@ mod tests {
     fn shell_title_falls_back_without_an_executable() {
         assert_eq!(shell_title(""), "Shell");
         assert_eq!(shell_title("sleep"), "Shell · sleep");
+    }
+
+    #[test]
+    fn candidates_carry_class_and_wake_policy() {
+        let service = classify("pnpm dev").unwrap();
+        assert_eq!(service.class, BackgroundTaskClass::Service);
+        assert_eq!(service.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+
+        let cli = classify("codex exec 'build it'").unwrap();
+        assert_eq!(cli.class, BackgroundTaskClass::Task);
+        assert_eq!(cli.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+
+        let background = classify_tool_call(
+            "bash",
+            &json!({ "command": "sleep 600", "run_in_background": true }),
+        )
+        .unwrap();
+        assert_eq!(background.class, BackgroundTaskClass::Task);
+        assert_eq!(
+            background.wake_policy,
+            BackgroundTaskWakePolicy::OnCompletion
+        );
+    }
+
+    #[test]
+    fn command_helpers_distinguish_services_from_plain_commands() {
+        for command in ["npm run dev", "pnpm dev", "python3 -m http.server 8080"] {
+            assert!(command_is_service(command), "{command}");
+            assert_eq!(
+                wake_policy_for_command(Some(command)),
+                BackgroundTaskWakePolicy::NotifyOnly
+            );
+        }
+        for command in ["pnpm verify", "npm run build"] {
+            assert!(!command_is_service(command), "{command}");
+            assert_eq!(
+                wake_policy_for_command(Some(command)),
+                BackgroundTaskWakePolicy::OnCompletion
+            );
+        }
+        assert_eq!(
+            wake_policy_for_command(None),
+            BackgroundTaskWakePolicy::OnCompletion
+        );
+        let candidate = classify_command_text("pnpm verify", Some("/repo")).unwrap();
+        assert_eq!(candidate.kind, BackgroundTaskKind::ProviderJob);
+        assert_eq!(candidate.class, BackgroundTaskClass::Task);
+        assert_eq!(candidate.cwd.as_deref(), Some("/repo"));
+    }
+
+    #[test]
+    fn service_url_from_output_extracts_first_local_url_and_trims_punctuation() {
+        assert_eq!(
+            service_url_from_output("Local: http://localhost:5173/").as_deref(),
+            Some("http://localhost:5173/")
+        );
+        assert_eq!(
+            service_url_from_output("ready at (http://127.0.0.1:3000).").as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(
+            service_url_from_output("http://example.com:80 then http://0.0.0.0:8080/path")
+                .as_deref(),
+            Some("http://0.0.0.0:8080/path")
+        );
+        assert_eq!(
+            service_url_from_output("Network: <http://localhost:8080/>").as_deref(),
+            Some("http://localhost:8080/")
+        );
+        for text in [
+            "no url here",
+            "https://localhost:5173/",
+            "http://example.com:8080",
+            "http://localhost",
+            "http://localhost:abc",
+        ] {
+            assert_eq!(service_url_from_output(text), None, "{text}");
+        }
     }
 
     #[test]

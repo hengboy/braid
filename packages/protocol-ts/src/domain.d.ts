@@ -35,6 +35,11 @@ export type Activity = { activity_id: string, thread_id: string, turn_id: string
 export type ActivityKind = "tool_call" | "file_change" | "approval" | "user_question" | "auth_required" | "checkpoint" | "checkpoint_skipped_files_warning" | "handoff" | "worktree_setup" | "context_compaction" | "fork" | "system" | "error" | "unknown";
 
 /**
+ * How a background task relates to the work that spawned it.
+ */
+export type BackgroundTaskClass = "service" | "task" | "host_service" | "unknown";
+
+/**
  * The family of work a background task represents.
  */
 export type BackgroundTaskKind = "cli_delegation" | "script" | "verification" | "provider_job" | "long_running_command" | "local_service" | "unknown";
@@ -42,7 +47,7 @@ export type BackgroundTaskKind = "cli_delegation" | "script" | "verification" | 
 /**
  * Where a background task was observed.
  */
-export type BackgroundTaskSource = "provider_tool" | "provider_job" | "unknown";
+export type BackgroundTaskSource = "provider_tool" | "provider_job" | "host_service" | "unknown";
 
 /**
  * Lifecycle of one background task.
@@ -56,7 +61,12 @@ export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancell
  * for the wire: command and preview are truncated, while the complete output stays addressable
  * through `output_blob_sha256`.
  */
-export type BackgroundTaskSummary = { task_id: string, thread_id: string, turn_id: string, turn_ordinal?: number | null, kind: BackgroundTaskKind, source: BackgroundTaskSource, status: BackgroundTaskStatus, title: string, badge?: string | null, command?: string | null, cwd?: string | null, output_preview?: string | null, output_blob_sha256?: string | null, output_truncated: boolean, exit_code?: number | null, returned_to_session: boolean, can_cancel: boolean, started_at: number, finished_at?: number | null, updated_at: number, };
+export type BackgroundTaskSummary = { task_id: string, thread_id: string, turn_id: string, turn_ordinal?: number | null, kind: BackgroundTaskKind, source: BackgroundTaskSource, status: BackgroundTaskStatus, title: string, badge?: string | null, command?: string | null, cwd?: string | null, output_preview?: string | null, output_blob_sha256?: string | null, output_truncated: boolean, exit_code?: number | null, returned_to_session: boolean, can_cancel: boolean, class: BackgroundTaskClass, wake_policy: BackgroundTaskWakePolicy, service_url?: string | null, service_ready: boolean, started_at: number, finished_at?: number | null, updated_at: number, };
+
+/**
+ * Which cross-turn wake a background task may trigger.
+ */
+export type BackgroundTaskWakePolicy = "never" | "notify_only" | "on_completion" | "on_failure" | "unknown";
 
 /**
  * Provider-reported context compaction, persisted as a divider rather than tool work.

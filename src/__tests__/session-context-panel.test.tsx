@@ -2349,6 +2349,8 @@ describe("session context panel", () => {
         backgroundTaskSummary({
           task_id: "bg-local",
           kind: "local_service",
+          class: "service",
+          wake_policy: "notify_only",
           title: "Service · dev",
           badge: null,
           command: "pnpm dev",
@@ -2377,6 +2379,79 @@ describe("session context panel", () => {
       within(scroll).getByTestId("background-task-category"),
     ).toHaveTextContent("Local service");
     expect(scroll).toHaveTextContent("$ pnpm dev");
+  });
+
+  it("folds host services behind a collapsed group and opens them in the workbench", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const now = Date.now();
+    seedOpenThread(client, {
+      turns: [usageTurn()],
+      backgroundTasks: [
+        backgroundTaskSummary({
+          task_id: "bg-host-service",
+          kind: "local_service",
+          class: "host_service",
+          source: "host_service",
+          wake_policy: "notify_only",
+          service_ready: true,
+          service_url: "http://127.0.0.1:4311",
+          title: "Host service · api",
+          badge: null,
+          command: "pnpm api",
+          status: "running",
+          started_at: now - 5_000,
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    const group = within(panel).getByTestId("session-context-host-services");
+    expect(group).toHaveClass("border-t");
+    const toggle = within(panel).getByTestId(
+      "session-context-host-services-toggle",
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Host services (1)");
+    expect(
+      panel.querySelector(
+        '[data-session-context-running-bg-task="bg-host-service"]',
+      ),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-host-services-list"),
+    ).toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const list = within(panel).getByTestId(
+      "session-context-host-services-list",
+    );
+    expect(list).toHaveAttribute("aria-label", "Host services");
+    const row = list.querySelector(
+      '[data-session-context-running-bg-task="bg-host-service"]',
+    ) as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(row).toHaveTextContent("Host service · api");
+    expect(row).toHaveTextContent("pnpm api");
+
+    await user.click(row as HTMLElement);
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    const scroll = within(workbench).getByTestId("background-task-tab-scroll");
+    expect(
+      within(scroll).getByTestId("background-task-class"),
+    ).toHaveTextContent("Host service");
+    expect(
+      within(scroll).getByTestId("background-task-wake-policy"),
+    ).toHaveTextContent("Notify only");
+    expect(
+      within(scroll).getByTestId("background-task-service-url"),
+    ).toHaveTextContent("http://127.0.0.1:4311");
   });
 
   it("stops one cancellable running task without cancelling the turn", async () => {

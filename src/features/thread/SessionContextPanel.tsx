@@ -47,7 +47,10 @@ import { Badge } from "@/components/ui/badge";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
+import {
+  backgroundTaskCategoryLabel,
+  isHostServiceTask,
+} from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
@@ -490,6 +493,7 @@ export function SessionContextPanel({
   const customizePopoverRef = useRef<HTMLDivElement | null>(null);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
+  const [hostServicesOpen, setHostServicesOpen] = useState(false);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   /** Tasks whose stop was sent and whose status the host has not updated yet. */
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
@@ -500,13 +504,16 @@ export function SessionContextPanel({
   const history = subagents
     .filter((run) => run.status !== "running")
     .sort((a, b) => historyTime(b) - historyTime(a));
-  const runningBackgroundTasks = backgroundTasks
+  const sessionBackgroundTasks = backgroundTasks.filter(
+    (task) => !isHostServiceTask(task),
+  );
+  const runningBackgroundTasks = sessionBackgroundTasks
     .filter((task) => task.status === "running")
     .sort(
       (a, b) =>
         a.started_at - b.started_at || a.task_id.localeCompare(b.task_id),
     );
-  const historyBackgroundTasks = backgroundTasks
+  const historyBackgroundTasks = sessionBackgroundTasks
     .filter((task) => task.status !== "running")
     .sort(
       (a, b) =>
@@ -514,6 +521,20 @@ export function SessionContextPanel({
         b.started_at - a.started_at ||
         a.task_id.localeCompare(b.task_id),
     );
+  const hostServiceBackgroundTasks = backgroundTasks
+    .filter(isHostServiceTask)
+    .sort((a, b) => {
+      const aRunning = a.status === "running";
+      const bRunning = b.status === "running";
+      if (aRunning !== bRunning) {
+        return aRunning ? -1 : 1;
+      }
+      return (
+        b.updated_at - a.updated_at ||
+        b.started_at - a.started_at ||
+        a.task_id.localeCompare(b.task_id)
+      );
+    });
   const showsBackgroundTasks = backgroundTasks.length > 0;
   // A task keeps its stop disabled until the projected list reports the same
   // task in another state; the signature strings stay cheap to compare so the
@@ -1621,6 +1642,55 @@ export function SessionContextPanel({
                             onOpen={(taskId) => onOpenBackgroundTask?.(taskId)}
                             onCancel={cancelBackgroundTask}
                             cancelling={false}
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
+              {hostServiceBackgroundTasks.length > 0 ? (
+                <div
+                  data-testid="session-context-host-services"
+                  className="border-t border-border"
+                >
+                  <button
+                    type="button"
+                    aria-expanded={hostServicesOpen}
+                    data-testid="session-context-host-services-toggle"
+                    onClick={() => setHostServicesOpen((open) => !open)}
+                    className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    <span
+                      data-testid="session-context-host-services-summary"
+                      className="min-w-0 flex-1 truncate"
+                    >
+                      {t("Host services ({count})", {
+                        count: hostServiceBackgroundTasks.length,
+                      })}
+                    </span>
+                    <ChevronRight
+                      aria-hidden="true"
+                      className={cn(
+                        "size-3 shrink-0 transition-transform",
+                        hostServicesOpen && "rotate-90",
+                      )}
+                    />
+                  </button>
+                  {hostServicesOpen ? (
+                    <ul
+                      aria-label={t("Host services")}
+                      data-testid="session-context-host-services-list"
+                      className="flex flex-col border-t border-border"
+                    >
+                      {hostServiceBackgroundTasks.map((task) => (
+                        <li key={task.task_id}>
+                          <BackgroundTaskRow
+                            task={task}
+                            running={task.status === "running"}
+                            onOpen={(taskId) => onOpenBackgroundTask?.(taskId)}
+                            onCancel={cancelBackgroundTask}
+                            cancelling={cancellingTasks.includes(task.task_id)}
                           />
                         </li>
                       ))}

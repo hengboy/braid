@@ -631,6 +631,44 @@ async fn antigravity_background_command_wait_suspends_the_watchdog() {
 }
 
 #[tokio::test]
+async fn antigravity_service_command_wait_is_not_tracked_as_a_background_wait() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("service-command.log");
+    let adapter = fake_adapter(Vec::new());
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env.push((
+        "FAKE_AGY_SERVICE_COMMAND_WAIT_MS".to_owned(),
+        "450".to_owned(),
+    ));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "service command wait must complete the turn: {events:?}"
+    );
+    assert!(
+        failure_code(&events).is_none(),
+        "service command wait must not fail the turn: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "service command done"
+        )),
+        "service command completion text must arrive: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::WaitStarted { .. })),
+        "a service command must not start a background wait: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn antigravity_subagent_wait_suspends_the_watchdog() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("subagent-wait.log");

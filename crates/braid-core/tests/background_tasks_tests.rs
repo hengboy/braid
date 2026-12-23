@@ -16,9 +16,10 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
-    ApprovalDecision, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
-    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode,
-    ServerEvent, ToolCallStatus, TurnStatus, UserMessage,
+    ApprovalDecision, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
+    BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, DeliveryIntent,
+    DispatchMode, InteractionMode, PermissionMode, ServerEvent, ToolCallStatus, TurnStatus,
+    UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -380,6 +381,10 @@ fn task_summary(task_id: &str, thread_id: &str, turn_id: &str) -> BackgroundTask
         exit_code: None,
         returned_to_session: false,
         can_cancel: false,
+        class: BackgroundTaskClass::Task,
+        wake_policy: BackgroundTaskWakePolicy::OnCompletion,
+        service_url: None,
+        service_ready: false,
         started_at: 1_000,
         finished_at: None,
         updated_at: 1_000,
@@ -693,6 +698,10 @@ async fn run_in_background_plain_command_projects_provider_job_with_semantic_tit
     assert_eq!(task.title, "Shell · sleep");
     assert_eq!(task.badge.as_deref(), Some("Background"));
     assert_eq!(task.command.as_deref(), Some("sleep 600"));
+    assert_eq!(task.class, BackgroundTaskClass::Task);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(task.service_url, None);
+    assert!(!task.service_ready);
     assert_eq!(task.status, BackgroundTaskStatus::Completed);
     assert!(task.returned_to_session);
     assert!(task.finished_at.is_some());
@@ -908,6 +917,8 @@ async fn running_provider_job_is_promoted_after_the_admission_threshold() {
     assert_eq!(promoted.title, "Long job");
     assert_eq!(promoted.badge.as_deref(), Some("Background"));
     assert_eq!(promoted.command.as_deref(), Some("sleep 600"));
+    assert_eq!(promoted.class, BackgroundTaskClass::Task);
+    assert_eq!(promoted.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
     assert_eq!(promoted.output_preview.as_deref(), Some("started"));
     assert!(promoted.can_cancel);
     let turn = turn_id.clone();
@@ -1441,7 +1452,7 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id: "call-dev".to_owned(),
                 status: ToolCallStatus::Completed,
-                output_preview: Some("ready".to_owned()),
+                output_preview: Some("Local: http://localhost:5173/".to_owned()),
                 exit_code: Some(0),
                 metadata: None,
             },
@@ -1512,6 +1523,10 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
         .expect("http service task");
     assert_eq!(http.kind, BackgroundTaskKind::LocalService);
     assert_eq!(http.title, "Service · http");
+    assert_eq!(http.class, BackgroundTaskClass::Service);
+    assert_eq!(http.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    assert_eq!(http.service_url, None);
+    assert!(!http.service_ready);
     assert_eq!(
         http.command.as_deref(),
         Some("nohup python3 -m http.server 8080 &")
@@ -1522,18 +1537,148 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
         .expect("dev service task");
     assert_eq!(dev.kind, BackgroundTaskKind::LocalService);
     assert_eq!(dev.title, "Service · dev");
+    assert_eq!(dev.class, BackgroundTaskClass::Service);
+    assert_eq!(dev.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    assert_eq!(dev.service_url.as_deref(), Some("http://localhost:5173/"));
+    assert!(dev.service_ready);
     let serve = tasks
         .iter()
         .find(|task| task.task_id == "call-serve")
         .expect("api service task");
     assert_eq!(serve.kind, BackgroundTaskKind::LocalService);
     assert_eq!(serve.title, "Service · api");
+    assert_eq!(serve.class, BackgroundTaskClass::Service);
+    assert_eq!(serve.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     let run = tasks
         .iter()
         .find(|task| task.task_id == "call-run")
         .expect("cli delegation task");
     assert_eq!(run.kind, BackgroundTaskKind::CliDelegation);
     assert_eq!(run.title, "CLI · opencode");
+    assert_eq!(run.class, BackgroundTaskClass::Task);
+    assert_eq!(run.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_jobs_classify_service_commands_and_extract_local_url() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "job-service".to_owned(),
+                title: Some("Dev server".to_owned()),
+                command: Some("npm run dev".to_owned()),
+                output_preview: Some("Local: http://localhost:5173/".to_owned()),
+                status: BackgroundTaskStatus::Failed,
+            },
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "job-task".to_owned(),
+                title: Some("Verify".to_owned()),
+                command: Some("pnpm verify".to_owned()),
+                output_preview: Some("ok".to_owned()),
+                status: BackgroundTaskStatus::Failed,
+            },
+        ],
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    let tasks = rig.tasks().await;
+    assert_eq!(tasks.len(), 2);
+    let service = tasks
+        .iter()
+        .find(|task| task.task_id == "job-service")
+        .expect("service provider job");
+    assert_eq!(service.kind, BackgroundTaskKind::ProviderJob);
+    assert_eq!(service.class, BackgroundTaskClass::Service);
+    assert_eq!(service.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    assert_eq!(
+        service.service_url.as_deref(),
+        Some("http://localhost:5173/")
+    );
+    assert!(service.service_ready);
+    let task = tasks
+        .iter()
+        .find(|task| task.task_id == "job-task")
+        .expect("plain provider job");
+    assert_eq!(task.kind, BackgroundTaskKind::ProviderJob);
+    assert_eq!(task.class, BackgroundTaskClass::Task);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(task.service_url, None);
+    assert!(!task.service_ready);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn existing_provider_job_update_reclassifies_service_and_sets_url() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "job-update".to_owned(),
+                title: Some("Dev server".to_owned()),
+                command: Some("npm run dev".to_owned()),
+                output_preview: Some("starting".to_owned()),
+                status: BackgroundTaskStatus::Failed,
+            },
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: "job-update".to_owned(),
+                title: Some("Dev server".to_owned()),
+                command: Some("npm run dev".to_owned()),
+                output_preview: Some("Local: http://localhost:5173/".to_owned()),
+                status: BackgroundTaskStatus::Completed,
+            },
+        ],
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "job-update")
+        .expect("updated provider job");
+    assert_eq!(task.status, BackgroundTaskStatus::Completed);
+    assert_eq!(task.class, BackgroundTaskClass::Service);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    assert_eq!(task.service_url.as_deref(), Some("http://localhost:5173/"));
+    assert!(task.service_ready);
     rig.shutdown().await;
 }
 

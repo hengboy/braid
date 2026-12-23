@@ -1,11 +1,28 @@
 import type {
+  BackgroundTaskClass,
   BackgroundTaskKind,
   BackgroundTaskSource,
   BackgroundTaskSummary,
+  BackgroundTaskWakePolicy,
 } from "@braid/protocol-ts";
 import { type Translate, translate } from "@/lib/i18n";
 
 const englishT: Translate = (source, vars) => translate("en", source, vars);
+
+const CLASS_LABEL: Record<BackgroundTaskClass, string> = {
+  service: "Service",
+  task: "Task",
+  host_service: "Host service",
+  unknown: "Task",
+};
+
+const WAKE_POLICY_LABEL: Record<BackgroundTaskWakePolicy, string> = {
+  never: "Never",
+  notify_only: "Notify only",
+  on_completion: "On completion",
+  on_failure: "On failure",
+  unknown: "Unknown",
+};
 
 const KIND_LABEL: Record<BackgroundTaskKind, string> = {
   cli_delegation: "CLI delegation",
@@ -20,6 +37,7 @@ const KIND_LABEL: Record<BackgroundTaskKind, string> = {
 const SOURCE_LABEL: Record<BackgroundTaskSource, string> = {
   provider_tool: "Provider tool",
   provider_job: "Provider job",
+  host_service: "Host service",
   unknown: "Unknown source",
 };
 
@@ -80,4 +98,27 @@ export function backgroundTaskSourceLabel(
   t: Translate = englishT,
 ): string {
   return t(SOURCE_LABEL[source] ?? SOURCE_LABEL.unknown);
+}
+
+/** Friendly label for the task's class. */
+export function backgroundTaskClassName(
+  cls: BackgroundTaskClass,
+  t: Translate = englishT,
+): string {
+  return t(CLASS_LABEL[cls] ?? CLASS_LABEL.unknown);
+}
+
+/** Friendly label for the task's cross-turn wake policy. */
+export function backgroundTaskWakePolicyLabel(
+  policy: BackgroundTaskWakePolicy,
+  t: Translate = englishT,
+): string {
+  return t(WAKE_POLICY_LABEL[policy] ?? WAKE_POLICY_LABEL.unknown);
+}
+
+/** Whether a task represents a host-managed service rather than session work. */
+export function isHostServiceTask(
+  task: Pick<BackgroundTaskSummary, "class" | "source">,
+): boolean {
+  return task.class === "host_service" || task.source === "host_service";
 }

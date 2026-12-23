@@ -1397,6 +1397,28 @@ wire_enum! {
     BackgroundTaskSource {
         ProviderTool => "provider_tool",
         ProviderJob => "provider_job",
+        HostService => "host_service",
+    }
+}
+
+wire_enum! {
+    /// How a background task relates to the work that spawned it.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    BackgroundTaskClass {
+        Service => "service",
+        Task => "task",
+        HostService => "host_service",
+    }
+}
+
+wire_enum! {
+    /// Which cross-turn wake a background task may trigger.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    BackgroundTaskWakePolicy {
+        Never => "never",
+        NotifyOnly => "notify_only",
+        OnCompletion => "on_completion",
+        OnFailure => "on_failure",
     }
 }
 
@@ -1443,6 +1465,15 @@ pub struct BackgroundTaskSummary {
     pub returned_to_session: bool,
     #[serde(default)]
     pub can_cancel: bool,
+    #[serde(default)]
+    pub class: BackgroundTaskClass,
+    #[serde(default)]
+    pub wake_policy: BackgroundTaskWakePolicy,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub service_url: Option<String>,
+    #[serde(default)]
+    pub service_ready: bool,
     pub started_at: i64,
     #[serde(default)]
     #[ts(optional = nullable)]

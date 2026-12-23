@@ -8,13 +8,14 @@ use async_trait::async_trait;
 use braid_protocol::collab::{CollabPolicy, CollabRunSummary};
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
-    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskKind,
-    BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary, CheckpointKind,
-    InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote,
-    ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem,
-    SubagentItemKind, SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus,
-    ToolCallProgress, Turn, TurnItem, TurnOrigin, TurnStatus, TurnUsage, TurnWaitKind,
-    TurnWaitSummary, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskClass,
+    BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
+    BackgroundTaskWakePolicy, CheckpointKind, InteractionMode, MergeConflict, PermissionMode,
+    Project, QuickActionCommand, ReviewNote, ReviewNoteSide, ReviewNoteStatus, ServerEvent,
+    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
+    SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnOrigin,
+    TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage, Workspace, WorkspaceKind,
+    WorkspaceStatus,
 };
 use braid_protocol::http::{
     ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
@@ -116,8 +117,8 @@ pub(crate) const SUBAGENT_ITEM_COLUMNS: &str = "item_id, ordinal, sequence, kind
 /// [`background_task_from_row`] reads them.
 pub(crate) const BACKGROUND_TASK_COLUMNS: &str = "task_id, thread_id, turn_id, turn_ordinal, \
      kind, source, status, title, badge, command, cwd, output_preview, output_blob_sha256, \
-     output_truncated, exit_code, returned_to_session, can_cancel, started_at, finished_at, \
-     updated_at";
+     output_truncated, exit_code, returned_to_session, can_cancel, class, wake_policy, \
+     service_url, service_ready, started_at, finished_at, updated_at";
 
 /// Selected columns of a persisted checkpoint, in the order [`checkpoint_from_row`] reads them.
 pub(crate) const CHECKPOINT_COLUMNS: &str = "checkpoint_id, thread_id, turn_id, kind, git_ref, \
@@ -2707,8 +2708,9 @@ impl Storage {
             "INSERT OR REPLACE INTO proj_background_tasks \
              (task_id, thread_id, turn_id, turn_ordinal, kind, source, status, title, badge, \
               command, cwd, output_preview, output_blob_sha256, output_truncated, exit_code, \
-              returned_to_session, can_cancel, started_at, finished_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              returned_to_session, can_cancel, class, wake_policy, service_url, service_ready, \
+              started_at, finished_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.thread_id)
@@ -2727,6 +2729,10 @@ impl Storage {
         .bind(task.exit_code)
         .bind(i64::from(task.returned_to_session))
         .bind(i64::from(task.can_cancel))
+        .bind(task.class.as_str())
+        .bind(task.wake_policy.as_str())
+        .bind(task.service_url.as_deref())
+        .bind(i64::from(task.service_ready))
         .bind(task.started_at)
         .bind(task.finished_at)
         .bind(task.updated_at)
@@ -4364,6 +4370,12 @@ pub(crate) fn background_task_from_row(
         exit_code: row.try_get("exit_code")?,
         returned_to_session: row.try_get::<i64, _>("returned_to_session")? != 0,
         can_cancel: row.try_get::<i64, _>("can_cancel")? != 0,
+        class: decode_wire_enum::<BackgroundTaskClass>(&row.try_get::<String, _>("class")?)?,
+        wake_policy: decode_wire_enum::<BackgroundTaskWakePolicy>(
+            &row.try_get::<String, _>("wake_policy")?,
+        )?,
+        service_url: row.try_get("service_url")?,
+        service_ready: row.try_get::<i64, _>("service_ready")? != 0,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
         updated_at: row.try_get("updated_at")?,

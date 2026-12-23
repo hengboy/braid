@@ -14,6 +14,19 @@ const EMPTY_ANSWER_MESSAGE: &str = "The provider finished the turn without retur
 /// Normalized error code for a provider execution torn down because its workspace disappeared.
 const PROVIDER_SHUTDOWN_ERROR_CODE: &str = "execution_shutdown";
 
+/// Whether a background task's wake policy allows a provider wake for its current outcome.
+fn wake_policy_allows_wake(policy: BackgroundTaskWakePolicy, status: BackgroundTaskStatus) -> bool {
+    match policy {
+        BackgroundTaskWakePolicy::Never | BackgroundTaskWakePolicy::NotifyOnly => false,
+        BackgroundTaskWakePolicy::OnCompletion => matches!(
+            status,
+            BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+        ),
+        BackgroundTaskWakePolicy::OnFailure => status == BackgroundTaskStatus::Failed,
+        BackgroundTaskWakePolicy::Unknown => true,
+    }
+}
+
 /// One provider-reported background-job update to project onto a provider-job task.
 pub(super) struct ProviderJobUpdate {
     job_id: String,
@@ -1959,6 +1972,45 @@ impl Actor {
                 .await;
             return Ok(());
         }
+        let tasks = self
+            .storage
+            .list_background_tasks_by_thread(&thread_id)
+            .await?;
+        let wake_task = tasks
+            .into_iter()
+            .filter(|task| {
+                task.turn_id == source_turn.turn_id
+                    && task.source == BackgroundTaskSource::ProviderJob
+                    && matches!(
+                        task.status,
+                        BackgroundTaskStatus::Completed
+                            | BackgroundTaskStatus::Failed
+                            | BackgroundTaskStatus::Cancelled
+                    )
+            })
+            .max_by(|left, right| {
+                (left.updated_at, left.started_at, left.task_id.as_str()).cmp(&(
+                    right.updated_at,
+                    right.started_at,
+                    right.task_id.as_str(),
+                ))
+            });
+        if let Some(task) = wake_task
+            && !wake_policy_allows_wake(task.wake_policy, task.status)
+        {
+            tracing::info!(
+                %thread_id,
+                source_turn_id = %source_turn.turn_id,
+                task_id = %task.task_id,
+                wake_policy = task.wake_policy.as_str(),
+                "background wake ignored by the task wake policy"
+            );
+            let provider = source_turn.provider.clone();
+            drop(transaction);
+            self.execute(vec![Action::CancelWake { provider, wake_key }])
+                .await;
+            return Ok(());
+        }
         let turns = list_turns(&mut transaction, &thread_id).await?;
         let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
@@ -2381,8 +2433,15 @@ impl Actor {
                 let existing = existing.ok_or(CoreError::Internal(
                     "existing background task vanished".to_owned(),
                 ))?;
-                self.update_existing_background_job(existing, turn, status, output_preview, now)
-                    .await
+                self.update_existing_background_job(
+                    existing,
+                    turn,
+                    command,
+                    status,
+                    output_preview,
+                    now,
+                )
+                .await
             }
             background_tasks::ProviderJobAdmission::KeepPending => {
                 self.keep_pending_background_job(
@@ -2435,6 +2494,29 @@ impl Actor {
                     Some(cwd) => Some(cwd),
                     None => self.background_workspace_cwd(&thread_id).await,
                 };
+                let is_service = command
+                    .as_deref()
+                    .and_then(|command| background_tasks::classify_command_text(command, None))
+                    .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
+                let (class, wake_policy) = if is_service {
+                    (
+                        BackgroundTaskClass::Service,
+                        BackgroundTaskWakePolicy::NotifyOnly,
+                    )
+                } else {
+                    (
+                        BackgroundTaskClass::Task,
+                        BackgroundTaskWakePolicy::OnCompletion,
+                    )
+                };
+                let service_url = if is_service {
+                    bounded_preview
+                        .0
+                        .as_deref()
+                        .and_then(background_tasks::service_url_from_output)
+                } else {
+                    None
+                };
                 let mut task = BackgroundTaskSummary {
                     task_id: job_id,
                     thread_id: thread_id.clone(),
@@ -2456,6 +2538,10 @@ impl Actor {
                     exit_code: None,
                     returned_to_session: true,
                     can_cancel: false,
+                    class,
+                    wake_policy,
+                    service_ready: service_url.is_some(),
+                    service_url,
                     started_at,
                     finished_at: Some(now),
                     updated_at: now,
@@ -2553,13 +2639,17 @@ impl Actor {
         &self,
         existing: BackgroundTaskSummary,
         turn: &Turn,
+        command: Option<String>,
         status: BackgroundTaskStatus,
         output_preview: Option<String>,
         now: i64,
     ) -> Result<(), CoreError> {
         let thread_id = turn.thread_id.as_str();
         let provider = turn.provider.as_str();
-        self.take_pending_background_job(&existing.task_id);
+        let pending = self.take_pending_background_job(&existing.task_id);
+        let job_command = command
+            .or_else(|| pending.and_then(|candidate| candidate.command))
+            .or_else(|| existing.command.clone());
         let workspace_cwd = if existing.cwd.is_none() {
             self.background_workspace_cwd(thread_id).await
         } else {
@@ -2581,6 +2671,27 @@ impl Actor {
             task.output_preview = Some(preview);
         }
         task.output_truncated |= preview_cut;
+        let is_service = job_command
+            .as_deref()
+            .and_then(|command| background_tasks::classify_command_text(command, None))
+            .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
+        if is_service {
+            task.class = BackgroundTaskClass::Service;
+            task.wake_policy = BackgroundTaskWakePolicy::NotifyOnly;
+            if let Some(url) = task
+                .output_preview
+                .as_deref()
+                .and_then(background_tasks::service_url_from_output)
+            {
+                task.service_url = Some(url);
+                task.service_ready = true;
+            }
+        } else {
+            task.class = BackgroundTaskClass::Task;
+            task.wake_policy = BackgroundTaskWakePolicy::OnCompletion;
+            task.service_url = None;
+            task.service_ready = false;
+        }
         if task.cwd.is_none() {
             task.cwd = workspace_cwd;
         }
@@ -2650,6 +2761,30 @@ impl Actor {
         let now = crate::now_ms();
         let provider = candidate.provider.clone();
         let thread_id = candidate.thread_id.clone();
+        let is_service = candidate
+            .command
+            .as_deref()
+            .and_then(|command| background_tasks::classify_command_text(command, None))
+            .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
+        let (class, wake_policy) = if is_service {
+            (
+                BackgroundTaskClass::Service,
+                BackgroundTaskWakePolicy::NotifyOnly,
+            )
+        } else {
+            (
+                BackgroundTaskClass::Task,
+                BackgroundTaskWakePolicy::OnCompletion,
+            )
+        };
+        let service_url = if is_service {
+            candidate
+                .output_preview
+                .as_deref()
+                .and_then(background_tasks::service_url_from_output)
+        } else {
+            None
+        };
         let mut task = BackgroundTaskSummary {
             task_id: candidate.job_id,
             thread_id,
@@ -2668,6 +2803,10 @@ impl Actor {
             exit_code: None,
             returned_to_session: false,
             can_cancel: false,
+            class,
+            wake_policy,
+            service_ready: service_url.is_some(),
+            service_url,
             started_at: candidate.started_at,
             finished_at: None,
             updated_at: now,
@@ -2878,6 +3017,10 @@ impl Actor {
             exit_code: None,
             returned_to_session: false,
             can_cancel: false,
+            class: BackgroundTaskClass::Task,
+            wake_policy: BackgroundTaskWakePolicy::OnCompletion,
+            service_url: None,
+            service_ready: false,
             started_at: progress.started_at.unwrap_or(now),
             finished_at: None,
             updated_at: now,
@@ -2892,6 +3035,16 @@ impl Actor {
             if candidate.cwd.is_some() {
                 task.cwd = candidate.cwd;
             }
+            task.class = candidate.class;
+            task.wake_policy = candidate.wake_policy;
+        }
+        if task.kind == BackgroundTaskKind::LocalService {
+            task.class = BackgroundTaskClass::Service;
+            task.wake_policy = BackgroundTaskWakePolicy::NotifyOnly;
+        }
+        if task.class == BackgroundTaskClass::Unknown {
+            task.class = BackgroundTaskClass::Task;
+            task.wake_policy = BackgroundTaskWakePolicy::OnCompletion;
         }
         if task.cwd.is_none() {
             task.cwd = workspace_cwd;
@@ -2903,6 +3056,13 @@ impl Actor {
             let (bounded, cut) = background_tasks::bounded_output(preview);
             task.output_preview = Some(bounded);
             task.output_truncated |= cut;
+        }
+        if task.class == BackgroundTaskClass::Service
+            && let Some(preview) = progress.output_preview.as_deref()
+            && let Some(url) = background_tasks::service_url_from_output(preview)
+        {
+            task.service_url = Some(url);
+            task.service_ready = true;
         }
         if let Some(blob) = progress.blob_sha256.clone() {
             task.output_blob_sha256 = Some(blob);

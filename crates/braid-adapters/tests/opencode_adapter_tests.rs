@@ -3965,6 +3965,11 @@ fn parent_execution_succeeded() -> String {
 
 /// One background-job status change for the parent session.
 fn parent_job(job_id: &str, status: &str) -> String {
+    parent_job_with_command(job_id, status, "pnpm verify")
+}
+
+/// One background-job status change for the parent session with an explicit command.
+fn parent_job_with_command(job_id: &str, status: &str, command: &str) -> String {
     child_frame(
         "experimental.job.updated",
         json!({
@@ -3973,9 +3978,9 @@ fn parent_job(job_id: &str, status: &str) -> String {
                 "kind": "shell",
                 "sessionID": "session-1",
                 "status": status,
-                "title": "pnpm verify",
+                "title": command,
                 "shellID": "sh-job-1",
-                "command": "pnpm verify",
+                "command": command,
                 "time": { "started": 1 },
             }
         }),
@@ -5004,6 +5009,89 @@ async fn background_job_does_not_hold_the_turn_open_and_late_updates_arrive() {
         }
     })
     .await;
+}
+
+// A service job that completes after its turn ended never requests a wake turn: its terminal
+// update still reaches the host, and the watcher ends the stream promptly once no live job remains.
+#[tokio::test]
+async fn service_background_job_completion_does_not_request_a_wake_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            parent_job_with_command("job-svc", "running", "pnpm dev"),
+            parent_execution_succeeded(),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        );
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start service-job wake turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "source turn should complete while its service job runs: {events:?}"
+    );
+
+    server.send(parent_job_with_command("job-svc", "completed", "pnpm dev"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("event stream closed before the job completion arrived"),
+            }
+        }
+    })
+    .await
+    .expect("job terminal update should arrive");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
+
+    // A wake execution starts on the provider even though the service job must not wake the host.
+    server.send(parent_execution_started());
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-wake-svc",
+            "ordinal": 0,
+            "delta": "service wake output",
+        }),
+    ));
+    server.send(parent_execution_succeeded());
+
+    let remaining = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut seen = Vec::new();
+        while let Some(event) = rx.recv().await {
+            seen.push(event);
+        }
+        seen
+    })
+    .await
+    .expect("the service job must not keep the turn stream open for a wake");
+    assert!(
+        !remaining
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::WakeRequested { .. })),
+        "a service background job must not request a wake turn: {remaining:?}"
+    );
 }
 
 // A background job that completes after its turn ended and wakes the provider session opens a
@@ -6164,6 +6252,16 @@ async fn close_session_clears_live_jobs_and_unblocks_reaper() {
         .close_session(&session_id)
         .await
         .expect("close session with live job");
+    assert!(
+        server
+            .state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|entry| entry.path == "/api/experimental/job/job-1/cancel"),
+        "closing a session must cancel its live provider jobs"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     adapter.reap_idle_processes().await;
     wait_for_marker(&marker).await;

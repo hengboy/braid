@@ -5,8 +5,11 @@ import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-s
 import { BackgroundTaskPane } from "@/features/review/BackgroundTaskPane";
 import {
   backgroundTaskCategoryLabel,
+  backgroundTaskClassName,
   backgroundTaskSourceLabel,
   backgroundTaskStatusSummary,
+  backgroundTaskWakePolicyLabel,
+  isHostServiceTask,
 } from "@/lib/background-tasks";
 import { I18nProvider, type Translate, translate } from "@/lib/i18n";
 
@@ -31,6 +34,10 @@ function task(
     exit_code: 0,
     returned_to_session: false,
     can_cancel: false,
+    class: "service",
+    wake_policy: "notify_only",
+    service_url: null,
+    service_ready: false,
     started_at: 1_000,
     finished_at: 5_000,
     updated_at: 5_000,
@@ -55,6 +62,12 @@ describe("background task i18n", () => {
     );
     expect(screen.getByTestId("background-task-source")).toHaveTextContent(
       "提供方工具",
+    );
+    expect(screen.getByTestId("background-task-class")).toHaveTextContent(
+      "常驻服务",
+    );
+    expect(screen.getByTestId("background-task-wake-policy")).toHaveTextContent(
+      "仅通知",
     );
 
     rerender(
@@ -85,6 +98,27 @@ describe("background task i18n", () => {
       backgroundTaskCategoryLabel({ badge: null, kind: "script" }, zhT),
     ).toBe("脚本");
     expect(backgroundTaskSourceLabel("unknown", zhT)).toBe("未知来源");
+    expect(backgroundTaskClassName("service", zhT)).toBe("常驻服务");
+    expect(backgroundTaskClassName("task", zhT)).toBe("任务");
+    expect(backgroundTaskClassName("host_service", zhT)).toBe("宿主服务");
+    expect(backgroundTaskClassName("unknown", zhT)).toBe("任务");
+    expect(backgroundTaskWakePolicyLabel("never", zhT)).toBe("永不唤醒");
+    expect(backgroundTaskWakePolicyLabel("notify_only", zhT)).toBe("仅通知");
+    expect(backgroundTaskWakePolicyLabel("on_completion", zhT)).toBe(
+      "完成时唤醒",
+    );
+    expect(backgroundTaskWakePolicyLabel("on_failure", zhT)).toBe("失败时唤醒");
+    expect(backgroundTaskWakePolicyLabel("unknown", zhT)).toBe("未知");
+    expect(backgroundTaskSourceLabel("host_service", zhT)).toBe("宿主服务");
+    expect(
+      isHostServiceTask({ class: "host_service", source: "provider_tool" }),
+    ).toBe(true);
+    expect(isHostServiceTask({ class: "task", source: "host_service" })).toBe(
+      true,
+    );
+    expect(isHostServiceTask({ class: "task", source: "provider_tool" })).toBe(
+      false,
+    );
 
     expect(
       backgroundTaskStatusSummary({ status: "running", exit_code: null }).label,
@@ -93,6 +127,17 @@ describe("background task i18n", () => {
       "Script",
     );
     expect(backgroundTaskSourceLabel("provider_job")).toBe("Provider job");
+    expect(backgroundTaskSourceLabel("host_service")).toBe("Host service");
+    expect(backgroundTaskClassName("service")).toBe("Service");
+    expect(backgroundTaskClassName("host_service")).toBe("Host service");
+    expect(backgroundTaskClassName("unknown")).toBe("Task");
+    expect(backgroundTaskWakePolicyLabel("never")).toBe("Never");
+    expect(backgroundTaskWakePolicyLabel("notify_only")).toBe("Notify only");
+    expect(backgroundTaskWakePolicyLabel("on_completion")).toBe(
+      "On completion",
+    );
+    expect(backgroundTaskWakePolicyLabel("on_failure")).toBe("On failure");
+    expect(backgroundTaskWakePolicyLabel("unknown")).toBe("Unknown");
   });
 });
 

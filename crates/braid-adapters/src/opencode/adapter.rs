@@ -27,6 +27,7 @@ use braid_core::ports::{
     SteerInput, TurnContext, TurnHandle, UserInputAnswers, WaitOutcome,
 };
 use braid_core::redaction::redact;
+use braid_core::runtime::background_tasks;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
     BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
@@ -2368,6 +2369,61 @@ impl OpenCodeAdapter {
         }
     }
 
+    /// Live provider jobs owned by one session, captured before the registry entries are dropped.
+    fn live_jobs_for_session(&self, session_id: &str) -> Vec<(String, Arc<ServerEndpoint>)> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .filter(|(_, tracking)| tracking.session_id == session_id && tracking.live)
+            .map(|(job_id, tracking)| (job_id.clone(), Arc::clone(&tracking.endpoint)))
+            .collect()
+    }
+
+    /// Live provider jobs owned by one turn, captured before the registry entries are dropped.
+    fn live_jobs_for_turn(&self, turn_id: &str) -> Vec<(String, Arc<ServerEndpoint>)> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .filter(|(_, tracking)| tracking.owner_turn_id == turn_id && tracking.live)
+            .map(|(job_id, tracking)| (job_id.clone(), Arc::clone(&tracking.endpoint)))
+            .collect()
+    }
+
+    /// Best-effort cancellation of live provider jobs when their turn or session is torn down.
+    async fn cancel_live_jobs(&self, jobs: Vec<(String, Arc<ServerEndpoint>)>) {
+        for (job_id, endpoint) in jobs {
+            let path = format!(
+                "/api/experimental/job/{}/cancel",
+                encode_path_segment(&job_id)
+            );
+            let cancelled = tokio::time::timeout(
+                JOB_CANCEL_TIMEOUT,
+                self.call(
+                    &endpoint,
+                    reqwest::Method::POST,
+                    &path,
+                    None,
+                    "cancel background job",
+                ),
+            )
+            .await;
+            match cancelled {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    %job_id,
+                    %error,
+                    "cancelling background job before releasing its owner failed"
+                ),
+                Err(_) => tracing::warn!(
+                    %job_id,
+                    "cancelling background job before releasing its owner timed out"
+                ),
+            }
+        }
+    }
+
     fn new_turn_runtime(
         &self,
         turn_id: &str,
@@ -2816,6 +2872,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             .last_used
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        let live_jobs = self.live_jobs_for_turn(&handle.turn_id);
         let Some(runtime) = self.turns.remove(&handle.turn_id) else {
             // A completed turn can be pruned while its detached job watcher still holds the
             // runtime; cancel that watcher too so it stops consuming frames for the turn.
@@ -2838,6 +2895,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                     abort.abort();
                 }
             }
+            self.cancel_live_jobs(live_jobs).await;
             self.clear_turn_jobs(&handle.turn_id);
             return Ok(());
         };
@@ -2851,6 +2909,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         {
             abort.abort();
         }
+        self.cancel_live_jobs(live_jobs).await;
         self.clear_turn_jobs(&handle.turn_id);
         let Some(session) = handle
             .provider_session_id
@@ -2940,13 +2999,16 @@ impl ProviderAdapter for OpenCodeAdapter {
         Ok(())
     }
 
-    /// Only a provider-native background job has a per-task stop in OpenCode.
-    ///
-    /// The job id is the task id, so a tool-derived task — even one reported through the same job
-    /// stream — has no endpoint of its own and keeps the stop affordance hidden.
+    /// A provider-native background job has a per-task stop in OpenCode; a tool-derived task can
+    /// use the same endpoint when its tool call id is a tracked provider job id.
     fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
         task.status == BackgroundTaskStatus::Running
-            && task.source == BackgroundTaskSource::ProviderJob
+            && (task.source == BackgroundTaskSource::ProviderJob
+                || self
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .contains_key(&task.task_id))
     }
 
     async fn cancel_background_task(
@@ -3134,6 +3196,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(session_id);
+        // A service job can outlive its owning completed turn; stop its live provider jobs before
+        // dropping the tracking so deleting or archiving the thread does not leak the process.
+        let live_jobs = self.live_jobs_for_session(session_id);
+        self.cancel_live_jobs(live_jobs).await;
         // Its watcher is aborted above, so drop every registry entry of the closed session rather
         // than leaving live tombstones that block the reaper forever. Other sessions' jobs stay.
         self.jobs
@@ -3512,6 +3578,8 @@ impl TurnReader {
                     let terminal_wake = matches!(
                         job.status,
                         BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                    ) && !background_tasks::command_is_service(
+                        job.command.as_deref().unwrap_or(""),
                     );
                     apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true).await;
                     if terminal_wake {

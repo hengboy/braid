@@ -16,8 +16,10 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
-    ApprovalDecision, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ThreadStatus,
-    Turn, TurnOrigin, TurnStatus, UserMessage,
+    ApprovalDecision, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
+    BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, DeliveryIntent,
+    DispatchMode, InteractionMode, PermissionMode, ThreadStatus, Turn, TurnOrigin, TurnStatus,
+    UserMessage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
@@ -350,6 +352,45 @@ impl Rig {
             .expect("wake event sent");
     }
 
+    async fn upsert_source_job_task(
+        &self,
+        source_turn_id: &str,
+        class: BackgroundTaskClass,
+        wake_policy: BackgroundTaskWakePolicy,
+        status: BackgroundTaskStatus,
+    ) {
+        let task = BackgroundTaskSummary {
+            task_id: "job-1".to_owned(),
+            thread_id: self.thread_id.clone(),
+            turn_id: source_turn_id.to_owned(),
+            turn_ordinal: Some(1),
+            kind: BackgroundTaskKind::ProviderJob,
+            source: BackgroundTaskSource::ProviderJob,
+            status,
+            title: "pnpm dev".to_owned(),
+            badge: Some("Background".to_owned()),
+            command: Some("pnpm dev".to_owned()),
+            cwd: None,
+            output_preview: None,
+            output_blob_sha256: None,
+            output_truncated: false,
+            exit_code: None,
+            returned_to_session: false,
+            can_cancel: false,
+            class,
+            wake_policy,
+            service_ready: false,
+            service_url: None,
+            started_at: 1,
+            finished_at: Some(2),
+            updated_at: 2,
+        };
+        self.storage
+            .upsert_background_task(&task)
+            .await
+            .expect("background task is stored");
+    }
+
     async fn turns(&self) -> Vec<Turn> {
         self.storage
             .list_turns(&self.thread_id)
@@ -533,6 +574,99 @@ async fn wake_request_creates_one_background_wake_turn_and_attaches() {
     rig.emit_wake(&first_turn, "session-1:first:2").await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(rig.turns().await.len(), 2);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn notify_only_service_task_blocks_a_provider_wake_turn() {
+    let rig = Rig::new().await;
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        rig.wait_turns(1, TurnStatus::Completed).await,
+        "source turn should complete"
+    );
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_thread(&rig.thread_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread.provider_session_id)
+                .as_deref()
+                == Some("session-1")
+        })
+        .await,
+        "thread should persist the provider session"
+    );
+    rig.upsert_source_job_task(
+        &first_turn,
+        BackgroundTaskClass::Service,
+        BackgroundTaskWakePolicy::NotifyOnly,
+        BackgroundTaskStatus::Completed,
+    )
+    .await;
+    rig.emit_wake(&first_turn, "session-1:first:1").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig.turns().await.len(),
+        1,
+        "a notify-only service task must not create a wake turn"
+    );
+    let state = rig.state.lock().unwrap();
+    assert_eq!(state.started, vec![first_turn.clone()]);
+    assert!(state.attached.is_empty());
+    drop(state);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_completion_task_still_allows_a_provider_wake_turn() {
+    let rig = Rig::new().await;
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        rig.wait_turns(1, TurnStatus::Completed).await,
+        "source turn should complete"
+    );
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_thread(&rig.thread_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|thread| thread.provider_session_id)
+                .as_deref()
+                == Some("session-1")
+        })
+        .await,
+        "thread should persist the provider session"
+    );
+    rig.upsert_source_job_task(
+        &first_turn,
+        BackgroundTaskClass::Task,
+        BackgroundTaskWakePolicy::OnCompletion,
+        BackgroundTaskStatus::Completed,
+    )
+    .await;
+    rig.emit_wake(&first_turn, "session-1:first:1").await;
+    assert!(
+        rig.wait_turns(2, TurnStatus::Completed).await,
+        "an on-completion task should create and complete a wake turn"
+    );
+    let turns = rig.turns().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].origin, Some(TurnOrigin::BackgroundWake));
+    assert_eq!(
+        turns[1].wake_of_turn_id.as_deref(),
+        Some(first_turn.as_str())
+    );
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(state.attached.len(), 1);
+        assert_eq!(state.attached[0].0, "session-1:first:1");
+        assert_eq!(state.attached[0].1.turn_id, turns[1].turn_id);
+    }
     rig.shutdown().await;
 }
 

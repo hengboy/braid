@@ -17,16 +17,17 @@ use braid_protocol::collab::{CollabRunStatus, CollabRunSummary};
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
-    ApprovalStatus, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
-    BackgroundTaskSummary, CheckpointKind, CheckpointRecord, CheckpointRestoreResult,
-    CheckpointUndoResult, ContextCompactionPayload, MergeConflict, PromoteDispatchOutcome,
-    PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
-    QuickActionTrustStatus, RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem,
-    SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
-    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnOrigin, TurnStatus, UserMessage,
-    Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus, WorktreeSetupAction,
-    WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
+    ApprovalStatus, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
+    BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, CheckpointKind,
+    CheckpointRecord, CheckpointRestoreResult, CheckpointUndoResult, ContextCompactionPayload,
+    MergeConflict, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
+    QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
+    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
+    ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
+    TurnOrigin, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceFinishResult,
+    WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate,
+    WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStartup,
+    WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};

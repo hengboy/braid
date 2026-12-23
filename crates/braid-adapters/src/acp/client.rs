@@ -22,10 +22,12 @@ use braid_core::ports::{
     UserInputAnswers, WaitOutcome,
 };
 use braid_core::redaction::redact;
+use braid_core::runtime::background_tasks;
 use braid_core::runtime::tool_activity;
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    ToolCallCategory, ToolCallMetadata, ToolCallStatus, ToolTodoItem, ToolTodoStatus, TurnWaitKind,
+    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskClass,
+    PermissionMode, ToolCallCategory, ToolCallMetadata, ToolCallStatus, ToolTodoItem,
+    ToolTodoStatus, TurnWaitKind,
 };
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -1620,8 +1622,12 @@ async fn apply_update(
                 AcpToolCallStatus::Completed | AcpToolCallStatus::Failed
             );
             if runtime.track_background_work {
-                let is_command = matches!(call.kind, ToolKind::Execute)
-                    || tool_activity::classify(&name, &input).category == ToolCallCategory::Command;
+                let is_service_command = background_tasks::classify_tool_call(&name, &input)
+                    .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
+                let is_command = !is_service_command
+                    && (matches!(call.kind, ToolKind::Execute)
+                        || tool_activity::classify(&name, &input).category
+                            == ToolCallCategory::Command);
                 let is_subagent_launch = normalize_tool_name(&name) == "invokesubagent";
                 runtime
                     .update_background(
