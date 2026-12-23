@@ -998,14 +998,13 @@ enum RuntimeRequest {
         result: Result<crate::ports::WorktreeReopenOutcome, PortError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
-    /// Complete a first-message branch rename before the message submission commits.
+    /// Apply a first-message branch rename and run the dispatch held behind it.
     MessageSubmitBranchReady {
         command_id: String,
-        params: MessageSubmitParams,
-        now: i64,
+        thread_id: String,
         workspace: Workspace,
         renamed: Option<WorktreeRenameOutcome>,
-        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+        dispatch: Option<Box<Action>>,
     },
     /// Complete an explicit workspace reopen after its Git call.
     WorkspaceReopenReady {
@@ -1756,23 +1755,15 @@ impl Actor {
                 }
                 RuntimeRequest::MessageSubmitBranchReady {
                     command_id,
-                    params,
-                    now,
+                    thread_id,
                     workspace,
                     renamed,
-                    reply,
+                    dispatch,
                 } => {
-                    let response = self
-                        .finish_message_submit_with_branch(
-                            command_id.clone(),
-                            params,
-                            now,
-                            workspace,
-                            renamed,
-                        )
-                        .await;
-                    self.release_operation(&command_id);
-                    let _ = reply.send(response);
+                    Box::pin(self.finish_message_submit_branch(
+                        command_id, thread_id, workspace, renamed, dispatch,
+                    ))
+                    .await;
                 }
                 RuntimeRequest::WorkspaceReopenReady {
                     command_id,
