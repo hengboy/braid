@@ -320,6 +320,7 @@ function resolveHostView(
     input.flatThreads,
     t,
     input.doneThreadTimes,
+    input.backgroundRunningThreadIds,
   );
   const allActiveThreads = [
     ...projectGroups.pinned,

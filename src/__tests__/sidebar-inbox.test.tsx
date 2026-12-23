@@ -2072,6 +2072,11 @@ describe("project groups, sections and row interactions", () => {
     client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
     seedRows(client, [
       arranged({
+        thread_id: "idle",
+        project_id: "proj-a",
+        title: "Idle row",
+      }),
+      arranged({
         thread_id: "run",
         project_id: "proj-a",
         title: "Background row",
@@ -2080,6 +2085,13 @@ describe("project groups, sections and row interactions", () => {
     ]);
     renderApp(client);
     await waitFor(() => expect(card("run")).not.toBeNull());
+    const projectRows = () =>
+      [
+        ...listScroller().querySelectorAll(
+          "#project-threads-proj-a [data-thread-card]",
+        ),
+      ].map((row) => row.getAttribute("data-thread-id"));
+    expect(projectRows()).toEqual(["run", "idle"]);
     const header = listScroller().querySelector(
       '[data-folder-header][data-project-id="proj-a"]',
     );
@@ -2148,6 +2160,7 @@ describe("project groups, sections and row interactions", () => {
     expect(card("run")).toHaveAttribute("data-status-dot", "accent");
     expect(card("run").querySelector("[data-running-marker]")).not.toBeNull();
     expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+    expect(projectRows()).toEqual(["run", "idle"]);
 
     // Once the last task ends the card shows its normal Done mark.
     act(() => {
