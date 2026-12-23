@@ -515,9 +515,18 @@ export function SubagentPanel({
       return;
     }
     container.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-    const focusable = container.querySelector<HTMLElement>(
-      "textarea, input, button:not([disabled])",
-    );
+    const focusable =
+      Array.from(
+        container.querySelectorAll<HTMLElement>(
+          "[data-questionnaire] textarea, [data-questionnaire] input, [data-questionnaire] button:not([disabled])",
+        ),
+      ).find((candidate) => !candidate.closest("[hidden]")) ??
+      container.querySelector<HTMLElement>(
+        '[data-question-panel-toggle][aria-expanded="false"]',
+      ) ??
+      container.querySelector<HTMLElement>(
+        "textarea, input, button:not([disabled])",
+      );
     focusable?.focus();
   }, []);
 
