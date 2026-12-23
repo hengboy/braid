@@ -1,10 +1,11 @@
 import type { BrowserVisitEntry } from "@braid/protocol-ts";
-import { Clock, Globe, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { Clock, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
+import { SiteFavicon } from "../SiteFavicon";
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 80;
 const HISTORY_LIST_LIMIT = 100;
@@ -60,27 +61,6 @@ function formatDateHeading(date: Date, now: Date): string {
     day: "numeric",
     year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
   });
-}
-
-function VisitFavicon({ url }: { url?: string | null }) {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  if (url && failedUrl !== url) {
-    return (
-      <img
-        src={url}
-        alt=""
-        aria-hidden="true"
-        className="size-4 shrink-0 rounded-xs object-contain"
-        onError={() => setFailedUrl(url)}
-      />
-    );
-  }
-  return (
-    <Globe
-      aria-hidden="true"
-      className="size-3.5 shrink-0 text-muted-foreground"
-    />
-  );
 }
 
 /**
@@ -415,7 +395,7 @@ export function BrowserHistoryDialog({
                             onClose();
                           }}
                         >
-                          <VisitFavicon url={entry.favicon_url} />
+                          <SiteFavicon url={entry.favicon_url} />
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-xs font-medium text-foreground">
                               {displayTitle}

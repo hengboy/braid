@@ -19,12 +19,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
     BackgroundTaskSummary, InteractionMode, PermissionMode, SubagentCapabilities, SubagentItemKind,
@@ -76,22 +76,6 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on one outbound control request round trip, such as a `stop_task`.
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Which stream a partial delta belongs to.
 ///
@@ -2152,6 +2136,7 @@ fn claude_child_capabilities() -> SubagentCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn neutral_claude_fallback_is_declared_as_the_placeholder() {

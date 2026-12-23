@@ -18,10 +18,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { GitFork, Hourglass, Minimize2, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ApprovalCard,
-  approvalFailureMessage,
-} from "@/components/agentic/approval-card";
+import { ApprovalCard } from "@/components/agentic/approval-card";
 import { BlobOutput } from "@/components/agentic/blob-output";
 import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
 import { splitCompletionReport } from "@/components/agentic/completion-report";
@@ -63,6 +60,7 @@ import {
   type RenderSegment,
 } from "./turn-segments";
 import { UserInputHistoryRail } from "./UserInputHistoryRail";
+import { useApprovalResponder } from "./use-approval-responder";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 
 export type VirtualTimelineProps = {
@@ -848,9 +846,10 @@ export function VirtualTimeline({
     Record<string, boolean>
   >({});
   /** Host error reported for a tool approval whose decision was rejected. */
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
-    {},
-  );
+  const { errors: approvalErrors, respond: respondToApproval } =
+    useApprovalResponder(onCommand, {
+      fallback: "The decision could not be sent.",
+    });
   /** The changed-files card's subagent filter, focused from the delivery header. */
   const [changedFilesFocus, setChangedFilesFocus] = useState<{
     turnId: string;
@@ -1226,52 +1225,6 @@ export function VirtualTimeline({
         tone={activity.kind === "error" ? "danger" : "neutral"}
       />
     );
-  };
-
-  /**
-   * Sends one approval decision on the thread's command channel. A rejected
-   * answer keeps the request actionable and is reported on its own card, so a
-   * failed send can never read as a resolution.
-   */
-  const respondToApproval = (
-    approval: Approval,
-    decision: ApprovalDecision,
-  ) => {
-    void (async () => {
-      try {
-        const result = await onCommand?.({
-          method: "approval_respond",
-          thread_id: approval.thread_id,
-          approval_id: approval.approval_id,
-          decision,
-        });
-        const message = approvalFailureMessage(result, t);
-        if (message !== null) {
-          setApprovalErrors((current) => ({
-            ...current,
-            [approval.approval_id]: message,
-          }));
-          return;
-        }
-        setApprovalErrors((current) => {
-          if (!(approval.approval_id in current)) {
-            return current;
-          }
-          const next = { ...current };
-          delete next[approval.approval_id];
-          return next;
-        });
-      } catch (error) {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : t("The decision could not be sent.");
-        setApprovalErrors((current) => ({
-          ...current,
-          [approval.approval_id]: message,
-        }));
-      }
-    })();
   };
 
   /** Stable wrapper so MessageBubble and WorkLog memos survive unrelated renders. */

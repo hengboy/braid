@@ -825,24 +825,8 @@ async fn call_tool(
         }
         "browser_session_open" => {
             require_writable(token)?;
-            let requested_project = optional_string(&arguments, "project_id");
-            let project = match (token.project_id.as_deref(), requested_project.as_deref()) {
-                (Some(scope), Some(requested)) if scope != requested => {
-                    return Err(forbidden("project is outside the scoped browser token"));
-                }
-                (Some(scope), _) => Some(scope.to_owned()),
-                (None, Some(requested)) => Some(requested.to_owned()),
-                (None, None) => None,
-            };
-            let requested_thread = optional_string(&arguments, "thread_id");
-            let thread_id = match (token.thread_id.as_deref(), requested_thread.as_deref()) {
-                (Some(scope), Some(requested)) if scope != requested => {
-                    return Err(forbidden("thread is outside the scoped browser token"));
-                }
-                (Some(scope), _) => Some(scope.to_owned()),
-                (None, Some(requested)) => Some(requested.to_owned()),
-                (None, None) => None,
-            };
+            let project = scoped_project(token, optional_string(&arguments, "project_id"))?;
+            let thread_id = scoped_thread(token, optional_string(&arguments, "thread_id"))?;
             let space_id = scoped_space_id(
                 gateway,
                 token,

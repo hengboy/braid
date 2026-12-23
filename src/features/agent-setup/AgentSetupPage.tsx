@@ -11,7 +11,6 @@ import { CopyButton } from "@/components/agentic/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -24,6 +23,7 @@ import {
   providerHealthLabel,
   providerSetupActionLabel,
 } from "./commands";
+import { SkeletonRows } from "./SkeletonRows";
 
 /** Completion payload handed to the workbench once the guide closes. */
 export type AgentSetupCompleteResult = {
@@ -62,19 +62,6 @@ export type AgentSetupPageProps = {
   /** Present only when the guide was reopened manually from Settings. */
   onCancel?: () => void;
 };
-
-function SkeletonRows({ count = 4 }: { count?: number }) {
-  return (
-    <div className="flex flex-col gap-2" aria-hidden="true">
-      {Array.from({ length: count }, (_, index) => (
-        <Skeleton
-          key={index}
-          className="h-[62px] rounded-card border border-border bg-surface-muted/60"
-        />
-      ))}
-    </div>
-  );
-}
 
 function CommandRow({ command }: { command: string }) {
   const t = useT();

@@ -567,11 +567,6 @@ impl RuntimeHandle {
         self.storage.outbox_effect_type(&effect_id).await
     }
 
-    /// Claim and run at most one external hook, returning the hook effect's id.
-    pub async fn run_hook_once(&self) -> Result<Option<String>, CoreError> {
-        self.hook_outbox.run_once(crate::now_ms()).await
-    }
-
     /// Report an observed session checkout commit to the host's session hooks.
     ///
     /// A checkout commit is observed by the workspace bridge, outside the actor, so this never
@@ -2013,6 +2008,56 @@ impl Actor {
                     let _ = reply.send(());
                     break;
                 }
+            }
+        }
+    }
+
+    /// Replay an existing command receipt or reject a command that is still being applied.
+    async fn enter_command(
+        &self,
+        command_id: &str,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) -> Option<oneshot::Sender<Result<CommandResponse, CoreError>>> {
+        match self.receipt_response(command_id).await {
+            Ok(Some(response)) => {
+                let _ = reply.send(Ok(response));
+                return None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return None;
+            }
+        }
+        if self.command_in_flight(command_id) {
+            let _ = reply.send(Ok(CommandResponse {
+                command_id: command_id.to_owned(),
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidState,
+                    message: "the command is still being applied".to_owned(),
+                    detail: None,
+                }),
+            }));
+            return None;
+        }
+        Some(reply)
+    }
+
+    /// Open the command's write transaction, reporting a storage error to the reply channel.
+    async fn begin_command_write(
+        &self,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) -> Option<(
+        Transaction<'_, Sqlite>,
+        oneshot::Sender<Result<CommandResponse, CoreError>>,
+    )> {
+        match self.storage.begin_write().await {
+            Ok(transaction) => Some((transaction, reply)),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                None
             }
         }
     }

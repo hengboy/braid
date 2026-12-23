@@ -64,11 +64,6 @@ impl ApprovalRouter {
         self.pending().contains_key(approval_id)
     }
 
-    /// Identifiers of every approval still awaiting a decision.
-    pub fn pending_ids(&self) -> Vec<String> {
-        self.pending().keys().cloned().collect()
-    }
-
     fn pending(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<ApprovalDecision>>> {
         self.pending
             .lock()

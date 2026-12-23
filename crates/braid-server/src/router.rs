@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use axum::Extension;
 use axum::Router;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
@@ -90,6 +91,11 @@ impl ApiError {
         }
     }
 
+    /// Render a body rejection as the canonical validation failure.
+    pub(crate) fn from_json_rejection(rejection: JsonRejection) -> Self {
+        Self::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    }
+
     /// A caller-supplied value was rejected.
     pub(crate) fn bad_request(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
@@ -108,6 +114,20 @@ impl ApiError {
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
     }
+}
+
+/// Load a visible project or report it missing.
+pub(crate) async fn require_project(
+    state: &ServerState,
+    project_id: &str,
+) -> Result<braid_protocol::domain::Project, ApiError> {
+    state
+        .storage
+        .list_projects()
+        .await?
+        .into_iter()
+        .find(|project| project.project_id == project_id)
+        .ok_or_else(|| ApiError::not_found("project not found"))
 }
 
 impl From<CoreError> for ApiError {

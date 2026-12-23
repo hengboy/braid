@@ -1,4 +1,5 @@
 import type { BrowserViewportRequest } from "@braid/protocol-ts";
+import { browserStorage } from "@/lib/storage";
 
 export type ViewportPresetId =
   | "responsive"
@@ -152,17 +153,6 @@ function isValidAppearance(value: unknown): value is SiteAppearanceMode {
   return value === "system" || value === "light" || value === "dark";
 }
 
-function getStorage(): Storage | null {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return null;
-    }
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 export function extractBrowserHostname(
   url: string | null | undefined,
 ): string | null {
@@ -180,7 +170,7 @@ export function extractBrowserHostname(
 }
 
 export function readAllSiteDisplayPrefs(): SiteDisplayStore {
-  const storage = getStorage();
+  const storage = browserStorage();
   if (!storage) {
     return {};
   }
@@ -240,7 +230,7 @@ export function updateSiteDisplayPrefs(
   if (!hostname) {
     return null;
   }
-  const storage = getStorage();
+  const storage = browserStorage();
   if (!storage) {
     return null;
   }

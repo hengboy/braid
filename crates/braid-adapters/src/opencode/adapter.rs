@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers, WaitOutcome,
 };
-use braid_core::redaction::redact;
 use braid_core::runtime::background_tasks;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
@@ -65,22 +65,6 @@ const ATTACHED_URL_ENV: &str = "OPENCODE_SERVER_URL";
 
 /// Environment variable holding that server's password.
 const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
@@ -4678,6 +4662,7 @@ fn normalize_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn silence_is_ignored_while_a_child_session_is_live() {

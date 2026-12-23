@@ -17,7 +17,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { describeError } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
@@ -31,6 +30,7 @@ import {
   sessionAgentLabel,
   sortHistorySessions,
 } from "./history";
+import { SkeletonRows } from "./SkeletonRows";
 
 export type AgentHistoryPanelProps = {
   onScanAgentSessions: () =>
@@ -97,19 +97,6 @@ function SessionStatusBadge({ session }: { session: AgentSessionCandidate }) {
     );
   }
   return <Badge tone="success">{t("Already in Braid · up to date")}</Badge>;
-}
-
-function SkeletonRows({ count = 3 }: { count?: number }) {
-  return (
-    <div className="flex flex-col gap-2" aria-hidden="true">
-      {Array.from({ length: count }, (_, index) => (
-        <Skeleton
-          key={index}
-          className="h-[62px] rounded-card border border-border bg-surface-muted/60"
-        />
-      ))}
-    </div>
-  );
 }
 
 function CopyFieldButton({

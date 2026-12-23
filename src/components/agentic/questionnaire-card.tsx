@@ -5,7 +5,6 @@ import { type Translate, translate, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 
 /** One answer a question field offers. */
 export type QuestionnaireOption = {
@@ -509,33 +508,5 @@ export function QuestionnaireFields({
         </span>
       </div>
     </div>
-  );
-}
-
-export type QuestionnaireCardProps = {
-  approval: Approval;
-  /** Receives the ordered answers once every required field is filled. */
-  onRespond: (decision: ApprovalDecision) => void;
-};
-
-/**
- * Question card for the approval inbox. Answers are trimmed before they reach
- * the host and a blank required answer never leaves the card.
- */
-export function QuestionnaireCard({
-  approval,
-  onRespond,
-}: QuestionnaireCardProps) {
-  const t = useT();
-  return (
-    <Card className="border-warning/60 bg-warning-surface">
-      <CardHeader>
-        <CardTitle>{t("Input requested")}</CardTitle>
-        <span className="text-xs text-muted-foreground">{approval.kind}</span>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        <QuestionnaireFields approval={approval} onRespond={onRespond} />
-      </CardContent>
-    </Card>
   );
 }

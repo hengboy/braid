@@ -24,6 +24,8 @@ use braid_protocol::domain::{
 };
 use serde_json::{Value, json};
 
+use crate::elicitation::{elicitation_options, elicitation_value};
+
 use crate::executable;
 
 /// Method names handled directly by the ACP client runtime.
@@ -526,38 +528,6 @@ fn is_write_in(property: &Value, chosen: &str) -> bool {
             .any(|option| option.get("value").and_then(Value::as_str) == Some(chosen))
 }
 
-/// Reads the offered choices of one elicitation property.
-///
-/// A single-select enum uses `enum` or `oneOf[{const,title}]`; a multi-select enum keeps the same
-/// shape under `items`, and the optional titled `anyOf` spelling is read as well.
-fn elicitation_options(property: &Value) -> Vec<Value> {
-    let schema = if property.get("type").and_then(Value::as_str) == Some("array") {
-        property.get("items").unwrap_or(property)
-    } else {
-        property
-    };
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        return values
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|value| json!({ "value": value, "label": value }))
-            .collect();
-    }
-    for key in ["oneOf", "anyOf"] {
-        if let Some(items) = schema.get(key).and_then(Value::as_array) {
-            return items
-                .iter()
-                .filter_map(|item| {
-                    let value = item.get("const").and_then(Value::as_str)?;
-                    let label = item.get("title").and_then(Value::as_str).unwrap_or(value);
-                    Some(json!({ "value": value, "label": label }))
-                })
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
 /// Builds the accepted result of an ACP form elicitation from the ordered answers.
 ///
 /// ACP `elicitation/create` replies flatten `action` into the JSON-RPC result; content keys stay
@@ -606,32 +576,6 @@ pub(crate) fn elicitation_accept_result(params: &Value, answers: &UserInputAnswe
         "action": "accept",
         "content": Value::Object(content),
     })
-}
-
-/// Coerces the selected strings of one elicitation field to the type its schema declares.
-fn elicitation_value(property: &Value, selected: &[&String]) -> Value {
-    match property.get("type").and_then(Value::as_str) {
-        Some("array") => Value::Array(
-            selected
-                .iter()
-                .map(|value| Value::String((*value).clone()))
-                .collect(),
-        ),
-        Some("boolean") => Value::Bool(selected[0].trim().eq_ignore_ascii_case("true")),
-        Some("integer") => selected[0]
-            .trim()
-            .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| json!(selected[0])),
-        Some("number") => selected[0]
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(Value::Number)
-            .unwrap_or_else(|| json!(selected[0])),
-        _ => json!(selected[0]),
-    }
 }
 
 /// Encodes a spec-compliant ACP v1 `session/request_permission` response.

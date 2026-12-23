@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
     PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallStatus,
@@ -52,22 +52,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on `model/list` pages one discovery reads, so a hostile or buggy provider cannot
 /// keep pagination running forever.
 const MAX_MODEL_PAGES: usize = 64;
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Model id of the neutral descriptor used when the CLI reports no model at all.
 const DEFAULT_MODEL_ID: &str = "codex/default";
@@ -1644,6 +1628,7 @@ fn codex_child_capabilities() -> SubagentCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn provider_messages_are_redacted_and_bounded() {

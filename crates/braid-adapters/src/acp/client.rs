@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::provider_message::sanitize_provider_message;
 use agent_client_protocol::v1::schema::{
     CancelNotification, CloseSessionRequest, CompactionStatus, ForkSessionRequest,
     LoadSessionRequest, NewSessionRequest, PermissionOption, PromptRequest, ResumeSessionRequest,
@@ -21,7 +22,6 @@ use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, SteerAck, SteerInput, TurnContext, TurnHandle,
     UserInputAnswers, WaitOutcome,
 };
-use braid_core::redaction::redact;
 use braid_core::runtime::background_tasks;
 use braid_core::runtime::tool_activity;
 use braid_protocol::domain::{
@@ -74,22 +74,6 @@ const CANCEL_GRACE: Duration = Duration::from_millis(800);
 /// How long a closed ACP session may take to observe `session/close` before its process group is
 /// terminated.
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Inputs for forking one persisted ACP session through a short-lived control process.
 pub(crate) struct AcpForkRequest<'a> {
@@ -1903,6 +1887,7 @@ fn plan_todo_status(status: &agent_client_protocol::v1::schema::PlanEntryStatus)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn provider_messages_are_redacted_and_bounded() {

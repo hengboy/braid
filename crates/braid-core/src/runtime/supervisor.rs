@@ -1061,11 +1061,6 @@ impl ActiveRunSupervisor {
         }
     }
 
-    /// Whether a collaborative child run currently holds a supervised slot.
-    pub fn is_collab_active(&self, run_id: &str) -> bool {
-        lock(&self.state).collab_slots.contains_key(run_id)
-    }
-
     /// Whether any collaborative child run of one parent thread still holds a slot.
     pub fn has_active_collab_for_thread(&self, thread_id: &str) -> bool {
         let state = lock(&self.state);

@@ -24,7 +24,9 @@ import {
   ensureProject,
   LONG_TIMEOUT,
   projectByName,
+  runSeedSql,
   selectProject,
+  sqlText,
   waitForWorkbench,
 } from "../helpers.js";
 import { defineCase, defineSuite } from "../suite-context.js";
@@ -59,26 +61,6 @@ const BROWSER_TOOLS = [
 ];
 
 /** Runs one SQL seed against the host's SQLite database with busy retries. */
-function runSeedSql(home, sql) {
-  const db = path.join(home, ".braid", "braid.db");
-  if (!existsSync(db)) {
-    throw new Error(`Host database missing: ${db}`);
-  }
-  let lastError = "";
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const result = spawnSync("sqlite3", [db], { input: sql, encoding: "utf8" });
-    if (result.status === 0) return;
-    lastError = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
-    spawnSync("sleep", ["0.25"]);
-  }
-  throw new Error(`SQL seed failed: ${lastError}`);
-}
-
-/** Doubles single quotes so a value is safe inside one SQL string literal. */
-function sqlText(value) {
-  return String(value).replace(/'/g, "''");
-}
-
 /** Seeds one completed assistant turn with Markdown links for the session timeline. */
 function seedSessionLinkTurn(home, { threadId, assistantMessage }) {
   const now = Date.now();
@@ -97,7 +79,7 @@ INSERT INTO proj_turns
     ${now}, ${now}, ${now}, '${sqlText(assistantMessage)}', '[]');
 COMMIT;
 `;
-  runSeedSql(home, sql);
+  runSeedSql(home, sql, { requireSqlite: false });
 }
 
 let nextMcpId = 100;

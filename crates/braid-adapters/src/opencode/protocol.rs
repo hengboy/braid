@@ -7,30 +7,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::provider_message::sanitize_provider_message;
 use braid_core::ports::{NormalizedAgentEvent, UserInputAnswers};
-use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
     PermissionMode, SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage,
 };
 use braid_protocol::host::ModelDescriptor;
 use serde_json::{Value, json};
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Incremental decoder for one server-sent-event response body.
 ///
@@ -1277,6 +1261,7 @@ fn tool_metadata(data: &Value) -> Option<ToolCallMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     fn job_frame(info: Value) -> Value {
         json!({ "type": "experimental.job.updated", "data": { "info": info } })

@@ -1243,10 +1243,6 @@ impl ActivityMonitor {
             .is_some_and(|lease| Instant::now() >= lease.deadline)
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.stage() == ActivityStage::WaitingApproval
-    }
-
     /// Time at which the turn reached a terminal state, if it has.
     pub fn finished_at(&self) -> Option<Instant> {
         *self

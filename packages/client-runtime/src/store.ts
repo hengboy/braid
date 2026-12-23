@@ -4223,10 +4223,7 @@ export function createBraidStore(): BraidStoreApi {
       });
     },
     handleBrowserHostMessage(hostId, message) {
-      updateHost(hostId, (host) => {
-        const browser = applyBrowserHostMessageToState(host.browser, message);
-        return browser === host.browser ? null : { ...host, browser };
-      });
+      this.applyBrowserHostMessage(hostId, message);
     },
     setBrowserApproval(hostId, approval) {
       updateHost(hostId, (host) => ({

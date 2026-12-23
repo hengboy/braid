@@ -40,6 +40,7 @@ import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-s
 import { CopyButton } from "@/components/agentic/copy-button";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import {
+  backgroundTaskDuration,
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
@@ -299,17 +300,6 @@ function runningProgress(run: SubagentSummary): string | null {
 
 function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
-}
-
-function backgroundTaskDuration(
-  task: BackgroundTaskSummary,
-  t: Translate,
-): string {
-  const end =
-    task.status === "running"
-      ? task.finished_at
-      : (task.finished_at ?? task.updated_at);
-  return formatElapsed(task.started_at, end, undefined, t);
 }
 
 function backgroundTaskCommandPreview(

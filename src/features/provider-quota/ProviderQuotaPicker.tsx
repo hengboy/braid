@@ -11,7 +11,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
-  type CompactQuotaWindow,
   compactQuotaWindowLabel,
   compactQuotaWindows,
   compactStatusCopy,

@@ -9,12 +9,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::redaction::redact;
 use braid_protocol::domain::{ApprovalDecision, PermissionMode};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -41,22 +41,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Short TTL for cached `agy models` results so back-to-back `probe_health` + `list_models` calls
 /// during registry discovery run `agy models` only once.
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
-
-/// Maximum UTF-8 byte length of a provider-supplied diagnostic retained by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is surfaced.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Drives the locally installed Antigravity CLI (`agy`) via `agy acp`.
 pub struct AntigravityAdapter {
@@ -421,6 +405,7 @@ impl ProviderAdapter for AntigravityAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn provider_messages_are_redacted_and_bounded() {

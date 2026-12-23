@@ -153,9 +153,7 @@ pub(crate) async fn update_cli_control(
     headers: HeaderMap,
     body: Result<Json<UpdateCliControlRequest>, JsonRejection>,
 ) -> Result<Json<CliControlStatus>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     let path = control_path(&state);
     if !body.enabled {
         if let Some(descriptor) = read_control(&state) {

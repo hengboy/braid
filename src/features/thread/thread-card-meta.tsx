@@ -247,25 +247,6 @@ export function formatThreadReasoningEffort(
 }
 
 /**
- * Formats the model shown in the hover detail card, preferring the host
- * catalog's display name and falling back to a trimmed model id.
- */
-export function formatThreadModelLabel(
-  providerId: string,
-  modelId: string,
-  reasoningEffort: string | null | undefined,
-  providers?: readonly ProviderSummary[],
-  t?: Translate,
-): string {
-  const label = formatThreadModelName(providerId, modelId, providers, t);
-  const effort = reasoningEffort?.trim();
-  if (effort && !label.toLowerCase().includes(effort.toLowerCase())) {
-    return `${label} · ${effort}`;
-  }
-  return label;
-}
-
-/**
  * Returns the previous provider id from the latest handoff activity of a
  * thread, or `null` when no handoff has been observed for this thread.
  */

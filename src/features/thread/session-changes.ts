@@ -12,9 +12,6 @@ import { parseSubagentToolItem } from "./subagent-segments";
 
 const englishT: Translate = (source, vars) => translate("en", source, vars);
 
-/** Label of the main conversation's own edits. */
-export const MAIN_CONTRIBUTOR_LABEL = "Main";
-
 /** Attributed changed files for the whole session and for each turn row. */
 export type SessionChangedFilesIndex = {
   session: AttributedFileDiff[];

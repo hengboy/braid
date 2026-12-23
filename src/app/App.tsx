@@ -107,7 +107,6 @@ import { FolderPlus, PanelLeft, Plus, Search, Settings } from "lucide-react";
 import {
   type ComponentType,
   lazy,
-  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
@@ -1670,7 +1669,6 @@ function AppContent({
 
   const {
     projectsQuery,
-    threadsQuery,
     noProjectKey,
     noProjectProject,
     sidebarArchivedThreads,

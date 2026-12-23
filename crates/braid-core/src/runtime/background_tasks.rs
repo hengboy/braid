@@ -12,7 +12,9 @@ use braid_protocol::domain::{
 };
 use serde_json::Value;
 
+use crate::json_fields::string_field;
 use crate::runtime::tool_activity;
+use crate::text::floor_char_boundary;
 
 /// Bytes of tool output kept inline in a background task summary.
 pub const INLINE_OUTPUT_CAP_BYTES: usize = 16 * 1024;
@@ -745,15 +747,6 @@ fn command_text(input: &Value) -> Option<String> {
     }
 }
 
-fn string_field<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|key| {
-        input
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-    })
-}
-
 fn bool_field(input: &Value, keys: &[&str]) -> bool {
     keys.iter()
         .any(|key| input.get(*key).and_then(Value::as_bool).unwrap_or(false))
@@ -774,14 +767,6 @@ fn cut_with_marker(text: &str, cap: usize) -> (String, bool) {
     bounded.push_str(&text[..end]);
     bounded.push(marker);
     (bounded, true)
-}
-
-fn floor_char_boundary(text: &str, limit: usize) -> usize {
-    let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
 }
 
 #[cfg(test)]

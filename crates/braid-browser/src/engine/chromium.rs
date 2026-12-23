@@ -34,6 +34,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
 
+use crate::audit::truncate_utf8_bytes;
 use crate::cdp::transport::base64_decode;
 use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
 use crate::engine::certificate::classify_navigation_error;
@@ -5440,17 +5441,6 @@ fn parse_select_result(raw: &str) -> BrowserResult<Vec<String>> {
         })
         .unwrap_or_default();
     Ok(selected)
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
 }
 
 /// Format a CDP `Runtime.evaluate` payload into a bounded string, surfacing JS exceptions as errors.

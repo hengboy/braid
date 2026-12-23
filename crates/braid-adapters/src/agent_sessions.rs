@@ -1993,7 +1993,7 @@ fn parse_iso8601_ms(raw: &str) -> Option<i64> {
         return None;
     };
 
-    let days = days_from_civil(year, month, day);
+    let days = braid_core::days_from_civil(year, month, day);
     let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some(seconds * 1_000 + millis - offset_minutes * 60_000)
 }
@@ -2007,17 +2007,6 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
         value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
     }
     Some(value)
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month = month as i64;
-    let day = day as i64;
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]

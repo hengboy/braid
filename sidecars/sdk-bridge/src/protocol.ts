@@ -232,20 +232,10 @@ export interface PermissionRespondParams {
   answers?: string[][];
 }
 
-export interface TurnStartResult {
-  accepted: true;
-  turn_id: string;
-}
-
-export interface TurnCancelResult {
-  cancelled: boolean;
-}
-
 /** Outcome of one `background_task.cancel` request. */
 export interface BackgroundTaskCancelResult {
   cancelled: boolean;
 }
 
 export const JSON_RPC_PARSE_ERROR = -32700;
-export const JSON_RPC_INVALID_REQUEST = -32600;
 export const JSON_RPC_METHOD_NOT_FOUND = -32601;

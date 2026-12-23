@@ -6,10 +6,6 @@
 //! edits. The naming prompt asks for one of a small set of category prefixes plus an English
 //! kebab-case slug.
 
-/// Category prefixes accepted in a generated branch name.
-pub const CATEGORIES: [&str; 7] = [
-    "fix", "feature", "refactor", "docs", "test", "chore", "other",
-];
 /// Category used before a model-generated name arrives.
 pub const PLACEHOLDER_CATEGORY: &str = "other";
 /// Characters kept from a generated slug.

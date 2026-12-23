@@ -118,10 +118,6 @@ impl From<BrowserError> for ApiError {
     }
 }
 
-fn reject(rejection: JsonRejection) -> ApiError {
-    ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-}
-
 fn limit_param(params: &HashMap<String, String>, key: &str) -> Result<Option<i64>, ApiError> {
     match params.get(key) {
         None => Ok(None),
@@ -139,11 +135,7 @@ fn limit_param(params: &HashMap<String, String>, key: &str) -> Result<Option<i64
 }
 
 fn default_limit(params: &HashMap<String, String>) -> Result<i64, ApiError> {
-    Ok(match limit_param(params, "limit")? {
-        Some(limit) => limit,
-        None if params.is_empty() => DEFAULT_LIST_LIMIT,
-        None => DEFAULT_LIST_LIMIT,
-    })
+    Ok(limit_param(params, "limit")?.unwrap_or(DEFAULT_LIST_LIMIT))
 }
 
 pub(crate) async fn capabilities(
@@ -162,7 +154,7 @@ pub(crate) async fn prepare_runtime(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     body: Result<Json<BrowserPrepareRuntimeRequest>, JsonRejection>,
 ) -> Result<Json<BrowserRuntimeStatusResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(gateway.service().prepare_runtime(&request).await?))
 }
 
@@ -182,7 +174,7 @@ pub(crate) async fn create_space(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     body: Result<Json<CreateBrowserSpaceRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSpaceResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(gateway.service().create_space(&request).await?))
 }
 
@@ -191,7 +183,7 @@ pub(crate) async fn ensure_space(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     body: Result<Json<CreateBrowserSpaceRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSpaceResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let project_id = request.project_id.ok_or_else(|| {
         ApiError::from(BrowserError::InvalidRequest(
             "ensure_space requires `project_id`".to_owned(),
@@ -217,7 +209,7 @@ pub(crate) async fn update_policy(
     Path(space_id): Path<String>,
     body: Result<Json<UpdateBrowserPolicyRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSpaceResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway.service().update_policy(&space_id, &request).await?,
     ))
@@ -236,7 +228,7 @@ pub(crate) async fn update_identity(
     Path(space_id): Path<String>,
     body: Result<Json<BrowserIdentityRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSpaceResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -250,7 +242,7 @@ pub(crate) async fn import_cookies(
     Path(space_id): Path<String>,
     body: Result<Json<BrowserCookieImportRequest>, JsonRejection>,
 ) -> Result<Json<BrowserCookieImportResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -287,7 +279,7 @@ pub(crate) async fn load_extension(
     Path(space_id): Path<String>,
     body: Result<Json<LoadBrowserExtensionRequest>, JsonRejection>,
 ) -> Result<Json<BrowserExtensionEntry>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -301,7 +293,7 @@ pub(crate) async fn toggle_extension(
     Path((space_id, extension_id)): Path<(String, String)>,
     body: Result<Json<ToggleBrowserExtensionRequest>, JsonRejection>,
 ) -> Result<Json<BrowserExtensionEntry>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -333,7 +325,7 @@ pub(crate) async fn save_password(
     Path(space_id): Path<String>,
     body: Result<Json<SaveBrowserPasswordRequest>, JsonRejection>,
 ) -> Result<Json<BrowserPasswordSummary>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway.service().save_password(&space_id, &request).await?,
     ))
@@ -374,7 +366,7 @@ pub(crate) async fn allow_local_server(
     Path(space_id): Path<String>,
     body: Result<Json<AllowLocalServerRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSpaceResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -407,7 +399,7 @@ pub(crate) async fn respond_prompt(
     Path((session_id, prompt_id)): Path<(String, String)>,
     body: Result<Json<BrowserPromptRespondRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     gateway
         .service()
         .respond_prompt(&session_id, &prompt_id, &request)
@@ -446,7 +438,7 @@ pub(crate) async fn open_session(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     body: Result<Json<OpenBrowserSessionRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSessionResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let session = gateway.service().open_session(&request).await?;
     Ok(Json(BrowserSessionResponse { session }))
 }
@@ -464,7 +456,7 @@ pub(crate) async fn navigate(
     Path(session_id): Path<String>,
     body: Result<Json<NavigateBrowserRequest>, JsonRejection>,
 ) -> Result<Json<BrowserNavigateResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway.service().navigate(&session_id, &request).await?,
     ))
@@ -475,7 +467,7 @@ pub(crate) async fn trust_local_certificate(
     Path(session_id): Path<String>,
     body: Result<Json<TrustLocalCertificateRequest>, JsonRejection>,
 ) -> Result<Json<BrowserNavigateResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -523,7 +515,7 @@ pub(crate) async fn mute(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserMuteRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSessionResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let session = gateway
         .service()
         .set_muted(&session_id, request.muted)
@@ -583,7 +575,7 @@ pub(crate) async fn restore_visits(
     Path(space_id): Path<String>,
     body: Result<Json<RestoreBrowserVisitsRequest>, JsonRejection>,
 ) -> Result<Json<BrowserVisitsResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -605,7 +597,7 @@ pub(crate) async fn find_in_page(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserFindRequest>, JsonRejection>,
 ) -> Result<Json<BrowserFindResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -619,7 +611,7 @@ pub(crate) async fn set_zoom(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserZoomRequest>, JsonRejection>,
 ) -> Result<Json<BrowserZoomResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway.service().set_zoom(&session_id, &request).await?,
     ))
@@ -630,7 +622,7 @@ pub(crate) async fn set_viewport(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserViewportRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     gateway
         .service()
         .set_viewport(&session_id, &request)
@@ -643,7 +635,7 @@ pub(crate) async fn set_appearance(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserAppearanceRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     gateway
         .service()
         .set_appearance(&session_id, request.mode)
@@ -686,7 +678,7 @@ pub(crate) async fn act(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserActRequest>, JsonRejection>,
 ) -> Result<Json<braid_protocol::browser::BrowserActResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(gateway.service().act(&session_id, &request).await?))
 }
 
@@ -709,7 +701,7 @@ pub(crate) async fn grab_hover(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserGrabHoverRequest>, JsonRejection>,
 ) -> Result<Json<BrowserGrabHoverResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway.service().grab_hover(&session_id, &request).await?,
     ))
@@ -720,7 +712,7 @@ pub(crate) async fn grab_element(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserGrabRequest>, JsonRejection>,
 ) -> Result<Json<BrowserGrabResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -907,7 +899,7 @@ pub(crate) async fn respond_approval(
     Path(approval_id): Path<String>,
     body: Result<Json<BrowserApprovalRespondRequest>, JsonRejection>,
 ) -> Result<Json<BrowserApprovalResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -921,7 +913,7 @@ pub(crate) async fn stage_upload(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserUploadStageRequest>, JsonRejection>,
 ) -> Result<Json<BrowserUploadsResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -942,7 +934,7 @@ pub(crate) async fn submit_upload(
     Path(session_id): Path<String>,
     body: Result<Json<BrowserUploadSubmitRequest>, JsonRejection>,
 ) -> Result<Json<BrowserUploadSubmitResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     Ok(Json(
         gateway
             .service()
@@ -1021,7 +1013,7 @@ pub(crate) async fn start_subagent(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     body: Result<Json<StartBrowserSubagentRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSubagentRunResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let run = gateway.service().start_subagent(&request, "human").await?;
     Ok(Json(BrowserSubagentRunResponse { run }))
 }
@@ -1038,7 +1030,7 @@ pub(crate) async fn message_subagent(
     Path(run_id): Path<String>,
     body: Result<Json<BrowserSubagentMessageRequest>, JsonRejection>,
 ) -> Result<Json<BrowserSubagentRunResponse>, ApiError> {
-    let Json(request) = body.map_err(reject)?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let run = gateway
         .service()
         .message_subagent(&run_id, &request, "human")

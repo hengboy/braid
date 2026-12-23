@@ -86,9 +86,7 @@ pub(crate) async fn prereview(
 ) -> Result<Json<PrereviewResponse>, ApiError> {
     let project = project(&state, &project_id).await?;
     let number = forge_number(&number)?;
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     if let Some(provider_id) = forge_analysis::invalid_runner_provider(&state, body.runner.as_ref())
     {
         return Err(ApiError::bad_request(
@@ -150,9 +148,7 @@ pub(crate) async fn research(
 ) -> Result<Json<ResearchResponse>, ApiError> {
     let project = project(&state, &project_id).await?;
     let number = forge_number(&number)?;
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     if let Some(provider_id) = forge_analysis::invalid_runner_provider(&state, body.runner.as_ref())
     {
         return Err(ApiError::bad_request(

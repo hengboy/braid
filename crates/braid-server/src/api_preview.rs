@@ -357,9 +357,7 @@ pub(crate) async fn open(
     body: Result<Json<OpenPreviewRequest>, JsonRejection>,
 ) -> Result<Json<OpenPreviewResponse>, ApiError> {
     limiter.check(RateLimitClass::FilePreview, &context)?;
-    let Json(request) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
 
     let workspace_id = non_empty(request.workspace_id.as_deref());
     let request_project_id = non_empty(request.project_id.as_deref());

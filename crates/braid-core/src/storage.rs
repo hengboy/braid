@@ -774,21 +774,6 @@ impl Storage {
         rows.first().map(project_from_row).transpose()
     }
 
-    /// Whether a project is the hidden "No Project" scratch space.
-    pub async fn project_is_hidden(&self, project_id: &str) -> Result<bool, CoreError> {
-        let rows = self
-            .fetch_all_read(
-                sqlx::query("SELECT hidden FROM proj_projects WHERE project_id = ?")
-                    .bind(project_id),
-            )
-            .await?;
-        rows.first()
-            .map(|row| row.try_get::<i64, _>("hidden").map(|value| value != 0))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(CoreError::from)
-    }
-
     /// List the workspaces of a project ordered by creation.
     pub async fn list_workspaces(&self, project_id: &str) -> Result<Vec<Workspace>, CoreError> {
         let sql = format!(
@@ -3006,22 +2991,6 @@ impl Storage {
         Ok(affected)
     }
 
-    /// Remove every background task row of one project's threads.
-    pub async fn delete_background_tasks_for_project(
-        &self,
-        project_id: &str,
-    ) -> Result<u64, CoreError> {
-        let affected = sqlx::query(
-            "DELETE FROM proj_background_tasks WHERE thread_id IN \
-             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
-        )
-        .bind(project_id)
-        .execute(&self.write_pool)
-        .await?
-        .rows_affected();
-        Ok(affected)
-    }
-
     async fn require_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM proj_projects WHERE project_id = ?");
         let rows = self
@@ -3833,19 +3802,7 @@ fn parse_date_key(key: &str) -> Option<i64> {
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    Some(days_from_civil(year, month, day))
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian civil date.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let day = i64::from(day);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    Some(crate::days_from_civil(year, month, day))
 }
 
 /// Proleptic Gregorian civil date of days since 1970-01-01.

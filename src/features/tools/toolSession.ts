@@ -64,17 +64,6 @@ export function buildReviewPrompt(input: {
     .join(" ");
 }
 
-export function buildResearchPrompt(input: {
-  number: number;
-  title?: string;
-}): string {
-  const title = input.title ? ` ${input.title}` : "";
-  return [
-    `Research issue #${input.number}${title}.`,
-    "Read the relevant code, assess feasibility, outline an implementation plan, call out risks and any split suggestion, and estimate the work.",
-  ].join(" ");
-}
-
 export function buildImplementationPrompt(input: {
   number: number;
   title?: string;

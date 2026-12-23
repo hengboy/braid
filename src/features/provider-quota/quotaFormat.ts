@@ -45,10 +45,6 @@ export function quotaUsedPercent(window: ProviderQuotaWindow): number {
   return Math.round(clampPercent(window.used_percent));
 }
 
-export function isLowQuota(remainingPercent: number): boolean {
-  return remainingPercent < LOW_QUOTA_THRESHOLD;
-}
-
 /** Short localized duration for reset, auto-refresh and countdown copy. */
 export function formatQuotaDuration(
   totalSeconds: number,
