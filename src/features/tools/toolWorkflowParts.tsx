@@ -1,9 +1,12 @@
-import { ExternalLink } from "lucide-react";
+import type { Project } from "@braid/protocol-ts";
+import { ArrowLeft, ExternalLink } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
+import { projectLabel } from "@/lib/projects";
 import { isHttpUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
+import { ProjectColorDot } from "./toolListToolbar";
 import {
   MILESTONE_EVENT_KINDS,
   TOOL_EVENT_LABEL_KEYS,
@@ -51,6 +54,44 @@ export function ToolStageFilters<T extends string>({
         );
       })}
     </fieldset>
+  );
+}
+
+/** Shared back/title and project/title rows for the four Issue and PR detail screens. */
+export function ToolDetailHeader({
+  title,
+  badges,
+  projectId,
+  projects,
+  onBack,
+  children,
+}: {
+  title: string;
+  badges?: ReactNode;
+  projectId: string;
+  projects: Project[];
+  onBack: () => void;
+  children?: ReactNode;
+}) {
+  const t = useT();
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="ghost" onClick={onBack}>
+          <ArrowLeft aria-hidden="true" className="size-4" />
+          {t("Back to list")}
+        </Button>
+        <h2 className="text-sm font-semibold">{title}</h2>
+        {badges}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+          <ProjectColorDot projectId={projectId} />
+          {projectLabel(projectId, projects)}
+        </span>
+        {children}
+      </div>
+    </>
   );
 }
 

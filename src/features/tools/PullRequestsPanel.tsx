@@ -59,6 +59,7 @@ import {
   AnalysisUnavailableBanner,
   CrossLinkChip,
   ToolBadge,
+  ToolDetailHeader,
   ToolDetailLink,
   ToolStageFilters,
   ToolTimelineCard,
@@ -712,20 +713,12 @@ export function PullRequestsPanel({
         data-testid="pre-review-screen"
         className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-background p-4"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={backToList}>
-            <ArrowLeft aria-hidden="true" className="size-4" />
-            {t("Back to list")}
-          </Button>
-          <h2 className="text-sm font-semibold">
-            {t("Pre-review")} · #{number}
-          </h2>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ProjectColorDot projectId={projectId} />
-            {projectLabel(projectId, projects)}
-          </span>
+        <ToolDetailHeader
+          title={`${t("Pre-review")} · #${number}`}
+          projectId={projectId}
+          projects={projects}
+          onBack={backToList}
+        >
           {pullRequest && isHttpUrl(pullRequest.url) ? (
             <ToolDetailLink url={pullRequest.url} opener={opener}>
               <span className="min-w-0 truncate">
@@ -752,7 +745,7 @@ export function PullRequestsPanel({
               {t("From Issue #{number}", { number: linkedIssue })}
             </CrossLinkChip>
           ) : null}
-        </div>
+        </ToolDetailHeader>
         {renderDetailActions(
           projectId,
           number,
@@ -884,23 +877,17 @@ export function PullRequestsPanel({
         data-testid="review-session-screen"
         className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-background p-4"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={backToList}>
-            <ArrowLeft aria-hidden="true" className="size-4" />
-            {t("Back to list")}
-          </Button>
-          <h2 className="text-sm font-semibold">
-            {t("Review session")} · #{number}
-          </h2>
-          <ToolBadge tone={session?.status === "done" ? "success" : "accent"}>
-            {session?.status === "done" ? t("Done") : t("Running")}
-          </ToolBadge>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ProjectColorDot projectId={projectId} />
-            {projectLabel(projectId, projects)}
-          </span>
+        <ToolDetailHeader
+          title={`${t("Review session")} · #${number}`}
+          badges={
+            <ToolBadge tone={session?.status === "done" ? "success" : "accent"}>
+              {session?.status === "done" ? t("Done") : t("Running")}
+            </ToolBadge>
+          }
+          projectId={projectId}
+          projects={projects}
+          onBack={backToList}
+        >
           {pullRequest && isHttpUrl(pullRequest.url) ? (
             <ToolDetailLink url={pullRequest.url} opener={opener}>
               <span className="min-w-0 truncate">
@@ -926,7 +913,7 @@ export function PullRequestsPanel({
               {t("From Issue #{number}", { number: linkedIssue })}
             </CrossLinkChip>
           ) : null}
-        </div>
+        </ToolDetailHeader>
         <div className="flex flex-col gap-1 rounded-md border border-border bg-surface p-3 text-xs">
           <h3 className="font-semibold text-muted-foreground uppercase">
             {t("Worktree")}

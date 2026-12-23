@@ -373,6 +373,65 @@ function FilterPill({
 /** Largest subagent pill count rendered before the disclosure. */
 const MAX_VISIBLE_SUBAGENT_PILLS = 6;
 
+function ChangedFilesHeader({
+  expanded,
+  onToggle,
+  count,
+  detail,
+  controls,
+  onOpenReview,
+}: {
+  expanded: boolean;
+  onToggle: () => void;
+  count: number;
+  detail?: ReactNode;
+  controls?: ReactNode;
+  onOpenReview?: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="flex items-center justify-between gap-2 bg-surface-muted/45 px-3 py-2">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={onToggle}
+        className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-foreground"
+      >
+        <FileDiff
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-warning"
+        />
+        <span>{t("Changed files")}</span>
+        <span className="font-normal text-muted-foreground">
+          {count === 1
+            ? t("{count} file", { count })
+            : t("{count} files", { count })}
+        </span>
+        {detail}
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground/70 transition-transform",
+            expanded && "rotate-90",
+          )}
+        />
+      </button>
+      <div className="flex shrink-0 items-center gap-2.5">
+        {controls}
+        {onOpenReview ? (
+          <button
+            type="button"
+            onClick={onOpenReview}
+            className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
+          >
+            {t("Open Review")}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Turn-end changed files summary aggregated from real `file_change` tools of
  * the main conversation and every subagent run. Deduplicates by path, totals
@@ -509,24 +568,12 @@ export function ChangedFilesSummaryCard({
           : "mt-2 rounded-lg border border-border/75 bg-surface/80",
       )}
     >
-      <div className="flex items-center justify-between gap-2 bg-surface-muted/45 px-3 py-2">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-foreground"
-        >
-          <FileDiff
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-warning"
-          />
-          <span>{t("Changed files")}</span>
-          <span className="font-normal text-muted-foreground">
-            {active.length === 1
-              ? t("{count} file", { count: active.length })
-              : t("{count} files", { count: active.length })}
-          </span>
-          {subagentFiles > 0 && hasSubagents ? (
+      <ChangedFilesHeader
+        expanded={expanded}
+        onToggle={() => setExpanded((current) => !current)}
+        count={active.length}
+        detail={
+          subagentFiles > 0 && hasSubagents ? (
             <span className="hidden font-normal text-muted-foreground sm:inline">
               {mainCount > 0 ? (
                 <>
@@ -548,59 +595,46 @@ export function ChangedFilesSummaryCard({
                     })}
               </span>
             </span>
-          ) : null}
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              "size-3.5 shrink-0 text-muted-foreground/70 transition-transform",
-              expanded && "rotate-90",
-            )}
-          />
-        </button>
-        <div className="flex shrink-0 items-center gap-2.5">
-          {scopeSwitch ? (
-            <span className="inline-flex overflow-hidden rounded-md border border-border/80">
-              {(["turn", "session"] as const).map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  aria-pressed={scope === value}
-                  onClick={() => {
-                    setScope(value);
-                    setFilter("all");
-                  }}
-                  className={cn(
-                    "px-2 py-0.5 text-3xs font-medium transition-colors",
-                    scope === value
-                      ? "bg-surface-muted text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {value === "turn" ? t("This turn") : t("Full session")}
-                </button>
-              ))}
-            </span>
-          ) : null}
-          <span
-            title={t(
-              "Tool edit volume; a worktree's net additions and deletions are in Open Review.",
-            )}
-            className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums"
-          >
-            <span className="text-success">+{totalAdditions}</span>
-            <span className="text-danger">-{totalDeletions}</span>
-          </span>
-          {onOpenDiff ? (
-            <button
-              type="button"
-              onClick={() => onOpenDiff()}
-              className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
+          ) : null
+        }
+        controls={
+          <>
+            {scopeSwitch ? (
+              <span className="inline-flex overflow-hidden rounded-md border border-border/80">
+                {(["turn", "session"] as const).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={scope === value}
+                    onClick={() => {
+                      setScope(value);
+                      setFilter("all");
+                    }}
+                    className={cn(
+                      "px-2 py-0.5 text-3xs font-medium transition-colors",
+                      scope === value
+                        ? "bg-surface-muted text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {value === "turn" ? t("This turn") : t("Full session")}
+                  </button>
+                ))}
+              </span>
+            ) : null}
+            <span
+              title={t(
+                "Tool edit volume; a worktree's net additions and deletions are in Open Review.",
+              )}
+              className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums"
             >
-              {t("Open Review")}
-            </button>
-          ) : null}
-        </div>
-      </div>
+              <span className="text-success">+{totalAdditions}</span>
+              <span className="text-danger">-{totalDeletions}</span>
+            </span>
+          </>
+        }
+        onOpenReview={onOpenDiff ? () => onOpenDiff() : undefined}
+      />
       {expanded ? (
         <div className="flex flex-col gap-0.5 border-t border-border/60 px-1.5 py-1.5">
           {showsFilters ? (
@@ -721,41 +755,12 @@ export function CommitFileListCard({
       aria-label={t("Changed files")}
       className="my-2.5 overflow-hidden rounded-lg border border-border/75 bg-surface/80"
     >
-      <div className="flex items-center justify-between gap-2 bg-surface-muted/45 px-3 py-2">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-foreground"
-        >
-          <FileDiff
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-warning"
-          />
-          <span>{t("Changed files")}</span>
-          <span className="font-normal text-muted-foreground">
-            {files.length === 1
-              ? t("{count} file", { count: files.length })
-              : t("{count} files", { count: files.length })}
-          </span>
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              "size-3.5 shrink-0 text-muted-foreground/70 transition-transform",
-              expanded && "rotate-90",
-            )}
-          />
-        </button>
-        {onOpenDiff ? (
-          <button
-            type="button"
-            onClick={() => onOpenDiff()}
-            className="rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent/15"
-          >
-            {t("Open Review")}
-          </button>
-        ) : null}
-      </div>
+      <ChangedFilesHeader
+        expanded={expanded}
+        onToggle={() => setExpanded((current) => !current)}
+        count={files.length}
+        onOpenReview={onOpenDiff ? () => onOpenDiff() : undefined}
+      />
       {expanded ? (
         <div className="flex flex-col gap-0.5 border-t border-border/60 px-1.5 py-1.5">
           {files.map((file) => {
