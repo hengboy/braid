@@ -788,6 +788,8 @@ pub(super) fn build_turn(
         model,
         reasoning_effort,
         user_message,
+        origin: Some(braid_protocol::domain::TurnOrigin::User),
+        wake_of_turn_id: None,
         usage: None,
         error_code: None,
         error_message: None,
@@ -965,8 +967,8 @@ pub(super) async fn insert_turn(
     sqlx::query(
         "INSERT INTO proj_turns \
          (turn_id, thread_id, ordinal, status, queue_position, steer_when_ready_turn_id, provider, \
-          model, reasoning_effort, user_message_json, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          model, reasoning_effort, user_message_json, origin, wake_of_turn_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&turn.turn_id)
     .bind(&turn.thread_id)
@@ -978,6 +980,12 @@ pub(super) async fn insert_turn(
     .bind(&turn.model)
     .bind(&turn.reasoning_effort)
     .bind(serde_json::to_string(&turn.user_message)?)
+    .bind(
+        turn.origin
+            .unwrap_or(braid_protocol::domain::TurnOrigin::User)
+            .as_str(),
+    )
+    .bind(&turn.wake_of_turn_id)
     .bind(turn.created_at)
     .execute(&mut **transaction)
     .await?;

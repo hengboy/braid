@@ -23,8 +23,8 @@ use braid_protocol::domain::{
     PromoteToSteerResult, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
     QuickActionTrustStatus, RestoreMode, ServerEvent, SubagentCapabilities, SubagentItem,
     SubagentItemKind, SubagentRun, SubagentStatus, Thread, ThreadStatus, ToolCallMetadata,
-    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnStatus, UserMessage, Workspace,
-    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    ToolCallProgress, ToolCallStatus, TrustWarning, Turn, TurnOrigin, TurnStatus, UserMessage,
+    Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
     WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus, WorktreeSetupAction,
     WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
 };
@@ -1090,6 +1090,11 @@ enum Action {
     CloseProviderSession {
         provider: String,
         session_id: String,
+    },
+    /// Discard a pending provider wake that the committed command cancelled or ignored.
+    CancelWake {
+        provider: String,
+        wake_key: String,
     },
     /// Stop watching a workspace whose checkout the committed command released.
     UnwatchWorkspace {
@@ -3155,6 +3160,21 @@ impl Actor {
                                 %session_id,
                                 "no adapter registered to close the provider session"
                             ),
+                        }
+                    });
+                }
+                Action::CancelWake { provider, wake_key } => {
+                    let providers = self.providers.clone();
+                    tokio::spawn(async move {
+                        if let Some(adapter) = providers.get(&provider)
+                            && let Err(error) = adapter.cancel_wake(&wake_key).await
+                        {
+                            tracing::debug!(
+                                %provider,
+                                %wake_key,
+                                %error,
+                                "cancelling a pending provider wake failed"
+                            );
                         }
                     });
                 }

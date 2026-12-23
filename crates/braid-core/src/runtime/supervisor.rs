@@ -16,7 +16,7 @@ use braid_protocol::collab::{CollabPermissionPolicy, CollabRunStatus, CollabRunS
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     BackgroundTaskStatus, InteractionMode, PermissionMode, ServerEvent, SubagentStatus, Thread,
-    Turn, TurnStatus, UserMessage,
+    Turn, TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -1310,13 +1310,41 @@ impl ActiveRunSupervisor {
             session_instructions,
             collab_leaf: false,
         };
+        let wake_key = if dispatch_turn.origin == Some(TurnOrigin::BackgroundWake) {
+            match self.storage.turn_wake_key(&turn_id).await {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => {
+                    self.report_failure(
+                        &turn_id,
+                        "wake_missing",
+                        "background wake turn has no provider wake key".to_owned(),
+                    )
+                    .await;
+                    self.remove_starting_if(&turn_id, generation);
+                    return;
+                }
+                Err(error) => {
+                    self.report_failure(&turn_id, "wake_missing", error.to_string())
+                        .await;
+                    self.remove_starting_if(&turn_id, generation);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         // Poll the provider start first when both it and a preexisting cancel are ready, so a fast
         // adapter that synchronously returns a handle still gets its session closed on shutdown; a
         // pending slow start is preempted immediately by the cancel branch.
         let start_result = tokio::select! {
             biased;
-            result = adapter.start_turn(context, events) => result,
+            result = async {
+                match wake_key.as_deref() {
+                    Some(key) => adapter.attach_wake(key, context, events).await,
+                    None => adapter.start_turn(context, events).await,
+                }
+            } => result,
             _ = token.cancelled() => {
                 if !cleanup_started.swap(true, Ordering::SeqCst) {
                     cancel_adapter_with_timeout(
@@ -1488,10 +1516,15 @@ impl ActiveRunSupervisor {
             while let Some(event) = received.recv().await {
                 if released {
                     wait_deadline = None;
-                    // After the terminal event only late background job updates are still
-                    // meaningful; the owning turn has already handed its slot back so a queued
-                    // turn can start while the adapter's detached watcher stays alive.
-                    if matches!(event, NormalizedAgentEvent::BackgroundJobUpdated { .. }) {
+                    // After the terminal event only late background job updates and provider wake
+                    // requests are still meaningful; the owning turn has already handed its slot
+                    // back so a queued turn can start while the adapter's detached watcher stays
+                    // alive.
+                    if matches!(
+                        event,
+                        NormalizedAgentEvent::BackgroundJobUpdated { .. }
+                            | NormalizedAgentEvent::WakeRequested { .. }
+                    ) {
                         sink_forward.agent_event(forward_turn.clone(), event).await;
                     }
                     continue;

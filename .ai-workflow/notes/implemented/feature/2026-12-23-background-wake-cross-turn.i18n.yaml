@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-23-background-wake-cross-turn.md
+2026-12-23-background-wake-cross-turn.md: 2d12c349741986787d980d07e9797884ad4c47df
+2026-12-23-background-wake-cross-turn.zh.md: 0adac5f523d277cf40649a1379c494bc32e0f448

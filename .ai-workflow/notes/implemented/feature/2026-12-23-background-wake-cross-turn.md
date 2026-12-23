@@ -1,0 +1,29 @@
+# Agent Note: Cross-turn background wake for OpenCode background jobs
+
+Status: implemented
+
+English | [中文](2026-12-23-background-wake-cross-turn.zh.md)
+
+## Problem
+
+An OpenCode background job can outlive the turn that launched it. When the turn already completed, OpenCode finishes the job and starts a wake execution on the same session, but the detached post-turn watcher only forwarded `experimental.job.updated` frames and dropped the wake execution's frames. The provider's final answer was produced and then lost, leaving the main conversation idle without a continuation turn.
+
+## Decision
+
+- The OpenCode detached post-turn watcher keeps its SSE stream after the last live job ends for a bounded `TURN_WAKE_GRACE` and recognizes a new `session.execution.started` on the same session after a completed or failed job. A cancelled job is not a wake candidate.
+- On a wake signal the adapter registers a pending wake key, emits `NormalizedAgentEvent::WakeRequested { wake_key, provider_session_id }` on the released source-turn channel, and buffers frames belonging to that session and its new child sessions up to a bounded frame/byte limit while the host attaches.
+- The supervisor forwards `WakeRequested` after a turn's terminal event. The actor validates the unarchived thread, active workspace and unchanged provider session, deduplicates by the migration's unique `proj_turns.wake_key`, and creates one new turn with `origin = background_wake` and `wake_of_turn_id` pointing at the immutable source turn. When another turn owns the thread the wake turn queues at position zero ahead of ordinary queued user turns; ignored wakes are cancelled back through `ProviderAdapter::cancel_wake`.
+- `ProviderAdapter::attach_wake` adopts the buffered wake stream without posting another prompt. The new turn streams text, tools, approvals and its own terminal state normally, and an overflowed buffer fails the new turn explicitly with `wake_buffer_overflow`. The workbench renders a `background_wake` turn as a system notice instead of a user bubble.
+- Migration `0035_background_wake.sql` adds the additive turn origin/source columns and the unique wake key. Host-synthesized wake for Claude CLI / Claude SDK remains a separate follow-up.
+
+## Alternatives considered
+
+- Holding the original turn open until background jobs end: declined because it blocks the worker slot and turn queue after the answer was delivered.
+- Reopening the completed turn when the wake arrives: declined because terminal transitions are at-most-once and replay must stay stable.
+- Dropping buffered wake frames on overflow: declined because it would silently lose provider output; the new turn fails explicitly instead.
+
+## Consequences
+
+- A background job that finishes after its turn ended now continues the conversation in a new linked turn, while the original turn remains unchanged.
+- Duplicate or late wake notifications, cancelled jobs, archived threads and replaced sessions create no turn; an active thread serializes the wake ahead of ordinary queued work.
+- `Turn.origin` and `Turn.wake_of_turn_id` are additive wire fields and generated TypeScript stays in sync.

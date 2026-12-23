@@ -468,6 +468,15 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// What started a persisted turn.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    TurnOrigin {
+        User => "user",
+        BackgroundWake => "background_wake",
+    }
+}
+
 /// Bounded projection of the background wait a live turn is currently blocked on.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -496,6 +505,14 @@ pub struct Turn {
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub user_message: UserMessage,
+    /// What started this turn; absent on older peers and ordinary user turns.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub origin: Option<TurnOrigin>,
+    /// Source turn whose background job woke this turn, when it was created by a provider wake.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wake_of_turn_id: Option<String>,
     pub usage: Option<TurnUsage>,
     pub error_code: Option<String>,
     /// Human-readable failure message recorded when the turn failed.

@@ -984,6 +984,13 @@ pub fn is_execution_started(frame: &Value, session_id: &str) -> bool {
     ) && frame_session(frame) == Some(session_id)
 }
 
+/// Reports whether `frame` is a fresh `session.execution.started` (not a model step heartbeat) for
+/// `session_id`, which is the provider wake signal after a completed turn.
+pub fn is_new_execution_started(frame: &Value, session_id: &str) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("session.execution.started")
+        && frame_session(frame) == Some(session_id)
+}
+
 /// One background job status change of the session stream.
 pub struct JobStatus {
     /// Identifier the job keeps across every status change.

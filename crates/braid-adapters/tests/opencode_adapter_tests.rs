@@ -5006,6 +5006,267 @@ async fn background_job_does_not_hold_the_turn_open_and_late_updates_arrive() {
     .await;
 }
 
+// A background job that completes after its turn ended and wakes the provider session opens a
+// new turn attached to that wake execution; buffered wake frames stream into the new turn without
+// another prompt or reopening the old turn.
+#[tokio::test]
+async fn background_job_completion_wakes_after_turn_end_and_attach_streams_new_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start background-job wake turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "source turn should complete while its job runs: {events:?}"
+    );
+
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        break update;
+                    }
+                }
+                None => panic!("event stream closed before the job completion arrived"),
+            }
+        }
+    })
+    .await
+    .expect("job terminal update should arrive");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
+
+    // The provider starts a waking execution and streams its frames before the host attaches.
+    server.send(parent_execution_started());
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-wake",
+            "ordinal": 0,
+            "delta": "wake output",
+        }),
+    ));
+    server.send(parent_tool_started("wake-tool-1", "shell"));
+    server.send(parent_tool_called(
+        "wake-tool-1",
+        json!({ "command": "claude --version" }),
+    ));
+    server.send(child_frame(
+        "session.tool.success",
+        json!({
+            "sessionID": "session-1",
+            "id": "wake-tool-1",
+            "content": [{ "type": "text", "text": "2.1.356" }],
+            "executed": true,
+        }),
+    ));
+    server.send(parent_execution_succeeded());
+
+    let wake_key = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::WakeRequested {
+                    wake_key,
+                    provider_session_id,
+                }) => {
+                    assert_eq!(provider_session_id, "session-1");
+                    return wake_key;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before WakeRequested"),
+            }
+        }
+    })
+    .await
+    .expect("wake execution should request a new turn");
+
+    let mut wake_ctx = ctx(dir.path(), Some("session-1"));
+    wake_ctx.turn_id = "turn-wake".to_owned();
+    let (wake_tx, mut wake_rx) = mpsc::channel(64);
+    adapter
+        .attach_wake(&wake_key, wake_ctx, wake_tx)
+        .await
+        .expect("wake turn should attach to the buffered execution");
+    let wake_events = collect_to_completion(&mut wake_rx).await;
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnStarted { provider_session_id: Some(id) }
+                if id == "session-1"
+        )),
+        "wake turn should report the same provider session: {wake_events:?}"
+    );
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "wake output"
+        )),
+        "buffered wake text should stream into the new turn: {wake_events:?}"
+    );
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolCompleted { tool_call_id, output_preview, .. }
+                if tool_call_id == "wake-tool-1"
+                    && output_preview.as_deref() == Some("2.1.356")
+        )),
+        "buffered wake tool should stream into the new turn: {wake_events:?}"
+    );
+    assert!(
+        wake_events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "wake turn should complete: {wake_events:?}"
+    );
+    let prompt_count = server
+        .state
+        .requests
+        .lock()
+        .await
+        .iter()
+        .filter(|request| request.path.ends_with("/prompt"))
+        .count();
+    assert_eq!(
+        prompt_count, 1,
+        "attaching a wake turn must not send another provider prompt"
+    );
+}
+
+// A wake run whose buffered frames exceed the bounded adapter buffer fails the new turn explicitly
+// instead of silently dropping provider output.
+#[tokio::test]
+async fn wake_attach_buffer_overflow_fails_new_turn_explicitly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start overflow wake turn");
+    let _ = collect_to_completion(&mut rx).await;
+    server.send(parent_job("job-1", "completed"));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                && update.status == BackgroundTaskStatus::Completed
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("job completion arrived");
+    server.send(parent_execution_started());
+    let wake_key = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(NormalizedAgentEvent::WakeRequested { wake_key, .. }) = rx.recv().await {
+                return wake_key;
+            }
+        }
+    })
+    .await
+    .expect("wake request arrived");
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-huge",
+            "ordinal": 0,
+            "delta": "x".repeat(4 * 1024 * 1024 + 1024),
+        }),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut wake_ctx = ctx(dir.path(), Some("session-1"));
+    wake_ctx.turn_id = "turn-overflow".to_owned();
+    let (wake_tx, mut wake_rx) = mpsc::channel(64);
+    adapter
+        .attach_wake(&wake_key, wake_ctx, wake_tx)
+        .await
+        .expect("wake attaches to report overflow");
+    let events = collect_to_completion(&mut wake_rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TurnFailed { error_code, .. }
+                if error_code == "wake_buffer_overflow"
+        )),
+        "an overflowed wake buffer must fail explicitly: {events:?}"
+    );
+}
+
+// A user-cancelled background job never opens a wake turn after the source turn completes.
+#[tokio::test]
+async fn cancelled_background_job_does_not_request_a_wake_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start cancelled-job wake turn");
+    let _ = collect_to_completion(&mut rx).await;
+    server.send(parent_job("job-1", "cancelled"));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                && update.status == BackgroundTaskStatus::Cancelled
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("cancelled job update should arrive");
+    let unexpectedly_woke = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, NormalizedAgentEvent::WakeRequested { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !unexpectedly_woke,
+        "a cancelled background job must not request a wake turn"
+    );
+}
+
 // A background job that never wakes the session no longer requires a wake grace: the turn completes
 // as soon as the parent execution succeeds and the job's late terminal update is still delivered.
 #[tokio::test]
