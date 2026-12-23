@@ -7,6 +7,7 @@
 //! map), and remote configurations carry them in an `Authorization: Bearer` header.
 //! Because it is shared source of truth, every harness builder lives here once.
 
+use braid_core::sync::RwLockRecovery;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -77,16 +78,12 @@ static PROVIDER: RwLock<Option<Arc<dyn BrowserMcpProvider>>> = RwLock::new(None)
 
 /// Install the process-wide provider the running host uses to mint browser access tokens.
 pub fn install_provider(provider: Arc<dyn BrowserMcpProvider>) {
-    *PROVIDER
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(provider);
+    *PROVIDER.write_or_recover() = Some(provider);
 }
 
 /// Remove the installed provider, used when a host shuts down or in tests.
 pub fn clear_provider() {
-    *PROVIDER
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner()) = None;
+    *PROVIDER.write_or_recover() = None;
 }
 
 /// Resolve browser access for one turn through the installed provider or the ambient environment.
@@ -94,10 +91,7 @@ pub fn clear_provider() {
 /// Restricted browser-only bindings never fall back to the host process environment: they must
 /// be issued by the installed host provider with a valid single-session scope.
 pub async fn resolve_access(binding: &BrowserMcpBinding) -> Option<BrowserMcpAccess> {
-    let provider = PROVIDER
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let provider = PROVIDER.read_or_recover().clone();
     if binding.restricted_browser_only {
         let provider = provider?;
         return provider.issue_access(binding).await;

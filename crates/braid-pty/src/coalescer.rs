@@ -5,6 +5,7 @@
 //! loses live frames, while the replay ring keeps the trailing 64 KiB for a later attach. The
 //! reader therefore keeps pacing the child no matter how slow its consumer is.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,7 +27,7 @@ const SUBSCRIBER_CAPACITY: usize = 256;
 
 /// Lock a mutex while treating a poisoned lock as still usable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// Bounded replay buffer plus the single live subscriber of a session.

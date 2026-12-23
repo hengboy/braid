@@ -10,6 +10,7 @@
 //! A dedicated writer task owns the child's stdin so concurrent `start_turn` calls never interleave
 //! frames, and a reader task dispatches each notification to the channel of its own turn.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,9 +157,7 @@ impl Sidecar {
     }
 
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, PendingMap> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.pending.lock_or_recover()
     }
 
     fn register(&self, turn_id: String, sink: TurnSink) {
@@ -261,9 +260,7 @@ impl Sidecar {
     }
 
     fn lock_turns(&self) -> std::sync::MutexGuard<'_, TurnState> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.turns.lock_or_recover()
     }
 }
 
@@ -406,11 +403,7 @@ impl ClaudeSdkBridgeAdapter {
             }
             // A closed stdout leaves no request answerable, so every waiting caller fails at once
             // instead of waiting out its budget.
-            let unanswered = reader_pending
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .drain()
-                .collect::<Vec<_>>();
+            let unanswered = reader_pending.lock_or_recover().drain().collect::<Vec<_>>();
             for (_, answer) in unanswered {
                 let _ = answer.send(Err(AdapterError::Io(
                     "Claude SDK bridge sidecar exited before answering".to_owned(),
@@ -421,9 +414,7 @@ impl ClaudeSdkBridgeAdapter {
             // its own sender and the interrupted turn observes a closed stream instead of waiting
             // out a budget that no further output can satisfy.
             let sinks: Vec<TurnSink> = {
-                let mut state = reader_turns
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut state = reader_turns.lock_or_recover();
                 let sinks: Vec<TurnSink> =
                     state.turns.drain().map(|(_, entry)| entry.sink).collect();
                 if !sinks.is_empty() {
@@ -497,10 +488,7 @@ fn answer_pending(pending: &PendingRequests, frame: &Value) -> bool {
     let Some(id) = frame.get("id").and_then(Value::as_u64) else {
         return false;
     };
-    let answer = pending
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(&id);
+    let answer = pending.lock_or_recover().remove(&id);
     let Some(answer) = answer else {
         return false;
     };
@@ -713,7 +701,7 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
     };
 
     let (sink, remove_turn) = {
-        let mut state = turns.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = turns.lock_or_recover();
         let Some(entry) = state.turns.get_mut(&turn_id) else {
             return;
         };
@@ -752,7 +740,7 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
 
 /// Removes one turn and records the start of the sidecar's idle window when it was the last turn.
 fn take_turn(turns: &TurnSenders, turn_id: &str) -> Option<TurnSink> {
-    let mut state = turns.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut state = turns.lock_or_recover();
     let sink = state.turns.remove(turn_id).map(|entry| entry.sink);
     if sink.is_some() {
         state.refresh_idle();

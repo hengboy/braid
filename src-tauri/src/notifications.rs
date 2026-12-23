@@ -12,6 +12,7 @@
 //! menu-bar approval popover, which lists every host at once. Authentication failures and terminal
 //! turn outcomes still post banners because they cannot wait for the operator to look.
 
+use braid_core::sync::RwLockRecovery;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -94,10 +95,7 @@ impl NotificationPreferencesHandle {
 
     /// Current preferences.
     pub fn get(&self) -> NotificationPreferences {
-        self.preferences
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.preferences.read_or_recover().clone()
     }
 
     /// Persist `preferences` and only then update the in-memory copy.
@@ -106,10 +104,7 @@ impl NotificationPreferencesHandle {
         preferences: NotificationPreferences,
     ) -> Result<NotificationPreferences, String> {
         persist_preferences(&self.path, &preferences)?;
-        *self
-            .preferences
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = preferences.clone();
+        *self.preferences.write_or_recover() = preferences.clone();
         Ok(preferences)
     }
 }

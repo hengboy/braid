@@ -7,6 +7,7 @@
 //! work. Provider events return through the same channel, which keeps persisted transitions and the
 //! in-memory supervision of live turns on one ordered path.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -315,10 +316,7 @@ struct BackgroundTasks {
 
 impl BackgroundTasks {
     fn push(&self, handle: tokio::task::JoinHandle<()>) {
-        self.handles
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(handle);
+        self.handles.lock_or_recover().push(handle);
     }
 
     /// Signal both loops and wait for each to finish.
@@ -327,12 +325,7 @@ impl BackgroundTasks {
     /// can still reach the actor instead of racing its stop.
     async fn stop(&self) {
         let _ = self.stop.send(true);
-        let handles = std::mem::take(
-            &mut *self
-                .handles
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        let handles = std::mem::take(&mut *self.handles.lock_or_recover());
         for handle in handles {
             let _ = handle.await;
         }
@@ -1995,12 +1988,7 @@ impl Actor {
                     // its task before replying means the supervisor has recorded the run (or the
                     // task already returned) before `RuntimeHandle::shutdown` cancels supervised
                     // turns, so a resumed provider process can never register after the drain.
-                    let tasks = std::mem::take(
-                        &mut *self
-                            .resume_tasks
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()),
-                    );
+                    let tasks = std::mem::take(&mut *self.resume_tasks.lock_or_recover());
                     for task in tasks {
                         let _ = task.await;
                     }
@@ -2085,10 +2073,7 @@ impl Actor {
     /// operation runs on a detached task. A second command that targets a reserved resource gets
     /// a deterministic rejected receipt instead of racing stale preconditions.
     fn reserve_operation(&self, command_id: &str, keys: &[String]) -> bool {
-        let mut reservations = self
-            .operation_reservations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut reservations = self.operation_reservations.lock_or_recover();
         let command_key = format!("command:{command_id}");
         if reservations.contains_key(&command_key)
             || keys.iter().any(|key| reservations.contains_key(key))
@@ -2105,22 +2090,19 @@ impl Actor {
     /// Release every reservation held by one completed command.
     fn release_operation(&self, command_id: &str) {
         self.operation_reservations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .retain(|_, owner| owner != command_id);
     }
 
     fn command_in_flight(&self, command_id: &str) -> bool {
         self.operation_reservations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .contains_key(&format!("command:{command_id}"))
     }
 
     fn reservation_held(&self, key: &str) -> bool {
         self.operation_reservations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .contains_key(key)
     }
 
@@ -2847,10 +2829,7 @@ impl Actor {
         let mut archived_threads = Vec::new();
         let mut clear_all = false;
         {
-            let mut active = self
-                .active_turns
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut active = self.active_turns.lock_or_recover();
             for (_, event) in events {
                 match event {
                     ServerEvent::TurnStarted { turn } => {
@@ -2923,18 +2902,12 @@ impl Actor {
         }
         if clear_all {
             self.clear_all_pending_background_jobs();
-            self.provider_managed_tasks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clear();
+            self.provider_managed_tasks.lock_or_recover().clear();
         }
     }
 
     fn set_active_turn_generation(&self, turn: &Turn, generation: u64) {
-        let mut active = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut active = self.active_turns.lock_or_recover();
         active.insert(
             turn.turn_id.clone(),
             ActiveTurnMeta {
@@ -2949,10 +2922,7 @@ impl Actor {
 
     async fn persist_settled_handoff(&self, handoff: SettledHandoff) -> Result<bool, CoreError> {
         let valid = {
-            let active = self
-                .active_turns
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let active = self.active_turns.lock_or_recover();
             active.get(&handoff.turn_id).is_some_and(|meta| {
                 meta.generation == handoff.generation
                     && meta.thread_id == handoff.thread_id

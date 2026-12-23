@@ -14,8 +14,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-log() { printf '[chaos %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-die() { printf 'chaos.sh: %s\n' "$*" >&2; exit 2; }
+HARNESS_NAME=chaos
+# shellcheck source=scripts/soak/common.sh
+source "$SCRIPT_DIR/common.sh"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -34,32 +35,7 @@ case "$CHAOS_SHUTDOWN_TIMEOUT" in ''|*[!0-9]*) die "CHAOS_SHUTDOWN_TIMEOUT must 
 case "$CHAOS_WATCHDOG_BOUND" in ''|*[!0-9]*) die "CHAOS_WATCHDOG_BOUND must be an integer number of seconds";; esac
 case "$S3_RENAMES" in ''|*[!0-9]*) die "S3_RENAMES must be an integer";; esac
 
-command -v node >/dev/null 2>&1 || die "node is required (Node.js >= 22 with global WebSocket)"
-node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' >/dev/null 2>&1 \
-  || die "Node.js >= 22 with global WebSocket is required (found $(node --version 2>/dev/null || echo unknown))"
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v ps >/dev/null 2>&1 || die "ps is required"
-
-find_braid_binary() {
-  local candidate
-  if [[ -n "${BRAID_BIN:-}" ]]; then
-    [[ -x "$BRAID_BIN" ]] || die "BRAID_BIN=$BRAID_BIN is not executable"
-    printf '%s\n' "$BRAID_BIN"
-    return 0
-  fi
-  for candidate in "$REPO_ROOT/target/release/braid" "$REPO_ROOT/target/debug/braid"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  candidate="$(command -v braid 2>/dev/null || true)"
-  if [[ -n "$candidate" && -x "$candidate" ]]; then
-    printf '%s\n' "$candidate"
-    return 0
-  fi
-  return 1
-}
+require_harness_prerequisites
 
 BRAID_BIN_PATH="$(find_braid_binary || true)"
 if [[ -z "$BRAID_BIN_PATH" ]]; then
@@ -366,189 +342,7 @@ JS
 }
 
 write_chaos_lib() {
-  cat > "$CHAOS_TMP/lib.mjs" <<'MJS'
-import fs from "node:fs";
-
-export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export async function api(base, token, pathname, options = {}) {
-  const { method = "GET", body, timeoutMs = 15000 } = options;
-  const headers = { Authorization: `Bearer ${token}` };
-  let payload;
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    payload = JSON.stringify(body);
-  }
-  const response = await fetch(`${base.replace(/\/$/, "")}${pathname}`, {
-    method,
-    headers,
-    body: payload,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await response.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-  return { status: response.status, ok: response.ok, text, json };
-}
-
-export class Rpc {
-  constructor(ws) {
-    this.ws = ws;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.closed = false;
-    this.opened = false;
-    this.onEvent = null;
-    ws.addEventListener("message", (event) => this.#onMessage(event.data));
-    ws.addEventListener("close", () => {
-      this.closed = true;
-      for (const { reject, timer } of this.pending.values()) {
-        clearTimeout(timer);
-        reject(new Error("websocket closed"));
-      }
-      this.pending.clear();
-    });
-    ws.addEventListener("error", () => {
-      this.closed = true;
-    });
-  }
-
-  static connect(base, token) {
-    const wsUrl = `${base.replace(/\/$/, "").replace(/^http/, "ws")}/ws/rpc`;
-    return new Promise((resolve, reject) => {
-      let ws;
-      try {
-        ws = new WebSocket(wsUrl, ["braid.v1", `auth.${token}`]);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      const rpc = new Rpc(ws);
-      const timer = setTimeout(() => {
-        rpc.close();
-        reject(new Error("websocket connect timeout"));
-      }, 10000);
-      ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        rpc.opened = true;
-        resolve(rpc);
-      });
-      ws.addEventListener("error", () => {
-        clearTimeout(timer);
-        reject(new Error("websocket connect failed"));
-      });
-      ws.addEventListener("close", () => {
-        clearTimeout(timer);
-        reject(new Error("websocket closed during connect"));
-      });
-    });
-  }
-
-  #onMessage(data) {
-    let frame;
-    try {
-      frame = JSON.parse(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    } catch {
-      return;
-    }
-    if (frame.id !== undefined && frame.id !== null) {
-      const key = JSON.stringify(frame.id);
-      const entry = this.pending.get(key);
-      if (entry) {
-        this.pending.delete(key);
-        clearTimeout(entry.timer);
-        if (frame.error) {
-          entry.reject(new Error(`${frame.error.message || "rpc error"} (${frame.error.code})`));
-        } else {
-          entry.resolve(frame.result);
-        }
-      }
-      return;
-    }
-    if (frame.method === "braid.event" && this.onEvent) {
-      try {
-        this.onEvent(frame);
-      } catch {
-        // Event observers must not break the socket loop.
-      }
-    }
-  }
-
-  request(method, params, timeoutMs = 10000) {
-    if (this.closed) return Promise.reject(new Error("websocket is closed"));
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(JSON.stringify(id));
-        reject(new Error(`rpc timeout: ${method}`));
-      }, timeoutMs);
-      this.pending.set(JSON.stringify(id), { resolve, reject, timer });
-      try {
-        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-      } catch (error) {
-        clearTimeout(timer);
-        this.pending.delete(JSON.stringify(id));
-        reject(error);
-      }
-    });
-  }
-
-  close() {
-    try {
-      this.ws.close();
-    } catch {
-      // Already closed.
-    }
-  }
-}
-
-export async function hello(rpc, name = "braid-chaos") {
-  return rpc.request("session.hello", {
-    client_name: name,
-    protocol_version: 2,
-    min_compatible_protocol: 2,
-  });
-}
-
-export async function ensureNoProject(base, token) {
-  const response = await api(base, token, "/api/no-project", { method: "POST" });
-  if (!response.ok) {
-    throw new Error(`POST /api/no-project failed: ${response.status} ${response.text.slice(0, 200)}`);
-  }
-  return response.json.project_id || "no-project";
-}
-
-export async function createThread(rpc, projectId, options = {}) {
-  const response = await rpc.request("thread.create", {
-    project_id: projectId,
-    title: options.title || "chaos",
-    provider: options.provider || "codex",
-    model: options.model || "gpt-6-luna",
-    reasoning_effort: null,
-    permission_mode: options.permission_mode || "supervised",
-    interaction_mode: "normal",
-  });
-  if (response?.status !== "accepted" || !response?.data?.thread_id) {
-    throw new Error(`thread.create failed: ${JSON.stringify(response).slice(0, 300)}`);
-  }
-  return response.data.thread_id;
-}
-
-export function writeJson(file, value) {
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
-}
-
-export function percentile(values, p) {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.max(1, Math.ceil((sorted.length * p) / 100));
-  return Number(sorted[Math.min(rank - 1, sorted.length - 1)].toFixed(2));
-}
-MJS
+  cp "$SCRIPT_DIR/lib.mjs" "$CHAOS_TMP/lib.mjs"
 }
 
 # ---------------------------------------------------------------------------
@@ -565,7 +359,7 @@ const DIR = process.env.CHAOS_DIR;
 
 async function main() {
   const projectId = await ensureNoProject(BASE, TOKEN);
-  const rpc = await Rpc.connect(BASE, TOKEN);
+  const rpc = await Rpc.connect(BASE, TOKEN, 10000);
   await hello(rpc);
   const threadId = await createThread(rpc, projectId, { title: "chaos-kill9" });
 
@@ -633,7 +427,7 @@ const DIR = process.env.CHAOS_DIR;
 
 async function main() {
   const projectId = await ensureNoProject(BASE, TOKEN);
-  const rpc = await Rpc.connect(BASE, TOKEN);
+  const rpc = await Rpc.connect(BASE, TOKEN, 10000);
   await hello(rpc);
   const threadId = await createThread(rpc, projectId, { title: "chaos-watchdog" });
 
@@ -733,7 +527,7 @@ const STATE_FILE = `${DIR}/state.json`;
 
 async function phaseA() {
   const projectId = await ensureNoProject(BASE, TOKEN);
-  const rpc = await Rpc.connect(BASE, TOKEN);
+  const rpc = await Rpc.connect(BASE, TOKEN, 10000);
   await hello(rpc);
   const threadId = await createThread(rpc, projectId, {
     title: "replay-base",
@@ -804,7 +598,7 @@ async function phaseA() {
 
 async function phaseB() {
   const state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  const rpc = await Rpc.connect(BASE, TOKEN);
+  const rpc = await Rpc.connect(BASE, TOKEN, 10000);
   await hello(rpc);
   const frames = [];
   rpc.onEvent = (frame) => {
@@ -868,7 +662,7 @@ const SHUTDOWN_READY = process.env.CHAOS_SHUTDOWN_READY;
 
 async function main() {
   const projectId = await ensureNoProject(BASE, TOKEN);
-  const rpc = await Rpc.connect(BASE, TOKEN);
+  const rpc = await Rpc.connect(BASE, TOKEN, 10000);
   await hello(rpc);
   const threadId = await createThread(rpc, projectId, { title: "chaos-race" });
 

@@ -11,8 +11,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-log() { printf '[soak %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-die() { printf 'soak.sh: %s\n' "$*" >&2; exit 2; }
+HARNESS_NAME=soak
+# shellcheck source=scripts/soak/common.sh
+source "$SCRIPT_DIR/common.sh"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -51,14 +52,7 @@ case "$SOAK_CONCURRENCY" in ''|*[!0-9]*) die "SOAK_CONCURRENCY must be an intege
 [[ "$SOAK_SAMPLE_INTERVAL" -ge 1 ]] || die "SOAK_SAMPLE_INTERVAL must be at least 1 second"
 [[ "$SOAK_THREADS" -ge 1 ]] || die "SOAK_THREADS must be at least 1"
 
-# ---------------------------------------------------------------------------
-# Prerequisites
-# ---------------------------------------------------------------------------
-command -v node >/dev/null 2>&1 || die "node is required (Node.js >= 22 with global WebSocket)"
-node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' >/dev/null 2>&1 \
-  || die "Node.js >= 22 with global WebSocket is required (found $(node --version 2>/dev/null || echo unknown))"
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v ps >/dev/null 2>&1 || die "ps is required"
+require_harness_prerequisites
 
 # ---------------------------------------------------------------------------
 # Temporary state and cleanup
@@ -104,27 +98,6 @@ trap 'exit 130' INT TERM
 # ---------------------------------------------------------------------------
 # Host lifecycle
 # ---------------------------------------------------------------------------
-find_braid_binary() {
-  local candidate
-  if [[ -n "${BRAID_BIN:-}" ]]; then
-    [[ -x "$BRAID_BIN" ]] || die "BRAID_BIN=$BRAID_BIN is not executable"
-    printf '%s\n' "$BRAID_BIN"
-    return 0
-  fi
-  for candidate in "$REPO_ROOT/target/release/braid" "$REPO_ROOT/target/debug/braid"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  candidate="$(command -v braid 2>/dev/null || true)"
-  if [[ -n "$candidate" && -x "$candidate" ]]; then
-    printf '%s\n' "$candidate"
-    return 0
-  fi
-  return 1
-}
-
 wait_for_banner() {
   local log_file="$1" target_pid="$2" i banner
   for ((i = 0; i < 200; i++)); do
@@ -224,6 +197,7 @@ esac
 cat > "$WORK_DIR/driver.mjs" <<'NODE'
 import fs from "node:fs";
 import path from "node:path";
+import { Rpc, api, percentile } from "./lib.mjs";
 
 const env = process.env;
 const BASE = env.SOAK_URL.replace(/\/$/, "");
@@ -250,144 +224,7 @@ function logLine(...args) {
   console.log(`[${new Date().toISOString()}]`, ...args);
 }
 
-class Rpc {
-  constructor(ws) {
-    this.ws = ws;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.closed = false;
-    this.onEvent = null;
-    ws.addEventListener("message", (event) => this.#onMessage(event.data));
-    ws.addEventListener("close", () => {
-      this.closed = true;
-      for (const { reject, timer } of this.pending.values()) {
-        clearTimeout(timer);
-        reject(new Error("websocket closed"));
-      }
-      this.pending.clear();
-    });
-    ws.addEventListener("error", () => {
-      this.closed = true;
-    });
-  }
-
-  static connect(url, token) {
-    const wsUrl = `${url.replace(/^http/, "ws")}/ws/rpc`;
-    return new Promise((resolve, reject) => {
-      let ws;
-      try {
-        ws = new WebSocket(wsUrl, ["braid.v1", `auth.${token}`]);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      const rpc = new Rpc(ws);
-      const timer = setTimeout(() => {
-        rpc.close();
-        reject(new Error("websocket connect timeout"));
-      }, 10000);
-      ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        resolve(rpc);
-      });
-      ws.addEventListener("error", () => {
-        clearTimeout(timer);
-        reject(new Error("websocket connect failed"));
-      });
-      ws.addEventListener("close", () => {
-        clearTimeout(timer);
-        reject(new Error("websocket closed during connect"));
-      });
-    });
-  }
-
-  #onMessage(data) {
-    let frame;
-    try {
-      frame = JSON.parse(typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
-    } catch {
-      return;
-    }
-    if (frame.id !== undefined && frame.id !== null) {
-      const entry = this.pending.get(JSON.stringify(frame.id));
-      if (entry) {
-        this.pending.delete(JSON.stringify(frame.id));
-        clearTimeout(entry.timer);
-        if (frame.error) {
-          entry.reject(new Error(`${frame.error.message || "rpc error"} (${frame.error.code})`));
-        } else {
-          entry.resolve(frame.result);
-        }
-      }
-      return;
-    }
-    if (frame.method === "braid.event" && this.onEvent) {
-      try {
-        this.onEvent(frame);
-      } catch {
-        // Event accounting must never break the socket loop.
-      }
-    }
-  }
-
-  request(method, params, timeoutMs = 15000) {
-    if (this.closed) return Promise.reject(new Error("websocket is closed"));
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(JSON.stringify(id));
-        reject(new Error(`rpc timeout: ${method}`));
-      }, timeoutMs);
-      this.pending.set(JSON.stringify(id), { resolve, reject, timer });
-      try {
-        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-      } catch (error) {
-        clearTimeout(timer);
-        this.pending.delete(JSON.stringify(id));
-        reject(error);
-      }
-    });
-  }
-
-  close() {
-    try {
-      this.ws.close();
-    } catch {
-      // Already closed.
-    }
-  }
-}
-
-async function http(pathname, options = {}) {
-  const { method = "GET", body, timeoutMs = 15000 } = options;
-  const headers = { Authorization: `Bearer ${TOKEN}` };
-  let payload;
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    payload = JSON.stringify(body);
-  }
-  const response = await fetch(`${BASE}${pathname}`, {
-    method,
-    headers,
-    body: payload,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await response.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-  return { status: response.status, ok: response.ok, text, json };
-}
-
-function percentile(values, p) {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.max(1, Math.ceil((sorted.length * p) / 100));
-  return Number(sorted[Math.min(rank - 1, sorted.length - 1)].toFixed(2));
-}
+const http = (pathname, options = {}) => api(BASE, TOKEN, pathname, options);
 
 const eventCounts = Object.create(null);
 const summary = {
@@ -912,6 +749,7 @@ LAST_METRICS_AT=""
 log "running workload for ${SOAK_DURATION}s (threads=$SOAK_THREADS concurrency=$SOAK_CONCURRENCY tick=${SOAK_TICK_MS}ms sample=${SOAK_SAMPLE_INTERVAL}s)"
 log "output directory: $OUT_DIR"
 
+cp "$SCRIPT_DIR/lib.mjs" "$WORK_DIR/lib.mjs"
 SOAK_URL="$HOST_URL" \
 SOAK_TOKEN="$AUTH_TOKEN" \
 SOAK_DURATION="$SOAK_DURATION" \

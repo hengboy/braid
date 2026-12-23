@@ -1,3 +1,10 @@
+import type { ProviderSummary } from "@braid/protocol-ts";
+
+/** Trimmed provider display name with the stable provider id fallback. */
+export function providerLabel(provider: ProviderSummary): string {
+  return provider.display_name.trim() || provider.provider_id;
+}
+
 /**
  * Display name for a provider that did not advertise one.
  *

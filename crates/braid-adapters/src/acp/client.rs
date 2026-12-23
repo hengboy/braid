@@ -5,6 +5,7 @@
 //! `session/fork`, `session/close`), streaming frame normalisation, spec-compliant permission
 //! responses, active steering and staged watchdog supervision.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -218,17 +219,11 @@ impl TurnRuntime {
     }
 
     fn session(&self) -> Option<String> {
-        self.session
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.session.lock_or_recover().clone()
     }
 
     fn session_cost_usd(&self) -> Option<f64> {
-        *self
-            .session_cost_usd
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.session_cost_usd.lock_or_recover()
     }
 
     /// Mutates the background-work state and synchronizes the wait lease and wait events.
@@ -243,10 +238,7 @@ impl TurnRuntime {
             return;
         }
         let (woke, snapshot) = {
-            let mut state = self
-                .background
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.background.lock_or_recover();
             let woke = update(&mut state);
             (woke, state.wait_snapshot())
         };
@@ -262,10 +254,7 @@ impl TurnRuntime {
         };
         let mut lease = None;
         let event = {
-            let mut active = self
-                .wait
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut active = self.wait.lock_or_recover();
             match active.as_mut() {
                 Some(wait) => {
                     if wait.kind == snapshot.kind
@@ -318,11 +307,7 @@ impl TurnRuntime {
 
     /// Clears the active wait, releases the watchdog lease and publishes its end.
     async fn end_wait(&self, outcome: WaitOutcome) {
-        let active = self
-            .wait
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let active = self.wait.lock_or_recover().take();
         if let Some(wait) = active {
             self.monitor.set_wait_lease(None);
             send(
@@ -355,10 +340,7 @@ async fn observe_background_chunk(runtime: &TurnRuntime, message_id: Option<&str
     }
     let mut woke = false;
     let snapshot = {
-        let mut state = runtime
-            .background
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut state = runtime.background.lock_or_recover();
         if state.awaiting_subagent
             && let Some(id) = message_id
         {
@@ -390,35 +372,22 @@ struct TurnTable {
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(turn_id, runtime);
+        self.turns.lock_or_recover().insert(turn_id, runtime);
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(turn_id)
-            .cloned()
+        self.turns.lock_or_recover().get(turn_id).cloned()
     }
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(turn_id)
+        self.turns.lock_or_recover().remove(turn_id)
     }
 
     fn take_session(&self, session: Option<&str>) -> Vec<Arc<TurnRuntime>> {
         let Some(session) = session else {
             return Vec::new();
         };
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
             .filter(|(_, runtime)| runtime.session().as_deref() == Some(session))
@@ -461,17 +430,11 @@ impl AcpClientEngine {
 
     /// Capabilities learned from the most recent successful `initialize` handshake.
     pub(crate) fn cached_capabilities(&self) -> Option<protocol::AgentCapabilities> {
-        *self
-            .capabilities
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.capabilities.lock_or_recover()
     }
 
     fn cache_capabilities(&self, capabilities: protocol::AgentCapabilities) {
-        *self
-            .capabilities
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(capabilities);
+        *self.capabilities.lock_or_recover() = Some(capabilities);
     }
 
     /// Performs a bounded `initialize` handshake to learn what an agent supports without starting a
@@ -855,8 +818,7 @@ impl AcpClientEngine {
         runtime.end_wait(WaitOutcome::Cancelled).await;
         let permissions: Vec<PendingPermission> = runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .drain()
             .map(|(_, pending)| pending)
             .collect();
@@ -867,8 +829,7 @@ impl AcpClientEngine {
         }
         let elicitations: Vec<PendingElicitation> = runtime
             .pending_elicitations
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .drain()
             .map(|(_, pending)| pending)
             .collect();
@@ -904,8 +865,7 @@ impl AcpClientEngine {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let pending = runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
         let reply = match protocol::select_permission_option_id(&pending.options, &decision) {
@@ -930,8 +890,7 @@ impl AcpClientEngine {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let pending = runtime
             .pending_elicitations
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
         let reply = json!({
@@ -1349,8 +1308,7 @@ async fn request_permission(
 
     runtime
         .pending
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .lock_or_recover()
         .insert(request_id.clone(), PendingPermission { raw_id, options });
     runtime.monitor.pause();
     send(
@@ -1397,8 +1355,7 @@ async fn request_elicitation(
     };
     runtime
         .pending_elicitations
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .lock_or_recover()
         .insert(request_id.clone(), PendingElicitation { raw_id, params });
     runtime.monitor.pause();
     send(
@@ -1845,10 +1802,7 @@ async fn apply_update(
             if let Some(cost) = &usage.cost
                 && cost.currency.eq_ignore_ascii_case("USD")
             {
-                *runtime
-                    .session_cost_usd
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner()) = Some(cost.amount);
+                *runtime.session_cost_usd.lock_or_recover() = Some(cost.amount);
             }
         }
         SessionUpdate::SessionInfoUpdate(info) => {

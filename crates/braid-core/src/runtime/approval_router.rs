@@ -5,6 +5,7 @@
 //! removed before the value is sent, which makes concurrent responses from several clients
 //! idempotent without any locking in the turn itself.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -65,8 +66,6 @@ impl ApprovalRouter {
     }
 
     fn pending(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<ApprovalDecision>>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.pending.lock_or_recover()
     }
 }

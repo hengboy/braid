@@ -6,6 +6,7 @@
 //! worker, which keeps a slow or failing command away from the actor and from checkpoint and
 //! pull-request effects.
 
+use crate::sync::MutexRecovery;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -679,9 +680,7 @@ impl HookRegistry {
     }
 
     fn tracker(&self) -> MutexGuard<'_, HookTracker> {
-        self.tracker
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.tracker.lock_or_recover()
     }
 }
 

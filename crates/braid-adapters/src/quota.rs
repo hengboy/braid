@@ -6,6 +6,7 @@
 //! count. The service serializes reads behind one operation lock so concurrent requests coalesce
 //! instead of spawning duplicate probes.
 
+use braid_core::sync::MutexRecovery;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1147,10 +1148,7 @@ impl ProviderQuotaService {
         let started_at = (self.clock)();
         let manual = matches!(mode, QuotaReadMode::Manual(_));
         let due: Vec<QuotaProvider> = {
-            let records = self
-                .records
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let records = self.records.lock_or_recover();
             let mut due = Vec::new();
             match mode {
                 QuotaReadMode::Automatic => {
@@ -1207,10 +1205,7 @@ impl ProviderQuotaService {
 
         let finished_at = (self.clock)();
         {
-            let mut records = self
-                .records
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut records = self.records.lock_or_recover();
             for (provider, outcome) in outcomes {
                 let mut previous = records[provider.index()].clone();
                 if manual && let Some(record) = previous.as_mut() {
@@ -1236,10 +1231,7 @@ impl ProviderQuotaService {
 
         let generated_at = (self.clock)();
         let snapshots = {
-            let records = self
-                .records
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let records = self.records.lock_or_recover();
             QuotaProvider::ALL
                 .iter()
                 .map(|provider| {

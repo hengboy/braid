@@ -6,6 +6,7 @@
 //! forwards normalised events to the runtime sink, and bridges persisted approval decisions back to
 //! the turn that is blocked on them.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2660,7 +2661,7 @@ pub(crate) fn background_task_cancel_error(error: AdapterError) -> CoreError {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// Builds the extra environment for one provider turn, including Braid CLI coordinates.

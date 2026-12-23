@@ -5,6 +5,8 @@
 //! falls back to the ambient `braid_session` cookie, and it checks the request Origin whenever a
 //! browser supplies one.
 
+use braid_core::sync::MutexRecovery;
+use braid_core::sync::RwLockRecovery;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -153,10 +155,7 @@ impl ScopedTokenStore {
             collab_leaf: binding.collab_leaf,
             expires_at: now.saturating_add(ttl_ms),
         };
-        let mut records = self
-            .records
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut records = self.records.lock_or_recover();
         records.retain(|_, record| record.expires_at > now);
         if records.len() >= MAX_SCOPED_TOKENS
             && let Some(oldest) = records
@@ -177,20 +176,14 @@ impl ScopedTokenStore {
         }
         let now = braid_core::now_ms();
         let hash = hash_token(token);
-        let mut records = self
-            .records
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut records = self.records.lock_or_recover();
         records.retain(|_, record| record.expires_at > now);
         records.get(&hash).cloned()
     }
 
     /// Revoke one token by identifier.
     pub fn revoke(&self, token_id: &str) -> bool {
-        let mut records = self
-            .records
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut records = self.records.lock_or_recover();
         let before = records.len();
         records.retain(|_, record| record.token_id != token_id);
         records.len() != before
@@ -336,18 +329,12 @@ impl BrowserGateway {
 
     /// Update the loopback HTTP base URL after the listener binds its actual port.
     pub fn set_base_url(&self, base_url: String) {
-        *self
-            .base_url
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = base_url;
+        *self.base_url.write_or_recover() = base_url;
     }
 
     /// Current loopback HTTP base URL.
     pub fn base_url(&self) -> String {
-        self.base_url
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.base_url.read_or_recover().clone()
     }
 
     /// Mint one scoped browser token.

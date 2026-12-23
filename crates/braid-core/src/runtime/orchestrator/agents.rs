@@ -1,4 +1,5 @@
 use super::*;
+use crate::sync::MutexRecovery;
 
 use crate::ports::WaitOutcome;
 use crate::storage::TurnWaitStart;
@@ -456,13 +457,7 @@ impl Actor {
         &self,
         turn_id: &str,
     ) -> Result<Option<ActiveTurnMeta>, CoreError> {
-        if let Some(meta) = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(turn_id)
-            .cloned()
-        {
+        if let Some(meta) = self.active_turns.lock_or_recover().get(turn_id).cloned() {
             return Ok(Some(meta));
         }
         crate::metrics::global().record_delta_sql_query();
@@ -3054,45 +3049,39 @@ impl Actor {
 
     fn is_provider_managed_background_task(&self, task_id: &str) -> bool {
         self.provider_managed_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .contains_key(task_id)
     }
 
     fn mark_provider_managed_background_task(&self, task_id: &str, turn_id: &str) {
         self.provider_managed_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .insert(task_id.to_owned(), turn_id.to_owned());
     }
 
     pub(super) fn clear_provider_managed_background_task(&self, task_id: &str) {
         self.provider_managed_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .remove(task_id);
     }
 
     fn pending_background_job(&self, job_id: &str) -> Option<PendingBackgroundJob> {
         self.pending_background_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .get(job_id)
             .cloned()
     }
 
     fn store_pending_background_job(&self, candidate: PendingBackgroundJob) {
         self.pending_background_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .insert(candidate.job_id.clone(), candidate);
     }
 
     pub(super) fn take_pending_background_job(&self, job_id: &str) -> Option<PendingBackgroundJob> {
         let candidate = self
             .pending_background_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .remove(job_id);
         if let Some(candidate) = &candidate {
             candidate.timer.abort();
@@ -3102,10 +3091,7 @@ impl Actor {
 
     pub(super) fn clear_all_pending_background_jobs(&self) {
         let drained: Vec<PendingBackgroundJob> = {
-            let mut pending = self
-                .pending_background_jobs
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut pending = self.pending_background_jobs.lock_or_recover();
             pending.drain().map(|(_, candidate)| candidate).collect()
         };
         for candidate in drained {
@@ -3116,10 +3102,7 @@ impl Actor {
     /// Abort and drop pending provider-job candidates owned by a turn that was cancelled or
     /// aborted. Completed and failed turns keep their candidates until admission or termination.
     pub(super) fn clear_pending_background_jobs_for_turn(&self, turn_id: &str) {
-        let mut pending = self
-            .pending_background_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pending = self.pending_background_jobs.lock_or_recover();
         pending.retain(|_, candidate| {
             if candidate.turn_id == turn_id {
                 candidate.timer.abort();
@@ -3132,10 +3115,7 @@ impl Actor {
 
     /// Abort and drop pending provider-job candidates owned by a deleted thread.
     pub(super) fn clear_pending_background_jobs_for_thread(&self, thread_id: &str) {
-        let mut pending = self
-            .pending_background_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pending = self.pending_background_jobs.lock_or_recover();
         pending.retain(|_, candidate| {
             if candidate.thread_id == thread_id {
                 candidate.timer.abort();
@@ -3149,8 +3129,7 @@ impl Actor {
     /// Release provider-managed task ownership recorded for a turn that ended.
     pub(super) fn clear_provider_managed_tasks_for_turn(&self, turn_id: &str) {
         self.provider_managed_tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .retain(|_, owner| owner != turn_id);
     }
 
@@ -3314,10 +3293,7 @@ impl Actor {
     /// terminal tool completion and turn terminal states always write directly.
     fn tool_progress_update_due(&self, thread_id: &str, tool_call_id: &str, now: i64) -> bool {
         let key = (thread_id.to_owned(), tool_call_id.to_owned());
-        let mut updates = self
-            .tool_progress_updates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut updates = self.tool_progress_updates.lock_or_recover();
         match updates.get(&key) {
             Some(last) if now.saturating_sub(*last) < TOOL_PROGRESS_PERSIST_INTERVAL_MS => false,
             _ => {
@@ -3329,24 +3305,19 @@ impl Actor {
 
     fn clear_tool_progress_update(&self, thread_id: &str, tool_call_id: &str) {
         self.tool_progress_updates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .remove(&(thread_id.to_owned(), tool_call_id.to_owned()));
     }
 
     fn clear_thread_tool_progress_updates(&self, thread_id: &str) {
         self.tool_progress_updates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .retain(|(owner, _), _| owner != thread_id);
     }
 
     /// Whether a streamed output update of `task_id` may be persisted at `now`.
     fn background_update_due(&self, task_id: &str, now: i64) -> bool {
-        let mut updates = self
-            .background_task_updates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut updates = self.background_task_updates.lock_or_recover();
         match updates.get(task_id) {
             Some(last)
                 if now.saturating_sub(*last) < background_tasks::STREAM_UPDATE_THROTTLE_MS =>
@@ -3362,10 +3333,7 @@ impl Actor {
 
     /// Record the last write of a task, releasing a finished task from the throttle map.
     fn mark_background_task_update(&self, task_id: &str, now: i64, terminal: bool) {
-        let mut updates = self
-            .background_task_updates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut updates = self.background_task_updates.lock_or_recover();
         if terminal {
             updates.remove(task_id);
         } else {

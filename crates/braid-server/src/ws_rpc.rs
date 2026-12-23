@@ -5,6 +5,7 @@
 //! `session.hello`, `thread.subscribe` and the runtime command methods, and fans committed and
 //! transient events out as flat `braid.event` frames.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,24 +231,17 @@ fn origin_throttle_key(state: &ServerState, origin: Option<&str>) -> String {
 }
 
 fn origin_throttle_blocked(key: &str, now_ms: i64) -> bool {
-    ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .blocked(key, now_ms)
+    ORIGIN_THROTTLE.lock_or_recover().blocked(key, now_ms)
 }
 
 fn origin_throttle_failure(key: String, now_ms: i64) {
     ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_or_recover()
         .record_failure(key, now_ms);
 }
 
 fn origin_throttle_reset(key: &str) {
-    ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .reset(key);
+    ORIGIN_THROTTLE.lock_or_recover().reset(key);
 }
 
 /// Commands whose success payload is the tagged result document itself.

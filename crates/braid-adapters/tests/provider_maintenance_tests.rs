@@ -18,6 +18,7 @@
 //! command is split into program + args, installed versions come from `registry.refresh()`, the
 //! latest-version cache is keyed by provider, and output is a trailing 16 KiB window.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -88,12 +89,7 @@ impl ProviderAdapter for FakeProvider {
                 ProviderHealthStatus::Error
             },
             detail: if self.ready {
-                Some(
-                    self.version
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                )
+                Some(self.version.lock_or_recover().clone())
             } else {
                 None
             },
@@ -224,8 +220,7 @@ impl FakeLookup {
 
     fn push(&self, provider: &str, result: Result<String, LookupError>) {
         self.responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .entry(provider.to_owned())
             .or_default()
             .push_back(result);
@@ -241,8 +236,7 @@ impl LatestVersionLookup for FakeLookup {
     async fn latest_version(&self, provider_id: &str) -> Result<String, LookupError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .get_mut(provider_id)
             .expect("lookup response configured for provider")
             .pop_front()
@@ -284,14 +278,14 @@ impl FakeClock {
     }
 
     fn advance(&self, by: Duration) {
-        let mut guard = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.now.lock_or_recover();
         *guard += by;
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> Instant {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner())
+        *self.now.lock_or_recover()
     }
 }
 
@@ -318,25 +312,22 @@ impl FakeRunner {
 
     /// Answer the read-only `--version` probe while other commands keep `outcome`.
     fn answering_version(self: &Arc<Self>, version: &str) -> Arc<Self> {
-        *self
-            .version_outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(success(version));
+        *self.version_outcome.lock_or_recover() = Some(success(version));
         self.clone()
     }
 
     fn upgrading(self: &Arc<Self>, slot: Arc<Mutex<String>>, version: &str) -> Arc<Self> {
-        *self.upgrade.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot, version.to_owned()));
+        *self.upgrade.lock_or_recover() = Some((slot, version.to_owned()));
         self.clone()
     }
 
     fn gated(self: &Arc<Self>, gate: Arc<Notify>) -> Arc<Self> {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+        *self.gate.lock_or_recover() = Some(gate);
         self.clone()
     }
 
     fn calls(&self) -> Vec<(String, Vec<String>)> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.calls.lock_or_recover().clone()
     }
 }
 
@@ -344,31 +335,22 @@ impl FakeRunner {
 impl UpdateCommandRunner for FakeRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
         self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .push((program.to_owned(), args.to_vec()));
-        let version_outcome = self
-            .version_outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let version_outcome = self.version_outcome.lock_or_recover().clone();
         if args.len() == 1
             && args[0] == "--version"
             && let Some(outcome) = version_outcome
         {
             return Ok(outcome);
         }
-        let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let gate = self.gate.lock_or_recover().clone();
         if let Some(gate) = gate {
             gate.notified().await;
         }
-        let upgrade = self
-            .upgrade
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let upgrade = self.upgrade.lock_or_recover().clone();
         if let Some((slot, version)) = upgrade {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = version;
+            *slot.lock_or_recover() = version;
         }
         Ok(self.outcome.clone())
     }
@@ -383,20 +365,17 @@ struct ParallelRunner {
 
 impl ParallelRunner {
     fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.calls.lock_or_recover().clone()
     }
 }
 
 #[async_trait]
 impl UpdateCommandRunner for ParallelRunner {
     async fn run(&self, program: &str, _args: &[String]) -> Result<CommandOutcome, String> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(program.to_owned());
+        self.calls.lock_or_recover().push(program.to_owned());
         self.barrier.wait().await;
         if let Some((slot, version)) = self.slots.get(program) {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = version.clone();
+            *slot.lock_or_recover() = version.clone();
         }
         Ok(success("ok"))
     }
@@ -419,7 +398,7 @@ impl OpenCodeVersionRunner {
     }
 
     fn calls(&self) -> Vec<(String, Vec<String>)> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.calls.lock_or_recover().clone()
     }
 }
 
@@ -427,24 +406,16 @@ impl OpenCodeVersionRunner {
 impl UpdateCommandRunner for OpenCodeVersionRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutcome, String> {
         self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_or_recover()
             .push((program.to_owned(), args.to_vec()));
         match (program, args) {
             ("opencode", [flag]) if flag == "--version" => {
-                let version = self
-                    .version
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let version = self.version.lock_or_recover().clone();
                 Ok(success(&version))
             }
             ("opencode", [subcommand]) if subcommand == "upgrade" => {
-                *self.version.lock().unwrap_or_else(|e| e.into_inner()) = "0.6.0".to_owned();
-                *self
-                    .provider_version
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = "0.6.0".to_owned();
+                *self.version.lock_or_recover() = "0.6.0".to_owned();
+                *self.provider_version.lock_or_recover() = "0.6.0".to_owned();
                 Ok(success("upgraded opencode"))
             }
             _ => Ok(success("ok")),

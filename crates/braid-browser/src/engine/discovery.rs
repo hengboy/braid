@@ -3,6 +3,7 @@
 //! Discovery order: user custom path > system Chrome > Chromium / Edge > cached CfT under
 //! `~/.braid/tools/cft/`.
 
+use braid_core::sync::MutexRecovery;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -209,10 +210,7 @@ impl BrowserDiscovery {
         let discovered = self.discover().await.ok().flatten();
         let cft_cached = self.discover_cft_cache();
         let (downloading, last_progress) = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = self.state.lock_or_recover();
             (state.downloading, state.last_progress.clone())
         };
         let engine = if capabilities.browser_engine.is_empty() {
@@ -267,10 +265,7 @@ impl BrowserDiscovery {
             ));
         }
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.state.lock_or_recover();
             if state.downloading {
                 return Err(BrowserError::InvalidRequest(
                     "a Chrome for Testing download is already in progress".to_owned(),
@@ -297,10 +292,7 @@ impl BrowserDiscovery {
             self.publish_progress(&mut failed, progress.as_ref());
         }
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.state.lock_or_recover();
             state.downloading = false;
         }
         result
@@ -548,10 +540,7 @@ impl BrowserDiscovery {
     ) {
         progress.updated_at = braid_core::now_ms();
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.state.lock_or_recover();
             state.last_progress = Some(progress.clone());
         }
         if let Some(sink) = sink {

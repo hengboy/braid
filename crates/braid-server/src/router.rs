@@ -7,6 +7,7 @@
 //! `ipc_and_embedded_host_tests.rs`, so it stays a recorded trade-off rather than a per-listener
 //! policy.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -256,10 +257,7 @@ impl RateLimiter {
             .unwrap_or_else(|| format!("device:{}", context.device_name));
         let key = (class, owner);
         let now = Instant::now();
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut buckets = self.buckets.lock_or_recover();
         let bucket = buckets.entry(key).or_insert_with(|| TokenBucket {
             available: class.capacity(),
             last_refill: now,

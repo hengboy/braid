@@ -5,6 +5,7 @@
 //! discovery, version and login probing, grouped model/effort discovery via `agy models`, and
 //! native permission-mode flags.
 
+use braid_core::sync::MutexRecovery;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -149,10 +150,7 @@ impl AntigravityAdapter {
     }
 
     fn cached_catalog(&self) -> Option<Vec<ModelDescriptor>> {
-        let guard = self
-            .cached_models
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let guard = self.cached_models.lock_or_recover();
         let (at, models) = guard.as_ref()?;
         (at.elapsed() < CATALOG_CACHE_TTL && !models.is_empty()).then(|| models.clone())
     }
@@ -161,10 +159,7 @@ impl AntigravityAdapter {
         if models.is_empty() {
             return;
         }
-        *self
-            .cached_models
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some((Instant::now(), models));
+        *self.cached_models.lock_or_recover() = Some((Instant::now(), models));
     }
 
     async fn probe_models(&self, program: &str) -> Result<Vec<ModelDescriptor>, ModelProbeError> {

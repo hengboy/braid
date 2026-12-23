@@ -46,6 +46,7 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { requestComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
+import { isBlankBrowserUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import { getPlatform, platformMode } from "@/platform";
 import {
@@ -161,11 +162,6 @@ function errorMessage(
   fallback = "Browser request failed",
 ): string {
   return error instanceof Error && error.message ? error.message : fallback;
-}
-
-function isBlankBrowserUrl(url: string | null | undefined): boolean {
-  const trimmed = (url ?? "").trim().toLowerCase();
-  return trimmed === "" || trimmed === "about:blank";
 }
 
 function isHttpUrl(url: string | null | undefined): boolean {

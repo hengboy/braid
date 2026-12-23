@@ -10,6 +10,7 @@
 //! GitHub Releases channel (`anomalyco/opencode`), not the legacy npm package, and Antigravity's
 //! comes from the official CLI auto-updater's stable-version banner.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -378,10 +379,7 @@ struct RunningGuard {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.provider_id);
+        self.running.lock_or_recover().remove(&self.provider_id);
     }
 }
 
@@ -539,14 +537,14 @@ impl ProviderMaintenanceService {
             return Err(StartError::NotReady);
         };
         {
-            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            let mut running = self.running.lock_or_recover();
             if !running.insert(provider_id.to_owned()) {
                 return Err(StartError::Busy);
             }
         }
 
         let job_id = uuid::Uuid::now_v7().to_string();
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        self.jobs.lock_or_recover().insert(
             job_id.clone(),
             UpdateJob {
                 job_id: job_id.clone(),
@@ -615,7 +613,7 @@ impl ProviderMaintenanceService {
             };
             let restart_advisory = (status == UpdateJobStatus::Succeeded && provider == "opencode")
                 .then(|| OPENCODE_RESTART_ADVISORY.to_owned());
-            jobs.lock().unwrap_or_else(|e| e.into_inner()).update(
+            jobs.lock_or_recover().update(
                 &task_job_id,
                 UpdateJob {
                     job_id: task_job_id.clone(),
@@ -631,12 +629,7 @@ impl ProviderMaintenanceService {
 
     /// Read one update job.
     pub async fn status(&self, job_id: &str) -> Option<UpdateJob> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs
-            .get(job_id)
-            .cloned()
+        self.jobs.lock_or_recover().jobs.get(job_id).cloned()
     }
 
     /// Reuse a fresh cached latest version, otherwise perform one bounded lookup.
@@ -648,7 +641,7 @@ impl ProviderMaintenanceService {
             .await
             .ok()?
             .ok()?;
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        self.cache.lock_or_recover().insert(
             provider_id.to_owned(),
             CachedLatest {
                 fetched_at: self.clock.now(),
@@ -660,7 +653,7 @@ impl ProviderMaintenanceService {
 
     /// A cached latest version still inside the reuse window, without performing a lookup.
     fn cached_latest(&self, provider_id: &str) -> Option<String> {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self.cache.lock_or_recover();
         let cached = cache.get(provider_id)?;
         (self
             .clock

@@ -4,6 +4,7 @@
 //! module turns that snapshot into a real menu, suppresses rebuilds while nothing material
 //! changed, and routes the selected entry either to the shell itself or to the webview.
 
+use braid_core::sync::MutexRecovery;
 use std::sync::Mutex;
 
 use braid_protocol::PROTOCOL_VERSION;
@@ -373,7 +374,7 @@ pub(crate) fn apply_menu(app: &AppHandle, model: TrayMenuState) -> tauri::Result
     let signature = menu_signature(&bounded);
     let cache = app.try_state::<TrayMenuCache>();
     if let Some(cache) = cache.as_deref() {
-        let current = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let current = cache.0.lock_or_recover();
         if current.as_deref() == Some(signature.as_str()) {
             return Ok(());
         }
@@ -386,7 +387,7 @@ pub(crate) fn apply_menu(app: &AppHandle, model: TrayMenuState) -> tauri::Result
     tray.set_menu(Some(menu))?;
 
     if let Some(cache) = cache.as_deref() {
-        *cache.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signature);
+        *cache.0.lock_or_recover() = Some(signature);
     }
     Ok(())
 }

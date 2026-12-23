@@ -12,6 +12,7 @@
 //! restart_advisory }`, `UpdateJobStatus { Running, Succeeded, Failed }` and
 //! `ProviderUpdateStart::Accepted { job_id } | Rejected { reason }`. Enums serialize snake_case.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -3456,10 +3457,7 @@ impl RefreshRecordingRegistry {
     fn record_refresh(&self) -> Vec<ProviderSummary> {
         self.refresh_calls.fetch_add(1, Ordering::SeqCst);
         let refreshed = Self::refreshed_summaries();
-        *self
-            .summaries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = refreshed.clone();
+        *self.summaries.lock_or_recover() = refreshed.clone();
         refreshed
     }
 }
@@ -3470,10 +3468,7 @@ impl ProviderRegistry for RefreshRecordingRegistry {
     }
 
     fn summaries(&self) -> Vec<ProviderSummary> {
-        self.summaries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.summaries.lock_or_recover().clone()
     }
 
     fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
@@ -3601,7 +3596,7 @@ impl FakeMaintenance {
     }
 
     fn gated(self: &Arc<Self>, gate: Arc<Notify>) -> Arc<Self> {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+        *self.gate.lock_or_recover() = Some(gate);
         self.clone()
     }
 
@@ -3614,7 +3609,7 @@ impl ProviderMaintenance for FakeMaintenance {
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>> {
         Box::pin(async move {
             self.check_calls.fetch_add(1, Ordering::SeqCst);
-            let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let gate = self.gate.lock_or_recover().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
             }
@@ -3648,13 +3643,7 @@ impl ProviderMaintenance for FakeMaintenance {
         &'a self,
         job_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<UpdateJob>> + Send + 'a>> {
-        Box::pin(async move {
-            self.jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(job_id)
-                .cloned()
-        })
+        Box::pin(async move { self.jobs.lock_or_recover().get(job_id).cloned() })
     }
 }
 

@@ -6,6 +6,8 @@
 //! loopback targets bypass the relay; a configured but unusable proxy fails closed instead of
 //! falling back to a direct connection.
 
+use crate::sync::MutexRecovery;
+use crate::sync::RwLockRecovery;
 use std::fs;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -576,36 +578,22 @@ struct Inner {
 
 impl Inner {
     fn current_settings(&self) -> ProxySettings {
-        self.state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .settings
-            .clone()
+        self.state.read_or_recover().settings.clone()
     }
 
     fn snapshot(&self) -> (u64, ProxySettings) {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let state = self.state.read_or_recover();
         (state.revision, state.settings.clone())
     }
 
     fn resolved(&self) -> ResolvedProxy {
-        self.state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .resolved
-            .clone()
+        self.state.read_or_recover().resolved.clone()
     }
 
     /// Apply a resolved snapshot only when no newer setting replaced its revision.
     fn apply_resolved(&self, revision: u64, resolved: ResolvedProxy) {
         let changed = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.state.write_or_recover();
             if state.revision != revision {
                 return;
             }
@@ -700,10 +688,7 @@ impl ProxyRuntime {
         let poll = tokio::spawn(async move {
             poll_loop(poll_inner).await;
         });
-        let mut tasks = runtime
-            .tasks
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut tasks = runtime.tasks.lock_or_recover();
         tasks.push(accept);
         tasks.push(poll);
         drop(tasks);
@@ -764,11 +749,7 @@ impl ProxyRuntime {
         let settings = settings.validate().map_err(CoreError::InvalidInput)?;
         settings.save_to(&self.inner.settings_path)?;
         {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.inner.state.write_or_recover();
             state.settings = settings;
             state.revision = state.revision.wrapping_add(1);
         }

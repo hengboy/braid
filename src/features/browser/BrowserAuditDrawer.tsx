@@ -20,6 +20,7 @@ import {
 import { useState } from "react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import { urlHost } from "@/lib/url";
 import { cn } from "@/lib/utils";
 
 export type BrowserAuditDrawerProps = {
@@ -85,14 +86,6 @@ function statusTone(
     return "success";
   }
   return "neutral";
-}
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
 }
 
 /**
@@ -243,7 +236,7 @@ export function BrowserAuditDrawer({
                       <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
                         <span className="inline-flex items-center gap-1">
                           <Globe aria-hidden="true" className="size-2.5" />
-                          {hostOf(entry.url)}
+                          {urlHost(entry.url)}
                         </span>
                         <span>{entry.resource_type || "other"}</span>
                         {entry.mime_type ? (

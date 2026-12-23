@@ -7,6 +7,7 @@
 //! path, serves regular files confined to the grant's canonical root with a fixed ceiling and
 //! refuses escaped paths, symlinks leaving the root and host data directory files.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -90,10 +91,7 @@ impl PreviewService {
                 tracing::error!(%error, "preview server stopped serving");
             }
         });
-        *service
-            .task
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(task);
+        *service.task.lock_or_recover() = Some(task);
         let sweep_service = Arc::downgrade(&service);
         let sweep = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(PREVIEW_SWEEP_INTERVAL);
@@ -109,10 +107,7 @@ impl PreviewService {
                     .await;
             }
         });
-        *service
-            .sweep
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(sweep);
+        *service.sweep.lock_or_recover() = Some(sweep);
         Ok(service)
     }
 
@@ -134,26 +129,17 @@ impl PreviewService {
         boundary: PreviewBoundary,
         task_id: Option<String>,
     ) -> (String, Vec<String>) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .issue(root, boundary, task_id)
+        self.grants.lock_or_recover().issue(root, boundary, task_id)
     }
 
     /// Attach the host-service task id to a live grant so its end converges the task.
     fn attach_grant_task(&self, token: &str, task_id: String) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .attach_task(token, task_id);
+        self.grants.lock_or_recover().attach_task(token, task_id);
     }
 
     /// Revoke one grant whose host-service task could not be registered.
     fn revoke_grant(&self, token: &str) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .revoke(token);
+        self.grants.lock_or_recover().revoke(token);
     }
 
     /// Converge ended grants' host-service tasks, logging rather than propagating failures.
@@ -171,18 +157,12 @@ impl PreviewService {
 
     /// Drop expired grants and return the host-service task ids they carried.
     fn purge_expired_tasks(&self) -> Vec<String> {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .purge_expired(Instant::now())
+        self.grants.lock_or_recover().purge_expired(Instant::now())
     }
 
     /// Take every live grant's host-service task id for shutdown convergence.
     fn take_all_grant_tasks(&self) -> Vec<String> {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take_all_task_ids()
+        self.grants.lock_or_recover().take_all_task_ids()
     }
 
     /// Stop serving and release the listener.
@@ -192,20 +172,12 @@ impl PreviewService {
         let pending = self.take_all_grant_tasks();
         self.finish_tasks(pending, BackgroundTaskStatus::Cancelled)
             .await;
-        let sweep = self
-            .sweep
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let sweep = self.sweep.lock_or_recover().take();
         if let Some(sweep) = sweep {
             sweep.abort();
             let _ = sweep.await;
         }
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let task = self.task.lock_or_recover().take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -214,28 +186,17 @@ impl PreviewService {
 
     /// Look up a live grant's canonical root, boundary and ended task ids.
     fn grant(&self, token: &str) -> (Option<(PathBuf, PreviewBoundary)>, Vec<String>) {
-        self.grants
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .lookup(token)
+        self.grants.lock_or_recover().lookup(token)
     }
 }
 
 impl Drop for PreviewService {
     fn drop(&mut self) {
-        let sweep = self
-            .sweep
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let sweep = self.sweep.lock_or_recover().take();
         if let Some(sweep) = sweep {
             sweep.abort();
         }
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let task = self.task.lock_or_recover().take();
         if let Some(task) = task {
             task.abort();
         }

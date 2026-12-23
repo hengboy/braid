@@ -22,6 +22,7 @@ pub mod redaction;
 pub mod runtime;
 pub mod storage;
 pub mod subagent_files;
+pub mod sync;
 pub mod testing;
 pub mod text;
 pub mod trust;

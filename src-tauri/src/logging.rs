@@ -6,6 +6,7 @@
 //! `braid_core::redaction`, so the desktop shell masks exactly what the headless CLI, the outbox
 //! and the diagnostics bundle mask instead of carrying a near-duplicate copy of the rules.
 
+use braid_core::sync::MutexRecovery;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -198,20 +199,14 @@ enum Sink {
 impl Write for Sink {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         match self {
-            Sink::Rotating(appender) => appender
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .write(buffer),
+            Sink::Rotating(appender) => appender.lock_or_recover().write(buffer),
             Sink::File(file) => file.write(buffer),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Sink::Rotating(appender) => appender
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .flush(),
+            Sink::Rotating(appender) => appender.lock_or_recover().flush(),
             Sink::File(file) => file.flush(),
         }
     }

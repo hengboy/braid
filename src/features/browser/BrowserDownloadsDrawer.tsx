@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
+import { urlHost } from "@/lib/url";
 import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
 export type BrowserDownloadsDrawerProps = {
@@ -52,14 +53,6 @@ const STATUS_META: Record<
   cancelled: { label: "已取消", tone: "neutral" },
   unknown: { label: "未知", tone: "neutral" },
 };
-
-function sourceHost(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
-}
 
 function blockedDownload(download: BrowserDownload): boolean {
   return (
@@ -307,7 +300,7 @@ export function BrowserDownloadsDrawer({
                         className="truncate font-mono text-[10px] text-muted-foreground"
                         title={download.url}
                       >
-                        {sourceHost(download.url)}
+                        {urlHost(download.url)}
                         {download.redirect_origin
                           ? ` · 重定向自 ${download.redirect_origin}`
                           : ""}

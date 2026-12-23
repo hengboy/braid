@@ -7,6 +7,7 @@
 //! budget. A handler that blocks cannot stall the async runtime because it always runs on a
 //! blocking thread.
 
+use crate::sync::RwLockRecovery;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::Duration;
@@ -72,8 +73,7 @@ impl OutboxWorker {
     /// Register the handler for one effect type.
     pub fn register(&self, effect_type: &str, handler: Arc<dyn EffectHandler>) {
         self.handlers
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
+            .write_or_recover()
             .insert(effect_type.to_owned(), handler);
     }
 
@@ -319,8 +319,6 @@ impl OutboxWorker {
     }
 
     fn handlers(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<dyn EffectHandler>>> {
-        self.handlers
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
+        self.handlers.read_or_recover()
     }
 }

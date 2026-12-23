@@ -1,5 +1,6 @@
 //! Fencing-token control lease coordination between humans and agents.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -88,10 +89,7 @@ impl BrowserLeaseManager {
 
     /// Position of an owner already waiting in the session queue, 1-based.
     pub fn queue_position(&self, session_id: &str, owner_id: &str) -> Option<u32> {
-        let queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queues = self.queues.lock_or_recover();
         queues.get(session_id).and_then(|entries| {
             entries
                 .iter()
@@ -229,10 +227,7 @@ impl BrowserLeaseManager {
         let now = braid_core::now_ms();
         let revoked = self.storage.revoke_browser_lease(session_id, now).await?;
         {
-            let mut queues = self
-                .queues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut queues = self.queues.lock_or_recover();
             queues.remove(session_id);
         }
         let _ = self.changes.send(LeaseChange {
@@ -324,10 +319,7 @@ impl BrowserLeaseManager {
     }
 
     fn enqueue(&self, session_id: &str, owner_id: &str, ttl_ms: Option<u64>) -> u32 {
-        let mut queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queues = self.queues.lock_or_recover();
         let entries = queues.entry(session_id.to_owned()).or_default();
         if let Some(index) = entries.iter().position(|entry| entry.owner_id == owner_id) {
             return u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -340,10 +332,7 @@ impl BrowserLeaseManager {
     }
 
     fn remove_queued(&self, session_id: &str, owner_id: &str) {
-        let mut queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queues = self.queues.lock_or_recover();
         if let Some(entries) = queues.get_mut(session_id) {
             entries.retain(|entry| entry.owner_id != owner_id);
             if entries.is_empty() {
@@ -353,18 +342,12 @@ impl BrowserLeaseManager {
     }
 
     fn queue_is_empty(&self, session_id: &str) -> bool {
-        let queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queues = self.queues.lock_or_recover();
         queues.get(session_id).is_none_or(VecDeque::is_empty)
     }
 
     fn pop_queue_head(&self, session_id: &str) -> Option<QueueEntry> {
-        let mut queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queues = self.queues.lock_or_recover();
         let entry = queues.get_mut(session_id).and_then(VecDeque::pop_front);
         if queues.get(session_id).is_some_and(VecDeque::is_empty) {
             queues.remove(session_id);

@@ -198,6 +198,7 @@ import {
   normalizeLanguage,
   useI18n,
 } from "../lib/i18n";
+import { useMediaQuery } from "../lib/media";
 import { useTheme } from "../lib/theme";
 import { isHttpUrl } from "../lib/url";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
@@ -1408,12 +1409,7 @@ function AppContent({
   const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [narrow, setNarrow] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(max-width: 900px)").matches,
-  );
+  const narrow = useMediaQuery("(max-width: 900px)");
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -1521,20 +1517,10 @@ function AppContent({
   // shell without a reload; widening restores the pane, whose `Show sidebar`
   // control only exists below the breakpoint.
   useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) {
-      return;
+    if (!narrow) {
+      setSidebarOpen(true);
     }
-    const query = window.matchMedia("(max-width: 900px)");
-    const update = () => {
-      setNarrow(query.matches);
-      if (!query.matches) {
-        setSidebarOpen(true);
-      }
-    };
-    update();
-    query.addEventListener?.("change", update);
-    return () => query.removeEventListener?.("change", update);
-  }, []);
+  }, [narrow]);
 
   // The desktop collapse preference persists across reloads; the narrow
   // overlay keeps its own ephemeral visibility so widening the window restores

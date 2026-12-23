@@ -2,6 +2,7 @@
 //! MCP initialize/tools/list/tool calls, asynchronous approval wake-up routing and the five
 //! harness MCP configuration builders.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -128,17 +129,13 @@ impl BrowserEngine for FakeBrowserEngine {
             ..Default::default()
         };
         self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session.session_id.clone(), session.clone());
         Ok(session)
     }
 
     async fn close_session(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.sessions.lock_or_recover().remove(session_id);
         Ok(())
     }
 
@@ -151,8 +148,7 @@ impl BrowserEngine for FakeBrowserEngine {
         let now = braid_core::now_ms();
         let ignoring_cert = self
             .ignore_cert_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .copied()
             .unwrap_or(false);
@@ -160,10 +156,7 @@ impl BrowserEngine for FakeBrowserEngine {
         let nav_error = simulated_cert_error.then(|| {
             classify_navigation_error(&request.url, "net::ERR_CERT_AUTHORITY_INVALID", now)
         });
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut sessions = self.sessions.lock_or_recover();
         if let Some(session) = sessions.get_mut(session_id) {
             session.url = request.url.clone();
             session.status = BrowserSessionStatus::Active;
@@ -195,8 +188,7 @@ impl BrowserEngine for FakeBrowserEngine {
     ) -> braid_browser::BrowserResult<BrowserSnapshot> {
         let session = self
             .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default();
@@ -337,8 +329,7 @@ impl BrowserEngine for FakeBrowserEngine {
         ignore: bool,
     ) -> braid_browser::BrowserResult<()> {
         self.ignore_cert_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned(), ignore);
         Ok(())
     }
@@ -351,17 +342,19 @@ impl BrowserEngine for FakeBrowserEngine {
         dpr_x100: Option<u32>,
         mobile: bool,
     ) -> braid_browser::BrowserResult<()> {
-        self.viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push((session_id.to_owned(), width, height, dpr_x100, mobile));
+        self.viewport_calls.lock_or_recover().push((
+            session_id.to_owned(),
+            width,
+            height,
+            dpr_x100,
+            mobile,
+        ));
         Ok(())
     }
 
     async fn clear_viewport_override(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
         self.clear_viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push(session_id.to_owned());
         Ok(())
     }
@@ -372,8 +365,7 @@ impl BrowserEngine for FakeBrowserEngine {
         enabled: bool,
     ) -> braid_browser::BrowserResult<()> {
         self.touch_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), enabled));
         Ok(())
     }
@@ -384,8 +376,7 @@ impl BrowserEngine for FakeBrowserEngine {
         mode: BrowserAppearanceMode,
     ) -> braid_browser::BrowserResult<()> {
         self.appearance_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), mode));
         Ok(())
     }
@@ -396,8 +387,7 @@ impl BrowserEngine for FakeBrowserEngine {
         guid: &str,
     ) -> braid_browser::BrowserResult<()> {
         self.cancel_download_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), guid.to_owned()));
         Ok(())
     }

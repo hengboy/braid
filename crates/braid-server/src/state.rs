@@ -1,5 +1,6 @@
 //! Shared server state assembled by a host entry point.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -322,19 +323,13 @@ impl ServerState {
     /// consuming the caller's brute-force budget. The store remains authoritative for every code
     /// this listener has not seen.
     pub(crate) fn was_redeemed(&self, digest: &[u8; 32]) -> bool {
-        let remembered = self
-            .recently_redeemed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let remembered = self.recently_redeemed.lock_or_recover();
         remembered.contains(digest)
     }
 
     /// Remember one successfully redeemed code digest, forgetting the oldest past the bound.
     pub(crate) fn remember_redeemed(&self, digest: [u8; 32]) {
-        let mut remembered = self
-            .recently_redeemed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut remembered = self.recently_redeemed.lock_or_recover();
         if remembered.contains(&digest) {
             return;
         }

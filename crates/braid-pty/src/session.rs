@@ -6,6 +6,7 @@
 //! cap; an `exited` session keeps its replay buffer until it is closed, purged with its workspace,
 //! reaches its retention limit or is evicted by age.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -556,7 +557,7 @@ impl QuickActionRunnerPort for PtyManager {
 
 /// Lock a mutex while treating a poisoned lock as still usable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// Reject a terminal size outside the accepted range.

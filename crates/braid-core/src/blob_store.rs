@@ -1,5 +1,6 @@
 //! Content-addressed blob storage for attachments and spilled tool output.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -113,8 +114,7 @@ impl BlobStore {
             .await?;
         let registry_key = staging_key(&staging_path);
         active_staging()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .insert(registry_key.clone());
         Ok(BlobAppender {
             store: self.clone(),
@@ -187,10 +187,7 @@ impl BlobStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error.into()),
         };
-        let active = active_staging()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let active = active_staging().lock_or_recover().clone();
         let mut removed = 0u64;
         for entry in entries {
             let entry = entry?;
@@ -295,8 +292,7 @@ impl BlobAppender {
         }
         self.completed = true;
         active_staging()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .remove(&self.registry_key);
         Ok(digest)
     }
@@ -325,8 +321,7 @@ impl BlobAppender {
 impl Drop for BlobAppender {
     fn drop(&mut self) {
         active_staging()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .remove(&self.registry_key);
         if !self.completed {
             let _ = std::fs::remove_file(&self.staging_path);
