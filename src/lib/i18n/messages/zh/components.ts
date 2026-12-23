@@ -31,6 +31,7 @@ export const zhComponents: Record<string, string> = {
   "Collapse answered questions": "收起已回答的问题",
   "Collapse delegation details": "收起委派详情",
   "Collapse pending questions": "收起待回答问题",
+  "Collapse question panel": "收起问题面板",
   Command: "命令",
   Completed: "已完成",
   'Completed. Click "Open trace" to inspect the full run.':
@@ -69,6 +70,7 @@ export const zhComponents: Record<string, string> = {
   "Expand content": "展开内容",
   "Expand delegation details": "展开委派详情",
   "Expand output": "展开输出",
+  "Expand question panel": "展开问题面板",
   FILE: "文件",
   Failed: "失败",
   "Failed ({code}).": "失败（{code}）。",

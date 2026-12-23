@@ -1,6 +1,8 @@
 import type { Approval, ApprovalDecision } from "@braid/protocol-ts";
-import { MessageCircleQuestion } from "lucide-react";
+import { ChevronDown, MessageCircleQuestion } from "lucide-react";
+import { useId, useState } from "react";
 import { useT } from "../../lib/i18n";
+import { cn } from "../../lib/utils";
 import { QuestionnaireFields, readQuestionnaire } from "./questionnaire-card";
 
 export type PendingQuestionPanelProps = {
@@ -25,7 +27,13 @@ export function PendingQuestionPanel({
   error,
 }: PendingQuestionPanelProps) {
   const t = useT();
+  const [collapsed, setCollapsed] = useState(false);
+  const bodyId = useId();
   const { fields } = readQuestionnaire(approval, t);
+  const questionSummary = fields.map((field) => field.text).join(" · ");
+  const toggleLabel = collapsed
+    ? t("Expand question panel")
+    : t("Collapse question panel");
   return (
     <section
       aria-label={t("Question from the agent")}
@@ -36,21 +44,49 @@ export function PendingQuestionPanel({
           aria-hidden="true"
           className="size-4 shrink-0 text-accent"
         />
-        <span className="text-xs font-medium text-foreground">
+        <span className="shrink-0 text-xs font-medium text-foreground">
           {t("The agent has a question")}
         </span>
         {fields.length > 1 ? (
-          <span className="text-2xs text-muted-foreground">
+          <span className="shrink-0 text-2xs text-muted-foreground">
             {t("Answer one question at a time")}
           </span>
         ) : null}
+        {collapsed && questionSummary ? (
+          <span
+            title={questionSummary}
+            className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+          >
+            {questionSummary}
+          </span>
+        ) : null}
+        <button
+          type="button"
+          data-question-panel-toggle=""
+          aria-label={toggleLabel}
+          aria-expanded={!collapsed}
+          aria-controls={bodyId}
+          title={toggleLabel}
+          onClick={() => setCollapsed((current) => !current)}
+          className="ml-auto flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/60 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        >
+          <ChevronDown
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 transition-transform duration-200",
+              collapsed && "-rotate-90",
+            )}
+          />
+        </button>
       </div>
       {error ? (
         <p role="alert" className="text-xs text-danger">
           {error}
         </p>
       ) : null}
-      <QuestionnaireFields approval={approval} onRespond={onRespond} />
+      <div id={bodyId} hidden={collapsed}>
+        <QuestionnaireFields approval={approval} onRespond={onRespond} />
+      </div>
     </section>
   );
 }
