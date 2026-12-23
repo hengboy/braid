@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, BackgroundTaskSummary,
     CheckpointKind, InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities,
-    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, UserMessage,
-    WorktreeBootstrapSkipped,
+    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, TurnWaitKind,
+    UserMessage, WorktreeBootstrapSkipped,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -25,6 +25,35 @@ use braid_protocol::host::{
 use braid_protocol::http::{IssueSummary, PullRequestRecord, PullRequestSummary};
 use braid_protocol::rpc::{ProviderUpdateCheck, ProviderUpdateStart, UpdateJob};
 use serde::{Deserialize, Serialize};
+
+/// How a bounded background wait ended, carried by [`NormalizedAgentEvent::WaitEnded`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitOutcome {
+    /// A new parent execution started while the wait was live.
+    Woke,
+    /// The waited-on background work ended normally.
+    Completed,
+    /// The wait ended because the turn failed.
+    Failed,
+    /// The turn was cancelled while waiting.
+    Cancelled,
+    /// The wait outlived its deadline.
+    Expired,
+}
+
+impl WaitOutcome {
+    /// Stable snake_case name of this outcome for logs and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaitOutcome::Woke => "woke",
+            WaitOutcome::Completed => "completed",
+            WaitOutcome::Failed => "failed",
+            WaitOutcome::Cancelled => "cancelled",
+            WaitOutcome::Expired => "expired",
+        }
+    }
+}
 
 /// An agent event normalised from a provider-specific wire format.
 ///
@@ -136,6 +165,32 @@ pub enum NormalizedAgentEvent {
         #[serde(default)]
         output_preview: Option<String>,
         status: BackgroundTaskStatus,
+    },
+    /// The provider entered a bounded wait on provider-managed background work.
+    ///
+    /// The adapter holds a watchdog lease for the same wait, so the silence budgets are suspended
+    /// while the deadline, process liveness and stream close stay enforced.
+    WaitStarted {
+        wait_id: String,
+        kind: TurnWaitKind,
+        summary: String,
+        #[serde(default)]
+        references: Vec<String>,
+        deadline_at: i64,
+    },
+    /// The active wait's bounded summary, kind or references changed without resetting its deadline.
+    WaitUpdated {
+        wait_id: String,
+        kind: TurnWaitKind,
+        summary: String,
+        #[serde(default)]
+        references: Vec<String>,
+        deadline_at: i64,
+    },
+    /// The active wait ended.
+    WaitEnded {
+        wait_id: String,
+        outcome: WaitOutcome,
     },
     /// The provider's local credentials are missing, expired or rejected.
     AuthRequired { message: String },

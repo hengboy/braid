@@ -12,11 +12,11 @@ use braid_adapters::acp::browser_mcp::{
 use braid_adapters::antigravity::AntigravityAdapter;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
-    UserInputAnswers,
+    UserInputAnswers, WaitOutcome,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
-    ToolCallStatus, UserMessage,
+    ToolCallStatus, TurnWaitKind, UserMessage,
 };
 use braid_protocol::host::ProviderHealthStatus;
 use serde_json::{Value, json};
@@ -72,6 +72,49 @@ impl BrowserMcpProvider for ForkBrowserProvider {
 fn failure_code(events: &[NormalizedAgentEvent]) -> Option<&str> {
     events.iter().find_map(|event| match event {
         NormalizedAgentEvent::TurnFailed { error_code, .. } => Some(error_code.as_str()),
+        _ => None,
+    })
+}
+
+fn wait_started(
+    events: &[NormalizedAgentEvent],
+) -> Option<(&str, TurnWaitKind, &str, &[String], i64)> {
+    events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::WaitStarted {
+            wait_id,
+            kind,
+            summary,
+            references,
+            deadline_at,
+        } => Some((
+            wait_id.as_str(),
+            *kind,
+            summary.as_str(),
+            references.as_slice(),
+            *deadline_at,
+        )),
+        _ => None,
+    })
+}
+
+fn wait_updates(events: &[NormalizedAgentEvent]) -> Vec<(TurnWaitKind, &str, &[String])> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::WaitUpdated {
+                kind,
+                summary,
+                references,
+                ..
+            } => Some((*kind, summary.as_str(), references.as_slice())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_ended(events: &[NormalizedAgentEvent]) -> Option<(&str, WaitOutcome)> {
+    events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::WaitEnded { wait_id, outcome } => Some((wait_id.as_str(), *outcome)),
         _ => None,
     })
 }
@@ -574,6 +617,17 @@ async fn antigravity_background_command_wait_suspends_the_watchdog() {
         )),
         "background command completion text must arrive: {events:?}"
     );
+
+    let (wait_id, kind, summary, references, deadline_at) =
+        wait_started(&events).unwrap_or_else(|| panic!("wait must start: {events:?}"));
+    assert_eq!(kind, TurnWaitKind::BackgroundCommand);
+    assert_eq!(summary, "Waiting for background command");
+    assert_eq!(references, ["call-bg".to_owned()]);
+    assert!(deadline_at > 0);
+    let (ended_id, outcome) =
+        wait_ended(&events).unwrap_or_else(|| panic!("wait must end: {events:?}"));
+    assert_eq!(ended_id, wait_id);
+    assert_eq!(outcome, WaitOutcome::Completed);
 }
 
 #[tokio::test]
@@ -605,6 +659,109 @@ async fn antigravity_subagent_wait_suspends_the_watchdog() {
         )),
         "subagent wake text must arrive: {events:?}"
     );
+
+    let (wait_id, kind, summary, references, deadline_at) =
+        wait_started(&events).unwrap_or_else(|| panic!("wait must start: {events:?}"));
+    assert_eq!(kind, TurnWaitKind::AwaitedSubagent);
+    assert_eq!(summary, "Waiting for subagent");
+    assert_eq!(references, ["invoke_subagent".to_owned()]);
+    assert!(deadline_at > 0);
+    let (ended_id, outcome) =
+        wait_ended(&events).unwrap_or_else(|| panic!("wait must end: {events:?}"));
+    assert_eq!(ended_id, wait_id);
+    assert_eq!(outcome, WaitOutcome::Woke);
+}
+
+#[tokio::test]
+async fn antigravity_command_wait_then_subagent_launch_switches_wait_kind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("command-then-subagent.log");
+    let adapter = watchdog_adapter();
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env.push((
+        "FAKE_AGY_COMMAND_THEN_SUBAGENT_WAIT_MS".to_owned(),
+        "450".to_owned(),
+    ));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "command-then-subagent wait must complete the turn: {events:?}"
+    );
+    assert!(
+        failure_code(&events).is_none(),
+        "command-then-subagent wait must not fail the turn: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "subagent finished"
+        )),
+        "the subagent wake text must arrive: {events:?}"
+    );
+
+    let (wait_id, kind, ..) =
+        wait_started(&events).unwrap_or_else(|| panic!("wait must start: {events:?}"));
+    assert_eq!(kind, TurnWaitKind::BackgroundCommand);
+    let updates = wait_updates(&events);
+    assert!(
+        updates.iter().any(|(kind, _, references)| {
+            *kind == TurnWaitKind::AwaitedSubagent
+                && references
+                    .iter()
+                    .any(|reference| reference == "invoke_subagent")
+        }),
+        "the completed subagent launch must update the wait kind: {events:?}"
+    );
+    let (ended_id, outcome) =
+        wait_ended(&events).unwrap_or_else(|| panic!("wait must end: {events:?}"));
+    assert_eq!(ended_id, wait_id);
+    assert_eq!(outcome, WaitOutcome::Woke);
+}
+
+#[tokio::test]
+async fn antigravity_background_wait_exceeding_deadline_fails_with_background_wait_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("background-deadline.log");
+    let adapter = watchdog_adapter().with_background_wait_timeout(Duration::from_millis(120));
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env.push((
+        "FAKE_AGY_BACKGROUND_COMMAND_WAIT_MS".to_owned(),
+        "450".to_owned(),
+    ));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert_eq!(
+        failure_code(&events),
+        Some("background_wait_timeout"),
+        "an expired background wait must fail with its own code: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "the expired wait must not complete the turn: {events:?}"
+    );
+    let (wait_id, kind, ..) =
+        wait_started(&events).unwrap_or_else(|| panic!("wait must start: {events:?}"));
+    assert_eq!(kind, TurnWaitKind::BackgroundCommand);
+    assert_eq!(
+        wait_id, "turn-agy:wait:1",
+        "the started wait must be the one that expired: {events:?}"
+    );
+    let started_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::WaitStarted { .. }))
+        .expect("wait started");
+    let failed_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. }))
+        .expect("failure present");
+    assert!(started_index < failed_index);
 }
 
 #[tokio::test]

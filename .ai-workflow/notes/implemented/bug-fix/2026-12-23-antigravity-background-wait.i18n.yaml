@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/bug-fix/2026-12-23-antigravity-background-wait.md
-2026-12-23-antigravity-background-wait.md: 13a0fb48f1ffb89bb6df389f14db5345c7d7a2c7
-2026-12-23-antigravity-background-wait.zh.md: 9ee28a104f1615fb6f24d235015978dc6eb9e134
+2026-12-23-antigravity-background-wait.md: dc22abd8f475bbb69741278887b154233b466e0a
+2026-12-23-antigravity-background-wait.zh.md: 961fb91908d19c2fe02b5fc4778e7a40486354c6

@@ -1065,6 +1065,16 @@ pub fn spawn_stderr_drain(
     });
 }
 
+/// A bounded lease that suspends the staged silence budgets while provider-managed background work
+/// is live.
+///
+/// The lease never disables liveness or deadline enforcement: the watchdog still fails a dead
+/// provider process immediately and fails the turn once [`WaitLease::deadline`] passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitLease {
+    pub deadline: Instant,
+}
+
 /// Shared activity state driving the staged streaming watchdog.
 pub struct ActivityMonitor {
     last_activity: Mutex<Instant>,
@@ -1074,9 +1084,8 @@ pub struct ActivityMonitor {
     finished: AtomicBool,
     finished_at: Mutex<Option<Instant>>,
     cancelled: AtomicBool,
-    /// Set while the provider is waiting for provider-managed background work (a backgrounded
-    /// command or an awaited subagent). Every staged silence budget is suspended while set.
-    waiting_background: AtomicBool,
+    /// Active wait lease for provider-managed background work, if the provider is waiting.
+    wait_lease: Mutex<Option<WaitLease>>,
 }
 
 impl Default for ActivityMonitor {
@@ -1094,7 +1103,7 @@ impl ActivityMonitor {
             finished: AtomicBool::new(false),
             finished_at: Mutex::new(None),
             cancelled: AtomicBool::new(false),
-            waiting_background: AtomicBool::new(false),
+            wait_lease: Mutex::new(None),
         }
     }
 
@@ -1200,18 +1209,38 @@ impl ActivityMonitor {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Reports whether the turn is suspended waiting for provider-managed background work.
-    pub fn is_waiting_background(&self) -> bool {
-        self.waiting_background.load(Ordering::Relaxed)
+    /// Reports the active background-work lease, if the turn is waiting.
+    pub fn wait_lease(&self) -> Option<WaitLease> {
+        *self
+            .wait_lease
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Suspends or resumes the staged silence budgets for provider-managed background work.
+    /// Installs or clears the background-work lease.
     ///
-    /// Leaving the wait records activity so the resumed timer never expires on stale elapsed time.
-    pub fn set_waiting_background(&self, waiting: bool) {
-        if self.waiting_background.swap(waiting, Ordering::Relaxed) != waiting {
+    /// A change records activity so the resumed silence timer never expires on stale elapsed time.
+    pub fn set_wait_lease(&self, lease: Option<WaitLease>) {
+        let mut current = self
+            .wait_lease
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *current != lease {
+            *current = lease;
+            drop(current);
             self.touch();
         }
+    }
+
+    /// Reports whether the turn is suspended waiting for provider-managed background work.
+    pub fn is_waiting_background(&self) -> bool {
+        self.wait_lease().is_some()
+    }
+
+    /// Reports whether an active background wait passed its absolute deadline.
+    pub fn wait_deadline_expired(&self) -> bool {
+        self.wait_lease()
+            .is_some_and(|lease| Instant::now() >= lease.deadline)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1266,8 +1295,41 @@ pub fn spawn_streaming_watchdog(
             if monitor.is_finished() || monitor.is_cancelled() {
                 return;
             }
-            if monitor.is_waiting_background() {
-                continue;
+            if let Some(lease) = monitor.wait_lease() {
+                // A wait lease suspends the staged silence budgets, never liveness or the absolute
+                // deadline: a dead or closed provider fails at once, an expired wait fails with its
+                // own error code.
+                let exited = process.has_exited();
+                let expired = Instant::now() >= lease.deadline;
+                if !exited && !expired {
+                    continue;
+                }
+                monitor.finish();
+                let (error_code, message) = if exited {
+                    (
+                        "stream_closed",
+                        redact_and_bound(
+                            &format!("{provider} exited while waiting for background work"),
+                            PROVIDER_TEXT_LIMIT,
+                        ),
+                    )
+                } else {
+                    (
+                        "background_wait_timeout",
+                        redact_and_bound(
+                            &format!("{provider} background wait exceeded its deadline"),
+                            PROVIDER_TEXT_LIMIT,
+                        ),
+                    )
+                };
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFailed {
+                        error_code: error_code.to_owned(),
+                        message,
+                    })
+                    .await;
+                process.terminate().await;
+                return;
             }
             let stage = monitor.stage();
             let Some(limit) = timeouts.for_stage(stage) else {
@@ -1434,5 +1496,150 @@ mod tests {
         assert!(bounded.len() <= 32);
         assert!(bounded.ends_with(TRUNCATION_MARKER));
         assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+    }
+
+    fn backdate_activity(monitor: &ActivityMonitor, age: Duration) {
+        *monitor
+            .last_activity
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now()
+            .checked_sub(age)
+            .expect("clock has enough history");
+    }
+
+    #[test]
+    fn wait_lease_install_and_clear_touch_activity() {
+        let monitor = ActivityMonitor::new();
+        assert!(monitor.wait_lease().is_none());
+        assert!(!monitor.is_waiting_background());
+        assert!(!monitor.wait_deadline_expired());
+
+        backdate_activity(&monitor, Duration::from_secs(5));
+        let lease = WaitLease {
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        monitor.set_wait_lease(Some(lease));
+        assert_eq!(monitor.wait_lease(), Some(lease));
+        assert!(monitor.is_waiting_background());
+        assert!(!monitor.wait_deadline_expired());
+        assert!(
+            monitor.idle_for() < Duration::from_secs(1),
+            "installing a lease must record activity"
+        );
+
+        // Re-installing the same lease is not a change and must not touch activity.
+        backdate_activity(&monitor, Duration::from_secs(5));
+        monitor.set_wait_lease(Some(lease));
+        assert!(monitor.idle_for() >= Duration::from_secs(4));
+
+        monitor.set_wait_lease(None);
+        assert!(monitor.wait_lease().is_none());
+        assert!(!monitor.is_waiting_background());
+        assert!(
+            monitor.idle_for() < Duration::from_secs(1),
+            "clearing a lease must record activity"
+        );
+    }
+
+    #[test]
+    fn wait_lease_deadline_expires() {
+        let monitor = ActivityMonitor::new();
+        let lease = WaitLease {
+            deadline: Instant::now() - Duration::from_millis(1),
+        };
+        monitor.set_wait_lease(Some(lease));
+        assert!(monitor.is_waiting_background());
+        assert!(monitor.wait_deadline_expired());
+
+        monitor.set_wait_lease(None);
+        assert!(!monitor.wait_deadline_expired());
+    }
+
+    #[tokio::test]
+    async fn streaming_watchdog_fails_an_expired_wait_lease() {
+        let (process, _io) = ManagedProcess::spawn(
+            "/bin/sh",
+            &["-c".to_owned(), "sleep 30".to_owned()],
+            &std::env::temp_dir(),
+            &[],
+        )
+        .expect("spawn long-lived process");
+        let monitor = Arc::new(ActivityMonitor::new());
+        monitor.set_wait_lease(Some(WaitLease {
+            deadline: Instant::now() + Duration::from_millis(80),
+        }));
+        let (tx, mut rx) = mpsc::channel(8);
+        let timeouts = WatchdogTimeouts {
+            streaming: Duration::from_millis(40),
+            reasoning: Duration::from_millis(40),
+            tool_running: Duration::from_millis(40),
+        };
+        spawn_streaming_watchdog(
+            Arc::clone(&monitor),
+            Arc::clone(&process),
+            timeouts,
+            tx,
+            "fake-provider",
+        );
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watchdog should fail an expired wait")
+            .expect("watchdog channel carries the failure");
+        match event {
+            NormalizedAgentEvent::TurnFailed {
+                error_code,
+                message,
+            } => {
+                assert_eq!(error_code, "background_wait_timeout");
+                assert!(message.contains("fake-provider"), "{message}");
+            }
+            other => panic!("expected background_wait_timeout, got {other:?}"),
+        }
+        assert!(monitor.is_finished());
+        process.terminate().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_watchdog_fails_stream_closed_when_process_exits_during_wait() {
+        let (process, _io) = ManagedProcess::spawn(
+            "/bin/sh",
+            &["-c".to_owned(), "exit 0".to_owned()],
+            &std::env::temp_dir(),
+            &[],
+        )
+        .expect("spawn exiting process");
+        let monitor = Arc::new(ActivityMonitor::new());
+        monitor.set_wait_lease(Some(WaitLease {
+            deadline: Instant::now() + Duration::from_secs(60),
+        }));
+        let (tx, mut rx) = mpsc::channel(8);
+        let timeouts = WatchdogTimeouts {
+            streaming: Duration::from_millis(40),
+            reasoning: Duration::from_millis(40),
+            tool_running: Duration::from_millis(40),
+        };
+        spawn_streaming_watchdog(
+            Arc::clone(&monitor),
+            Arc::clone(&process),
+            timeouts,
+            tx,
+            "fake-provider",
+        );
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watchdog should fail a dead provider during a wait")
+            .expect("watchdog channel carries the failure");
+        match event {
+            NormalizedAgentEvent::TurnFailed {
+                error_code,
+                message,
+            } => {
+                assert_eq!(error_code, "stream_closed");
+                assert!(message.contains("waiting for background work"), "{message}");
+            }
+            other => panic!("expected stream_closed, got {other:?}"),
+        }
+        assert!(monitor.is_finished());
+        process.terminate().await;
     }
 }

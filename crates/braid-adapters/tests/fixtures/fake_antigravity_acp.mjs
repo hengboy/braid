@@ -396,6 +396,58 @@ rl.on("line", async (line) => {
       return;
     }
 
+    const commandThenSubagentWaitMs = envMs("FAKE_AGY_COMMAND_THEN_SUBAGENT_WAIT_MS");
+    if (commandThenSubagentWaitMs > 0) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-bg",
+        name: "run_command",
+        title: "sleep 300",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { CommandLine: "sleep 300" },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-bg-ack",
+        content: { type: "text", text: "background command dispatched" },
+      });
+      await sleep(Math.max(1, Math.floor(commandThenSubagentWaitMs / 2)));
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-sub",
+        name: "invoke_subagent",
+        title: "Invoke Implementer subagent",
+        kind: "other",
+        status: "pending",
+        rawInput: { Role: "Implementer", Prompt: "do work", TypeName: "implementer" },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-sub",
+        status: "completed",
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-sub-ack",
+        content: { type: "text", text: "subagent dispatched" },
+      });
+      await sleep(Math.max(1, Math.ceil(commandThenSubagentWaitMs / 2)));
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-bg",
+        status: "completed",
+        rawOutput: { output: "finished", exit_code: 0 },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-sub-wake",
+        content: { type: "text", text: "subagent finished" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
     const stallMs = envMs("FAKE_AGY_STALL_MS");
     if (stallMs > 0) {
       update({

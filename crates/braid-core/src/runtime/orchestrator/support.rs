@@ -791,6 +791,7 @@ pub(super) fn build_turn(
         usage: None,
         error_code: None,
         error_message: None,
+        wait: None,
         created_at: now,
         started_at: None,
         finished_at: None,

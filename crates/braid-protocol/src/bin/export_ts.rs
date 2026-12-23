@@ -65,11 +65,11 @@ use braid_protocol::domain::{
     SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallCategory,
     ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange,
     ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata,
-    ToolWebResult, TrustWarning, Turn, TurnItem, TurnItemKind, TurnStatus, TurnUsage, UserMessage,
-    Workspace, WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus,
-    WorktreeBootstrapSkipped, WorktreeRisk, WorktreeSetupAction, WorktreeSetupPayload,
-    WorktreeSetupStartup, WorktreeSetupStatus,
+    ToolWebResult, TrustWarning, Turn, TurnItem, TurnItemKind, TurnStatus, TurnUsage, TurnWaitKind,
+    TurnWaitSummary, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceFinishResult,
+    WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate,
+    WorkspaceStatus, WorktreeBootstrapSkipped, WorktreeRisk, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -414,6 +414,8 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<TurnItemKind>(cfg),
         chunk::<TurnStatus>(cfg),
         chunk::<TurnUsage>(cfg),
+        chunk::<TurnWaitKind>(cfg),
+        chunk::<TurnWaitSummary>(cfg),
         chunk::<UserMessage>(cfg),
         chunk::<Workspace>(cfg),
         chunk::<WorkspaceCleanResult>(cfg),

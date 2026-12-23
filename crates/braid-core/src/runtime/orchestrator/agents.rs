@@ -1,5 +1,9 @@
 use super::*;
 
+use crate::ports::WaitOutcome;
+use crate::storage::TurnWaitStart;
+use braid_protocol::domain::TurnWaitKind;
+
 /// Minimum spacing between two persisted non-terminal progress events of the same tool call.
 const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
 
@@ -56,14 +60,53 @@ struct ToolTaskProjection<'a> {
 /// Truncate a turn failure message to at most 8192 bytes without splitting a UTF-8 character.
 fn truncate_error_message(message: &str) -> &str {
     const MAX_BYTES: usize = 8192;
-    if message.len() <= MAX_BYTES {
-        return message;
+    truncate_utf8(message, MAX_BYTES)
+}
+
+/// Truncate `value` to at most `max_bytes` without splitting a UTF-8 character.
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
     }
-    let mut end = MAX_BYTES;
-    while !message.is_char_boundary(end) {
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
         end -= 1;
     }
-    &message[..end]
+    &value[..end]
+}
+
+/// Largest stored wait id, summary and reference entry the host projects from provider events.
+const MAX_WAIT_ID_BYTES: usize = 128;
+const MAX_WAIT_SUMMARY_BYTES: usize = 512;
+const MAX_WAIT_REFERENCES: usize = 64;
+const MAX_WAIT_REFERENCE_BYTES: usize = 256;
+
+/// Bounded provider wait fields carried by one normalized wait start or update.
+pub(super) struct WaitEventFields {
+    wait_id: String,
+    kind: TurnWaitKind,
+    summary: String,
+    references: Vec<String>,
+    deadline_at: i64,
+}
+
+/// Bound provider-controlled wait fields so adapter text can never grow the row or wire frame.
+fn bound_wait_fields(
+    wait_id: &str,
+    summary: &str,
+    references: Vec<String>,
+) -> Option<(String, String, Vec<String>)> {
+    let wait_id = truncate_utf8(wait_id, MAX_WAIT_ID_BYTES).to_owned();
+    if wait_id.is_empty() {
+        return None;
+    }
+    let summary = truncate_utf8(summary, MAX_WAIT_SUMMARY_BYTES).to_owned();
+    let references = references
+        .into_iter()
+        .take(MAX_WAIT_REFERENCES)
+        .map(|reference| truncate_utf8(&reference, MAX_WAIT_REFERENCE_BYTES).to_owned())
+        .collect();
+    Some((wait_id, summary, references))
 }
 
 impl Actor {
@@ -295,6 +338,49 @@ impl Actor {
                     now,
                 )
                 .await
+            }
+            NormalizedAgentEvent::WaitStarted {
+                wait_id,
+                kind,
+                summary,
+                references,
+                deadline_at,
+            } => {
+                self.agent_wait_started(
+                    turn,
+                    WaitEventFields {
+                        wait_id,
+                        kind,
+                        summary,
+                        references,
+                        deadline_at,
+                    },
+                    now,
+                )
+                .await
+            }
+            NormalizedAgentEvent::WaitUpdated {
+                wait_id,
+                kind,
+                summary,
+                references,
+                deadline_at,
+            } => {
+                self.agent_wait_updated(
+                    turn,
+                    WaitEventFields {
+                        wait_id,
+                        kind,
+                        summary,
+                        references,
+                        deadline_at,
+                    },
+                    now,
+                )
+                .await
+            }
+            NormalizedAgentEvent::WaitEnded { wait_id, outcome } => {
+                self.agent_wait_ended(turn, wait_id, outcome, now).await
             }
             NormalizedAgentEvent::Unknown => Ok(()),
         }
@@ -1812,6 +1898,126 @@ impl Actor {
         });
         Ok(())
     }
+    /// Persist a started background wait and publish the refreshed turn projection.
+    pub(super) async fn agent_wait_started(
+        &self,
+        turn: Turn,
+        fields: WaitEventFields,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if is_terminal(turn.status) {
+            return Ok(());
+        }
+        let Some((wait_id, summary, references)) =
+            bound_wait_fields(&fields.wait_id, &fields.summary, fields.references)
+        else {
+            return Ok(());
+        };
+        let turn_id = turn.turn_id;
+        let thread_id = turn.thread_id;
+        let mut transaction = self.storage.begin_write().await?;
+        Storage::start_turn_wait_in_tx(
+            &mut transaction,
+            &turn_id,
+            &thread_id,
+            &TurnWaitStart {
+                wait_id: &wait_id,
+                kind: fields.kind,
+                summary: &summary,
+                references: &references,
+                started_at: now,
+                deadline_at: fields.deadline_at,
+            },
+        )
+        .await?;
+        self.finalize_wait_turn_updated(transaction, &thread_id, &turn_id, now)
+            .await
+    }
+
+    /// Refresh one live background wait, ignoring an update for a wait that already ended.
+    pub(super) async fn agent_wait_updated(
+        &self,
+        turn: Turn,
+        fields: WaitEventFields,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if is_terminal(turn.status) {
+            return Ok(());
+        }
+        let Some((wait_id, summary, references)) =
+            bound_wait_fields(&fields.wait_id, &fields.summary, fields.references)
+        else {
+            return Ok(());
+        };
+        let turn_id = turn.turn_id;
+        let thread_id = turn.thread_id;
+        let mut transaction = self.storage.begin_write().await?;
+        let affected = Storage::update_turn_wait_in_tx(
+            &mut transaction,
+            &turn_id,
+            &wait_id,
+            fields.kind,
+            &summary,
+            &references,
+            fields.deadline_at,
+            now,
+        )
+        .await?;
+        if !affected {
+            return Ok(());
+        }
+        self.finalize_wait_turn_updated(transaction, &thread_id, &turn_id, now)
+            .await
+    }
+
+    /// Close one live background wait with its outcome and publish the refreshed turn projection.
+    pub(super) async fn agent_wait_ended(
+        &self,
+        turn: Turn,
+        wait_id: String,
+        outcome: WaitOutcome,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if is_terminal(turn.status) {
+            return Ok(());
+        }
+        let wait_id = truncate_utf8(&wait_id, MAX_WAIT_ID_BYTES);
+        if wait_id.is_empty() {
+            return Ok(());
+        }
+        let turn_id = turn.turn_id;
+        let thread_id = turn.thread_id;
+        let mut transaction = self.storage.begin_write().await?;
+        let affected = Storage::end_turn_wait_in_tx(
+            &mut transaction,
+            &turn_id,
+            wait_id,
+            outcome.as_str(),
+            now,
+        )
+        .await?;
+        if !affected {
+            return Ok(());
+        }
+        self.finalize_wait_turn_updated(transaction, &thread_id, &turn_id, now)
+            .await
+    }
+
+    async fn finalize_wait_turn_updated(
+        &self,
+        mut transaction: Transaction<'_, Sqlite>,
+        thread_id: &str,
+        turn_id: &str,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let Some(turn) = load_turn(&mut transaction, turn_id).await? else {
+            return Ok(());
+        };
+        let events = [("turn_updated", ServerEvent::TurnUpdated { turn })];
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await
+    }
+
     pub(super) async fn agent_auth_required(
         &self,
         turn: Turn,

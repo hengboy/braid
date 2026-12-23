@@ -13,8 +13,8 @@ use braid_protocol::domain::{
     InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote,
     ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem,
     SubagentItemKind, SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus,
-    ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage, UserMessage, Workspace, WorkspaceKind,
-    WorkspaceStatus,
+    ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary,
+    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
@@ -60,12 +60,41 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
      (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
      AND qt.status = 'queued') AS queued_count";
 
+/// One background wait start committed by [`Storage::start_turn_wait_in_tx`].
+pub(crate) struct TurnWaitStart<'a> {
+    pub wait_id: &'a str,
+    pub kind: TurnWaitKind,
+    pub summary: &'a str,
+    pub references: &'a [String],
+    pub started_at: i64,
+    pub deadline_at: i64,
+}
+
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
+///
+/// The trailing `wait_*` columns are correlated subqueries over the newest active row of
+/// `proj_turn_waits`, so every query interpolating this list must select `FROM proj_turns`
+/// unaliased for `proj_turns.turn_id` to resolve.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
      error_code, error_message, created_at, started_at, finished_at, first_token_at, \
      checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, \
-     items_json, rolled_back_at, rolled_back_by_checkpoint_id";
+     items_json, rolled_back_at, rolled_back_by_checkpoint_id, \
+     (SELECT w.wait_id FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) AS wait_id, \
+     (SELECT w.kind FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) AS wait_kind, \
+     (SELECT w.summary FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) AS wait_summary, \
+     (SELECT w.started_at FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) \
+     AS wait_started_at, \
+     (SELECT w.last_activity_at FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) \
+     AS wait_last_activity_at, \
+     (SELECT w.deadline_at FROM proj_turn_waits w WHERE w.turn_id = proj_turns.turn_id \
+     AND w.status = 'waiting' ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1) \
+     AS wait_deadline_at";
 
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
@@ -2828,6 +2857,122 @@ impl Storage {
         Ok(closed)
     }
 
+    /// Close every waiting turn wait of one turn, recording `status` and `now` as its end.
+    pub(crate) async fn close_turn_waits_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        status: &str,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE proj_turn_waits SET status = ?, ended_at = ? \
+             WHERE turn_id = ? AND status = 'waiting'",
+        )
+        .bind(status)
+        .bind(now)
+        .bind(turn_id)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Start or refresh one background wait on a turn inside `transaction`.
+    ///
+    /// Any other waiting row of the same turn is closed as `replaced` first, so at most one row
+    /// per turn projects onto `Turn.wait`.
+    pub(crate) async fn start_turn_wait_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        thread_id: &str,
+        start: &TurnWaitStart<'_>,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE proj_turn_waits SET status = 'replaced', ended_at = ?, reason = 'replaced' \
+             WHERE turn_id = ? AND status = 'waiting' AND wait_id <> ?",
+        )
+        .bind(start.started_at)
+        .bind(turn_id)
+        .bind(start.wait_id)
+        .execute(&mut **transaction)
+        .await?;
+        let refs_json = serde_json::to_string(start.references)?;
+        sqlx::query(
+            "INSERT INTO proj_turn_waits \
+             (wait_id, turn_id, thread_id, kind, status, summary, refs_json, started_at, \
+              last_activity_at, deadline_at, ended_at, reason) \
+             VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, NULL, NULL) \
+             ON CONFLICT(turn_id, wait_id) DO UPDATE SET thread_id = excluded.thread_id, \
+             kind = excluded.kind, status = 'waiting', summary = excluded.summary, \
+             refs_json = excluded.refs_json, started_at = excluded.started_at, \
+             last_activity_at = excluded.last_activity_at, deadline_at = excluded.deadline_at, \
+             ended_at = NULL, reason = NULL",
+        )
+        .bind(start.wait_id)
+        .bind(turn_id)
+        .bind(thread_id)
+        .bind(start.kind.as_str())
+        .bind(start.summary)
+        .bind(&refs_json)
+        .bind(start.started_at)
+        .bind(start.started_at)
+        .bind(start.deadline_at)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Refresh one waiting turn wait, reporting whether the row was still waiting.
+    pub(crate) async fn update_turn_wait_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        wait_id: &str,
+        kind: TurnWaitKind,
+        summary: &str,
+        references: &[String],
+        deadline_at: i64,
+        now: i64,
+    ) -> Result<bool, CoreError> {
+        let refs_json = serde_json::to_string(references)?;
+        let affected = sqlx::query(
+            "UPDATE proj_turn_waits SET kind = ?, summary = ?, refs_json = ?, \
+             last_activity_at = ?, deadline_at = ? \
+             WHERE turn_id = ? AND wait_id = ? AND status = 'waiting'",
+        )
+        .bind(kind.as_str())
+        .bind(summary)
+        .bind(&refs_json)
+        .bind(now)
+        .bind(deadline_at)
+        .bind(turn_id)
+        .bind(wait_id)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// End one waiting turn wait with `outcome`, reporting whether it was still waiting.
+    pub(crate) async fn end_turn_wait_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        turn_id: &str,
+        wait_id: &str,
+        outcome: &str,
+        now: i64,
+    ) -> Result<bool, CoreError> {
+        let affected = sqlx::query(
+            "UPDATE proj_turn_waits SET status = ?, ended_at = ? \
+             WHERE turn_id = ? AND wait_id = ? AND status = 'waiting'",
+        )
+        .bind(outcome)
+        .bind(now)
+        .bind(turn_id)
+        .bind(wait_id)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// Remove every background task row of one thread.
     pub async fn delete_background_tasks_for_thread(
         &self,
@@ -2925,6 +3070,17 @@ impl Storage {
         .bind(turn_id)
         .execute(&mut **transaction)
         .await?;
+
+        let terminal_wait_status = match status {
+            TurnStatus::Completed => Some("completed"),
+            TurnStatus::Failed => Some("failed"),
+            TurnStatus::Cancelled => Some("cancelled"),
+            TurnStatus::Interrupted => Some("interrupted"),
+            _ => None,
+        };
+        if let Some(wait_status) = terminal_wait_status {
+            Self::close_turn_waits_in_tx(transaction, turn_id, wait_status, finished_at).await?;
+        }
 
         let sql = format!("SELECT {TURN_COLUMNS} FROM proj_turns WHERE turn_id = ?");
         let row = sqlx::query(AssertSqlSafe(sql))
@@ -4069,6 +4225,17 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         }
         _ => None,
     };
+    let wait = match row.try_get::<Option<String>, _>("wait_id")? {
+        Some(wait_id) => Some(TurnWaitSummary {
+            wait_id,
+            kind: decode_wire_enum::<TurnWaitKind>(&row.try_get::<String, _>("wait_kind")?)?,
+            summary: row.try_get("wait_summary")?,
+            started_at: row.try_get("wait_started_at")?,
+            last_activity_at: row.try_get("wait_last_activity_at")?,
+            deadline_at: row.try_get("wait_deadline_at")?,
+        }),
+        None => None,
+    };
     Ok(Turn {
         turn_id: row.try_get("turn_id")?,
         thread_id: row.try_get("thread_id")?,
@@ -4087,6 +4254,7 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         usage,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,
+        wait,
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,

@@ -10,10 +10,12 @@ import type {
   Turn,
   TurnHotSnapshot,
   TurnItem,
+  TurnWaitKind,
+  TurnWaitSummary,
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { GitFork, Minimize2 } from "lucide-react";
+import { GitFork, Hourglass, Minimize2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -678,6 +680,44 @@ function ForkDivider({
         >
           {t("Open fork")}
         </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/** English source label for a live background wait, keyed by its kind. */
+function waitKindLabel(kind: TurnWaitKind): string {
+  switch (kind) {
+    case "subagent":
+    case "awaited_subagent":
+      return "Waiting for subagent";
+    case "background_command":
+      return "Waiting for background command";
+    default:
+      return "Waiting for background work";
+  }
+}
+
+/** Bounded status notice for a live turn blocked on background work. */
+function TurnWaitNotice({ wait }: { wait: TurnWaitSummary }) {
+  const t = useT();
+  const showSummary =
+    wait.summary.length > 0 && !wait.summary.startsWith("Waiting for ");
+  return (
+    <div
+      role="status"
+      title={wait.summary || undefined}
+      data-turn-wait={wait.kind}
+      className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs"
+    >
+      <span className="flex items-center gap-1 font-medium text-foreground">
+        <Hourglass aria-hidden="true" className="size-3.5 shrink-0" />
+        {t(waitKindLabel(wait.kind))}
+      </span>
+      {showSummary ? (
+        <span className="min-w-0 break-words text-muted-foreground">
+          {wait.summary}
+        </span>
       ) : null}
     </div>
   );
@@ -1467,6 +1507,9 @@ export function VirtualTimeline({
             timestamp={turn.created_at}
           />
         </div>
+        {turn.wait && ACTIVE_TURN_STATUSES.has(turn.status) ? (
+          <TurnWaitNotice wait={turn.wait} />
+        ) : null}
         {segments.length > 0 ? (
           <div className="flex min-w-0 flex-col gap-2">
             {segments.map((segment) =>

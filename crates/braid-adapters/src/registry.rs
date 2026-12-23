@@ -57,6 +57,7 @@ struct CachedCatalog {
 pub struct RuntimeLimits {
     pub watchdog: WatchdogTimeouts,
     pub idle_reap: Duration,
+    pub background_wait: Duration,
 }
 
 impl Default for RuntimeLimits {
@@ -64,6 +65,7 @@ impl Default for RuntimeLimits {
         Self {
             watchdog: WatchdogTimeouts::default(),
             idle_reap: DEFAULT_IDLE_REAP,
+            background_wait: Duration::from_secs(3600),
         }
     }
 }
