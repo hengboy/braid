@@ -12,9 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use braid_protocol::collab::{CollabPermissionPolicy, CollabRunStatus, CollabRunSummary};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    BackgroundTaskStatus, ServerEvent, SubagentStatus, Thread, Turn, TurnStatus,
+    BackgroundTaskStatus, InteractionMode, PermissionMode, ServerEvent, SubagentStatus, Thread,
+    Turn, TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -34,6 +36,7 @@ use crate::runtime::handoff;
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use crate::runtime::subagents;
 use crate::runtime::{HandoffPlan, RuntimeSink, SettledHandoff, parse_turn_status};
+use crate::storage::collab::{COLLAB_RUN_COLUMNS, collab_run_from_row};
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
@@ -107,6 +110,39 @@ pub(crate) struct WorkerLaunch {
     pub(crate) start_semaphore: Option<Arc<Semaphore>>,
 }
 
+/// Owned parameters that start one collaborative child provider turn.
+pub struct CollabWorkerLaunch {
+    /// Persisted child run projection this worker executes.
+    pub run: CollabRunSummary,
+    /// Immutable host guardrails, role prompt and task packet delivered as session instructions.
+    pub effective_prompt: String,
+    /// Prompt carried as the provider user message, including a follow-up override when present.
+    pub user_text: String,
+    /// Checkout directory the provider process runs in.
+    pub cwd: PathBuf,
+    /// Workspace the child run belongs to.
+    pub workspace_id: String,
+    /// Project the parent thread belongs to.
+    pub project_id: String,
+}
+
+/// Owned state of one collaborative child worker task.
+struct CollabWorkerContext {
+    generation: u64,
+    run: CollabRunSummary,
+    run_id: String,
+    parent_thread_id: String,
+    token: CancelToken,
+    cleanup_started: Arc<AtomicBool>,
+    slot_released: Arc<AtomicBool>,
+    effective_prompt: String,
+    user_text: String,
+    cwd: PathBuf,
+    workspace_id: String,
+    project_id: String,
+    adapter: Arc<dyn ProviderAdapter>,
+}
+
 /// Shared cancellation/lifecycle state carried through one worker task.
 struct WorkerContext {
     generation: u64,
@@ -166,6 +202,9 @@ impl RunSlot {
 
 struct SupervisorState {
     slots: HashMap<String, RunSlot>,
+    collab_slots: HashMap<String, RunSlot>,
+    /// Parent thread of each supervised collaborative child run, keyed by run id.
+    collab_parent_threads: HashMap<String, String>,
     shutdown: bool,
 }
 
@@ -321,6 +360,8 @@ impl ActiveRunSupervisor {
             limits,
             state: Arc::new(Mutex::new(SupervisorState {
                 slots: HashMap::new(),
+                collab_slots: HashMap::new(),
+                collab_parent_threads: HashMap::new(),
                 shutdown: false,
             })),
             next_generation: AtomicU64::new(1),
@@ -443,6 +484,595 @@ impl ActiveRunSupervisor {
             host_restart_continuation,
             start_semaphore: None,
         })
+    }
+
+    /// Start one collaborative child run without blocking the serial actor.
+    ///
+    /// The worker uses its own slot table so a leaf run never counts as a main thread turn, while
+    /// sharing the host provider process semaphore and generation guard.
+    pub async fn dispatch_collab(
+        self: &Arc<Self>,
+        launch: CollabWorkerLaunch,
+    ) -> Result<(), CoreError> {
+        let CollabWorkerLaunch {
+            run,
+            effective_prompt,
+            user_text,
+            cwd,
+            workspace_id,
+            project_id,
+        } = launch;
+        let run_id = run.run_id.clone();
+        let parent_thread_id = run.parent_thread_id.clone();
+        let Some(adapter) = self.providers.get(&run.provider) else {
+            self.sink
+                .collab_agent_event(
+                    run_id,
+                    NormalizedAgentEvent::TurnFailed {
+                        error_code: "provider_unavailable".to_owned(),
+                        message: format!("no adapter registered for provider `{}`", run.provider),
+                    },
+                )
+                .await;
+            return Ok(());
+        };
+        let generation = self.allocate_generation();
+        let (op_tx, op_rx) = mpsc::channel(OP_CHANNEL_DEPTH);
+        let (done_tx, done_rx) = watch::channel(false);
+        let token = CancelToken::new();
+        let cleanup_started = Arc::new(AtomicBool::new(false));
+        let slot_released = Arc::new(AtomicBool::new(false));
+        let worker = TurnWorkerHandle {
+            generation,
+            cancel: token.clone(),
+            cancel_cleanup_started: cleanup_started.clone(),
+            op_tx,
+            done: done_rx,
+        };
+        {
+            let mut state = lock(&self.state);
+            if state.shutdown || self.shutting_down.load(Ordering::SeqCst) {
+                return Err(CoreError::InvalidState(
+                    "runtime is shutting down".to_owned(),
+                ));
+            }
+            if state.collab_slots.contains_key(&run_id) {
+                return Err(CoreError::InvalidState(format!(
+                    "collaborative child run `{run_id}` is already active"
+                )));
+            }
+            state
+                .collab_slots
+                .insert(run_id.clone(), RunSlot::Starting(worker));
+            state
+                .collab_parent_threads
+                .insert(run_id.clone(), parent_thread_id.clone());
+        }
+        let supervisor = Arc::clone(self);
+        let context = CollabWorkerContext {
+            generation,
+            run,
+            run_id: run_id.clone(),
+            parent_thread_id,
+            token,
+            cleanup_started,
+            slot_released,
+            effective_prompt,
+            user_text,
+            cwd,
+            workspace_id,
+            project_id,
+            adapter,
+        };
+        tokio::spawn(async move {
+            supervisor.run_collab_worker(context, op_rx).await;
+            let _ = done_tx.send(true);
+        });
+        Ok(())
+    }
+
+    async fn run_collab_worker(
+        self: Arc<Self>,
+        context: CollabWorkerContext,
+        op_rx: mpsc::Receiver<AdapterOp>,
+    ) {
+        let run_id = context.run_id.clone();
+        let generation = context.generation;
+        let parent_thread_id = context.parent_thread_id.clone();
+        self.drive_collab_worker(&context, op_rx).await;
+        self.remove_collab_if(&run_id, generation);
+        if !context.slot_released.swap(true, Ordering::SeqCst) {
+            self.sink
+                .collab_slot_released(parent_thread_id, run_id)
+                .await;
+        }
+    }
+
+    async fn drive_collab_worker(
+        self: &Arc<Self>,
+        context: &CollabWorkerContext,
+        mut op_rx: mpsc::Receiver<AdapterOp>,
+    ) {
+        let token = context.token.clone();
+        let adapter = context.adapter.clone();
+        let run_id = context.run_id.clone();
+        let exclusive_process = !matches!(adapter.provider_id(), "opencode" | "claude_sdk");
+        let process_slots = lock(&self.process_slots).clone();
+        let _process_permit = match process_slots {
+            Some(semaphore) if exclusive_process => {
+                tokio::select! {
+                    biased;
+                    permit = semaphore.acquire_owned() => match permit {
+                        Ok(permit) => Some(permit),
+                        Err(_) => return,
+                    },
+                    _ = token.cancelled() => return,
+                }
+            }
+            _ => None,
+        };
+        if !context.cwd.is_dir() {
+            self.report_collab_failure(
+                &run_id,
+                "workspace_missing",
+                format!(
+                    "workspace directory does not exist: {}",
+                    context.cwd.display()
+                ),
+            )
+            .await;
+            return;
+        }
+        let cwd = match tokio::fs::canonicalize(&context.cwd).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.report_collab_failure(
+                    &run_id,
+                    "workspace_invalid",
+                    format!("workspace directory cannot be resolved: {error}"),
+                )
+                .await;
+                return;
+            }
+        };
+        let proxy_env = self
+            .proxy_env
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let permission_mode = match context.run.permission_policy {
+            CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
+                PermissionMode::Supervised
+            }
+            CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite => {
+                PermissionMode::Auto
+            }
+        };
+        let turn_context = TurnContext {
+            thread_id: context.parent_thread_id.clone(),
+            turn_id: run_id.clone(),
+            provider_session_id: context.run.provider_session_id.clone(),
+            user_message: UserMessage {
+                text: context.user_text.clone(),
+                attachments: Vec::new(),
+            },
+            model: context.run.model.clone(),
+            reasoning_effort: context.run.reasoning_effort.clone(),
+            permission_mode,
+            interaction_mode: InteractionMode::Normal,
+            cwd,
+            env: build_collab_turn_env(
+                &context.parent_thread_id,
+                &context.workspace_id,
+                &context.project_id,
+                &proxy_env,
+            ),
+            resolved_attachments: Vec::new(),
+            session_instructions: Some(context.effective_prompt.clone()),
+            collab_leaf: true,
+        };
+        let synthetic_handle = TurnHandle {
+            thread_id: context.parent_thread_id.clone(),
+            turn_id: run_id.clone(),
+            provider_session_id: context.run.provider_session_id.clone(),
+        };
+        let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
+        let start_result = tokio::select! {
+            biased;
+            result = adapter.start_turn(turn_context, events) => result,
+            _ = token.cancelled() => {
+                if !context.cleanup_started.swap(true, Ordering::SeqCst) {
+                    cancel_adapter_with_timeout(
+                        adapter.as_ref(),
+                        &synthetic_handle,
+                        &run_id,
+                        "preempted collaborative provider start",
+                    )
+                    .await;
+                }
+                return;
+            }
+        };
+        let handle = match start_result {
+            Ok(handle) => handle,
+            Err(error) => {
+                if !token.is_cancelled() {
+                    self.report_collab_failure(&run_id, "start_failed", error.to_string())
+                        .await;
+                }
+                return;
+            }
+        };
+        let stale = token.is_cancelled()
+            || self.shutting_down.load(Ordering::SeqCst)
+            || !self.collab_generation_current(&run_id, context.generation);
+        if stale {
+            if !context.cleanup_started.swap(true, Ordering::SeqCst) {
+                cancel_adapter_with_timeout(
+                    adapter.as_ref(),
+                    &handle,
+                    &run_id,
+                    "stale collaborative provider start",
+                )
+                .await;
+            }
+            return;
+        }
+        let worker_op_tx = {
+            let mut state = lock(&self.state);
+            let valid = !self.shutting_down.load(Ordering::SeqCst)
+                && matches!(
+                    state.collab_slots.get(&run_id),
+                    Some(RunSlot::Starting(worker))
+                        if worker.generation == context.generation
+                            && !worker.cancel.is_cancelled()
+                );
+            if !valid {
+                Err(())
+            } else {
+                match state.collab_slots.remove(&run_id) {
+                    Some(RunSlot::Starting(worker)) => {
+                        let op_tx = worker.op_tx.clone();
+                        state.collab_slots.insert(
+                            run_id.clone(),
+                            RunSlot::Active(ActiveRun {
+                                worker,
+                                handle: handle.clone(),
+                                adapter: adapter.clone(),
+                                forwarder: None,
+                            }),
+                        );
+                        Ok(op_tx)
+                    }
+                    _ => Err(()),
+                }
+            }
+        };
+        let worker_op_tx = match worker_op_tx {
+            Ok(op_tx) => op_tx,
+            Err(()) => {
+                if !context.cleanup_started.swap(true, Ordering::SeqCst) {
+                    cancel_adapter_with_timeout(
+                        adapter.as_ref(),
+                        &handle,
+                        &run_id,
+                        "collaborative run whose slot vanished",
+                    )
+                    .await;
+                }
+                return;
+            }
+        };
+        let (forward_done_tx, mut forward_done_rx) = oneshot::channel::<()>();
+        let supervisor = Arc::clone(self);
+        let sink = self.sink.clone();
+        let router = self.router.clone();
+        let forward_run = run_id.clone();
+        let forward_parent = context.parent_thread_id.clone();
+        let forward_released = context.slot_released.clone();
+        let forward_generation = context.generation;
+        let forward_sink = sink.clone();
+        let forwarder = tokio::spawn(async move {
+            let sink = forward_sink;
+            let mut forward_done_tx = Some(forward_done_tx);
+            let mut released = false;
+            while let Some(event) = received.recv().await {
+                if released {
+                    break;
+                }
+                let approval_request = match &event {
+                    NormalizedAgentEvent::ApprovalRequested {
+                        request_id,
+                        kind,
+                        request,
+                    } => Some((request_id.clone(), *kind, request.clone())),
+                    NormalizedAgentEvent::ChildApprovalRequested {
+                        request_id,
+                        kind,
+                        request,
+                        ..
+                    } => Some((request_id.clone(), *kind, request.clone())),
+                    _ => None,
+                };
+                if let Some((request_id, kind, request)) = approval_request {
+                    let decision = router.register(&request_id);
+                    sink.collab_agent_event(forward_run.clone(), event).await;
+                    let op_tx = worker_op_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(decision) = decision.await else {
+                            return;
+                        };
+                        let op = match kind {
+                            ApprovalKind::UserInputQuestion => {
+                                let Some(submission) =
+                                    question_submission(&request.payload, &decision)
+                                else {
+                                    tracing::warn!(
+                                        %request_id,
+                                        "structured question kept pending: the decision leaves a required answer blank"
+                                    );
+                                    return;
+                                };
+                                AdapterOp::RespondUserInput {
+                                    request_id,
+                                    kind,
+                                    answers: UserInputAnswers {
+                                        answers: submission.answers,
+                                        groups: submission.groups,
+                                    },
+                                }
+                            }
+                            _ => AdapterOp::RespondApproval {
+                                request_id,
+                                kind,
+                                decision,
+                            },
+                        };
+                        if op_tx.send(op).await.is_err() {
+                            tracing::debug!(
+                                "collaborative approval answer could not reach a worker that already ended"
+                            );
+                        }
+                    });
+                    continue;
+                }
+                let terminal = matches!(
+                    event,
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                        | NormalizedAgentEvent::TurnFailed { .. }
+                );
+                sink.collab_agent_event(forward_run.clone(), event).await;
+                if terminal {
+                    released = true;
+                    supervisor.remove_collab_if(&forward_run, forward_generation);
+                    if !forward_released.swap(true, Ordering::SeqCst) {
+                        sink.collab_slot_released(forward_parent.clone(), forward_run.clone())
+                            .await;
+                    }
+                    if let Some(done) = forward_done_tx.take() {
+                        let _ = done.send(());
+                    }
+                    break;
+                }
+            }
+            if !released {
+                supervisor.remove_collab_if(&forward_run, forward_generation);
+                if !forward_released.swap(true, Ordering::SeqCst) {
+                    sink.collab_slot_released(forward_parent, forward_run).await;
+                }
+                if let Some(done) = forward_done_tx.take() {
+                    let _ = done.send(());
+                }
+            }
+        });
+        let forwarder_abort = forwarder.abort_handle();
+        {
+            let mut state = lock(&self.state);
+            let stored = match state.collab_slots.get_mut(&run_id) {
+                Some(RunSlot::Active(run)) if run.worker.generation == context.generation => {
+                    run.forwarder = Some(forwarder);
+                    true
+                }
+                _ => false,
+            };
+            if !stored {
+                drop(state);
+                forwarder_abort.abort();
+                return;
+            }
+        }
+        let mut ops = JoinSet::new();
+        let mut cancelled_loop = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    if !context.cleanup_started.swap(true, Ordering::SeqCst) {
+                        cancel_adapter_with_timeout(
+                            adapter.as_ref(),
+                            &handle,
+                            &run_id,
+                            "supervised collaborative turn",
+                        )
+                        .await;
+                    }
+                    cancelled_loop = true;
+                    break;
+                }
+                _ = &mut forward_done_rx => break,
+                op = op_rx.recv() => match op {
+                    Some(AdapterOp::Steer(input)) => {
+                        let op_adapter = adapter.clone();
+                        let op_handle = handle.clone();
+                        let op_token = token.clone();
+                        ops.spawn(async move {
+                            run_steer_op(op_adapter, op_handle, input, op_token).await;
+                        });
+                    }
+                    Some(op @ (AdapterOp::RespondApproval { .. } | AdapterOp::RespondUserInput { .. })) => {
+                        let op_adapter = adapter.clone();
+                        let op_handle = handle.clone();
+                        let op_token = token.clone();
+                        let failure_sink = sink.clone();
+                        let failure_run = run_id.clone();
+                        ops.spawn(async move {
+                            run_collab_approval_op(
+                                op_adapter,
+                                op_handle,
+                                op,
+                                op_token,
+                                failure_sink,
+                                failure_run,
+                            )
+                            .await;
+                        });
+                    }
+                    Some(AdapterOp::Start(_)) => {}
+                    None => break,
+                },
+                Some(_) = ops.join_next(), if !ops.is_empty() => {}
+            }
+        }
+        ops.abort_all();
+        if cancelled_loop {
+            forwarder_abort.abort();
+        }
+    }
+
+    async fn report_collab_failure(&self, run_id: &str, error_code: &str, message: String) {
+        self.sink
+            .collab_agent_event(
+                run_id.to_owned(),
+                NormalizedAgentEvent::TurnFailed {
+                    error_code: error_code.to_owned(),
+                    message,
+                },
+            )
+            .await;
+    }
+
+    fn collab_generation_current(&self, run_id: &str, generation: u64) -> bool {
+        lock(&self.state)
+            .collab_slots
+            .get(run_id)
+            .is_some_and(|slot| {
+                slot.worker().generation == generation && !slot.worker().cancel.is_cancelled()
+            })
+    }
+
+    fn remove_collab_if(&self, run_id: &str, generation: u64) {
+        let mut state = lock(&self.state);
+        let matches = match state.collab_slots.get(run_id) {
+            Some(RunSlot::Starting(worker)) => worker.generation == generation,
+            Some(RunSlot::Active(run)) => run.worker.generation == generation,
+            None => false,
+        };
+        if matches {
+            state.collab_slots.remove(run_id);
+            state.collab_parent_threads.remove(run_id);
+        }
+    }
+
+    /// Inject a steering message into one running collaborative child run.
+    pub fn steer_collab(&self, run_id: &str, text: &str) {
+        let op_tx = lock(&self.state)
+            .collab_slots
+            .get(run_id)
+            .map(|slot| slot.worker().op_tx.clone());
+        let Some(op_tx) = op_tx else {
+            tracing::warn!(%run_id, "steering a collaborative run failed: run is not active");
+            return;
+        };
+        let input = SteerInput {
+            text: text.to_owned(),
+            ..SteerInput::default()
+        };
+        match op_tx.try_send(AdapterOp::Steer(input)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(operation)) => {
+                tokio::spawn(async move {
+                    if op_tx.send(operation).await.is_err() {
+                        tracing::warn!(
+                            "steering a collaborative run failed: worker ended before the operation"
+                        );
+                    }
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(%run_id, "steering a collaborative run failed: worker ended");
+            }
+        }
+    }
+
+    /// Cancel one running collaborative child run.
+    pub fn cancel_collab(&self, run_id: &str) {
+        let token = lock(&self.state)
+            .collab_slots
+            .get(run_id)
+            .map(|slot| slot.worker().cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    /// Resolve one approval request raised by a running collaborative child run.
+    pub fn respond_collab_approval(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) {
+        let active = lock(&self.state).collab_slots.contains_key(run_id);
+        if !active {
+            tracing::debug!(
+                %run_id,
+                %request_id,
+                "collab approval response target is no longer active; resolving any late waiter"
+            );
+        }
+        if !self.router.resolve(request_id, decision) {
+            tracing::debug!(
+                %run_id,
+                %request_id,
+                "collaborative approval no longer had a waiting worker"
+            );
+        }
+    }
+
+    /// Cancel every supervised collaborative child run of one parent thread.
+    pub fn cancel_all_collab_for_thread(&self, thread_id: &str) {
+        let tokens = {
+            let state = lock(&self.state);
+            state
+                .collab_slots
+                .keys()
+                .filter(|run_id| {
+                    state
+                        .collab_parent_threads
+                        .get(*run_id)
+                        .is_some_and(|parent| parent == thread_id)
+                })
+                .filter_map(|run_id| state.collab_slots.get(run_id))
+                .map(|slot| slot.worker().cancel.clone())
+                .collect::<Vec<_>>()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    /// Whether a collaborative child run currently holds a supervised slot.
+    pub fn is_collab_active(&self, run_id: &str) -> bool {
+        lock(&self.state).collab_slots.contains_key(run_id)
+    }
+
+    /// Whether any collaborative child run of one parent thread still holds a slot.
+    pub fn has_active_collab_for_thread(&self, thread_id: &str) -> bool {
+        let state = lock(&self.state);
+        state
+            .collab_parent_threads
+            .values()
+            .any(|parent| parent == thread_id)
     }
 
     /// Drive one turn worker from its queued `Start` operation to cleanup.
@@ -678,6 +1308,7 @@ impl ActiveRunSupervisor {
             ),
             resolved_attachments,
             session_instructions,
+            collab_leaf: false,
         };
         let (events, mut received) = mpsc::channel(EVENT_CHANNEL_DEPTH);
         // Poll the provider start first when both it and a preexisting cancel are ready, so a fast
@@ -1259,7 +1890,7 @@ impl ActiveRunSupervisor {
             let mut tokens = Vec::new();
             let mut active = Vec::new();
             let mut done_receivers = Vec::new();
-            for slot in state.slots.values() {
+            for slot in state.slots.values().chain(state.collab_slots.values()) {
                 tokens.push(slot.worker().cancel.clone());
                 done_receivers.push(slot.worker().done.clone());
                 if let RunSlot::Active(run) = slot {
@@ -1304,7 +1935,10 @@ impl ActiveRunSupervisor {
             }
         })
         .await;
-        lock(&self.state).slots.clear();
+        let mut state = lock(&self.state);
+        state.slots.clear();
+        state.collab_slots.clear();
+        state.collab_parent_threads.clear();
     }
 
     /// Convert every turn that survived a host crash into an interrupted turn.
@@ -1436,9 +2070,63 @@ impl ActiveRunSupervisor {
             turns_interrupted += 1;
         }
 
+        // A host crash also freezes collaborative child runs. Each active child becomes
+        // interrupted while keeping its resumable provider session, and its committed update is
+        // published on the parent thread stream.
+        let active_collab_sql = format!(
+            "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+             WHERE status IN ('preparing', 'running', 'waiting_approval') \
+             ORDER BY parent_thread_id, created_at, run_id"
+        );
+        let active_collab = sqlx::query(AssertSqlSafe(active_collab_sql))
+            .fetch_all(&mut *transaction)
+            .await?;
+        for row in &active_collab {
+            let mut run = collab_run_from_row(row)?;
+            let claimed = sqlx::query(
+                "UPDATE proj_collab_runs SET status = 'interrupted', finished_at = ? \
+                 WHERE run_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
+            )
+            .bind(now)
+            .bind(&run.run_id)
+            .execute(&mut *transaction)
+            .await?;
+            if claimed.rows_affected() == 0 {
+                continue;
+            }
+            run.status = CollabRunStatus::Interrupted;
+            run.finished_at = Some(now);
+            let event = ServerEvent::CollabRunUpdated { run: run.clone() };
+            let seq = insert_event(
+                &mut transaction,
+                &run.parent_thread_id,
+                "collab_run_updated",
+                &event,
+                now,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE proj_threads SET last_event_seq = MAX(last_event_seq, ?) \
+                 WHERE thread_id = ?",
+            )
+            .bind(seq)
+            .bind(&run.parent_thread_id)
+            .execute(&mut *transaction)
+            .await?;
+            published.push((
+                run.parent_thread_id.clone(),
+                EventEnvelope {
+                    seq,
+                    stream_id: thread_stream_id(&run.parent_thread_id),
+                    event,
+                },
+            ));
+        }
+
         let mut approvals_cancelled = 0usize;
         let pending = sqlx::query(
-            "SELECT approval_id, thread_id, turn_id, kind, request_json, created_at \
+            "SELECT approval_id, thread_id, turn_id, subagent_id, collab_run_id, kind, \
+             request_json, created_at \
              FROM proj_approvals WHERE status = 'pending'",
         )
         .fetch_all(&mut *transaction)
@@ -1447,6 +2135,8 @@ impl ActiveRunSupervisor {
             let approval_id: String = row.try_get("approval_id")?;
             let thread_id: String = row.try_get("thread_id")?;
             let turn_id: String = row.try_get("turn_id")?;
+            let subagent_id: Option<String> = row.try_get("subagent_id")?;
+            let collab_run_id: Option<String> = row.try_get("collab_run_id")?;
             let kind_raw: String = row.try_get("kind")?;
             let request_json: String = row.try_get("request_json")?;
             let created_at: i64 = row.try_get("created_at")?;
@@ -1473,7 +2163,8 @@ impl ActiveRunSupervisor {
                     approval_id,
                     thread_id: thread_id.clone(),
                     turn_id,
-                    subagent_id: None,
+                    subagent_id,
+                    collab_run_id: collab_run_id.clone(),
                     kind: decode_wire(kind_raw)?,
                     status: ApprovalStatus::Cancelled,
                     request: serde_json::from_str::<ApprovalRequest>(&request_json)?,
@@ -1491,7 +2182,20 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
+            let is_collab_approval = collab_run_id.is_some();
+            let update = if is_collab_approval {
+                sqlx::query(
+                    "UPDATE proj_threads SET last_event_seq = MAX(last_event_seq, ?) \
+                     WHERE thread_id = ?",
+                )
+                .bind(seq)
+                .bind(&thread_id)
+                .execute(&mut *transaction)
+                .await?;
+                None
+            } else {
+                Some(mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?)
+            };
             let stream_id = thread_stream_id(&thread_id);
             published.push((
                 thread_id.clone(),
@@ -1501,7 +2205,9 @@ impl ActiveRunSupervisor {
                     event,
                 },
             ));
-            published.push((thread_id, update));
+            if let Some(update) = update {
+                published.push((thread_id, update));
+            }
             approvals_cancelled += 1;
         }
 
@@ -1617,6 +2323,63 @@ async fn run_approval_op(
         failure_sink
             .agent_event(
                 failure_turn,
+                NormalizedAgentEvent::TurnFailed {
+                    error_code: "approval_delivery_failed".to_owned(),
+                    message: format!(
+                        "the provider did not accept the {} answer: {error}",
+                        kind.as_str()
+                    ),
+                },
+            )
+            .await;
+    }
+}
+
+async fn run_collab_approval_op(
+    adapter: Arc<dyn ProviderAdapter>,
+    handle: TurnHandle,
+    op: AdapterOp,
+    token: CancelToken,
+    failure_sink: Arc<dyn RuntimeSink>,
+    failure_run: String,
+) {
+    let (request_id, kind, result) = match op {
+        AdapterOp::RespondApproval {
+            request_id,
+            kind,
+            decision,
+        } => {
+            let result = tokio::select! {
+                biased;
+                result = adapter.respond_approval(&handle, &request_id, decision) => result,
+                _ = token.cancelled() => return,
+            };
+            (request_id, kind, result)
+        }
+        AdapterOp::RespondUserInput {
+            request_id,
+            kind,
+            answers,
+        } => {
+            let result = tokio::select! {
+                biased;
+                result = adapter.respond_user_input(&handle, &request_id, answers) => result,
+                _ = token.cancelled() => return,
+            };
+            (request_id, kind, result)
+        }
+        _ => return,
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            %request_id,
+            kind = kind.as_str(),
+            %error,
+            "delivering a resolved collaborative approval to the provider failed"
+        );
+        failure_sink
+            .collab_agent_event(
+                failure_run,
                 NormalizedAgentEvent::TurnFailed {
                     error_code: "approval_delivery_failed".to_owned(),
                     message: format!(
@@ -1763,6 +2526,30 @@ fn build_turn_env(
         env.push(("BRAID_HOST_URL".to_owned(), cli.host_url.clone()));
         env.push(("BRAID_TOKEN".to_owned(), cli.token.clone()));
     }
+    proxy_env.extend_into(&mut env);
+    env
+}
+
+/// Builds the extra environment for one collaborative leaf turn.
+///
+/// A leaf child receives the parent thread coordinates plus `BRAID_COLLAB_LEAF=1`, and never the
+/// host CLI control credential, so it cannot dispatch a nested collaborative run.
+fn build_collab_turn_env(
+    thread_id: &str,
+    workspace_id: &str,
+    project_id: &str,
+    proxy_env: &crate::proxy::ProxyEnv,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            crate::runtime::session_processes::SESSION_PROCESS_TAG_ENV.to_owned(),
+            thread_id.to_owned(),
+        ),
+        ("BRAID_THREAD_ID".to_owned(), thread_id.to_owned()),
+        ("BRAID_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
+        ("BRAID_PROJECT_ID".to_owned(), project_id.to_owned()),
+        ("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned()),
+    ];
     proxy_env.extend_into(&mut env);
     env
 }

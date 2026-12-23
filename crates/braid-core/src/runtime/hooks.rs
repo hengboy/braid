@@ -1283,6 +1283,7 @@ mod tests {
             created_at: 1,
             resolved_at: None,
             subagent_id: None,
+            collab_run_id: None,
         }
     }
 

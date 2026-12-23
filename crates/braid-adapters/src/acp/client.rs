@@ -308,6 +308,7 @@ impl AcpClientEngine {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
+            collab_leaf: ctx.collab_leaf,
         };
         browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
         let browser_access = browser_mcp::resolve_access(&browser_binding).await;

@@ -37,6 +37,7 @@ use crate::api_auth;
 use crate::api_blobs;
 use crate::api_browser;
 use crate::api_cli_control;
+use crate::api_collab;
 use crate::api_diagnostics;
 use crate::api_extensions;
 use crate::api_files;
@@ -126,6 +127,9 @@ impl From<CoreError> for ApiError {
             ),
             CoreError::InvalidInput(message) => {
                 Self::bad_request(ErrorCode::ValidationFailed, message)
+            }
+            CoreError::InvalidRequest(message) => {
+                Self::bad_request(ErrorCode::InvalidRequest, message)
             }
             CoreError::InvalidState(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::InvalidState, message)
@@ -519,6 +523,11 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/subagents/{run_id}/stop",
             post(api_browser::stop_subagent),
+        )
+        .route("/collab/roles", get(api_collab::list_roles))
+        .route(
+            "/threads/{thread_id}/collab-runs/{run_id}/diff",
+            get(api_collab::collab_run_diff),
         )
         .route(
             "/projects",

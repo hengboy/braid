@@ -165,7 +165,7 @@ pub enum NormalizedAgentEvent {
 /// The wording stays provider-neutral, names the exact native plan and question tools, and avoids
 /// words or path-like text that provider permission policies or keyword checks could mistake for
 /// policy input.
-pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server, including browser_delegate_task) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process.";
+pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server, including browser_delegate_task) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. Collaborative delegation: in the main session the braid-browser MCP server also exposes the braid-collab tools. Call collab_list_roles to inspect available roles and remaining concurrency slots, collab_spawn to start independent child runs with a task packet, and collab_wait to await their terminal results; use collab_status, collab_steer, collab_cancel and collab_merge_worktree to manage active or completed runs. These collab tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
 
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug)]
@@ -201,6 +201,11 @@ pub struct TurnContext {
     /// Each adapter decides delivery through its native channel: per-process system prompts apply it
     /// every turn, while conversation-persisted channels apply it only on a fresh provider session.
     pub session_instructions: Option<String>,
+    /// Whether this turn runs as a leaf collaborative child inside the parent thread.
+    ///
+    /// A leaf child receives `BRAID_COLLAB_LEAF=1` and never the host CLI control credential, so it
+    /// cannot dispatch another collaborative run.
+    pub collab_leaf: bool,
 }
 
 impl TurnContext {
@@ -714,6 +719,18 @@ impl PortError {
     }
 }
 
+/// Prefix that marks a worktree request as an isolated collaborative child run checkout.
+///
+/// The value stays outside the thread-id space so `create_worktree` can derive the distinct
+/// `braid/collab-<id>` branch and `braid-collab-<id>` directory without changing the port request
+/// shape every existing caller already uses.
+pub const COLLAB_WORKTREE_ID_PREFIX: &str = "collab-run:";
+
+/// Build the `WorktreeRequest::thread_id` value that asks for a collaborative run worktree.
+pub fn collab_worktree_id(run_id: &str) -> String {
+    format!("{COLLAB_WORKTREE_ID_PREFIX}{run_id}")
+}
+
 /// A managed worktree the host asks Git to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeRequest {
@@ -724,6 +741,9 @@ pub struct WorktreeRequest {
     /// Branch the worktree starts from, or `None` to let the repository default decide.
     pub base_branch: Option<String>,
     /// Thread the worktree is created for; implementations derive every name from it.
+    ///
+    /// A value built with [`collab_worktree_id`] requests the collaborative run namespace instead
+    /// of the ordinary `braid/thread-<thread_id>` namespace.
     pub thread_id: String,
     /// Workspace identifier the host already recorded.
     pub workspace_id: String,
@@ -912,6 +932,19 @@ pub struct WorktreeMergeRequest {
     pub merge_target_branch: String,
 }
 
+/// A request to merge an isolated collaborative worktree into an explicit target checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollabWorktreeMergeRequest {
+    /// Project whose repository performs the merge.
+    pub project_id: String,
+    /// Child worktree whose branch is merged.
+    pub worktree_path: PathBuf,
+    /// Target worktree receiving the merge (the parent thread's checkout).
+    pub target_worktree_path: PathBuf,
+    /// Branch checked out in the target worktree that receives the merge.
+    pub merge_target_branch: String,
+}
+
 /// Result of merging an isolated worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeMergeOutcome {
@@ -1009,6 +1042,23 @@ pub trait GitWorkspacePort: Send + Sync {
         &self,
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError>;
+
+    /// Snapshot a collaborative child worktree when dirty and merge it into the target checkout.
+    ///
+    /// Implementations that support explicit target checkouts override this so the parent thread
+    /// may live in its own isolated worktree instead of the repository's main checkout. The
+    /// default delegates to [`GitWorkspacePort::merge_worktree`] for hosts without that path.
+    async fn merge_collab_worktree(
+        &self,
+        request: CollabWorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        self.merge_worktree(WorktreeMergeRequest {
+            project_id: request.project_id,
+            worktree_path: request.worktree_path,
+            merge_target_branch: request.merge_target_branch,
+        })
+        .await
+    }
 
     /// Commit a worktree's full working tree and merge it into a target branch.
     async fn finish_worktree(

@@ -1,8 +1,14 @@
 import type { BrowserClient } from "@braid/client-runtime";
 import type {
+  Approval,
   AttachmentInfo,
   BackgroundTaskSummary,
   CheckpointRecord,
+  CollabPolicy,
+  CollabRoleProfile,
+  CollabRunItem,
+  CollabRunStatus,
+  CollabRunSummary,
   CommitMessageResponse,
   SubagentStatus,
   ToolCallProgress,
@@ -37,6 +43,7 @@ import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { type BrowserOpenUrlRequest, BrowserPanel } from "../browser";
+import { CollabDiffPanel, CollabRunPanel } from "../thread";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
@@ -49,6 +56,13 @@ import { FileKindIcon, fileKind } from "./fileIcons";
 import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 import type { SubagentTab, WorkbenchTab } from "./tabs";
 import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
+
+export type CollabTabMeta = {
+  title?: string;
+  provider?: string;
+  status?: CollabRunStatus;
+  hasPendingApproval?: boolean;
+};
 
 export type SubagentTabMeta = {
   title?: string;
@@ -123,6 +137,22 @@ export type WorkbenchPanelProps = {
   resolveAttachment?: (attachmentId: string) => AttachmentInfo | undefined;
   /** Resolves live subagent header metadata (title, provider, status) for tab pills. */
   resolveSubagentMeta?: (subagentId: string) => SubagentTabMeta | undefined;
+  /** Resolves live collaborative run header metadata for tab pills. */
+  resolveCollabMeta?: (runId: string) => CollabTabMeta | undefined;
+  /** Collaborative child runs available to the open trace tabs. */
+  collabRuns?: CollabRunSummary[];
+  /** Trace items already loaded for each collaborative child run. */
+  collabItemsByRun?: Record<string, CollabRunItem[]>;
+  /** Thread approvals, including collaborative child approvals. */
+  collabApprovals?: Approval[];
+  /** Effective collaborative role profiles for switch-agent controls. */
+  collabRoles?: CollabRoleProfile[];
+  /** Collaboration policy of the thread whose run is open. */
+  collabPolicy?: CollabPolicy | null;
+  /** Reads a collaborative run's paginated trace history. */
+  onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
+  /** Opens one collaborative worktree diff tab. */
+  onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
   /** Resolves the latest background task projection for a tab. */
   resolveBackgroundTask?: (taskId: string) => BackgroundTaskSummary | undefined;
   /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
@@ -173,10 +203,12 @@ function tabTooltip(tab: WorkbenchTab, resolvedTitle: string): string {
 function TabLeadingIcon({
   tab,
   subagentMeta,
+  collabMeta,
   backgroundTask,
 }: {
   tab: WorkbenchTab;
   subagentMeta?: SubagentTabMeta;
+  collabMeta?: CollabTabMeta;
   backgroundTask?: BackgroundTaskSummary;
 }) {
   switch (tab.kind) {
@@ -209,6 +241,25 @@ function TabLeadingIcon({
         />
       ) : (
         <Bot
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "collab":
+      return collabMeta?.provider ? (
+        <AgentLogo
+          providerId={collabMeta.provider}
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      ) : (
+        <Bot
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
+    case "collab_diff":
+      return (
+        <FileDiff
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground"
         />
@@ -293,6 +344,14 @@ export function WorkbenchPanel({
   resolveTool,
   resolveAttachment,
   resolveSubagentMeta,
+  resolveCollabMeta,
+  collabRuns = [],
+  collabItemsByRun = {},
+  collabApprovals = [],
+  collabRoles = [],
+  collabPolicy = null,
+  onLoadCollabHistory,
+  onOpenCollabDiff,
   resolveBackgroundTask,
   renderSubagent,
   browserClient,
@@ -496,6 +555,10 @@ export function WorkbenchPanel({
               tab.kind === "subagent"
                 ? resolveSubagentMeta?.(tab.subagentId)
                 : undefined;
+            const collabMeta =
+              tab.kind === "collab"
+                ? resolveCollabMeta?.(tab.runId)
+                : undefined;
             const backgroundTask =
               tab.kind === "background_task"
                 ? resolveBackgroundTask?.(tab.taskId)
@@ -509,6 +572,7 @@ export function WorkbenchPanel({
                     ? t("Output")
                     : (tab.kind === "subagent" &&
                         subagentMeta?.title?.trim()) ||
+                      (tab.kind === "collab" && collabMeta?.title?.trim()) ||
                       (tab.kind === "background_task" &&
                         backgroundTask?.title.trim()) ||
                       tab.title;
@@ -516,8 +580,15 @@ export function WorkbenchPanel({
             const subagentRunning =
               tab.kind === "subagent" && subagentMeta?.status === "running";
             const subagentApproval =
-              tab.kind === "subagent" &&
-              Boolean(subagentMeta?.hasPendingApproval);
+              (tab.kind === "subagent" &&
+                Boolean(subagentMeta?.hasPendingApproval)) ||
+              (tab.kind === "collab" &&
+                Boolean(collabMeta?.hasPendingApproval));
+            const collabRunning =
+              tab.kind === "collab" &&
+              (collabMeta?.status === "running" ||
+                collabMeta?.status === "preparing" ||
+                collabMeta?.status === "queued");
             return (
               <div
                 key={tab.id}
@@ -562,6 +633,7 @@ export function WorkbenchPanel({
                   <TabLeadingIcon
                     tab={tab}
                     subagentMeta={subagentMeta}
+                    collabMeta={collabMeta}
                     backgroundTask={backgroundTask}
                   />
                   <span className="max-w-32 truncate">{label}</span>
@@ -574,6 +646,13 @@ export function WorkbenchPanel({
                   ) : subagentRunning && subagentMeta?.status ? (
                     <StatusIcon
                       kind={subagentStatusMeta(subagentMeta.status).kind}
+                      size="xs"
+                      title={t("Running")}
+                      data-running-marker=""
+                    />
+                  ) : collabRunning ? (
+                    <StatusIcon
+                      kind="running"
                       size="xs"
                       title={t("Running")}
                       data-running-marker=""
@@ -746,6 +825,39 @@ export function WorkbenchPanel({
               {t("Subagent view is unavailable here.")}
             </p>
           )
+        ) : null}
+
+        {activeTab.kind === "collab" ? (
+          <CollabRunPanel
+            key={activeTab.id}
+            embedded
+            threadId={activeTab.threadId}
+            runId={activeTab.runId}
+            run={collabRuns.find((run) => run.run_id === activeTab.runId)}
+            items={collabItemsByRun[activeTab.runId] ?? []}
+            approvals={collabApprovals}
+            roles={collabRoles}
+            policy={collabPolicy}
+            onCommand={onCommand ?? (() => undefined)}
+            onLoadHistory={onLoadCollabHistory}
+            onOpenDiff={
+              onOpenCollabDiff
+                ? (runId, title) =>
+                    onOpenCollabDiff(activeTab.threadId, runId, title)
+                : undefined
+            }
+          />
+        ) : null}
+
+        {activeTab.kind === "collab_diff" ? (
+          <CollabDiffPanel
+            key={activeTab.id}
+            threadId={activeTab.threadId}
+            runId={activeTab.runId}
+            title={activeTab.title}
+            client={client}
+            onCommand={onCommand ?? (() => undefined)}
+          />
         ) : null}
 
         {activeTab.kind === "background_task" ? (

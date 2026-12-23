@@ -4,6 +4,7 @@ import type {
   PermissionMode,
 } from "@braid/protocol-ts";
 import { useSyncExternalStore } from "react";
+import type { ComposerMention } from "./agentExtensions";
 
 /**
  * Browser-local unsent composer state per conversation. It is recovery and
@@ -46,6 +47,7 @@ export type StoredThreadDraft = {
   text: string;
   attachments?: AttachmentInfo[];
   selectedExtensions?: AgentExtensionEntry[];
+  selectedMentions?: ComposerMention[];
   providerId?: string;
   modelId?: string;
   reasoningEffort?: string | null;
@@ -57,6 +59,7 @@ export type ThreadComposerInput = {
   text: string;
   attachments: AttachmentInfo[];
   selectedExtensions: AgentExtensionEntry[];
+  selectedMentions?: ComposerMention[];
   providerId: string;
   modelId: string;
   reasoningEffort: string | null;
@@ -208,6 +211,32 @@ function parseExtensions(value: unknown): AgentExtensionEntry[] | undefined {
   return extensions;
 }
 
+function parseMentions(value: unknown): ComposerMention[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const mentions: ComposerMention[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const raw = record(item);
+    if (!raw) {
+      continue;
+    }
+    const kind = raw.kind === "agent" || raw.kind === "role" ? raw.kind : null;
+    const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
+    if (!kind || !name) {
+      continue;
+    }
+    const key = `${kind}:${name}`;
+    if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
+      continue;
+    }
+    seen.add(key);
+    mentions.push({ kind, name });
+  }
+  return mentions;
+}
+
 function parsePermissionMode(value: unknown): PermissionMode | undefined {
   return typeof value === "string" &&
     PERMISSION_MODES.has(value as PermissionMode)
@@ -220,7 +249,8 @@ function hasDraftContent(draft: StoredThreadDraft): boolean {
   return (
     draft.text.trim() !== "" ||
     (draft.attachments?.length ?? 0) > 0 ||
-    (draft.selectedExtensions?.length ?? 0) > 0
+    (draft.selectedExtensions?.length ?? 0) > 0 ||
+    (draft.selectedMentions?.length ?? 0) > 0
   );
 }
 
@@ -244,6 +274,10 @@ function parseEntry(value: unknown): StoredThreadDraft | null {
   const selectedExtensions = parseExtensions(raw.selectedExtensions);
   if (selectedExtensions) {
     draft.selectedExtensions = selectedExtensions;
+  }
+  const selectedMentions = parseMentions(raw.selectedMentions);
+  if (selectedMentions) {
+    draft.selectedMentions = selectedMentions;
   }
   const providerId = nonEmptyString(raw.providerId, MAX_SHORT_STRING);
   if (providerId !== undefined) {
@@ -278,6 +312,9 @@ function normalizeInput(input: ThreadComposerInput): StoredThreadDraft {
     attachments: parseAttachments(input.attachments) ?? [],
     selectedExtensions: parseExtensions(input.selectedExtensions) ?? [],
   };
+  if (input.selectedMentions !== undefined) {
+    draft.selectedMentions = parseMentions(input.selectedMentions) ?? [];
+  }
   const providerId = nonEmptyString(input.providerId, MAX_SHORT_STRING);
   if (providerId !== undefined) {
     draft.providerId = providerId;

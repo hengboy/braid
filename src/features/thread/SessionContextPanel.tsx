@@ -4,6 +4,8 @@ import {
 } from "@braid/client-runtime";
 import type {
   BackgroundTaskSummary,
+  CollabPolicy,
+  CollabRunSummary,
   SubagentSummary,
   ToolTodoItem,
   Workspace,
@@ -33,6 +35,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { CopyButton } from "@/components/agentic/copy-button";
 import { StatusIcon } from "@/components/agentic/status-icon";
@@ -48,6 +51,7 @@ import { backgroundTaskCategoryLabel } from "@/lib/background-tasks";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import { collabRunActive, collabStatusMeta } from "./collab-runs";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
@@ -111,6 +115,14 @@ export type SessionContextPanelProps = {
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
   onOpenSubagent: (subagentId: string, title?: string) => void;
+  /** Collaborative child runs attached to this thread. */
+  collabRuns?: readonly CollabRunSummary[];
+  /** Effective collaboration policy supplying the concurrency slot cap. */
+  collabPolicy?: CollabPolicy | null;
+  /** Opens or focuses one collaborative child run trace tab. */
+  onOpenCollabRun?: (runId: string, title?: string) => void;
+  /** Opens the collaboration roles settings entry. */
+  onOpenCollaborationRoles?: () => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
   /** Opens or focuses one background task in the right-hand workbench panel. */
@@ -449,6 +461,10 @@ export function SessionContextPanel({
   onOpenArtifact,
   subagents,
   onOpenSubagent,
+  collabRuns = [],
+  collabPolicy = null,
+  onOpenCollabRun,
+  onOpenCollaborationRoles,
   backgroundTasks = [],
   onOpenBackgroundTask,
   onCancelBackgroundTask,
@@ -479,6 +495,8 @@ export function SessionContextPanel({
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
   const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
+  const collabActiveCount = collabRuns.filter(collabRunActive).length;
+  const collabMaxConcurrency = collabPolicy?.max_concurrency ?? 4;
   const history = subagents
     .filter((run) => run.status !== "running")
     .sort((a, b) => historyTime(b) - historyTime(a));
@@ -659,6 +677,10 @@ export function SessionContextPanel({
   // absent until a write tool produced one.
   const artifactRows = artifacts ?? [];
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
+  const showsSubagentsSection =
+    subagents.length > 0 ||
+    collabRuns.length > 0 ||
+    Boolean(onOpenCollaborationRoles);
   useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
   useEffect(() => {
     if (!customizeOpen) {
@@ -1309,103 +1331,113 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {subagents.length > 0 && !hiddenSet.has("subagents") ? (
-        <div className="border-t border-border">
-          <div className="flex items-center gap-1.5 px-2.5 py-2">
-            <span className="text-xs font-semibold text-foreground">
-              {t("Subagents")}
-            </span>
-            {running.length > 0 ? (
-              <span className="text-2xs text-muted-foreground">
-                {t("{count} running", { count: running.length })}
+      {showsSubagentsSection ? (
+        hiddenSet.has("subagents") ? null : (
+          <div className="border-t border-border">
+            <div className="flex items-center gap-1.5 px-2.5 py-2">
+              <span className="text-xs font-semibold text-foreground">
+                {t("Subagents")}
               </span>
-            ) : null}
-          </div>
-          {running.length > 0 ? (
-            <ul aria-label={t("Running subagents")} className="flex flex-col">
-              {running.map((run) => {
-                const progress = runningProgress(run);
-                return (
-                  <li key={run.subagent_id}>
-                    <button
-                      type="button"
-                      data-session-context-running-run={run.subagent_id}
-                      title={run.title.trim() || run.subagent_id}
-                      onClick={() => onOpenSubagent(run.subagent_id, run.title)}
-                      className={cn(
-                        "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                        progress ? "items-start" : "items-center",
-                      )}
-                    >
-                      <span className={progress ? "mt-1 flex" : "flex"}>
-                        <SubagentStatusDot run={run} />
-                      </span>
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                          {run.title.trim() || run.subagent_id}
-                        </span>
-                        {progress ? (
-                          <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
-                            {progress}
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                        {formatElapsed(
-                          run.started_at,
-                          run.finished_at,
-                          undefined,
-                          t,
-                        )}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : null}
-          {history.length > 0 ? (
-            <div className="border-t border-border">
-              <button
-                type="button"
-                aria-expanded={historyOpen}
-                data-session-context-history-toggle
-                onClick={() => setHistoryOpen((open) => !open)}
-                className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-              >
-                {t("History ({count})", { count: history.length })}
-                {historyOpen ? (
-                  <ChevronDown
-                    aria-hidden="true"
-                    className="ml-auto size-3 shrink-0"
-                  />
-                ) : (
-                  <ChevronRight
-                    aria-hidden="true"
-                    className="ml-auto size-3 shrink-0"
-                  />
-                )}
-              </button>
-              {historyOpen ? (
-                <ul
-                  aria-label={t("Subagent history")}
-                  data-session-context-history
-                  className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
+              {collabRuns.length > 0 ? (
+                <Badge
+                  tone="neutral"
+                  data-testid="session-context-collab-slots"
+                  title={t("Collaboration concurrency slots")}
+                  className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px] tabular-nums"
                 >
-                  {history.map((run) => (
+                  {`${collabActiveCount}/${collabMaxConcurrency}`}
+                </Badge>
+              ) : null}
+              {running.length > 0 ? (
+                <span className="text-2xs text-muted-foreground">
+                  {t("{count} running", { count: running.length })}
+                </span>
+              ) : null}
+              {onOpenCollaborationRoles ? (
+                <button
+                  type="button"
+                  data-testid="session-context-roles"
+                  onClick={onOpenCollaborationRoles}
+                  className="ml-auto shrink-0 cursor-pointer rounded-sm px-1 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                >
+                  {t("Roles")}
+                </button>
+              ) : null}
+            </div>
+            {collabRuns.length > 0 ? (
+              <ul
+                aria-label={t("Collaborative runs")}
+                className="flex flex-col"
+              >
+                {collabRuns.map((run) => {
+                  const status = collabStatusMeta(run.status);
+                  const active = collabRunActive(run);
+                  const title = run.title.trim() || run.role_id || run.run_id;
+                  return (
+                    <li key={run.run_id}>
+                      <button
+                        type="button"
+                        data-session-context-collab-run={run.run_id}
+                        title={title}
+                        onClick={() => onOpenCollabRun?.(run.run_id, title)}
+                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        <StatusIcon
+                          kind={status.kind}
+                          label={t(status.label)}
+                          data-running-marker={active ? "" : undefined}
+                        />
+                        <AgentLogo
+                          providerId={run.provider}
+                          className="size-3.5 shrink-0 text-foreground/75"
+                        />
+                        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                          {title}
+                        </span>
+                        <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+                          {formatElapsed(
+                            run.started_at ?? run.created_at,
+                            run.finished_at,
+                            undefined,
+                            t,
+                          )}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+            {running.length > 0 ? (
+              <ul aria-label={t("Running subagents")} className="flex flex-col">
+                {running.map((run) => {
+                  const progress = runningProgress(run);
+                  return (
                     <li key={run.subagent_id}>
                       <button
                         type="button"
-                        data-session-context-history-run={run.subagent_id}
+                        data-session-context-running-run={run.subagent_id}
                         title={run.title.trim() || run.subagent_id}
                         onClick={() =>
                           onOpenSubagent(run.subagent_id, run.title)
                         }
-                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                        className={cn(
+                          "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                          progress ? "items-start" : "items-center",
+                        )}
                       >
-                        <SubagentStatusDot run={run} />
-                        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                          {run.title.trim() || run.subagent_id}
+                        <span className={progress ? "mt-1 flex" : "flex"}>
+                          <SubagentStatusDot run={run} />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                            {run.title.trim() || run.subagent_id}
+                          </span>
+                          {progress ? (
+                            <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
+                              {progress}
+                            </span>
+                          ) : null}
                         </span>
                         <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
                           {formatElapsed(
@@ -1417,12 +1449,70 @@ export function SessionContextPanel({
                         </span>
                       </button>
                     </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+                  );
+                })}
+              </ul>
+            ) : null}
+            {history.length > 0 ? (
+              <div className="border-t border-border">
+                <button
+                  type="button"
+                  aria-expanded={historyOpen}
+                  data-session-context-history-toggle
+                  onClick={() => setHistoryOpen((open) => !open)}
+                  className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                >
+                  {t("History ({count})", { count: history.length })}
+                  {historyOpen ? (
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="ml-auto size-3 shrink-0"
+                    />
+                  ) : (
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="ml-auto size-3 shrink-0"
+                    />
+                  )}
+                </button>
+                {historyOpen ? (
+                  <ul
+                    aria-label={t("Subagent history")}
+                    data-session-context-history
+                    className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
+                  >
+                    {history.map((run) => (
+                      <li key={run.subagent_id}>
+                        <button
+                          type="button"
+                          data-session-context-history-run={run.subagent_id}
+                          title={run.title.trim() || run.subagent_id}
+                          onClick={() =>
+                            onOpenSubagent(run.subagent_id, run.title)
+                          }
+                          className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                        >
+                          <SubagentStatusDot run={run} />
+                          <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                            {run.title.trim() || run.subagent_id}
+                          </span>
+                          <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+                            {formatElapsed(
+                              run.started_at,
+                              run.finished_at,
+                              undefined,
+                              t,
+                            )}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        )
       ) : null}
 
       {showsBackgroundTasks && !hiddenSet.has("backgroundTasks") ? (

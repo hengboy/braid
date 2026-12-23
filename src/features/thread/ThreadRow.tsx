@@ -1,4 +1,8 @@
-import type { MergeConflict, Thread } from "@braid/protocol-ts";
+import type {
+  CollabRunSummary,
+  MergeConflict,
+  Thread,
+} from "@braid/protocol-ts";
 import {
   Archive,
   ArchiveRestore,
@@ -28,6 +32,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { collabStatusMeta, shortCollabModel } from "./collab-runs";
 import {
   ThreadActionsMenu,
   type ThreadCopyTarget,
@@ -228,6 +233,10 @@ export type ThreadRowProps = {
   handedOffFromLabel?: string | null;
   /** Agents involved in this conversation, current provider last. */
   involvedAgents?: readonly ThreadRowAgent[];
+  /** Collaborative child runs attached to this conversation. */
+  collabRuns?: readonly CollabRunSummary[];
+  /** Opens the dynamic trace tab of one collaborative child run. */
+  onOpenCollabRun?: (threadId: string, runId: string, title?: string) => void;
   /** Title of the source thread when this thread was forked. */
   forkSourceTitle?: string | null;
   /** Suppresses the hover detail card while another overlay owns the row. */
@@ -289,6 +298,8 @@ export function ThreadRow({
   handedOffFromProvider,
   handedOffFromLabel,
   involvedAgents,
+  collabRuns,
+  onOpenCollabRun,
   forkSourceTitle,
   previewDisabled = false,
   selected,
@@ -792,45 +803,142 @@ export function ThreadRow({
               data-agent-lines
               className="flex flex-col gap-1 px-2.5 pt-1 pb-2 pl-[31px]"
             >
-              {agents.map((agent, index) => {
-                const last = index === agents.length - 1;
-                const showTime = last && activity;
-                return (
+              {collabRuns && collabRuns.length > 0 ? (
+                <div data-collab-agent-lines className="flex flex-col gap-1">
                   <span
-                    key={agent.providerId}
-                    data-agent-line={agent.providerId}
+                    data-collab-agent-line="main"
+                    data-agent-line={thread.provider}
                     className="flex min-h-[18px] w-full items-center gap-1.5 text-[10.5px] leading-snug text-muted-foreground"
                   >
+                    <StatusIcon
+                      kind={previewStatusIcon}
+                      size="xs"
+                      label={previewStatusLabel}
+                    />
                     <AgentLogo
-                      providerId={agent.providerId}
+                      providerId={thread.provider}
                       className="size-3.5 shrink-0 text-foreground/75"
                     />
-                    <span className="min-w-0 flex-1 truncate">
-                      {agent.modelLabel || agent.displayName}
+                    <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground/85">
+                      {title}
                     </span>
-                    {multiAgent ? (
-                      <span className="shrink-0 text-[9.5px] font-medium text-muted-foreground/70">
-                        {agent.displayName}
-                        {showTime ? (
+                    <span className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums">
+                      {[
+                        modelLabel?.trim() ||
+                          providerDisplayName(thread.provider),
+                        activity,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </span>
+                  {collabRuns.map((run) => {
+                    const runStatus = collabStatusMeta(run.status);
+                    const runTitle =
+                      run.title.trim() ||
+                      run.role_id ||
+                      providerDisplayName(run.provider);
+                    const runTime =
+                      run.finished_at ?? run.started_at ?? run.created_at;
+                    const runActivity =
+                      runTime < MIN_ACTIVITY_MS
+                        ? ""
+                        : formatRelativeActivity(runTime, nowMs, t);
+                    const runModel = shortCollabModel(run.model);
+                    const meta = [runModel, runActivity]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <button
+                        key={run.run_id}
+                        type="button"
+                        data-collab-agent-line={run.run_id}
+                        data-collab-run-id={run.run_id}
+                        title={runTitle}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onOpenCollabRun?.(
+                            thread.thread_id,
+                            run.run_id,
+                            runTitle,
+                          );
+                        }}
+                        className="flex min-h-[18px] w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-[10.5px] leading-snug text-muted-foreground transition-colors hover:bg-foreground/[0.045] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        <StatusIcon
+                          kind={runStatus.kind}
+                          size="xs"
+                          label={t(runStatus.label)}
+                          data-running-marker={
+                            run.status === "queued" ||
+                            run.status === "preparing" ||
+                            run.status === "running"
+                              ? ""
+                              : undefined
+                          }
+                        />
+                        <AgentLogo
+                          providerId={run.provider}
+                          className="size-3.5 shrink-0 text-foreground/75"
+                        />
+                        <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground/85">
+                          {runTitle}
+                        </span>
+                        {meta ? (
                           <span
-                            title={new Date(thread.updated_at).toLocaleString()}
+                            className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums"
+                            title={run.model}
                           >
-                            {" · "}
-                            {activity}
+                            {meta}
                           </span>
                         ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                agents.map((agent, index) => {
+                  const last = index === agents.length - 1;
+                  const showTime = last && activity;
+                  return (
+                    <span
+                      key={agent.providerId}
+                      data-agent-line={agent.providerId}
+                      className="flex min-h-[18px] w-full items-center gap-1.5 text-[10.5px] leading-snug text-muted-foreground"
+                    >
+                      <AgentLogo
+                        providerId={agent.providerId}
+                        className="size-3.5 shrink-0 text-foreground/75"
+                      />
+                      <span className="min-w-0 flex-1 truncate">
+                        {agent.modelLabel || agent.displayName}
                       </span>
-                    ) : showTime ? (
-                      <span
-                        className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums"
-                        title={new Date(thread.updated_at).toLocaleString()}
-                      >
-                        {activity}
-                      </span>
-                    ) : null}
-                  </span>
-                );
-              })}
+                      {multiAgent ? (
+                        <span className="shrink-0 text-[9.5px] font-medium text-muted-foreground/70">
+                          {agent.displayName}
+                          {showTime ? (
+                            <span
+                              title={new Date(
+                                thread.updated_at,
+                              ).toLocaleString()}
+                            >
+                              {" · "}
+                              {activity}
+                            </span>
+                          ) : null}
+                        </span>
+                      ) : showTime ? (
+                        <span
+                          className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums"
+                          title={new Date(thread.updated_at).toLocaleString()}
+                        >
+                          {activity}
+                        </span>
+                      ) : null}
+                    </span>
+                  );
+                })
+              )}
             </div>
           </>
         )}

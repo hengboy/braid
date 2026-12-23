@@ -82,6 +82,7 @@ const CATEGORY_LABELS = [
   "Network",
   "Projects",
   "Providers",
+  "Collaboration",
   "Hosts",
   "CLI & Skills",
   "Devices",

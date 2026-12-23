@@ -5,11 +5,16 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::browser::BrowserApproval;
+use crate::collab::{
+    CollabPermissionPolicy, CollabPolicy, CollabRoleProfile, CollabRoleScopeKind,
+    CollabRoleUpsertInput, CollabRunItem, CollabRunSummary, CollabTaskPacket, CollabTriggerSource,
+};
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
-    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, Project,
-    RestoreMode, ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentItem, SubagentRun,
-    SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem, UserMessage, WorkspaceMode,
+    BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, MergeConflict,
+    PermissionMode, Project, RestoreMode, ReviewNoteSide, ReviewNoteStatus, ServerEvent,
+    SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem,
+    UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -358,6 +363,36 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
+    /// List effective collaborative role profiles for optional project/thread scopes.
+    CollabRoleList(CollabRoleListParams),
+    /// Create or update one collaborative role profile override at a given scope.
+    CollabRoleUpsert(CollabRoleUpsertParams),
+    /// Reset collaborative role profile overrides at a scope.
+    CollabRoleReset(CollabRoleResetParams),
+    /// Delete one custom collaborative role profile at a scope.
+    CollabRoleDelete(CollabRoleDeleteParams),
+    /// Preview the composed system prompt and immutable host guardrails for a role.
+    CollabRolePreviewPrompt(CollabRolePreviewPromptParams),
+    /// Spawn one or more collaborative child runs attached to a parent thread.
+    CollabRunSpawn(CollabRunSpawnParams),
+    /// Read paginated trace items of one collaborative child run.
+    CollabRunHistory(CollabRunHistoryParams),
+    /// Send a steering instruction to an active collaborative child run.
+    CollabRunSteer(CollabRunSteerParams),
+    /// Send a follow-up message to a completed collaborative child run.
+    CollabRunFollowup(CollabRunFollowupParams),
+    /// Cancel an active or queued collaborative child run.
+    CollabRunCancel(CollabRunCancelParams),
+    /// Retry a finished collaborative child run, optionally overriding provider/model.
+    CollabRunRetry(CollabRunRetryParams),
+    /// Hand off the findings of a collaborative child run back to the lead thread.
+    CollabRunHandoff(CollabRunHandoffParams),
+    /// Merge an isolated collaborative child run worktree back into the thread checkout.
+    CollabWorktreeMerge(CollabWorktreeMergeParams),
+    /// Discard an isolated collaborative child run worktree without merging.
+    CollabWorktreeDiscard(CollabWorktreeDiscardParams),
+    /// Update per-thread collaboration concurrency, merge and review policies.
+    CollabPolicyUpdate(CollabPolicyUpdateParams),
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -405,6 +440,21 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_steer",
     "subagent_cancel",
     "background_task_cancel",
+    "collab_role_list",
+    "collab_role_upsert",
+    "collab_role_reset",
+    "collab_role_delete",
+    "collab_role_preview_prompt",
+    "collab_run_spawn",
+    "collab_run_history",
+    "collab_run_steer",
+    "collab_run_followup",
+    "collab_run_cancel",
+    "collab_run_retry",
+    "collab_run_handoff",
+    "collab_worktree_merge",
+    "collab_worktree_discard",
+    "collab_policy_update",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -580,6 +630,21 @@ enum KnownCommand {
         thread_id: String,
         task_id: String,
     },
+    CollabRoleList(CollabRoleListParams),
+    CollabRoleUpsert(CollabRoleUpsertParams),
+    CollabRoleReset(CollabRoleResetParams),
+    CollabRoleDelete(CollabRoleDeleteParams),
+    CollabRolePreviewPrompt(CollabRolePreviewPromptParams),
+    CollabRunSpawn(CollabRunSpawnParams),
+    CollabRunHistory(CollabRunHistoryParams),
+    CollabRunSteer(CollabRunSteerParams),
+    CollabRunFollowup(CollabRunFollowupParams),
+    CollabRunCancel(CollabRunCancelParams),
+    CollabRunRetry(CollabRunRetryParams),
+    CollabRunHandoff(CollabRunHandoffParams),
+    CollabWorktreeMerge(CollabWorktreeMergeParams),
+    CollabWorktreeDiscard(CollabWorktreeDiscardParams),
+    CollabPolicyUpdate(CollabPolicyUpdateParams),
 }
 
 impl From<KnownCommand> for Command {
@@ -800,6 +865,21 @@ impl From<KnownCommand> for Command {
             KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
                 Self::BackgroundTaskCancel { thread_id, task_id }
             }
+            KnownCommand::CollabRoleList(params) => Self::CollabRoleList(params),
+            KnownCommand::CollabRoleUpsert(params) => Self::CollabRoleUpsert(params),
+            KnownCommand::CollabRoleReset(params) => Self::CollabRoleReset(params),
+            KnownCommand::CollabRoleDelete(params) => Self::CollabRoleDelete(params),
+            KnownCommand::CollabRolePreviewPrompt(params) => Self::CollabRolePreviewPrompt(params),
+            KnownCommand::CollabRunSpawn(params) => Self::CollabRunSpawn(params),
+            KnownCommand::CollabRunHistory(params) => Self::CollabRunHistory(params),
+            KnownCommand::CollabRunSteer(params) => Self::CollabRunSteer(params),
+            KnownCommand::CollabRunFollowup(params) => Self::CollabRunFollowup(params),
+            KnownCommand::CollabRunCancel(params) => Self::CollabRunCancel(params),
+            KnownCommand::CollabRunRetry(params) => Self::CollabRunRetry(params),
+            KnownCommand::CollabRunHandoff(params) => Self::CollabRunHandoff(params),
+            KnownCommand::CollabWorktreeMerge(params) => Self::CollabWorktreeMerge(params),
+            KnownCommand::CollabWorktreeDiscard(params) => Self::CollabWorktreeDiscard(params),
+            KnownCommand::CollabPolicyUpdate(params) => Self::CollabPolicyUpdate(params),
         }
     }
 }
@@ -952,6 +1032,13 @@ pub struct ThreadSubscribeResult {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub oldest_turn_ordinal: Option<i64>,
+    /// Collaborative child runs attached to the thread.
+    #[serde(default)]
+    pub collab_runs: Vec<CollabRunSummary>,
+    /// Persisted collaboration policy for the thread, when configured.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub collab_policy: Option<CollabPolicy>,
 }
 
 /// The authoritative run and the ordered items of one subagent.
@@ -1238,4 +1325,292 @@ pub struct AgentSessionsHistoryAdoptResult {
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct PongResult {
     pub server_time: i64,
+}
+
+/// Parameters for listing effective collaborative role profiles across precedence scopes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleListParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+}
+
+/// Effective collaborative role profiles resolved for the requested scope.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleListResult {
+    #[serde(default)]
+    pub roles: Vec<CollabRoleProfile>,
+}
+
+/// Parameters for creating or updating one collaborative role profile override.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleUpsertParams {
+    pub input: CollabRoleUpsertInput,
+}
+
+/// Effective collaborative role profile returned after an upsert.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleUpsertResult {
+    pub role: CollabRoleProfile,
+}
+
+/// Parameters for resetting collaborative role overrides at one scope.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleResetParams {
+    pub scope_kind: CollabRoleScopeKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub role_id: Option<String>,
+}
+
+/// Effective collaborative role profiles remaining after a scope reset.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleResetResult {
+    #[serde(default)]
+    pub roles: Vec<CollabRoleProfile>,
+}
+
+/// Parameters for deleting one custom collaborative role profile at a scope.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRoleDeleteParams {
+    pub scope_kind: CollabRoleScopeKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope_id: Option<String>,
+    pub role_id: String,
+}
+
+/// Parameters for previewing the composed prompt and host guardrails of a role.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRolePreviewPromptParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    pub role_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub system_prompt_override: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_policy_override: Option<CollabPermissionPolicy>,
+}
+
+/// Composed prompt preview separating editable role text from immutable host guardrails.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRolePreviewPromptResult {
+    pub role_id: String,
+    pub prompt_source: String,
+    pub effective_role_prompt: String,
+    pub host_guardrails: String,
+    pub composed_prompt: String,
+}
+
+/// One target specification inside a collaborative run spawn request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunSpawnTarget {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_policy: Option<CollabPermissionPolicy>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    pub task_packet: CollabTaskPacket,
+}
+
+/// Parameters for spawning one or more collaborative child runs on a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunSpawnParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    pub trigger_source: CollabTriggerSource,
+    #[serde(default)]
+    pub targets: Vec<CollabRunSpawnTarget>,
+}
+
+/// Collaborative child run projections created by `collab_run_spawn`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunSpawnResult {
+    #[serde(default)]
+    pub runs: Vec<CollabRunSummary>,
+}
+
+/// Parameters for reading paginated trace items of one collaborative child run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunHistoryParams {
+    pub thread_id: String,
+    pub run_id: String,
+    pub after_sequence: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
+}
+
+/// One page of trace items for a collaborative child run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunHistoryResult {
+    pub run_id: String,
+    #[serde(default)]
+    pub items: Vec<CollabRunItem>,
+    pub has_more: bool,
+    pub next_after_sequence: i64,
+}
+
+/// Parameters for steering an active collaborative child run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunSteerParams {
+    pub thread_id: String,
+    pub run_id: String,
+    pub text: String,
+}
+
+/// Parameters for sending a follow-up prompt to a collaborative child run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunFollowupParams {
+    pub thread_id: String,
+    pub run_id: String,
+    pub text: String,
+}
+
+/// Parameters for cancelling a collaborative child run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunCancelParams {
+    pub thread_id: String,
+    pub run_id: String,
+}
+
+/// Parameters for retrying a collaborative child run with optional provider overrides.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunRetryParams {
+    pub thread_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Parameters for handing a collaborative child run's result back to the lead thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabRunHandoffParams {
+    pub thread_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
+/// Parameters for merging an isolated collaborative child run worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabWorktreeMergeParams {
+    pub thread_id: String,
+    pub run_id: String,
+}
+
+/// Outcome of merging an isolated collaborative child run worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabWorktreeMergeResult {
+    pub run: CollabRunSummary,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub checkpoint_id: Option<String>,
+    pub merged: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub conflict: Option<MergeConflict>,
+}
+
+/// Parameters for discarding an isolated collaborative child run worktree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabWorktreeDiscardParams {
+    pub thread_id: String,
+    pub run_id: String,
+}
+
+/// Parameters for updating per-thread collaboration policy fields.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct CollabPolicyUpdateParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub auto_merge_if_clean: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub review_rounds_limit: Option<u32>,
 }

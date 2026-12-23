@@ -1,7 +1,6 @@
 // biome-ignore-all lint/a11y/useSemanticElements: the message field is a contenteditable div that mirrors the textarea.
 
-import type { AgentExtensionEntry } from "@braid/protocol-ts";
-import { Sparkles, SquareSlash } from "lucide-react";
+import { Sparkles, SquareSlash, Users } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -15,9 +14,14 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { AgentLogo } from "@/components/agentic/agent-logo";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { extensionToken, splitExtensionSegments } from "./agentExtensions";
+import {
+  type ComposerPill,
+  extensionToken,
+  splitExtensionSegments,
+} from "./agentExtensions";
 
 export type ComposerInputCaret = { offset: number; nonce: number };
 
@@ -35,7 +39,7 @@ export function isComposingKey(event: {
 
 export type ComposerInputProps = {
   value: string;
-  tokens: AgentExtensionEntry[];
+  tokens: ComposerPill[];
   revision: number;
   caret: ComposerInputCaret | null;
   placeholder: string;
@@ -86,8 +90,8 @@ function appendText(parent: Node, text: string): void {
   });
 }
 
-/** Builds one atomic inline pill host for a selected extension. */
-function buildPill(entry: AgentExtensionEntry): HTMLElement {
+/** Builds one atomic inline pill host for a selected extension or mention. */
+function buildPill(entry: ComposerPill): HTMLElement {
   const host = document.createElement("span");
   host.setAttribute("contenteditable", "false");
   host.setAttribute("data-token", extensionToken(entry));
@@ -472,7 +476,7 @@ function insertPlainText(root: HTMLElement, text: string): void {
   }
 }
 
-type PillHost = { node: HTMLElement; entry: AgentExtensionEntry };
+type PillHost = { node: HTMLElement; entry: ComposerPill };
 
 export function ComposerInput({
   value,
@@ -705,6 +709,10 @@ export function ComposerInput({
               aria-hidden="true"
               className="size-3 shrink-0 text-accent"
             />
+          ) : entry.kind === "agent" ? (
+            <AgentLogo providerId={entry.name} className="size-3 shrink-0" />
+          ) : entry.kind === "role" ? (
+            <Users aria-hidden="true" className="size-3 shrink-0 text-accent" />
           ) : (
             <Sparkles
               aria-hidden="true"

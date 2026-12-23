@@ -12,6 +12,10 @@ import type {
   ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
+  CollabPolicy,
+  CollabRoleProfile,
+  CollabRunItem,
+  CollabRunSummary,
   HostDescriptor,
   Project,
   ProjectBranchesResponse,
@@ -50,6 +54,7 @@ import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
 import type { ProviderQuotaHttp } from "../provider-quota";
+import { CollabRunPanel } from "./CollabRunPanel";
 import {
   Composer,
   type ComposerDraft,
@@ -106,6 +111,9 @@ function storedDraftInput(
     ...(draft.attachments ? { attachments: draft.attachments } : {}),
     ...(draft.selectedExtensions
       ? { selectedExtensions: draft.selectedExtensions }
+      : {}),
+    ...(draft.selectedMentions
+      ? { selectedMentions: draft.selectedMentions }
       : {}),
     ...(draft.providerId !== undefined ? { providerId: draft.providerId } : {}),
     ...(draft.modelId !== undefined ? { modelId: draft.modelId } : {}),
@@ -222,6 +230,22 @@ export type ThreadWorkspaceProps = {
   subagents?: SubagentSummary[];
   /** Ordered child evidence already read for each run. */
   subagentItemsByRun?: Record<string, SubagentItem[]>;
+  /** Collaborative child runs attached to this thread. */
+  collabRuns?: CollabRunSummary[];
+  /** Ordered trace items already read for each collaborative run. */
+  collabItemsByRun?: Record<string, CollabRunItem[]>;
+  /** Effective collaboration policy of this thread. */
+  collabPolicy?: CollabPolicy | null;
+  /** Effective collaborative role profiles offered by the composer. */
+  collabRoles?: CollabRoleProfile[];
+  /** Reads one collaborative run's paginated trace history. */
+  onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
+  /** Opens one collaborative run trace tab without replacing the timeline. */
+  onOpenCollabRun?: (runId: string, title?: string) => void;
+  /** Opens one collaborative run worktree diff tab. */
+  onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
+  /** Opens the collaboration roles settings entry. */
+  onOpenCollaborationRoles?: () => void;
   /** Reads one child run's ordered history and applies it to the store. */
   onLoadSubagentHistory?: (
     threadId: string,
@@ -549,6 +573,14 @@ export function ThreadWorkspace({
   subagents = [],
   subagentItemsByRun = {},
   onLoadSubagentHistory,
+  collabRuns = [],
+  collabItemsByRun = {},
+  collabPolicy = null,
+  collabRoles,
+  onLoadCollabHistory,
+  onOpenCollabRun,
+  onOpenCollabDiff,
+  onOpenCollaborationRoles,
   backgroundTasks = [],
   onOpenBackgroundTask,
   attachments,
@@ -654,6 +686,8 @@ export function ThreadWorkspace({
   const [copyError, setCopyError] = useState<string | null>(null);
   /** Child run whose pane replaces the parent timeline. */
   const [openSubagentId, setOpenSubagentId] = useState<string | null>(null);
+  /** Collaborative run whose pane replaces the parent timeline in standalone mode. */
+  const [openCollabId, setOpenCollabId] = useState<string | null>(null);
   /**
    * Resolutions already seen for this thread. A later snapshot that carries
    * only pending approvals must not erase an outcome the reader already saw.
@@ -1318,6 +1352,7 @@ export function ThreadWorkspace({
                   quotaHostId={hostId}
                   onOpenUsage={onOpenUsage}
                   onLoadAgentExtensions={onLoadAgentExtensions}
+                  collabRoles={collabRoles}
                   defaults={resolvedDefaults}
                   adoptDefaultsOnChange
                   restorePosture={false}
@@ -1360,6 +1395,9 @@ export function ThreadWorkspace({
   const selectedItems = openSubagentId
     ? (subagentItemsByRun[openSubagentId] ?? [])
     : [];
+  const selectedCollabRun = openCollabId
+    ? collabRuns.find((run) => run.run_id === openCollabId)
+    : undefined;
   // The timeline's 32px user-message rail renders only alongside committed
   // turns, so the composer reserves that same gutter only then and stays flush
   // with the message column in every other state.
@@ -1493,6 +1531,15 @@ export function ThreadWorkspace({
         setContextOpen(false);
         setOpenSubagentId(subagentId);
       };
+  const openCollabFromPanel = onOpenCollabRun
+    ? (runId: string, title?: string) => {
+        setContextOpen(false);
+        onOpenCollabRun(runId, title);
+      }
+    : (runId: string) => {
+        setContextOpen(false);
+        setOpenCollabId(runId);
+      };
   const openBackgroundTaskFromPanel = (taskId: string) => {
     setContextOpen(false);
     onOpenBackgroundTask?.(taskId);
@@ -1543,8 +1590,13 @@ export function ThreadWorkspace({
     activities,
     subagents,
     subagentItemsByRun,
+    collabRuns,
     projectRootPath,
     onOpenSubagent: openSubagentFromPanel,
+    onOpenCollabRun: openCollabFromPanel,
+    onOpenCollabDiff: onOpenCollabDiff
+      ? (runId, title) => onOpenCollabDiff(thread.thread_id, runId, title)
+      : undefined,
     onFocusPendingQuestion: focusPendingQuestionPanel,
     onOpenDiff,
     onOpenFile,
@@ -1656,6 +1708,7 @@ export function ThreadWorkspace({
               onFork={
                 onForkThread ? () => onForkThread(thread.thread_id) : undefined
               }
+              onOpenCollaborationRoles={onOpenCollaborationRoles}
               onDismissMergeConflict={
                 workspace?.merge_conflict && onDismissMergeConflict
                   ? () => onDismissMergeConflict(thread.thread_id)
@@ -1791,7 +1844,27 @@ export function ThreadWorkspace({
                 </Card>
               ) : null}
 
-              {!onOpenSubagent && openSubagentId ? (
+              {!onOpenCollabRun && openCollabId ? (
+                <CollabRunPanel
+                  threadId={thread.thread_id}
+                  runId={openCollabId}
+                  run={selectedCollabRun}
+                  items={collabItemsByRun[openCollabId] ?? []}
+                  approvals={timelineApprovals}
+                  roles={collabRoles}
+                  policy={collabPolicy}
+                  embedded={false}
+                  onClose={() => setOpenCollabId(null)}
+                  onCommand={onCommand}
+                  onLoadHistory={onLoadCollabHistory}
+                  onOpenDiff={
+                    onOpenCollabDiff
+                      ? (runId, title) =>
+                          onOpenCollabDiff(thread.thread_id, runId, title)
+                      : undefined
+                  }
+                />
+              ) : !onOpenSubagent && openSubagentId ? (
                 <SubagentPanel
                   threadId={thread.thread_id}
                   subagentId={openSubagentId}
@@ -1812,7 +1885,8 @@ export function ThreadWorkspace({
               ) : turns.length === 0 &&
                 !hasHot &&
                 approvals.length === 0 &&
-                (activities ?? []).length === 0 ? (
+                (activities ?? []).length === 0 &&
+                collabRuns.length === 0 ? (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
                   <img
                     src="/favicon.svg"
@@ -1886,6 +1960,10 @@ export function ThreadWorkspace({
                 }}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
+                collabRuns={collabRuns}
+                collabPolicy={collabPolicy}
+                onOpenCollabRun={openCollabFromPanel}
+                onOpenCollaborationRoles={onOpenCollaborationRoles}
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
@@ -1925,7 +2003,8 @@ export function ThreadWorkspace({
           </div>
         </div>
 
-        {!onOpenSubagent && openSubagentId ? null : (
+        {(!onOpenSubagent && openSubagentId) ||
+        (!onOpenCollabRun && openCollabId) ? null : (
           <div
             className={cn(
               "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
@@ -2025,6 +2104,7 @@ export function ThreadWorkspace({
                 quotaHostId={hostId}
                 onOpenUsage={onOpenUsage}
                 onLoadAgentExtensions={onLoadAgentExtensions}
+                collabRoles={collabRoles}
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}

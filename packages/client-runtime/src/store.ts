@@ -18,6 +18,10 @@ import type {
   BrowserSubagentRun,
   BrowserSubagentStep,
   CheckpointRecord,
+  CollabPolicy,
+  CollabRunHistoryResult,
+  CollabRunItem,
+  CollabRunSummary,
   ControlLease,
   EventEnvelope,
   HostDescriptor,
@@ -341,6 +345,12 @@ export type HostState = {
   backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
   /** Ordered child evidence items, keyed by subagent id. */
   subagentItemsByRun: Record<string, SubagentItem[]>;
+  /** Collaborative child runs attached to a thread, newest last. */
+  collabRunsByThread: Record<string, CollabRunSummary[]>;
+  /** Ordered trace items of each collaborative child run, keyed by run id. */
+  collabItemsByRun: Record<string, CollabRunItem[]>;
+  /** Effective collaboration policy of a thread, when configured. */
+  collabPolicyByThread: Record<string, CollabPolicy>;
   /** Timeline activities, appended in committed sequence order per thread. */
   activitiesByThread: Record<string, Activity[]>;
   checkpointByThread: Record<string, ThreadCheckpoint>;
@@ -459,6 +469,8 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     threadId: string,
     result: SubagentHistoryResult,
   ): void;
+  /** Merges one paginated collaborative trace read into its run slice. */
+  applyCollabHistory(hostId: HostId, result: CollabRunHistoryResult): void;
   /** Caches one workspace's Quick Actions answer and pending approvals. */
   setQuickActions(
     hostId: HostId,
@@ -1224,6 +1236,9 @@ function emptyHostState(): HostState {
     subagentRunsByThread: {},
     backgroundTasksByThread: {},
     subagentItemsByRun: {},
+    collabRunsByThread: {},
+    collabItemsByRun: {},
+    collabPolicyByThread: {},
     checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
@@ -1353,6 +1368,10 @@ function withoutThread(host: HostState, threadId: string): HostState {
   for (const run of host.subagentRunsByThread[threadId] ?? []) {
     delete items[run.subagent_id];
   }
+  const collabItems = { ...(host.collabItemsByRun ?? {}) };
+  for (const run of host.collabRunsByThread?.[threadId] ?? []) {
+    delete collabItems[run.run_id];
+  }
   return {
     ...host,
     threads: host.threads.filter((thread) => thread.thread_id !== threadId),
@@ -1369,6 +1388,9 @@ function withoutThread(host: HostState, threadId: string): HostState {
     subagentRunsByThread: omit(host.subagentRunsByThread),
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
+    collabRunsByThread: omit(host.collabRunsByThread ?? {}),
+    collabItemsByRun: collabItems,
+    collabPolicyByThread: omit(host.collabPolicyByThread ?? {}),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -1407,6 +1429,8 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     threadId in host.hotByThread ||
     threadId in host.attachmentsByThread ||
     threadId in host.pullRequestsByThread ||
+    threadId in (host.collabRunsByThread ?? {}) ||
+    threadId in (host.collabPolicyByThread ?? {}) ||
     threadId in (host.hasOlderTurnsByThread ?? {});
   if (!hasKey) {
     return host;
@@ -1414,6 +1438,10 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
   const items = { ...host.subagentItemsByRun };
   for (const run of host.subagentRunsByThread[threadId] ?? []) {
     delete items[run.subagent_id];
+  }
+  const collabItems = { ...(host.collabItemsByRun ?? {}) };
+  for (const run of host.collabRunsByThread?.[threadId] ?? []) {
+    delete collabItems[run.run_id];
   }
   const optimisticCancels = host.optimisticCancels
     ? { ...host.optimisticCancels }
@@ -1432,6 +1460,9 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     subagentRunsByThread: omit(host.subagentRunsByThread),
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
+    collabRunsByThread: omit(host.collabRunsByThread ?? {}),
+    collabItemsByRun: collabItems,
+    collabPolicyByThread: omit(host.collabPolicyByThread ?? {}),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -1762,6 +1793,105 @@ function withSubagentSnapshot(
     subagentRunsByThread: { ...host.subagentRunsByThread, [key]: runs },
     subagentItemsByRun: items,
   };
+}
+
+/** Orders collaborative runs by creation time while keeping stable ties. */
+function compareCollabRuns(
+  left: CollabRunSummary,
+  right: CollabRunSummary,
+): number {
+  return (
+    left.created_at - right.created_at ||
+    left.run_id.localeCompare(right.run_id)
+  );
+}
+
+/** Upserts one collaborative run projection into its parent thread slice. */
+function withCollabRun(host: HostState, run: CollabRunSummary): HostState {
+  const key = normalizeThreadKey(run.parent_thread_id);
+  const existing = host.collabRunsByThread?.[key] ?? [];
+  const next = upsertById(existing, run, (item) => item.run_id).sort(
+    compareCollabRuns,
+  );
+  return {
+    ...host,
+    collabRunsByThread: { ...(host.collabRunsByThread ?? {}), [key]: next },
+  };
+}
+
+/** Authoritatively replaces the thread's collaborative runs with a server snapshot. */
+function withCollabSnapshot(
+  host: HostState,
+  threadId: string,
+  runs: CollabRunSummary[],
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const previous = host.collabRunsByThread?.[key] ?? [];
+  let next: CollabRunSummary[] = [];
+  for (const run of runs) {
+    next = upsertById(next, run, (item) => item.run_id);
+  }
+  next.sort(compareCollabRuns);
+  const keep = new Set(next.map((run) => run.run_id));
+  const items = { ...(host.collabItemsByRun ?? {}) };
+  for (const run of previous) {
+    if (!keep.has(run.run_id)) {
+      delete items[run.run_id];
+    }
+  }
+  return {
+    ...host,
+    collabRunsByThread: {
+      ...(host.collabRunsByThread ?? {}),
+      [key]: next,
+    },
+    collabItemsByRun: items,
+  };
+}
+
+/** Merges collaborative trace items deduplicated by their per-run sequence. */
+function mergeCollabItems(
+  existing: readonly CollabRunItem[],
+  incoming: readonly CollabRunItem[],
+): CollabRunItem[] {
+  const bySequence = new Map<number, CollabRunItem>();
+  for (const item of existing) {
+    bySequence.set(item.sequence, item);
+  }
+  for (const item of incoming) {
+    if (!bySequence.has(item.sequence)) {
+      bySequence.set(item.sequence, item);
+    }
+  }
+  return [...bySequence.values()].sort(
+    (left, right) => left.sequence - right.sequence,
+  );
+}
+
+function withCollabItem(host: HostState, item: CollabRunItem): HostState {
+  const existing = host.collabItemsByRun?.[item.run_id] ?? [];
+  return {
+    ...host,
+    collabItemsByRun: {
+      ...(host.collabItemsByRun ?? {}),
+      [item.run_id]: mergeCollabItems(existing, [item]),
+    },
+  };
+}
+
+function withCollabPolicy(
+  host: HostState,
+  threadId: string,
+  policy: CollabPolicy | null,
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const policyByThread = { ...(host.collabPolicyByThread ?? {}) };
+  if (policy === null) {
+    delete policyByThread[key];
+  } else {
+    policyByThread[key] = policy;
+  }
+  return { ...host, collabPolicyByThread: policyByThread };
 }
 
 function syncTurnCollections(
@@ -3201,6 +3331,16 @@ function reduceEvent(
           timestamp_ms: event.timestamp_ms,
         }),
       };
+    case "collab_run_updated":
+      return withCollabRun(applied, event.run);
+    case "collab_run_item_appended":
+      return withCollabItem(applied, event.item);
+    case "collab_guardrail_blocked":
+      // The server appends the authoritative guardrail trace item through
+      // `collab_run_item_appended`; this event only announces the refusal.
+      return applied;
+    case "collab_policy_updated":
+      return withCollabPolicy(applied, event.thread_id, event.policy);
     default:
       return applied;
   }
@@ -3326,6 +3466,15 @@ function reduceSnapshot(
     threadId,
     snapshot.subagents ?? [],
   );
+  const withCollabRuns = withCollabSnapshot(
+    withSubagents,
+    threadId,
+    snapshot.collab_runs ?? [],
+  );
+  const withCollab =
+    snapshot.collab_policy === undefined
+      ? withCollabRuns
+      : withCollabPolicy(withCollabRuns, threadId, snapshot.collab_policy);
   // The snapshot's activity list is the authoritative history, so a bounded event replay can never
   // drop a timeline card the client already missed. Merging by id keeps cards a live frame already
   // delivered and orders the result chronologically.
@@ -3333,13 +3482,13 @@ function reduceSnapshot(
   const activitiesByThread =
     snapshotActivities.length > 0
       ? {
-          ...withSubagents.activitiesByThread,
+          ...withCollab.activitiesByThread,
           [threadId]: mergeActivities(
-            withSubagents.activitiesByThread[threadId] ?? [],
+            withCollab.activitiesByThread[threadId] ?? [],
             snapshotActivities,
           ),
         }
-      : withSubagents.activitiesByThread;
+      : withCollab.activitiesByThread;
   const previousTurns = host.turnsByThread[threadId] ?? [];
   const previousHasOlder = host.hasOlderTurnsByThread?.[threadId] ?? false;
   const mergedTurns = mergeSnapshotTurns(
@@ -3349,7 +3498,7 @@ function reduceSnapshot(
     previousHasOlder,
   );
   return {
-    ...withSubagents,
+    ...withCollab,
     activitiesByThread,
     turnsByThread: {
       ...next.turnsByThread,
@@ -3921,6 +4070,18 @@ export function createBraidStore(): BraidStoreApi {
           },
         };
       });
+    },
+    applyCollabHistory(hostId, result) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        collabItemsByRun: {
+          ...(host.collabItemsByRun ?? {}),
+          [result.run_id]: mergeCollabItems(
+            host.collabItemsByRun?.[result.run_id] ?? [],
+            result.items,
+          ),
+        },
+      }));
     },
     setQuickActions(hostId, workspaceId, value) {
       updateHost(hostId, (host) => ({

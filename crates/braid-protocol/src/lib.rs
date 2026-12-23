@@ -67,6 +67,7 @@ macro_rules! wire_enum {
 }
 
 pub mod browser;
+pub mod collab;
 pub mod domain;
 pub mod error;
 pub mod host;
@@ -74,6 +75,7 @@ pub mod http;
 pub mod rpc;
 
 pub use browser::*;
+pub use collab::*;
 pub use domain::*;
 pub use error::*;
 pub use host::*;

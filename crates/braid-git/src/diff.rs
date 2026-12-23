@@ -144,18 +144,16 @@ fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
         reject_live_diff_while_operation_in_progress(&worktree)?;
 
         let mut untracked = Vec::new();
-        if request.base_ref.is_none() {
-            for path in zlist(&git_capture(
-                &worktree,
-                &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
-            )?)? {
-                if let Some(file_path) = &request.file_path
-                    && &path != file_path
-                {
-                    continue;
-                }
-                untracked.push(path);
+        for path in zlist(&git_capture(
+            &worktree,
+            &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
+        )?)? {
+            if let Some(file_path) = &request.file_path
+                && &path != file_path
+            {
+                continue;
             }
+            untracked.push(path);
         }
         if let Some(file_path) = &request.file_path {
             files.retain(|file| &file.path == file_path);

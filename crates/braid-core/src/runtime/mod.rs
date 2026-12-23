@@ -8,6 +8,7 @@
 
 pub mod approval_router;
 pub mod background_tasks;
+pub mod collab_roles;
 pub mod dispatch_policy;
 pub mod event_bus;
 pub mod handoff;
@@ -263,6 +264,17 @@ pub trait RuntimeSink: Send + Sync {
     /// A thread whose idle, unheld queue was waiting for the slot to clear can then dispatch its
     /// oldest queued turn. A sink without an actor ignores the notice.
     async fn turn_slot_released(&self, _thread_id: String) {}
+
+    /// Consume one event streamed by a collaborative child run.
+    ///
+    /// A sink without an actor ignores the event instead of persisting it out of order.
+    async fn collab_agent_event(&self, _run_id: String, _event: NormalizedAgentEvent) {}
+
+    /// Notify the actor that a collaborative child run released its scheduler slot.
+    ///
+    /// The actor can then promote the oldest queued child run of the parent thread. A sink without
+    /// an actor ignores the notice.
+    async fn collab_slot_released(&self, _parent_thread_id: String, _run_id: String) {}
 }
 
 /// Parse a persisted turn status without a JSON decode on the streaming path.

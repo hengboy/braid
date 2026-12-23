@@ -487,6 +487,7 @@ function seedThread(client: FakeClient): void {
     subagents: [],
     background_tasks: [],
     activities: [],
+    collab_runs: [],
     replay_truncated: false,
     turns_truncated: false,
     committed_seq: 1,

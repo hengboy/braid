@@ -1431,6 +1431,7 @@ impl OpenCodeAdapter {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
+            collab_leaf: ctx.is_some_and(|ctx| ctx.collab_leaf),
         };
         if let Some(ctx) = ctx {
             browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);

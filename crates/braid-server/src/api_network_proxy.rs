@@ -47,7 +47,7 @@ pub(crate) async fn update_network_proxy(
         .update_settings(settings)
         .await
         .map_err(|error| match error {
-            CoreError::InvalidInput(message) => {
+            CoreError::InvalidInput(message) | CoreError::InvalidRequest(message) => {
                 ApiError::bad_request(ErrorCode::ValidationFailed, message)
             }
             other => ApiError::new(

@@ -104,6 +104,11 @@ enum Command {
         #[command(subcommand)]
         action: skills::SkillsAction,
     },
+    /// Manage collaborative child runs on a running-host thread.
+    Collab {
+        #[command(subcommand)]
+        action: commands::CollabAction,
+    },
     /// Run a stdio MCP proxy forwarding to the host's `/mcp` endpoint.
     Mcp,
 }
@@ -182,6 +187,9 @@ async fn main() -> Result<()> {
         }
         Command::Skills { action } => {
             commands::run(commands::ClientAction::Skills { action }, &data_dir).await
+        }
+        Command::Collab { action } => {
+            commands::run(commands::ClientAction::Collab { action }, &data_dir).await
         }
         Command::Mcp => {
             mcp::run_mcp()?;
@@ -503,4 +511,197 @@ async fn wait_for_shutdown() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use crate::commands::CollabAction;
+    use clap::Parser;
+
+    fn parse_collab(args: &[&str]) -> CollabAction {
+        let mut argv = vec!["braid", "collab"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("collab args should parse");
+        match cli.command {
+            Command::Collab { action } => action,
+            other => panic!("expected collab command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_collab_roles_scopes() {
+        match parse_collab(&["roles", "--project", "proj-1", "--thread", "thread-1"]) {
+            CollabAction::Roles {
+                project,
+                thread,
+                json,
+            } => {
+                assert_eq!(project.as_deref(), Some("proj-1"));
+                assert_eq!(thread.as_deref(), Some("thread-1"));
+                assert!(!json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_collab_spawn_role_and_provider_forms() {
+        match parse_collab(&[
+            "spawn",
+            "--thread",
+            "thread-1",
+            "--role",
+            "scout",
+            "--goal",
+            "inspect the scheduler",
+            "--title",
+            "Scheduler scout",
+            "--model",
+            "model-a",
+            "--effort",
+            "high",
+            "--permission",
+            "read_only",
+            "--wait",
+        ]) {
+            CollabAction::Spawn {
+                thread,
+                role,
+                provider,
+                goal,
+                title,
+                model,
+                effort,
+                permission,
+                wait,
+                ..
+            } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(role.as_deref(), Some("scout"));
+                assert!(provider.is_none());
+                assert_eq!(goal, "inspect the scheduler");
+                assert_eq!(title.as_deref(), Some("Scheduler scout"));
+                assert_eq!(model.as_deref(), Some("model-a"));
+                assert_eq!(effort.as_deref(), Some("high"));
+                assert_eq!(permission.as_deref(), Some("read_only"));
+                assert!(wait);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_collab(&[
+            "spawn",
+            "--thread",
+            "thread-1",
+            "--provider",
+            "codex",
+            "--goal",
+            "fix tests",
+            "--permission",
+            "isolated_write",
+        ]) {
+            CollabAction::Spawn { role, provider, .. } => {
+                assert!(role.is_none());
+                assert_eq!(provider.as_deref(), Some("codex"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "braid",
+                "collab",
+                "spawn",
+                "--thread",
+                "thread-1",
+                "--goal",
+                "missing target",
+            ])
+            .is_err(),
+            "spawn requires --role or --provider"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "braid",
+                "collab",
+                "spawn",
+                "--thread",
+                "thread-1",
+                "--role",
+                "scout",
+                "--provider",
+                "codex",
+                "--goal",
+                "both targets",
+            ])
+            .is_err(),
+            "spawn rejects --role together with --provider"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "braid",
+                "collab",
+                "spawn",
+                "--thread",
+                "thread-1",
+                "--role",
+                "scout",
+                "--goal",
+                "bad permission",
+                "--permission",
+                "write_everything",
+            ])
+            .is_err(),
+            "spawn rejects an unknown permission policy"
+        );
+    }
+
+    #[test]
+    fn parses_collab_status_steer_cancel_merge_and_discard() {
+        match parse_collab(&["status", "--thread", "thread-1", "--run", "run-1"]) {
+            CollabAction::Status {
+                thread, run, json, ..
+            } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(run.as_deref(), Some("run-1"));
+                assert!(!json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_collab(&[
+            "steer", "--thread", "thread-1", "--run", "run-1", "--text", "focus",
+        ]) {
+            CollabAction::Steer {
+                thread, run, text, ..
+            } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(run, "run-1");
+                assert_eq!(text, "focus");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_collab(&["cancel", "--thread", "thread-1", "--run", "run-1"]) {
+            CollabAction::Cancel { thread, run, .. } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(run, "run-1");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_collab(&["merge", "--thread", "thread-1", "--run", "run-1", "--json"]) {
+            CollabAction::Merge {
+                thread, run, json, ..
+            } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(run, "run-1");
+                assert!(json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_collab(&["discard", "--thread", "thread-1", "--run", "run-1"]) {
+            CollabAction::Discard { thread, run, .. } => {
+                assert_eq!(thread, "thread-1");
+                assert_eq!(run, "run-1");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
 }

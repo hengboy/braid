@@ -1,5 +1,6 @@
 import type {
   Activity,
+  CollabRunSummary,
   CreateProjectRequest,
   HostCapabilities,
   HostKind,
@@ -49,6 +50,15 @@ export type ProjectSidebarProps = {
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
   /** Loaded turns keyed by thread id, used to derive involved agents. */
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
+  /** Collaborative child runs keyed by parent thread id. */
+  collabRunsByThread?: Readonly<Record<string, readonly CollabRunSummary[]>>;
+  /** Opens a collaborative child run's dynamic trace tab. */
+  onOpenCollabRun?: (
+    threadId: string,
+    runId: string,
+    title?: string,
+    hostId?: string,
+  ) => void;
   /** Capabilities of the active host, which gate remote directory browsing. */
   capabilities?: HostCapabilities;
   /** Remote listing surface; present only when the host exposes `/api/fs/list`. */
@@ -137,6 +147,8 @@ export function ProjectSidebar({
   workspacesById,
   activitiesByThread,
   turnsByThread,
+  collabRunsByThread,
+  onOpenCollabRun,
   capabilities,
   remoteFs,
   onSelectRemotePath,
@@ -350,6 +362,8 @@ export function ProjectSidebar({
         workspacesById={workspacesById}
         activitiesByThread={activitiesByThread}
         turnsByThread={turnsByThread}
+        collabRunsByThread={collabRunsByThread}
+        onOpenCollabRun={onOpenCollabRun}
         onSelectProject={onSelectProject}
         onSelectThread={onSelectThread}
         onNewThread={onNewThread}

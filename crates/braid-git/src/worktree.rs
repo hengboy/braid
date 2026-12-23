@@ -23,10 +23,10 @@ use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, iden
 use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, WorktreeBootstrapOutcome,
-    WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
-    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome, WorktreeRenameRequest,
-    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+    CheckpointSnapshot, CollabWorktreeMergeRequest, GitWorkspacePort, PortError,
+    WorktreeBootstrapOutcome, WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome,
+    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome,
+    WorktreeRenameRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 use braid_core::worktree_naming::{placeholder_branch_name, worktree_directory_name};
 
@@ -312,11 +312,10 @@ impl GitWorkspace {
                 GitError::validation("repository has no local branch to use as a worktree base")
             })?,
         };
-        // The placeholder embeds a bounded suffix of the validated thread id so concurrent
-        // threads keep distinct names until a readable name is generated.
-        let _ = thread_ref_component(&request.thread_id)?;
-        let branch_name = placeholder_branch_name(&request.thread_id);
-        let directory_base = worktree_directory_name(&branch_name);
+        // Thread worktrees use the deterministic placeholder branch until a readable name is
+        // generated; collaborative run worktrees use the distinct `braid/collab-*` namespace so
+        // they never collide with thread worktrees.
+        let (branch_name, directory_base) = managed_worktree_names(&request.thread_id)?;
         let common = common_dir(&repository_root)?;
         let main_root = main_checkout_root(&common)?;
         let parent = self.config.worktrees_root.join(&repo_name);
@@ -1099,6 +1098,113 @@ impl GitWorkspace {
             .await
     }
 
+    /// Merge a collaborative child worktree into the parent thread's explicit checkout.
+    ///
+    /// The child working tree is snapshotted on its own branch first so an uncommitted change
+    /// still reaches the parent. The target may be the main checkout or the parent thread's own
+    /// isolated worktree as long as it is checked out on the requested target branch.
+    async fn merge_collab_worktree_inner(
+        &self,
+        request: CollabWorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, GitError> {
+        let _guard = self.locks.acquire(&request.project_id).await;
+        self.validate_roots()?;
+        validate_branch_name(&request.merge_target_branch)?;
+        let source_path = request.worktree_path.canonicalize().map_err(|error| {
+            GitError::not_found(format!(
+                "worktree does not exist: {} ({error})",
+                request.worktree_path.display()
+            ))
+        })?;
+        let target_path = request
+            .target_worktree_path
+            .canonicalize()
+            .map_err(|error| {
+                GitError::not_found(format!(
+                    "target worktree does not exist: {} ({error})",
+                    request.target_worktree_path.display()
+                ))
+            })?;
+        if source_path == target_path {
+            return Err(GitError::validation(
+                "source and target worktrees must be different checkouts",
+            ));
+        }
+        let source_common = common_dir(&source_path)?;
+        let target_common = common_dir(&target_path)?;
+        if source_common != target_common {
+            return Err(GitError::validation(
+                "source and target worktrees belong to different repositories",
+            ));
+        }
+
+        let source_ref = git_capture(&source_path, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+        let source_ref = String::from_utf8_lossy(&source_ref.stdout)
+            .trim()
+            .to_owned();
+        let Some(source_branch) = source_ref.strip_prefix("refs/heads/").map(str::to_owned) else {
+            return Err(GitError::invalid_state(
+                "source worktree is not on a named branch",
+            ));
+        };
+
+        if worktree_is_dirty(&source_path)? {
+            let add = args(&["add", "-A"]);
+            with_lock_retry(|| {
+                let output = git_capture(&source_path, &add)?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(GitError::git_unavailable(git_failure_message(
+                        &add, &output,
+                    )))
+                }
+            })
+            .await?;
+            if index_has_changes(&source_path)? {
+                let commit = args(&[
+                    "-c",
+                    "user.name=Braid",
+                    "-c",
+                    "user.email=braid@local",
+                    "commit",
+                    "-m",
+                    "chore(collab): snapshot child run changes",
+                ]);
+                with_lock_retry(|| {
+                    let output = git_capture(&source_path, &commit)?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(GitError::git_unavailable(git_failure_message(
+                            &commit, &output,
+                        )))
+                    }
+                })
+                .await?;
+            }
+        }
+
+        validate_collab_merge_target(&target_path, &request.merge_target_branch)?;
+
+        let already_contained = git_succeeds(
+            &source_path,
+            &args(&[
+                "merge-base",
+                "--is-ancestor",
+                source_branch.as_str(),
+                request.merge_target_branch.as_str(),
+            ]),
+        );
+        if already_contained {
+            let merged_commit_sha = git_text(&target_path, &args(&["rev-parse", "HEAD"]))?;
+            return Ok(WorktreeMergeOutcome { merged_commit_sha });
+        }
+
+        let merged_commit_sha = merge_branch_into_target(&target_path, &source_branch).await?;
+        Ok(WorktreeMergeOutcome { merged_commit_sha })
+    }
+
     /// Merge a worktree branch into a target branch while the caller holds the project lock.
     ///
     /// The source tree must be clean and the main checkout must already sit on the target branch
@@ -1398,6 +1504,44 @@ fn validate_merge_target(main_root: &Path, merge_target_branch: &str) -> Result<
     if worktree_is_dirty(main_root)? || merge_in_progress(main_root)? {
         return Err(GitError::dirty_worktree(
             "main checkout is dirty or has an operation in progress",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that an explicit target checkout is ready to receive a collaborative merge.
+///
+/// Unlike [`validate_merge_target`], this accepts any linked or main checkout that sits on the
+/// requested branch, so a parent thread running in its own isolated worktree can receive its
+/// child's changes while the repository's main checkout stays on another branch.
+fn validate_collab_merge_target(
+    target_worktree: &Path,
+    merge_target_branch: &str,
+) -> Result<(), GitError> {
+    let target_ref = format!("refs/heads/{merge_target_branch}");
+    let verify = args(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{target_ref}^{{commit}}"),
+    ]);
+    if !git_succeeds(target_worktree, &verify) {
+        return Err(GitError::not_found(format!(
+            "target branch does not exist: {merge_target_branch}"
+        )));
+    }
+
+    let head_ref = git_capture(target_worktree, &args(&["symbolic-ref", "-q", "HEAD"]))?;
+    let head_text = String::from_utf8_lossy(&head_ref.stdout).trim().to_owned();
+    if !head_ref.status.success() || head_text != target_ref {
+        return Err(GitError::invalid_state(format!(
+            "target worktree is not on {merge_target_branch}"
+        )));
+    }
+
+    if worktree_is_dirty(target_worktree)? || merge_in_progress(target_worktree)? {
+        return Err(GitError::dirty_worktree(
+            "target worktree is dirty or has an operation in progress",
         ));
     }
     Ok(())
@@ -1831,6 +1975,13 @@ impl GitWorkspacePort for GitWorkspace {
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
         Ok(self.merge_worktree_inner(request).await?)
+    }
+
+    async fn merge_collab_worktree(
+        &self,
+        request: CollabWorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        Ok(self.merge_collab_worktree_inner(request).await?)
     }
 
     async fn finish_worktree(
@@ -2424,6 +2575,59 @@ fn looks_like_conflict(message: &str) -> bool {
     message.contains("conflict")
         || message.contains("automatic merge failed")
         || message.contains("would be overwritten")
+}
+
+/// Derive the branch and managed directory name for one worktree request identifier.
+fn managed_worktree_names(request_id: &str) -> Result<(String, String), GitError> {
+    let branch_name = match request_id.strip_prefix(braid_core::ports::COLLAB_WORKTREE_ID_PREFIX) {
+        Some(run_id) => format!("braid/collab-{}", thread_ref_component(run_id)?),
+        None => {
+            let _ = thread_ref_component(request_id)?;
+            placeholder_branch_name(request_id)
+        }
+    };
+    let directory_base = worktree_directory_name(&branch_name);
+    Ok((branch_name, directory_base))
+}
+
+/// The diff result of one child worktree, read through the shared diff engine.
+///
+/// `base_ref` compares the checkout, including its committed and uncommitted changes, against a
+/// base branch; omitting it reads the working tree against `HEAD` plus untracked files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeDiffRequest {
+    /// Shared project repository root.
+    pub project_root: PathBuf,
+    /// Isolated child worktree to read.
+    pub worktree_path: PathBuf,
+    /// Base branch or commit the checkout is compared against.
+    pub base_ref: Option<String>,
+    /// Restrict the diff to one relative path.
+    pub file_path: Option<String>,
+    /// Maximum files in one response.
+    pub limit: Option<u32>,
+    /// Zero-based file offset.
+    pub cursor: u64,
+    /// Whether to render unified patches beside the file summaries.
+    pub include_patches: bool,
+}
+
+/// Read a child worktree's diff through the existing [`crate::diff::GitDiffService`] engine.
+pub async fn worktree_diff(
+    request: WorktreeDiffRequest,
+) -> Result<braid_protocol::http::PaginatedDiffResponse, GitError> {
+    crate::diff::GitDiffService::new()
+        .diff(crate::diff::DiffRequest {
+            project_root: request.project_root,
+            worktree_path: Some(request.worktree_path),
+            base_ref: request.base_ref,
+            checkpoint_ref: None,
+            file_path: request.file_path,
+            limit: request.limit,
+            cursor: request.cursor,
+            include_patches: request.include_patches,
+        })
+        .await
 }
 
 /// Validate a raw thread id and return it as the ref component shared by every derived name.

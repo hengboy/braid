@@ -15,6 +15,8 @@ import {
   attachmentTabId,
   backgroundTaskTabId,
   blobTabId,
+  collabDiffTabId,
+  collabTabId,
   diffTabId,
   EMPTY_TAB_STATE,
   type FilesSource,
@@ -163,6 +165,22 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
         return null;
       }
       return { id, kind: "subagent", threadId, subagentId, title };
+    }
+    case "collab": {
+      const threadId = nonEmptyString(value.threadId);
+      const runId = nonEmptyString(value.runId);
+      if (!threadId || !runId) {
+        return null;
+      }
+      return { id, kind: "collab", threadId, runId, title };
+    }
+    case "collab_diff": {
+      const threadId = nonEmptyString(value.threadId);
+      const runId = nonEmptyString(value.runId);
+      if (!threadId || !runId) {
+        return null;
+      }
+      return { id, kind: "collab_diff", threadId, runId, title };
     }
     case "background_task": {
       const threadId = nonEmptyString(value.threadId);
@@ -451,6 +469,10 @@ export type ReviewDrawer = {
   openFile: (path: string, line?: number | null) => void;
   /** Opens or focuses a subagent run tab without replacing the main timeline. */
   openSubagent: (subagentId: string, title?: string) => void;
+  /** Opens or focuses a collaborative child run trace tab. */
+  openCollab: (runId: string, title?: string, threadId?: string) => void;
+  /** Opens or focuses a collaborative child run worktree diff tab. */
+  openCollabDiff: (runId: string, title?: string, threadId?: string) => void;
   openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
   openToolCall: (tool: ToolCallProgress, title?: string) => void;
   openBlob: (sha256: string, title: string) => void;
@@ -835,6 +857,73 @@ export function useReviewDrawer(input: {
     [selectedThread, updateCurrentScope],
   );
 
+  const updateThreadScope = useCallback(
+    (
+      threadId: string | undefined,
+      updater: (current: ScopedTabState) => ScopedTabState,
+    ) => {
+      const targetKey = threadId ? `thread:${hostKey}:${threadId}` : scopeKey;
+      if (!targetKey) {
+        return;
+      }
+      setTabsByScope((previous) => {
+        const current = previous[targetKey] ?? EMPTY_TAB_STATE;
+        const next = updater(current);
+        if (next === current) {
+          return previous;
+        }
+        if (next.tabs.length === 0) {
+          if (!(targetKey in previous)) {
+            return previous;
+          }
+          const copy = { ...previous };
+          delete copy[targetKey];
+          return copy;
+        }
+        return { ...previous, [targetKey]: next };
+      });
+    },
+    [hostKey, scopeKey],
+  );
+
+  const openCollab = useCallback(
+    (runId: string, title?: string, threadId?: string) => {
+      const targetThreadId = threadId ?? selectedThread?.thread_id;
+      if (!targetThreadId || !runId) {
+        return;
+      }
+      updateThreadScope(threadId, (current) =>
+        upsertTab(current, {
+          id: collabTabId(targetThreadId, runId),
+          kind: "collab",
+          threadId: targetThreadId,
+          runId,
+          title: title?.trim() || runId,
+        }),
+      );
+    },
+    [selectedThread, updateThreadScope],
+  );
+
+  const openCollabDiff = useCallback(
+    (runId: string, title?: string, threadId?: string) => {
+      const targetThreadId = threadId ?? selectedThread?.thread_id;
+      if (!targetThreadId || !runId) {
+        return;
+      }
+      updateThreadScope(threadId, (current) =>
+        upsertTab(current, {
+          id: collabDiffTabId(targetThreadId, runId),
+          kind: "collab_diff",
+          threadId: targetThreadId,
+          runId,
+          title: title?.trim() || runId,
+        }),
+      );
+    },
+    [selectedThread, updateThreadScope],
+  );
+
   const openBackgroundTask = useCallback(
     (threadId: string, taskId: string, title: string) => {
       if (!threadId || !taskId) {
@@ -1054,6 +1143,8 @@ export function useReviewDrawer(input: {
     openFiles,
     openFile,
     openSubagent,
+    openCollab,
+    openCollabDiff,
     openBackgroundTask,
     openToolCall,
     openBlob,

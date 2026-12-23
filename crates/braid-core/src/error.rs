@@ -37,6 +37,10 @@ pub enum CoreError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// A request is not allowed in the current state or context.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// A credential is missing, expired or revoked.
     #[error("unauthorized: {0}")]
     Unauthorized(String),

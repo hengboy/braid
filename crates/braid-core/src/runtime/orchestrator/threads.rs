@@ -160,6 +160,9 @@ impl Actor {
                 }
                 Err(error) => ArchiveProcessOutcome::from_error(error),
             };
+        // Stop collaborative child runs of this thread alongside its main turn: the tagged process
+        // tree kill below also reaches child sessions, and their supervisor slots cancel here.
+        self.supervisor.cancel_all_collab_for_thread(thread_id);
         for turn_id in &active_turns {
             self.supervisor.request_cancel(turn_id);
         }
@@ -167,9 +170,10 @@ impl Actor {
         // A cancelled worker finishes its provider cancel handshake and removes its slot before
         // any late process could be spawned; the cleanup above already killed its process tree.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while active_turns
+        while (active_turns
             .iter()
             .any(|turn_id| self.supervisor.is_active(turn_id))
+            || self.supervisor.has_active_collab_for_thread(thread_id))
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -251,6 +255,28 @@ impl Actor {
                 "background_task_updated",
                 ServerEvent::BackgroundTaskUpdated { task },
             ));
+        }
+        let (cancelled_collab_runs, cancelled_collab_approvals) =
+            super::collab::cancel_collab_runs_for_thread_in_tx(transaction, thread_id, now).await?;
+        for run in &cancelled_collab_runs {
+            outcome.events.push((
+                "collab_run_updated",
+                ServerEvent::CollabRunUpdated { run: run.clone() },
+            ));
+        }
+        for approval in &cancelled_collab_approvals {
+            outcome.events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
+                },
+            ));
+        }
+        if !cancelled_collab_approvals.is_empty() {
+            outcome.actions.push(Action::ReleaseCollabApprovals {
+                thread_id: thread_id.to_owned(),
+                approvals: cancelled_collab_approvals,
+            });
         }
         if had_live_turns {
             // Cancellation holds the queue while active; every queued turn is cancelled here too,
@@ -455,11 +481,55 @@ impl Actor {
         if thread_has_active_turns(transaction, thread_id).await? {
             return Ok(thread_lifecycle_busy(thread_id, "deleted"));
         }
+        let active_collab_runs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proj_collab_runs WHERE parent_thread_id = ? \
+             AND status IN ('queued', 'preparing', 'running', 'waiting_approval')",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        if active_collab_runs > 0 {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a thread with active or queued collaborative runs cannot be deleted; wait for \
+                 them to finish or cancel them first",
+            ));
+        }
+        let collab_run_ids: Vec<String> =
+            sqlx::query_scalar("SELECT run_id FROM proj_collab_runs WHERE parent_thread_id = ?")
+                .bind(thread_id)
+                .fetch_all(&mut **transaction)
+                .await?;
+        if collab_run_ids
+            .iter()
+            .any(|run_id| self.reservation_held(&Self::collab_merge_operation_key(run_id)))
+        {
+            return Ok(Outcome::rejected_with(
+                thread_id,
+                ErrorCode::InvalidState,
+                "a thread whose collaborative worktree merge is in progress cannot be deleted",
+            ));
+        }
+        let pending_collab_sql = format!(
+            "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
+             WHERE thread_id = ? AND collab_run_id IS NOT NULL AND status = 'pending' \
+             ORDER BY created_at, approval_id"
+        );
+        let pending_collab_rows = sqlx::query(AssertSqlSafe(pending_collab_sql))
+            .bind(thread_id)
+            .fetch_all(&mut **transaction)
+            .await?;
+        let pending_collab_approvals = pending_collab_rows
+            .iter()
+            .map(approval_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id = ?",
             "DELETE FROM proj_turns WHERE thread_id = ?",
             "DELETE FROM checkpoints WHERE thread_id = ?",
             "DELETE FROM proj_pull_requests WHERE thread_id = ?",
+            "DELETE FROM proj_collab_runs WHERE parent_thread_id = ?",
         ] {
             sqlx::query(statement)
                 .bind(thread_id)
@@ -471,6 +541,12 @@ impl Actor {
             .execute(&mut **transaction)
             .await?;
         let mut outcome = Outcome::accepted(thread_id);
+        if !pending_collab_approvals.is_empty() {
+            outcome.actions.push(Action::ReleaseCollabApprovals {
+                thread_id: thread_id.to_owned(),
+                approvals: pending_collab_approvals,
+            });
+        }
         if let Some(action) = workspace_unwatch_if_unused(transaction, &thread.workspace_id).await?
         {
             outcome.actions.push(action);
@@ -492,6 +568,13 @@ impl Actor {
         &self,
         thread_id: &str,
     ) -> Option<(String, String)> {
+        self.supervisor.cancel_all_collab_for_thread(thread_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while self.supervisor.has_active_collab_for_thread(thread_id)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let Ok(Some(thread)) = self.storage.get_thread(thread_id).await else {
             return None;
         };
