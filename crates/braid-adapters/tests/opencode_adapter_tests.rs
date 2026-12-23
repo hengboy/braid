@@ -1477,7 +1477,7 @@ async fn fork_returns_new_session_and_cancel_posts_interrupt_without_completion(
         .with_server_url(server.url.clone())
         .with_password("secret".to_owned());
     let forked = adapter
-        .fork_session("session-1")
+        .fork_session("session-1", std::path::Path::new("."))
         .await
         .expect("fork session");
     assert_eq!(forked, "session-fork");
@@ -2124,7 +2124,7 @@ async fn fork_after_reap_respawns_managed_server() {
     wait_for_marker(&marker).await;
 
     let forked = adapter
-        .fork_session("session-1")
+        .fork_session("session-1", std::path::Path::new("."))
         .await
         .expect("fork after reap should respawn the managed server");
     assert_eq!(forked, "session-fork");

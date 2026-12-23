@@ -1244,15 +1244,18 @@ impl ActivityMonitor {
 ///
 /// Each tick reads the current stage and applies that stage's budget. A paused approval wait never
 /// expires, tool execution additionally probes whether the child is still alive, and an exhausted
-/// budget turns into a stage-specific `TurnFailed` event plus a terminated process group.
+/// budget turns into a stage-specific `TurnFailed` event; when a protocol cancel frame is supplied
+/// the watchdog sends it and waits a short bounded grace, then terminates the process group.
 pub fn spawn_streaming_watchdog(
     monitor: Arc<ActivityMonitor>,
     process: Arc<ManagedProcess>,
     timeouts: WatchdogTimeouts,
     tx: mpsc::Sender<NormalizedAgentEvent>,
     provider: &'static str,
+    cancel: Option<(Value, Arc<tokio::sync::Mutex<ChildStdin>>)>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut cancel = cancel;
         let shortest = timeouts
             .streaming
             .min(timeouts.reasoning)
@@ -1304,6 +1307,17 @@ pub fn spawn_streaming_watchdog(
                     message,
                 })
                 .await;
+            if let Some((frame, stdin)) = cancel.take() {
+                let write = async {
+                    let mut stdin = stdin.lock().await;
+                    write_frame(&mut stdin, &frame).await
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(200), write).await;
+                let deadline = Instant::now() + Duration::from_millis(600);
+                while !process.has_exited() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             process.terminate().await;
             return;
         }

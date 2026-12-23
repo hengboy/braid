@@ -1,14 +1,22 @@
 //! Behavior tests for the generic ACP v1 stdio adapter against a deterministic fake agent.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use braid_adapters::acp::AcpAdapter;
+use braid_adapters::acp::browser_mcp::{
+    self, BrowserMcpAccess, BrowserMcpBinding, BrowserMcpProvider,
+};
 use braid_core::config::AcpAgentConfig;
-use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext, TurnHandle};
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, TurnContext, TurnHandle,
+};
 use braid_protocol::domain::{
-    ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, UserMessage,
+    ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, ToolCallStatus, UserMessage,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -41,12 +49,18 @@ fn ctx(dir: &Path, log: &Path) -> TurnContext {
 }
 
 fn adapter() -> AcpAdapter {
+    adapter_with_args(&[])
+}
+
+fn adapter_with_args(extra: &[&str]) -> AcpAdapter {
+    let mut args = vec![fixture().to_string_lossy().into_owned()];
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
     AcpAdapter::new(
         "acp-fake",
         AcpAgentConfig {
             agent_id: "fake-acp".to_owned(),
             command: "node".to_owned(),
-            args: vec![fixture().to_string_lossy().into_owned()],
+            args,
         },
     )
 }
@@ -1336,6 +1350,11 @@ async fn acp_full_capabilities_selects_option_by_kind_emits_diff_exit_code_and_u
             .is_some(),
         "initialize must declare session.configOptions capability: {init}"
     );
+    assert!(
+        init.pointer("/clientCapabilities/session/compaction")
+            .is_some(),
+        "initialize must declare session.compaction capability: {init}"
+    );
     let outcome = entries
         .iter()
         .find_map(|entry| entry.get("permission_outcome"))
@@ -1548,4 +1567,341 @@ async fn acp_appends_session_instructions_only_on_a_fresh_session() {
             assert_eq!(blocks[1]["text"], json!(expected));
         }
     }
+}
+
+struct ScopedBrowserProvider;
+
+impl BrowserMcpProvider for ScopedBrowserProvider {
+    fn issue_access<'a>(
+        &'a self,
+        binding: &'a BrowserMcpBinding,
+    ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
+        let granted = binding.thread_id.as_deref() == Some("thread-browser-test");
+        Box::pin(async move {
+            granted.then(|| BrowserMcpAccess {
+                base_url: "http://127.0.0.1:7420".to_owned(),
+                token: "scoped-token".to_owned(),
+                actor: "acp-fake".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                thread_id: binding.thread_id.clone(),
+                subagent_id: None,
+                restricted_browser_only: false,
+                session_ids: Vec::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn acp_new_and_resumed_turns_carry_browser_mcp_servers() {
+    browser_mcp::install_provider(Arc::new(ScopedBrowserProvider));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let new_log = dir.path().join("new.log");
+    let resume_log = dir.path().join("resume.log");
+    let acp = adapter();
+
+    let mut first = ctx(dir.path(), &new_log);
+    first.thread_id = "thread-browser-test".to_owned();
+    first
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+    first
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&acp, first, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "fresh turn should complete: {events:?}"
+    );
+
+    let mut second = ctx(dir.path(), &resume_log);
+    second.thread_id = "thread-browser-test".to_owned();
+    second.provider_session_id = Some("acp-session-1".to_owned());
+    second
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+    second
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&acp, second, None).await;
+    browser_mcp::clear_provider();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "resumed turn should complete: {events:?}"
+    );
+
+    for (path, key) in [
+        (&new_log, "session/new_params"),
+        (&resume_log, "session/resume_params"),
+    ] {
+        let params = log_lines(path)
+            .into_iter()
+            .find_map(|entry| entry.get(key).cloned())
+            .unwrap_or_else(|| panic!("{key} not logged"));
+        let servers = params["mcpServers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key} lacks mcpServers: {params}"));
+        assert!(
+            servers
+                .iter()
+                .any(|server| server["name"].as_str() == Some("braid-browser")),
+            "{key} must carry braid-browser: {params}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_health_probe_learns_resume_and_fork_caps() {
+    let plain = adapter();
+    assert_eq!(
+        plain.probe_health().await.status,
+        braid_protocol::host::ProviderHealthStatus::Ready
+    );
+    let caps = plain.capabilities();
+    assert!(!caps.supports_session_resume);
+    assert!(!caps.supports_session_fork);
+
+    let full = adapter_with_args(&["--full-caps"]);
+    assert_eq!(
+        full.probe_health().await.status,
+        braid_protocol::host::ProviderHealthStatus::Ready
+    );
+    let caps = full.capabilities();
+    assert!(caps.supports_session_resume);
+    assert!(caps.supports_session_fork);
+}
+
+#[tokio::test]
+async fn acp_rejects_resume_when_agent_did_not_advertise_resume_or_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("resume-unsupported.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx.provider_session_id = Some("existing-acp-session".to_owned());
+    let (tx, _rx) = mpsc::channel(8);
+    let error = adapter()
+        .start_turn(turn_ctx, tx)
+        .await
+        .expect_err("unsupported resume must fail start_turn");
+    assert!(
+        matches!(error, AdapterError::Unsupported(_)),
+        "expected Unsupported, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn acp_maps_non_end_turn_stop_reasons_to_failures() {
+    for (reason, expected_code) in [
+        ("refusal", "refusal"),
+        ("max_tokens", "max_tokens"),
+        ("max_turn_requests", "max_turn_requests"),
+        ("cancelled", "provider_cancelled"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(format!("{reason}.log"));
+        let mut turn_ctx = ctx(dir.path(), &log);
+        turn_ctx
+            .env
+            .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+        turn_ctx
+            .env
+            .push(("FAKE_ACP_STOP_REASON".to_owned(), reason.to_owned()));
+        let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+            "{reason} must not report success: {events:?}"
+        );
+        let code = events.iter().find_map(|event| match event {
+            NormalizedAgentEvent::TurnFailed { error_code, .. } => Some(error_code.as_str()),
+            _ => None,
+        });
+        assert_eq!(code, Some(expected_code), "{reason}: {events:?}");
+    }
+}
+
+#[tokio::test]
+async fn acp_initial_terminal_tool_call_emits_completion_with_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("tool-start-terminal.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_COMPLETE_TOOL_AT_START".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+    let completed = events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id,
+            status,
+            output_preview,
+            exit_code,
+            metadata,
+        } if tool_call_id == "tool-done" => Some((
+            *status,
+            output_preview.clone(),
+            *exit_code,
+            metadata.clone(),
+        )),
+        _ => None,
+    });
+    let (status, preview, exit_code, metadata) =
+        completed.expect("a tool_call already completed at creation must emit ToolCompleted");
+    assert_eq!(status, ToolCallStatus::Completed);
+    assert_eq!(preview.as_deref(), Some("tool finished"));
+    assert_eq!(exit_code, Some(2));
+    let files = metadata.expect("diff metadata").files;
+    assert_eq!(files[0].path, "/tmp/one.txt");
+}
+
+#[tokio::test]
+async fn acp_late_tool_input_emits_tool_input_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("tool-late.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_LATE_TOOL_INPUT".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::ToolInput { tool_call_id, input }
+                if tool_call_id == "tool-late" && input == &json!({ "command": "echo late" })
+        )),
+        "late rawInput must emit ToolInput: {events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NormalizedAgentEvent::ToolCompleted { tool_call_id, exit_code, .. }
+            if tool_call_id == "tool-late" && *exit_code == Some(0)
+    )));
+}
+
+#[tokio::test]
+async fn acp_plan_and_usage_updates_project_to_steps_and_cost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("plan-usage.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_CAPABILITIES".to_owned(), "full".to_owned()));
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_PLAN".to_owned(), "1".to_owned()));
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_USAGE_COST".to_owned(), "1.25".to_owned()));
+    let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NormalizedAgentEvent::ToolStarted { name, .. } if name == "update_plan"
+    )));
+    let todos = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id,
+                metadata: Some(metadata),
+                ..
+            } if tool_call_id.starts_with("plan:") => Some(metadata.todos.clone()),
+            _ => None,
+        })
+        .expect("plan completion with todos");
+    let statuses: Vec<_> = todos.iter().map(|todo| todo.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            braid_protocol::domain::ToolTodoStatus::Completed,
+            braid_protocol::domain::ToolTodoStatus::InProgress,
+            braid_protocol::domain::ToolTodoStatus::Pending,
+        ]
+    );
+
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::TurnCompleted { usage } => usage.clone(),
+            _ => None,
+        })
+        .expect("completed usage");
+    assert_eq!(usage.total_tokens, 15);
+    assert_eq!(usage.cost_usd, Some(1.25));
+}
+
+#[tokio::test]
+async fn acp_handshake_answers_reverse_requests_before_reader_starts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("init-probe.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_INIT_PROBE".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete after a handshake reverse request: {events:?}"
+    );
+    let response = log_lines(&log)
+        .into_iter()
+        .find_map(|entry| entry.get("probe_response").cloned())
+        .expect("handshake reverse request answered");
+    assert_eq!(response.pointer("/error/code"), Some(&json!(-32601)));
+}
+
+#[tokio::test]
+async fn acp_cancel_answers_pending_permission_with_cancelled_outcome() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("cancel-pending.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_HOLD".to_owned(), "1".to_owned()));
+    let acp = adapter();
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = acp.start_turn(turn_ctx, tx).await.expect("start held turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::ApprovalRequested { .. }) => break,
+                Some(_) => {}
+                None => panic!("channel closed before approval request"),
+            }
+        }
+    })
+    .await
+    .expect("approval request should arrive");
+
+    acp.cancel(&handle).await.expect("cancel acp turn");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if log_lines(&log)
+                .iter()
+                .any(|entry| entry.get("permission_outcome").is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled permission outcome should be logged");
+    let outcome = log_lines(&log)
+        .into_iter()
+        .find_map(|entry| entry.get("permission_outcome").cloned())
+        .expect("permission outcome");
+    assert_eq!(outcome, json!({ "outcome": "cancelled" }));
 }

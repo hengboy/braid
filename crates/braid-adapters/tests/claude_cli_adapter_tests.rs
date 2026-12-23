@@ -1522,7 +1522,7 @@ async fn fork_and_rewind_report_unsupported() {
     let cli = adapter(&dir.path().join("unsupported.log"));
     assert!(
         matches!(
-            cli.fork_session("session-fake-claude").await,
+            cli.fork_session("session-fake-claude", dir.path()).await,
             Err(AdapterError::Unsupported(_))
         ),
         "fork_session must report Unsupported"

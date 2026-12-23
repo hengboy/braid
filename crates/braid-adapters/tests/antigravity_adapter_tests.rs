@@ -1,11 +1,18 @@
 //! Behavior tests for the built-in `AntigravityAdapter` against a deterministic fake `agy` CLI.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use braid_adapters::acp::browser_mcp::{
+    self, BrowserMcpAccess, BrowserMcpBinding, BrowserMcpProvider,
+};
 use braid_adapters::antigravity::AntigravityAdapter;
 use braid_core::ports::{
-    NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, SteerInput, TurnContext, TurnHandle,
+    UserInputAnswers,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode,
@@ -37,6 +44,29 @@ fn watchdog_adapter() -> AntigravityAdapter {
         Duration::from_millis(150),
         Duration::from_millis(150),
     )
+}
+
+struct ForkBrowserProvider;
+
+impl BrowserMcpProvider for ForkBrowserProvider {
+    fn issue_access<'a>(
+        &'a self,
+        binding: &'a BrowserMcpBinding,
+    ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
+        let granted = binding.thread_id.is_none();
+        Box::pin(async move {
+            granted.then(|| BrowserMcpAccess {
+                base_url: "http://127.0.0.1:7420".to_owned(),
+                token: "scoped-token".to_owned(),
+                actor: "antigravity".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                thread_id: binding.thread_id.clone(),
+                subagent_id: None,
+                restricted_browser_only: false,
+                session_ids: Vec::new(),
+            })
+        })
+    }
 }
 
 fn failure_code(events: &[NormalizedAgentEvent]) -> Option<&str> {
@@ -399,14 +429,47 @@ async fn antigravity_form_elicitation_surfaces_question_and_returns_answers() {
 async fn antigravity_supports_session_fork_and_merged_active_steering() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("steer.log");
-    let adapter = fake_adapter(Vec::new());
+    let adapter = fake_adapter(vec![(
+        "FAKE_AGY_LOG".to_owned(),
+        log.to_string_lossy().into_owned(),
+    )]);
+    browser_mcp::install_provider(Arc::new(ForkBrowserProvider));
 
-    // First verify fork_session returns a new forked session id.
+    // First verify fork_session returns a new forked session id and runs in the supplied cwd.
     let forked = adapter
-        .fork_session("agy-session-1")
+        .fork_session("agy-session-1", dir.path())
         .await
         .expect("fork session");
+    browser_mcp::clear_provider();
     assert_eq!(forked, "agy-session-1-fork-1");
+    let entries = log_lines(&log);
+    let fork_params = entries
+        .iter()
+        .find_map(|entry| {
+            (entry.get("method").and_then(Value::as_str) == Some("session/fork"))
+                .then(|| entry.get("params").cloned())
+                .flatten()
+        })
+        .expect("fork request logged");
+    assert!(
+        fork_params["mcpServers"]
+            .as_array()
+            .is_some_and(|servers| servers
+                .iter()
+                .any(|server| server["name"].as_str() == Some("braid-browser"))),
+        "fork must carry braid-browser mcpServers: {fork_params}"
+    );
+    let expected_cwd = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    assert!(
+        entries.iter().any(|entry| {
+            entry
+                .get("cwd")
+                .and_then(Value::as_str)
+                .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+                .is_some_and(|cwd| cwd == expected_cwd)
+        }),
+        "fork process must run in the supplied cwd: {entries:?}"
+    );
 
     // Next verify merged steering: superseded prompt's early end_turn acknowledgement must not
     // close the turn before the steered prompt's real completion arrives.
@@ -599,5 +662,37 @@ async fn antigravity_plain_silence_times_out_without_background_work() {
             .iter()
             .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
         "the stalled turn must not complete: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_rejects_unavailable_model_or_effort_instead_of_silent_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = fake_adapter(Vec::new());
+
+    let log = dir.path().join("bad-model.log");
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.model = "not-an-offered-model".to_owned();
+    let (tx, _rx) = mpsc::channel(8);
+    let error = adapter
+        .start_turn(ctx, tx)
+        .await
+        .expect_err("unavailable model must fail start_turn");
+    assert!(
+        matches!(error, AdapterError::Unsupported(_)),
+        "expected Unsupported for unavailable model, got {error:?}"
+    );
+
+    let log = dir.path().join("bad-effort.log");
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.reasoning_effort = Some("impossible".to_owned());
+    let (tx, _rx) = mpsc::channel(8);
+    let error = adapter
+        .start_turn(ctx, tx)
+        .await
+        .expect_err("unavailable effort must fail start_turn");
+    assert!(
+        matches!(error, AdapterError::Unsupported(_)),
+        "expected Unsupported for unavailable effort, got {error:?}"
     );
 }

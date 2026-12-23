@@ -400,7 +400,9 @@ sleep 60
         .with_idle_reap_secs(Duration::from_millis(50));
     // Discovery never starts a child any more, so the fork path is what forces the lazy spawn; its
     // 404 answer is irrelevant, the announced child is alive and registered.
-    let _ = adapter.fork_session("probe").await;
+    let _ = adapter
+        .fork_session("probe", std::path::Path::new("."))
+        .await;
 
     let files: Vec<PathBuf> = std::fs::read_dir(&registry_dir)
         .expect("read registry dir")
@@ -442,7 +444,9 @@ sleep 60
     let adapter2 = OpenCodeAdapter::new()
         .with_executable(&fake_opencode)
         .with_managed_registry_dir(&registry_dir);
-    let _ = adapter2.fork_session("probe").await;
+    let _ = adapter2
+        .fork_session("probe", std::path::Path::new("."))
+        .await;
     let files2: Vec<PathBuf> = std::fs::read_dir(&registry_dir)
         .expect("read registry dir 2")
         .flatten()

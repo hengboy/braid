@@ -1196,6 +1196,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             self.watchdog,
             tx,
             "claude",
+            None,
         );
 
         Ok(TurnHandle {
