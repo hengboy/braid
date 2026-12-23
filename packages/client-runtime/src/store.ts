@@ -3385,7 +3385,7 @@ function compareTurns(left: Turn, right: Turn): number {
 function oldestTurnOrdinal(turns: readonly Turn[]): number | null {
   let oldest: number | null = null;
   for (const turn of turns) {
-    if (turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) {
+    if (isOptimisticTurn(turn)) {
       continue;
     }
     if (oldest === null || turn.ordinal < oldest) {
@@ -3563,23 +3563,23 @@ function reduceSnapshot(
 const OPTIMISTIC_TURN_PREFIX = "optimistic:";
 let optimisticTurnCounter = 0;
 
+/** Whether a turn is a client-local optimistic prompt not yet confirmed by the host. */
+export function isOptimisticTurn(turn: Pick<Turn, "turn_id">): boolean {
+  return turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX);
+}
+
 /** Drops local optimistic prompt placeholders once a real turn arrives. */
 function withoutOptimisticTurns(host: HostState, threadId: string): HostState {
   const key = normalizeThreadKey(threadId);
   const turns = host.turnsByThread[key];
-  if (
-    !turns ||
-    !turns.some((turn) => turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
-  ) {
+  if (!turns?.some(isOptimisticTurn)) {
     return host;
   }
   return {
     ...host,
     turnsByThread: {
       ...host.turnsByThread,
-      [key]: turns.filter(
-        (turn) => !turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX),
-      ),
+      [key]: turns.filter((turn) => !isOptimisticTurn(turn)),
     },
   };
 }

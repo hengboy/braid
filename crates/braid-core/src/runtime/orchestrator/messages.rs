@@ -525,7 +525,7 @@ impl Actor {
             return Ok(None);
         }
         let title = if thread.title.trim().is_empty() || thread.title == super::NEW_THREAD_TITLE {
-            handoff::derive_title(&params.message.text)
+            handoff::derive_prompt_title(&params.message.text)
         } else {
             thread.title.trim().to_owned()
         };
@@ -998,7 +998,7 @@ impl Actor {
             && thread_after.title == super::NEW_THREAD_TITLE
             && !title_is_locked(transaction, &thread.thread_id).await?
         {
-            let derived = handoff::derive_title(&params.message.text);
+            let derived = handoff::derive_prompt_title(&params.message.text);
             if !derived.is_empty() {
                 sqlx::query(
                     "UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?",

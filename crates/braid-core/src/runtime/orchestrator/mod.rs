@@ -96,7 +96,7 @@ mod workspaces;
 /// Lease held by the runtime's own outbox worker.
 const OUTBOX_LEASE: Duration = Duration::from_secs(30);
 /// Placeholder every thread carries until a provider reports or generates a title.
-const NEW_THREAD_TITLE: &str = "New Thread";
+pub(crate) const NEW_THREAD_TITLE: &str = "New Thread";
 /// Retry budget of a title generation.
 const TITLE_RETRIES: u32 = 3;
 /// Retry budget of a generated worktree branch name.

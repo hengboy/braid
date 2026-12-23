@@ -1,4 +1,4 @@
-import { NO_PROJECT_ID } from "@braid/client-runtime";
+import { isOptimisticTurn, NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   Activity,
   CollabRunSummary,
@@ -135,15 +135,16 @@ export function threadDisplayTitle(title: string, t: Translate): string {
  * Whether a thread is still waiting for its first message. Until a native or
  * derived title arrives the host keeps the `New Thread` placeholder, so an idle
  * row that still carries it is a draft that New Thread can resume instead of
- * stacking another empty conversation beside it. Known turns always win over
- * the title, and a row that left idle (error, interruption or another attention
- * state) is never treated as untouched.
+ * stacking another empty conversation beside it. Known host-confirmed turns
+ * always win over the title, while client-local `optimistic:` turns do not count
+ * as a started conversation; a row that left idle (error, interruption or
+ * another attention state) is never treated as untouched.
  */
 export function isUnstartedThread(
   thread: Thread,
   turns?: readonly Turn[],
 ): boolean {
-  if (turns !== undefined && turns.length > 0) {
+  if (turns?.some((turn) => !isOptimisticTurn(turn))) {
     return false;
   }
   const title = thread.title.trim();

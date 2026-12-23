@@ -107,6 +107,79 @@ pub(crate) fn derive_title(text: &str) -> String {
     String::new()
 }
 
+/// Derive a thread title from the first accepted user prompt without asking a model.
+///
+/// The same leading-clause rules as assistant replies run first so ordinary prompts title alike.
+/// When they yield nothing (short, acknowledgment-only or markup-only text), the first usable
+/// line and then the first non-fence line are cleaned of markup and trailing title punctuation,
+/// and a final raw first non-empty line ensures any non-whitespace prompt produces a title. A
+/// candidate equal to the `New Thread` placeholder is unusable and yields a distinct suffixed
+/// title at the last resort so the placeholder is never stored. Whitespace-only text yields an
+/// empty string; the submit path rejects it before reaching this fallback.
+pub(crate) fn derive_prompt_title(text: &str) -> String {
+    if let Some(title) = prompt_title_candidate(&derive_title(text)) {
+        return title;
+    }
+    for line in usable_lines(text) {
+        if let Some(title) = prompt_title_candidate(&clean_prompt_line(&line)) {
+            return title;
+        }
+    }
+    let non_fence_lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"));
+    for line in non_fence_lines {
+        if let Some(title) = prompt_title_candidate(&clean_prompt_line(line)) {
+            return title;
+        }
+    }
+    let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = clean_prompt_line(line);
+    if is_placeholder_title(&collapsed) || is_placeholder_title(&cleaned) {
+        return placeholder_prompt_title();
+    }
+    prompt_title_candidate(&collapsed).unwrap_or_default()
+}
+
+/// Normalize a prompt title candidate, rejecting empty output and the thread placeholder.
+fn prompt_title_candidate(candidate: &str) -> Option<String> {
+    let title = candidate.trim();
+    if title.is_empty() || is_placeholder_title(title) {
+        return None;
+    }
+    Some(title.chars().take(DERIVED_TITLE_CHARS).collect())
+}
+
+/// Whether a title candidate is the host thread placeholder.
+fn is_placeholder_title(title: &str) -> bool {
+    title.trim() == crate::runtime::orchestrator::NEW_THREAD_TITLE
+}
+
+/// Deterministic title used when the prompt itself is the thread placeholder.
+fn placeholder_prompt_title() -> String {
+    format!("{} prompt", crate::runtime::orchestrator::NEW_THREAD_TITLE)
+}
+
+/// Clean one prompt line to a title candidate.
+fn clean_prompt_line(line: &str) -> String {
+    let stripped = strip_markup(line);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_end_matches(is_prompt_trailing_punctuation)
+        .trim()
+        .to_owned()
+}
+
+/// Trailing punctuation removed from a prompt line, keeping brackets and braces that close code.
+fn is_prompt_trailing_punctuation(c: char) -> bool {
+    is_title_trailing_punctuation(c) && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
+}
+
 /// Every line that carries prose rather than a fence, heading, table row or markup separator.
 fn usable_lines(text: &str) -> Vec<String> {
     let mut fenced = false;
@@ -455,7 +528,7 @@ fn fallback_commit_message(diff: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::derive_title;
+    use super::{derive_prompt_title, derive_title};
 
     #[test]
     fn derives_a_chinese_colon_prefixed_claim() {
@@ -520,5 +593,57 @@ mod tests {
             "好的方法能解决这个问题"
         );
         assert_eq!(derive_title("Donegal is a county"), "Donegal is a county");
+    }
+
+    #[test]
+    fn prompt_title_derives_short_english_and_chinese_prompts() {
+        assert_eq!(derive_prompt_title("hi"), "hi");
+        assert_eq!(derive_prompt_title("测试"), "测试");
+    }
+
+    #[test]
+    fn prompt_title_keeps_acknowledgment_only_and_short_prompts() {
+        assert_eq!(derive_prompt_title("OK"), "OK");
+        assert_eq!(derive_prompt_title("Sure."), "Sure");
+        assert_eq!(derive_prompt_title("好的"), "好的");
+    }
+
+    #[test]
+    fn prompt_title_falls_back_for_code_and_markup_only_prompts() {
+        assert_eq!(
+            derive_prompt_title("```rust\nfn main() {}\n```"),
+            "fn main() {}"
+        );
+        assert_eq!(derive_prompt_title("```\ncode only\n```"), "code only");
+        assert_eq!(derive_prompt_title("---\n***"), "---");
+        assert_eq!(derive_prompt_title("**hi**"), "hi");
+    }
+
+    #[test]
+    fn prompt_title_never_returns_the_placeholder() {
+        for input in [
+            "New Thread",
+            "New Thread.",
+            "**New Thread**",
+            "- New Thread",
+            "1. New Thread",
+        ] {
+            let title = derive_prompt_title(input);
+            assert!(
+                !title.is_empty(),
+                "placeholder variant {input:?} must yield a title"
+            );
+            assert_ne!(
+                title, "New Thread",
+                "placeholder variant {input:?} must not yield the placeholder"
+            );
+            assert_eq!(title, "New Thread prompt");
+        }
+    }
+
+    #[test]
+    fn prompt_title_is_empty_for_whitespace_only_text() {
+        assert_eq!(derive_prompt_title(""), "");
+        assert_eq!(derive_prompt_title("   \n\t"), "");
     }
 }

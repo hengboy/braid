@@ -599,6 +599,10 @@ describe("unstarted conversation classification", () => {
     return thread("draft", "proj-a", { title: "", ...overrides });
   }
 
+  function optimisticTurn(): Turn {
+    return { ...turn(), turn_id: "optimistic:1" };
+  }
+
   it("treats an untitled idle row without turns as unstarted", () => {
     expect(isUnstartedThread(draft())).toBe(true);
     expect(isUnstartedThread(draft(), [])).toBe(true);
@@ -617,6 +621,7 @@ describe("unstarted conversation classification", () => {
   it("never treats a titled, non-idle or turned row as unstarted", () => {
     expect(isUnstartedThread(thread("titled", "proj-a"))).toBe(false);
     expect(isUnstartedThread(draft(), [turn()])).toBe(false);
+    expect(isUnstartedThread(draft(), [optimisticTurn(), turn()])).toBe(false);
     for (const status of [
       "preparing",
       "working",
@@ -627,6 +632,46 @@ describe("unstarted conversation classification", () => {
     ] satisfies ThreadStatus[]) {
       expect(isUnstartedThread(draft({ status }))).toBe(false);
     }
+  });
+
+  it("ignores client-local optimistic turns when classifying a draft", () => {
+    expect(isUnstartedThread(draft(), [optimisticTurn()])).toBe(true);
+    expect(
+      isUnstartedThread(draft({ title: "New Thread" }), [optimisticTurn()]),
+    ).toBe(true);
+
+    const projects = [
+      project("proj-draft", "Draft Only"),
+      project("proj-a", "Alpha"),
+    ];
+    const optimisticDraft = thread("draft", "proj-draft", {
+      title: "New Thread",
+    });
+    const started = thread("started", "proj-a", { title: "Started" });
+    const hidden = buildProjectGroups(
+      projects,
+      [optimisticDraft, started],
+      undefined,
+      undefined,
+      undefined,
+      { draft: [optimisticTurn()] },
+    );
+    expect(hidden.groups.map((group) => group.projectId)).toEqual(["proj-a"]);
+    expect(ids(at(hidden.groups, 0).threads)).toEqual(["started"]);
+
+    const revealed = buildProjectGroups(
+      projects,
+      [optimisticDraft, started],
+      undefined,
+      undefined,
+      undefined,
+      { draft: [optimisticTurn(), turn()] },
+    );
+    expect(revealed.groups.map((group) => group.projectId)).toEqual([
+      "proj-draft",
+      "proj-a",
+    ]);
+    expect(ids(at(revealed.groups, 0).threads)).toEqual(["draft"]);
   });
 
   it("lets a known empty turn list confirm the draft and a known turn list deny it", () => {
