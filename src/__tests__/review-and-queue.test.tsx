@@ -1631,6 +1631,153 @@ describe("review workbench, queue and attachments", () => {
     }
   });
 
+  it("returns a thread left at the bottom to its newest output after it grew while away", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const first = [
+        turnFixture({
+          thread_id: "thread-grow-a",
+          turn_id: "grow-a-1",
+          user_message: { text: "first grow prompt", attachments: [] },
+        }),
+        turnFixture({
+          thread_id: "thread-grow-a",
+          turn_id: "grow-a-2",
+          ordinal: 2,
+          created_at: 2,
+          user_message: { text: "second grow prompt", attachments: [] },
+        }),
+      ];
+      const other = [
+        turnFixture({
+          thread_id: "thread-grow-b",
+          turn_id: "grow-b-1",
+          user_message: { text: "other grow prompt", attachments: [] },
+        }),
+      ];
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-grow-a"
+          scrollToBottomRequest={0}
+          turns={first}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      let scrollHeight = 1000;
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        get: () => scrollHeight,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+      timeline.scrollTop = 700;
+      fireEvent.scroll(timeline);
+
+      // The next thread's taller rows replace the scroller's content in the
+      // same commit that leaves the first thread.
+      scrollHeight = 2000;
+      rerender(
+        <Timeline
+          threadId="thread-grow-b"
+          scrollToBottomRequest={0}
+          turns={other}
+        />,
+      );
+      expect(timeline.scrollTop).toBe(1700);
+
+      // The first thread gained output while it was away; coming back to a
+      // thread the reader left at the bottom must land on its newest row, not
+      // the stale offset the next thread's rows made look like a mid-scroll
+      // position.
+      scrollHeight = 2200;
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-grow-a"
+          scrollToBottomRequest={0}
+          turns={[
+            ...first,
+            turnFixture({
+              thread_id: "thread-grow-a",
+              turn_id: "grow-a-3",
+              ordinal: 3,
+              created_at: 3,
+              user_message: { text: "third grow prompt", attachments: [] },
+            }),
+          ]}
+        />,
+      );
+      expect(calls.length).toBeGreaterThan(0);
+      expect(
+        calls.at(-1)?.behavior,
+        "a thread left at the bottom restores to its end instantly",
+      ).toBe("auto");
+      expect(timeline.scrollTop).toBe(1900);
+    } finally {
+      restore();
+    }
+  });
+
+  it("restores a visited thread after switching through an unloaded thread", () => {
+    const { calls, restore } = stubScrollTo();
+    try {
+      const turns = Array.from({ length: 10 }, (_, index) =>
+        turnFixture({
+          thread_id: "thread-visit-a",
+          turn_id: `visit-a-${index + 1}`,
+          ordinal: index + 1,
+          created_at: index + 1,
+          user_message: { text: `visit prompt ${index}`, attachments: [] },
+        }),
+      );
+      const { rerender } = render(
+        <Timeline
+          threadId="thread-visit-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      const timeline = screen.getByTestId("virtual-timeline-scroll");
+      Object.defineProperty(timeline, "scrollHeight", {
+        configurable: true,
+        value: 3000,
+      });
+      Object.defineProperty(timeline, "clientHeight", {
+        configurable: true,
+        value: 300,
+      });
+      timeline.scrollTop = 2700;
+      fireEvent.scroll(timeline);
+
+      // Switching to a thread whose turns have not hydrated clears the
+      // content, which lets the browser clamp the viewport to the top.
+      rerender(
+        <Timeline
+          threadId="thread-visit-b"
+          scrollToBottomRequest={0}
+          turns={[]}
+        />,
+      );
+      timeline.scrollTop = 0;
+      fireEvent.scroll(timeline);
+      calls.length = 0;
+      rerender(
+        <Timeline
+          threadId="thread-visit-a"
+          scrollToBottomRequest={0}
+          turns={turns}
+        />,
+      );
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.at(-1)?.behavior).toBe("auto");
+      expect(timeline.scrollTop).toBe(2700);
+    } finally {
+      restore();
+    }
+  });
+
   it("restores a thread's own position when the reader comes back", () => {
     const { calls, restore } = stubScrollTo();
     try {

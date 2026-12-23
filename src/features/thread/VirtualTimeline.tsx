@@ -1080,13 +1080,20 @@ export function VirtualTimeline({
    */
   const revealKey = `${threadId ?? ""}:${scrollToBottomRequest}`;
   const lastRevealKeyRef = useRef<string | null>(null);
+  const activeThreadRef = useRef<string | null>(null);
   const restoredThreadRef = useRef<string | null>(null);
   const scrollMemoriesRef = useRef(new Map<string, TimelineScrollMemory>());
   useEffect(() => {
+    const key = threadId ?? "";
+    if (activeThreadRef.current !== key) {
+      activeThreadRef.current = key;
+      // A thread with no rows yet still counts as a switch, so returning to a
+      // visited thread before it hydrates must restore it instead of skipping.
+      restoredThreadRef.current = null;
+    }
     if (rows.length === 0) {
       return;
     }
-    const key = threadId ?? "";
     if (restoredThreadRef.current !== key) {
       restoredThreadRef.current = key;
       // A glide the previous conversation started can still be animating; it
@@ -1120,11 +1127,10 @@ export function VirtualTimeline({
 
   /**
    * Records where the reader leaves each thread so the restore above can put
-   * them back. It runs once on thread switch instead of subscribing to every
-   * scroll event: calling `virtualizer.isAtEnd` per frame rebuilt measurements
-   * and stalled the main thread while large rows were on screen. Reading the
-   * scroller's own height and offset at leave time is equivalent to the end
-   * band check and costs nothing during scrolling.
+   * them back. Reading the scroller's own heights on its scroll events keeps
+   * the capture cheap (no measurement-backed `isAtEnd` call per frame) and
+   * bound to the thread that owned those heights, before the next thread's
+   * rows replace them; a leave-time read would see the next thread's content.
    */
   useEffect(() => {
     const element = scrollRef.current;
@@ -1132,7 +1138,7 @@ export function VirtualTimeline({
       return;
     }
     const key = threadId ?? "";
-    return () => {
+    const remember = () => {
       if (restoredThreadRef.current !== key) {
         return;
       }
@@ -1145,6 +1151,10 @@ export function VirtualTimeline({
           ? { kind: "end" }
           : { kind: "offset", offset },
       );
+    };
+    element.addEventListener("scroll", remember, { passive: true });
+    return () => {
+      element.removeEventListener("scroll", remember);
     };
   }, [threadId]);
 
