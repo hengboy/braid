@@ -2852,16 +2852,29 @@ describe("provider update chrome", () => {
 
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
+    expect(dialog.style.width).toBe("376px");
     const codexRow = providerRow(dialog, "codex");
-    expect(codexRow).toHaveTextContent("1.0.0");
-    expect(codexRow).toHaveTextContent("2.0.0");
-    expect(codexRow).toHaveTextContent("Update available");
+    expect(codexRow).toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(codexRow).not.toHaveTextContent("Update available");
     expect(
-      within(codexRow).getByRole("button", { name: "Update Codex" }),
+      within(dialog).queryByText("Update available"),
+    ).not.toBeInTheDocument();
+    const updateCodex = within(codexRow).getByRole("button", {
+      name: "Update Codex",
+    });
+    expect(updateCodex).toBeInTheDocument();
+    expect(updateCodex).toHaveClass("bg-accent");
+    const claudeRow = providerRow(dialog, "claude");
+    expect(claudeRow).toHaveTextContent("v2.0.0");
+    expect(claudeRow).not.toHaveTextContent("Up to date");
+    expect(
+      within(claudeRow).getByRole("img", { name: "Up to date" }),
     ).toBeInTheDocument();
-    expect(providerRow(dialog, "claude")).toHaveTextContent("Up to date");
     expect(
-      within(dialog).getByRole("button", { name: "Update all (1)" }),
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "Check for updates" }),
     ).toBeInTheDocument();
   });
 
@@ -2919,7 +2932,12 @@ describe("provider update chrome", () => {
     );
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
-    expect(providerRow(dialog, "codex")).toHaveTextContent("Up to date");
+    const codexRow = providerRow(dialog, "codex");
+    expect(codexRow).toHaveTextContent("v2.0.0");
+    expect(
+      within(codexRow).getByRole("img", { name: "Up to date" }),
+    ).toBeInTheDocument();
+    expect(codexRow).not.toHaveTextContent("Up to date");
   });
 
   it("renders compact update cards with agent brand marks", async () => {
@@ -2948,8 +2966,12 @@ describe("provider update chrome", () => {
     );
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
 
-    expect(dialog.className).toContain("p-1.5");
-    expect(dialog.className).toContain("gap-1.5");
+    expect(dialog.style.width).toBe("376px");
+    expect(dialog.className).toContain("rounded-card");
+    expect(dialog.className).toContain("border-border-strong");
+    expect(dialog.className).toContain("bg-surface-raised");
+    expect(dialog.className).toContain("max-h-[480px]");
+    expect(dialog.querySelector(".overflow-y-auto")).not.toBeNull();
     expect(
       within(dialog).queryByText("Official CLI install command"),
     ).toBeNull();
@@ -2957,13 +2979,35 @@ describe("provider update chrome", () => {
     const codexRow = providerRow(dialog, "codex");
     expect(codexRow.className).toContain("px-2");
     expect(codexRow.className).toContain("py-1.5");
+    expect(codexRow.className).toContain("transition-colors");
+    expect(codexRow.className).toContain("hover:bg-surface-muted");
     expect(codexRow).toHaveTextContent("v1.0.0 → v2.0.0");
-    expect(codexRow.firstElementChild?.className).toContain("items-center");
+    const rowLine = codexRow.firstElementChild as HTMLElement;
+    expect(rowLine).toHaveClass("flex", "min-h-7", "items-center", "gap-2.5");
+    const name = within(codexRow).getByText("Codex");
+    expect(name).toHaveClass(
+      "shrink-0",
+      "whitespace-nowrap",
+      "text-[13px]",
+      "font-medium",
+    );
+    const versionLine = name.parentElement?.querySelector("span:last-child");
+    expect(versionLine).toHaveClass(
+      "flex",
+      "min-w-0",
+      "flex-1",
+      "flex-wrap",
+      "font-mono",
+      "tabular-nums",
+    );
+    expect(within(dialog).queryByText("Update available")).toBeNull();
+    expect(within(dialog).queryByText("Up to date")).toBeNull();
     const codexLogo = codexRow.querySelector("[data-agent-logo]");
     expect(codexLogo).not.toBeNull();
     expect(codexLogo).toHaveAttribute("data-agent-logo", "codex");
     expect(codexLogo).toHaveAttribute("aria-hidden", "true");
     expect(codexLogo).toHaveClass("size-5");
+    expect(codexLogo?.parentElement).toHaveClass("size-6");
 
     const opencodeLogo = providerRow(dialog, "opencode").querySelector(
       "[data-agent-logo]",
@@ -2999,14 +3043,25 @@ describe("provider update chrome", () => {
       }),
     );
     await waitFor(() =>
-      expect(providerRow(dialog, "codex")).toHaveTextContent("Failed"),
+      expect(
+        within(providerRow(dialog, "codex")).getByRole("alert"),
+      ).toHaveTextContent("error: npm ERR! code EACCES"),
     );
     const row = providerRow(dialog, "codex");
+    expect(row).toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(row).not.toHaveTextContent("Failed");
     expect(within(row).getByRole("alert")).toHaveTextContent(
       "error: npm ERR! code EACCES",
     );
+    expect(
+      within(row).queryByRole("button", { name: "Update Codex" }),
+    ).toBeNull();
     const retry = within(row).getByRole("button", { name: "Retry Codex" });
+    expect(retry).toHaveClass("underline");
     expect(retry).toBeEnabled();
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
     await user.click(retry);
     await waitFor(() =>
       expect(dispatched(client, "provider_update_start")).toHaveLength(2),
@@ -3071,14 +3126,29 @@ describe("provider update chrome", () => {
 
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
-    expect(providerRow(dialog, "codex")).toHaveTextContent("Up to date");
-    expect(providerRow(dialog, "claude")).toHaveTextContent("Unknown");
+    const codexRow = providerRow(dialog, "codex");
+    expect(codexRow).toHaveTextContent("v2.0.0");
+    expect(codexRow).not.toHaveTextContent("Up to date");
+    expect(
+      within(codexRow).getByRole("img", { name: "Up to date" }),
+    ).toBeInTheDocument();
+    const claudeRow = providerRow(dialog, "claude");
+    expect(claudeRow).toHaveTextContent("Version unavailable");
+    expect(claudeRow).not.toHaveTextContent("Unknown");
     expect(dialog.querySelector('[data-provider-id="acp-custom"]')).toBeNull();
-    const buttons = within(dialog).getAllByRole("button");
-    expect(buttons[buttons.length - 1]).toHaveTextContent("Check all updates");
+    expect(
+      within(dialog).queryByRole("button", { name: "Check all updates" }),
+    ).toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "Check for updates" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Update" })).toBeNull();
   });
 
-  it("reports a failed check as unknown and keeps the footer usable", async () => {
+  it("reports a failed check as unknown and keeps the header refresh usable", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, {
@@ -3106,6 +3176,13 @@ describe("provider update chrome", () => {
     const updates = await screen.findByRole("dialog", { name: "Updates" });
     expect(within(updates).getByRole("alert")).toHaveTextContent(
       "500 provider check failed",
+    );
+    expect(
+      within(updates).getByRole("button", { name: "Check for updates" }),
+    ).toBeInTheDocument();
+    await user.click(within(updates).getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(2),
     );
     await user.click(
       within(updates).getByRole("button", { name: "Close updates" }),
@@ -3339,23 +3416,40 @@ describe("provider update chrome", () => {
       expect(dispatched(client, "provider_update_start")).toHaveLength(1),
     );
     let row = providerRow(dialog, "codex");
-    expect(row).toHaveTextContent("Updating");
+    expect(row).toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(row).toHaveTextContent("Updating…");
+    expect(row.querySelector('[data-status-ring="loading"]')).not.toBeNull();
     expect(
-      within(row).getByRole("button", { name: "Updating…" }),
-    ).toBeDisabled();
+      within(row).queryByRole("button", { name: "Update Codex" }),
+    ).toBeNull();
+    expect(within(row).queryByRole("button", { name: "Updating…" })).toBeNull();
 
     statusResult.resolve({
       ...job("succeeded", "ok"),
       restart_advisory: "Restart Codex to use the new CLI.",
     });
     await waitFor(() =>
-      expect(providerRow(dialog, "codex")).toHaveTextContent("Updated"),
+      expect(providerRow(dialog, "codex")).toHaveTextContent(
+        "Restart Codex to use the new CLI.",
+      ),
     );
     row = providerRow(dialog, "codex");
-    expect(row).toHaveTextContent("2.0.0 (Up to date)");
-    expect(row).toHaveTextContent("Restart Codex to use the new CLI.");
+    expect(row).toHaveTextContent("v2.0.0");
+    expect(row).not.toHaveTextContent("v1.0.0");
+    expect(row).not.toHaveTextContent("Updated");
+    expect(row).not.toHaveTextContent("Up to date");
+    const check = within(row).getByRole("img", { name: "Up to date" });
+    const actionGroup = check.parentElement as HTMLElement;
+    expect(actionGroup).toHaveTextContent("Restart Codex to use the new CLI.");
+    expect(actionGroup.firstElementChild).toHaveTextContent(
+      "Restart Codex to use the new CLI.",
+    );
+    expect(actionGroup.lastElementChild).toBe(check);
     expect(
       within(row).queryByRole("button", { name: "Update Codex" }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
     ).toBeNull();
     await waitFor(() =>
       expect(trigger).toHaveAttribute("title", "All updates up to date"),
@@ -3419,20 +3513,43 @@ describe("provider update chrome", () => {
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
     const appRow = within(dialog).getByTestId("update-center-app");
-    expect(appRow.className).toContain("py-1.5");
+    expect(appRow.className).toContain("rounded-md");
+    expect(appRow.className).toContain("border-border");
+    expect(appRow.className).toContain("bg-surface");
+    expect(appRow.className).toContain("p-2");
+    expect(within(dialog).queryByText("Braid app")).toBeNull();
+    expect(within(appRow).getByText("Braid desktop")).toBeInTheDocument();
     const appMark = appRow.querySelector("[data-brand-mark]");
     expect(appMark).not.toBeNull();
     expect(appMark).toHaveClass("size-5");
+    expect(appMark?.parentElement).toHaveClass("size-6");
     expect(appRow).toHaveTextContent("v0.8.4 → v0.9.0");
-    expect(
-      within(appRow).getByRole("button", { name: "Install update" }),
-    ).toBeInTheDocument();
-    const footerButton = () => {
-      const buttons = within(dialog).getAllByRole("button");
-      return buttons[buttons.length - 1];
-    };
-    expect(footerButton()).toHaveTextContent("Update all (3)");
+    const appUpdateButton = within(appRow).getByRole("button", {
+      name: "Update Braid desktop",
+    });
+    expect(appUpdateButton).toHaveTextContent("Update");
+    expect(appUpdateButton).not.toHaveClass("bg-accent");
+    expect(appUpdateButton.className).toContain("border-border");
+    const codexUpdate = within(providerRow(dialog, "codex")).getByRole(
+      "button",
+      { name: "Update Codex" },
+    );
+    const claudeUpdate = within(providerRow(dialog, "claude")).getByRole(
+      "button",
+      { name: "Update Claude Code" },
+    );
+    expect(codexUpdate).not.toHaveClass("bg-accent");
+    expect(claudeUpdate).not.toHaveClass("bg-accent");
+    expect(codexUpdate.className).toContain("border-border");
+    expect(claudeUpdate.className).toContain("border-border");
+    const footerButton = () =>
+      within(dialog).getByRole("button", { name: "Update all 3" });
+    expect(footerButton()).toHaveTextContent("Update all");
+    expect(footerButton()).toHaveTextContent("3");
     await user.click(footerButton());
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
 
     await waitFor(() =>
       expect(platformHarness.downloadAndInstallAppUpdate).toHaveBeenCalledTimes(
@@ -3467,37 +3584,56 @@ describe("provider update chrome", () => {
       job_id: "job-claude",
       provider_id: "claude",
     });
+    await waitFor(() =>
+      expect(providerRow(dialog, "codex")).toHaveTextContent(
+        "Takes effect in new sessions",
+      ),
+    );
+    const updatedCodex = providerRow(dialog, "codex");
+    expect(updatedCodex).toHaveTextContent("v2.0.0");
+    expect(
+      within(updatedCodex).getByRole("img", { name: "Up to date" }),
+    ).toBeInTheDocument();
 
     download.resolve();
     await waitFor(() =>
-      expect(within(dialog).getByTestId("update-center-app")).toHaveTextContent(
-        "Restart needed",
-      ),
+      expect(
+        within(within(dialog).getByTestId("update-center-app")).getByRole(
+          "button",
+          { name: "Restart Braid" },
+        ),
+      ).toBeInTheDocument(),
     );
+    const restartedAppRow = within(dialog).getByTestId("update-center-app");
+    expect(restartedAppRow).toHaveTextContent("v0.8.4 → v0.9.0");
+    expect(restartedAppRow).not.toHaveTextContent("Restart needed");
     expect(
-      within(appRow).getByRole("button", { name: "Restart Braid" }),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(footerButton()).toHaveTextContent("Restart Braid"),
-    );
-    const headerRefresh = within(dialog).getAllByRole("button", {
-      name: "Check all updates",
-    })[0];
+      within(dialog).queryByText("Restart Braid to finish installing."),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
+    const headerRefresh = within(dialog).getByRole("button", {
+      name: "Check for updates",
+    });
     await waitFor(() => expect(headerRefresh).toBeEnabled());
     await user.click(headerRefresh);
     await waitFor(() =>
       expect(dispatched(client, "provider_update_check")).toHaveLength(2),
     );
     await waitFor(() => expect(headerRefresh).toBeEnabled());
-    expect(within(dialog).getByTestId("update-center-app")).toHaveTextContent(
-      "Restart needed",
-    );
+    const recheckedAppRow = within(dialog).getByTestId("update-center-app");
+    expect(recheckedAppRow).toHaveTextContent("v0.8.4 → v0.9.0");
     expect(
-      within(appRow).getByRole("button", { name: "Restart Braid" }),
+      within(recheckedAppRow).getByRole("button", { name: "Restart Braid" }),
     ).toBeInTheDocument();
-    expect(footerButton()).toHaveTextContent("Restart Braid");
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
     expect(platformHarness.checkAppUpdate).toHaveBeenCalledTimes(1);
-    await user.click(footerButton());
+    await user.click(
+      within(recheckedAppRow).getByRole("button", { name: "Restart Braid" }),
+    );
     await waitFor(() =>
       expect(platformHarness.relaunchApp).toHaveBeenCalledTimes(1),
     );
@@ -3523,9 +3659,15 @@ describe("provider update chrome", () => {
     );
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
-    const headerRefresh = within(dialog).getAllByRole("button", {
-      name: "Check all updates",
-    })[0];
+    expect(
+      within(dialog).getAllByRole("button", { name: "Check for updates" }),
+    ).toHaveLength(1);
+    expect(
+      within(dialog).queryByRole("button", { name: "Check all updates" }),
+    ).toBeNull();
+    const headerRefresh = within(dialog).getByRole("button", {
+      name: "Check for updates",
+    });
     expect(headerRefresh).toBeEnabled();
     await user.click(headerRefresh);
     await waitFor(() =>
@@ -3565,16 +3707,33 @@ describe("provider update chrome", () => {
         name: "Update Codex",
       });
     expect(updateButton()).toBeEnabled();
-    const headerRefresh = within(dialog).getAllByRole("button", {
-      name: "Check all updates",
-    })[0];
+    const headerRefresh = within(dialog).getByRole("button", {
+      name: "Check for updates",
+    });
     await user.click(headerRefresh);
     await waitFor(() =>
       expect(dispatched(client, "provider_update_check")).toHaveLength(2),
     );
-    await waitFor(() => expect(updateButton()).toBeDisabled());
+    await waitFor(() =>
+      expect(
+        within(providerRow(dialog, "codex")).queryByRole("button", {
+          name: "Update Codex",
+        }),
+      ).toBeNull(),
+    );
+    const checkingRow = providerRow(dialog, "codex");
+    expect(checkingRow.querySelector(".braid-skeleton")).not.toBeNull();
+    expect(checkingRow).not.toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(headerRefresh).toBeDisabled();
+    expect(
+      within(dialog).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
     pending.resolve({ providers: [behind("codex")] });
     await waitFor(() => expect(updateButton()).toBeEnabled());
+    expect(
+      providerRow(dialog, "codex").querySelector(".braid-skeleton"),
+    ).toBeNull();
+    expect(headerRefresh).toBeEnabled();
   });
 
   it("treats an available row without a confirmed command as unknown", async () => {
@@ -3617,8 +3776,12 @@ describe("provider update chrome", () => {
     expect(
       within(row).queryByRole("button", { name: "Update Codex" }),
     ).toBeNull();
-    const buttons = within(dialog).getAllByRole("button");
-    expect(buttons[buttons.length - 1]).toHaveTextContent("Check all updates");
+    expect(
+      within(dialog).queryByRole("button", { name: "Check all updates" }),
+    ).toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "Check for updates" }),
+    ).toBeInTheDocument();
     expect(
       within(dialog).queryByRole("button", { name: /Update all/ }),
     ).toBeNull();
@@ -3721,8 +3884,15 @@ describe("provider update chrome", () => {
       }),
     );
     await waitFor(() =>
-      expect(providerRow(dialog, "codex")).toHaveTextContent("Updated"),
+      expect(providerRow(dialog, "codex")).toHaveTextContent(
+        "Takes effect in new sessions",
+      ),
     );
+    const updated = providerRow(dialog, "codex");
+    expect(updated).toHaveTextContent("v2.0.0");
+    expect(
+      within(updated).getByRole("img", { name: "Up to date" }),
+    ).toBeInTheDocument();
     await user.click(
       within(dialog).getByRole("button", { name: "Close updates" }),
     );
@@ -3754,12 +3924,21 @@ describe("provider update chrome", () => {
     await user.click(trigger);
     const reopened = await screen.findByRole("dialog", { name: "Updates" });
     const row = providerRow(reopened, "codex");
-    await waitFor(() => expect(row).toHaveTextContent("Update available"));
+    await waitFor(() =>
+      expect(
+        within(row).getByRole("button", { name: "Update Codex" }),
+      ).toBeInTheDocument(),
+    );
+    expect(row).toHaveTextContent("v1.0.0 → v2.0.0");
+    expect(row).not.toHaveTextContent("Takes effect in new sessions");
+    expect(row).not.toHaveTextContent("Update available");
+    const updateButton = within(row).getByRole("button", {
+      name: "Update Codex",
+    });
+    expect(updateButton).toHaveClass("bg-accent");
     expect(
-      within(row).getByRole("button", { name: "Update Codex" }),
-    ).toBeInTheDocument();
-    const buttons = within(reopened).getAllByRole("button");
-    expect(buttons[buttons.length - 1]).toHaveTextContent("Update all (1)");
+      within(reopened).queryByRole("button", { name: /Update all/ }),
+    ).toBeNull();
   });
 
   it("re-checks the Braid app from the update center header", async () => {
@@ -3787,9 +3966,13 @@ describe("provider update chrome", () => {
     );
     await user.click(trigger);
     const dialog = await screen.findByRole("dialog", { name: "Updates" });
-    const headerRefresh = within(dialog).getAllByRole("button", {
-      name: "Check all updates",
-    })[0];
+    const appRow = within(dialog).getByTestId("update-center-app");
+    expect(appRow).toHaveTextContent("Up to date");
+    const appCheck = within(appRow).getByRole("img", { name: "Up to date" });
+    expect(appRow.firstElementChild?.lastElementChild).toBe(appCheck);
+    const headerRefresh = within(dialog).getByRole("button", {
+      name: "Check for updates",
+    });
     await waitFor(() => expect(headerRefresh).toBeEnabled());
     await user.click(headerRefresh);
     await waitFor(() =>

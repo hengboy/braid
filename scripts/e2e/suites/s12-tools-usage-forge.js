@@ -549,7 +549,7 @@ export default defineSuite({
               await dialog
                 .locator("header")
                 .getByRole("button", {
-                  name: "Check all updates",
+                  name: "Check for updates",
                   exact: true,
                 })
                 .isVisible(),

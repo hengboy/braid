@@ -16,12 +16,15 @@ export const zhHosts: Record<string, string> = {
   "Add a remote host to reach another Braid workspace from this desktop app.":
     "添加远程主机，从此桌面应用访问另一个 Braid 工作区。",
   "Agent providers installed on this host.": "此主机上安装的代理服务商。",
+  "Agent tools": "Agent 工具",
   "Alert sound": "提示音",
   "All available models are already in your favorites.":
     "所有可用模型都已在收藏中。",
+  "All updates up to date": "全部已是最新",
   "Allow file edits without asking.": "允许直接编辑文件，无需询问。",
   "Allow tool actions without asking, with workspace safeguards.":
     "允许直接执行工具操作，无需询问，并保留工作区保护措施。",
+  "An update failed": "有更新失败",
   "Another provider update is already running (busy).":
     "另一个服务商更新已在运行（忙碌）。",
   Appearance: "外观",
@@ -39,6 +42,7 @@ export const zhHosts: Record<string, string> = {
   "Banner + sound": "横幅 + 声音",
   "Banner, silent": "横幅，静音",
   "Base URL": "基础 URL",
+  "Braid desktop": "Braid 桌面端",
   "Braid is up to date": "Braid 已是最新版本",
   "Braid updates": "Braid 更新",
   "Braid {version} is available": "Braid {version} 可用",
@@ -60,6 +64,7 @@ export const zhHosts: Record<string, string> = {
   Close: "关闭",
   "Close approval reminders": "关闭审批提醒",
   "Close settings": "关闭设置",
+  "Close updates": "关闭更新",
   "Collapse sidebar": "折叠侧边栏",
   "Command palette": "命令面板",
   Commands: "命令",
@@ -167,6 +172,8 @@ export const zhHosts: Record<string, string> = {
   "New drafts start in this mode. You can change it per thread before sending.":
     "新草稿会以此模式启动。发送前可在每个会话中更改。",
   "New thread": "新会话",
+  "No agent tools are available on this host.":
+    "这台主机还没有可更新的 Agent 工具",
   "No favorite models yet. Pick one below to pin it in the composer model picker.":
     "还没有收藏模型。从下方选择一个，固定到编辑器的模型选择器中。",
   "No models are available on this host.": "此主机上没有可用模型。",
@@ -177,6 +184,7 @@ export const zhHosts: Record<string, string> = {
   "No remote host selected.": "未选择远程主机。",
   "No remote hosts yet.": "还没有远程主机。",
   "No results": "无结果",
+  "Not checked": "未检查",
   Notifications: "通知",
   Offline: "离线",
   "Only post banners when the window is in the background.":
@@ -239,6 +247,7 @@ export const zhHosts: Record<string, string> = {
   "Reset to default": "重置为默认",
   "Restart Braid": "重启 Braid",
   "Restart Braid to finish installing.": "重启 Braid 以完成安装。",
+  "Restart Braid to finish update": "重启 Braid 以完成更新",
   Revoke: "撤销",
   "Revoke device": "撤销设备",
   "Revoke {name}": "撤销 {name}",
@@ -248,6 +257,7 @@ export const zhHosts: Record<string, string> = {
   "Revoked devices": "已撤销设备",
   "Revoked {date}": "已于 {date} 撤销",
   Retry: "重试",
+  "Retry {name}": "重试 {name}",
   Running: "运行中",
   Save: "保存",
   "Save failed": "保存失败",
@@ -282,6 +292,7 @@ export const zhHosts: Record<string, string> = {
   "Switch to {name}": "切换到 {name}",
   System: "系统",
   "System follows your computer's appearance setting.": "跟随系统的外观设置。",
+  "Takes effect in new sessions": "新会话生效",
   "That key cannot be bound. Try a letter, digit or symbol.":
     "无法绑定该按键。请尝试字母、数字或符号。",
   "The host runs exactly the displayed command and verifies the fetched version afterwards.":
@@ -319,13 +330,21 @@ export const zhHosts: Record<string, string> = {
   Unknown: "未知",
   Unsupported: "不支持",
   "Up to date": "已是最新",
+  Update: "更新",
+  "Update Braid desktop": "更新 Braid 桌面端",
+  "Update all": "全部更新",
+  "Update all {count}": "全部更新 {count} 项",
   "Update available": "有可用更新",
+  "Update failed.": "更新失败。",
   "Update output": "更新输出",
   "Update {name}": "更新 {name}",
   "Update {name} with this command?": "使用以下命令更新 {name}？",
+  "Updating…": "更新中…",
+  Updates: "更新",
   "Upgrade this host to match the workbench version.":
     "升级此主机以匹配工作台版本。",
   Usage: "用量",
+  "Version unavailable": "版本不可用",
   "Version, desktop updates and a redacted support bundle.":
     "版本、桌面更新与已脱敏的支持包。",
   "When Braid notifies you": "Braid 通知时机",
@@ -480,6 +499,7 @@ export const zhHosts: Record<string, string> = {
   "{count} setup": "{count} Setup",
   "{count} shared": "{count} 共享",
   "{count} update available": "{count} 个可更新",
+  "{count} updates available": "{count} 个可更新",
   "{current} / {total} up to date": "{current} / {total} 已是最新",
   "{enabled} / {total} enabled": "{enabled} / {total} 已开启",
   Network: "网络",
