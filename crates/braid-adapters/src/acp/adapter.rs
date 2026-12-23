@@ -19,10 +19,14 @@ use braid_protocol::host::{
 };
 use tokio::sync::mpsc;
 
+use crate::acp::browser_mcp::{self, BrowserMcpBinding};
 use crate::executable;
 use crate::process::WatchdogTimeouts;
 
-use super::client::{AcpClientEngine, AcpTurnLaunch};
+use super::client::{AcpClientEngine, AcpForkRequest, AcpTurnLaunch};
+
+/// Upper bound on the passive `initialize` probe used for health and capability discovery.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Drives one configured ACP v1 agent executable.
 pub struct AcpAdapter {
@@ -79,6 +83,7 @@ impl ProviderAdapter for AcpAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let discovered = self.engine.cached_capabilities();
         ProviderCapabilities {
             supports_active_steering: false,
             supports_queued_messages: false,
@@ -86,23 +91,45 @@ impl ProviderAdapter for AcpAdapter {
             supports_active_approval: true,
             supports_reasoning_effort: false,
             supports_plan_mode: false,
-            supports_session_resume: true,
+            supports_session_resume: discovered.is_some_and(|caps| caps.can_resume()),
+            supports_session_fork: discovered.is_some_and(|caps| caps.fork),
             permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             ..ProviderCapabilities::default()
         }
     }
 
     async fn probe_health(&self) -> ProviderHealth {
-        if self.command_available() {
-            ProviderHealth {
-                status: ProviderHealthStatus::Ready,
-                detail: Some(self.config.command.clone()),
-            }
-        } else {
-            ProviderHealth {
+        if !self.command_available() {
+            return ProviderHealth {
                 status: ProviderHealthStatus::NotInstalled,
                 detail: Some(format!("`{}` was not found", self.config.command)),
-            }
+            };
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        match self
+            .engine
+            .probe_capabilities(
+                self.provider_id,
+                &self.config.command,
+                &self.config.args,
+                &cwd,
+                &[],
+                PROBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_) => ProviderHealth {
+                status: ProviderHealthStatus::Ready,
+                detail: Some(self.config.command.clone()),
+            },
+            Err(AdapterError::AuthRequired(message)) => ProviderHealth {
+                status: ProviderHealthStatus::Unauthenticated,
+                detail: Some(message),
+            },
+            Err(error) => ProviderHealth {
+                status: ProviderHealthStatus::Error,
+                detail: Some(error.to_string()),
+            },
         }
     }
 
@@ -125,7 +152,7 @@ impl ProviderAdapter for AcpAdapter {
             command: self.config.command.clone(),
             args: self.config.args.clone(),
             supports_active_steering: false,
-            apply_session_config: false,
+            apply_session_config: true,
             desired_model: None,
             desired_effort: None,
             waits_for_background_work: false,
@@ -166,6 +193,32 @@ impl ProviderAdapter for AcpAdapter {
     ) -> Result<(), AdapterError> {
         self.engine
             .respond_user_input(handle, request_id, answers)
+            .await
+    }
+
+    async fn fork_session(&self, session_id: &str, cwd: &Path) -> Result<String, AdapterError> {
+        let binding = BrowserMcpBinding {
+            provider: self.provider_id.to_owned(),
+            actor: self.provider_id.to_owned(),
+            thread_id: None,
+            turn_id: None,
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            collab_leaf: false,
+        };
+        let browser_access = browser_mcp::resolve_access(&binding).await;
+        self.engine
+            .fork_session(AcpForkRequest {
+                provider_id: self.provider_id,
+                command: &self.config.command,
+                args: &self.config.args,
+                session_id,
+                cwd,
+                env: &[],
+                browser_access: browser_access.as_ref(),
+            })
             .await
     }
 

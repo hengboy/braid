@@ -45,7 +45,7 @@ if (argv.includes("models")) {
 }
 
 // ACP stdio server mode
-log({ argv });
+log({ argv, cwd: process.cwd() });
 
 const skipPermissions = argv.includes("--dangerously-skip-permissions");
 const steerMode = process.env.FAKE_AGY_STEER === "1";

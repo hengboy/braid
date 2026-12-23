@@ -765,8 +765,12 @@ impl ProviderAdapter for RewindProvider {
             .respond_user_input(handle, request_id, answers)
             .await
     }
-    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
-        self.inner.fork_session(session_id).await
+    async fn fork_session(
+        &self,
+        session_id: &str,
+        cwd: &std::path::Path,
+    ) -> Result<String, AdapterError> {
+        self.inner.fork_session(session_id, cwd).await
     }
     async fn rewind(&self, session_id: &str, num_turns: u64) -> Result<(), AdapterError> {
         // Record the exact num_turns through the inner mock before applying the failure, so

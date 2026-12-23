@@ -8,13 +8,13 @@ use std::path::Path;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ClientSessionCapabilities, ContentBlock, Diff, ElicitationCapabilities,
-    ElicitationFormCapabilities, ImageContent, Implementation, InitializeRequest,
-    InitializeResponse, PermissionOption, PermissionOptionKind, PromptResponse,
+    ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ContentBlock, Diff,
+    ElicitationCapabilities, ElicitationFormCapabilities, ImageContent, Implementation,
+    InitializeRequest, InitializeResponse, PermissionOption, PermissionOptionKind, PromptResponse,
     RequestPermissionOutcome, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionModeState, SessionNotification, SessionUpdate, TextContent,
-    ToolCallContent, ToolCallUpdate,
+    ToolCall, ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{JsonRpcMessage, JsonRpcNotification};
 use braid_core::ports::{AdapterError, NormalizedAgentEvent, ResolvedAttachment, UserInputAnswers};
@@ -41,7 +41,8 @@ const ACP_AUTH_REQUIRED_CODE: i64 = -32000;
 /// implement those reverse-RPC handlers, so conforming agents keep using their own tools.
 pub(crate) fn build_initialize_request() -> InitializeRequest {
     let session_caps = ClientSessionCapabilities::new()
-        .config_options(agent_client_protocol::v1::schema::SessionConfigOptionsCapabilities::new());
+        .config_options(agent_client_protocol::v1::schema::SessionConfigOptionsCapabilities::new())
+        .compaction(CompactionCapabilities::new());
     let elicitation = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
     let capabilities = ClientCapabilities::new()
         .session(session_caps)
@@ -51,9 +52,56 @@ pub(crate) fn build_initialize_request() -> InitializeRequest {
         .client_capabilities(capabilities)
 }
 
+/// Capabilities an ACP agent advertised in its `initialize` response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentCapabilities {
+    pub resume: bool,
+    pub load_session: bool,
+    pub fork: bool,
+    pub close: bool,
+    pub image: bool,
+    pub mcp_http: bool,
+}
+
+impl AgentCapabilities {
+    pub(crate) fn can_resume(self) -> bool {
+        self.resume || self.load_session
+    }
+}
+
+/// Extracts the capability bits this client relies on from a parsed `initialize` response.
+pub(crate) fn agent_capabilities(response: &InitializeResponse) -> AgentCapabilities {
+    let session = &response.agent_capabilities.session_capabilities;
+    AgentCapabilities {
+        resume: session.resume.is_some(),
+        load_session: response.agent_capabilities.load_session,
+        fork: session.fork.is_some(),
+        close: session.close.is_some(),
+        image: response.agent_capabilities.prompt_capabilities.image,
+        mcp_http: response.agent_capabilities.mcp_capabilities.http,
+    }
+}
+
 /// Parses an `initialize` result payload into its typed response when well-formed.
 pub(crate) fn parse_initialize_response(value: &Value) -> Option<InitializeResponse> {
     serde_json::from_value(value.clone()).ok()
+}
+
+/// Parses and validates an `initialize` result, rejecting unreadable responses or protocol
+/// versions other than this client's pinned v1.
+pub(crate) fn parse_initialize_capabilities(
+    value: &Value,
+) -> Result<AgentCapabilities, AdapterError> {
+    let response = parse_initialize_response(value).ok_or_else(|| {
+        AdapterError::Protocol("agent returned an unreadable initialize response".to_owned())
+    })?;
+    if response.protocol_version != ProtocolVersion::V1 {
+        return Err(AdapterError::Protocol(format!(
+            "agent selected unsupported ACP protocol version {:?}",
+            response.protocol_version
+        )));
+    }
+    Ok(agent_capabilities(&response))
 }
 
 /// Extracts `sessionId` from a `session/new` or `session/fork` result payload.
@@ -95,14 +143,27 @@ pub(crate) fn resolve_target_mode(
             PermissionMode::FullAccess | PermissionMode::Unknown => return None,
         }
     };
-    let available = modes
-        .available_modes
-        .iter()
-        .any(|mode| mode.id.0.as_ref() == desired);
-    if !available || modes.current_mode_id.0.as_ref() == desired {
+    let normalized = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .map(|character| character.to_ascii_lowercase())
+            .collect()
+    };
+    let matches = |mode: &agent_client_protocol::v1::schema::SessionMode| {
+        mode.id.0.as_ref() == desired || normalized(&mode.name) == normalized(desired)
+    };
+    let current_matches = modes.current_mode_id.0.as_ref() == desired
+        || modes
+            .available_modes
+            .iter()
+            .find(|mode| mode.id == modes.current_mode_id)
+            .is_some_and(&matches);
+    if current_matches {
         return None;
     }
-    Some(desired.to_owned())
+    let target = modes.available_modes.iter().find(|mode| matches(mode))?;
+    Some(target.id.0.as_ref().to_owned())
 }
 
 /// Resolved metadata for one select-shaped ACP session config option.
@@ -312,47 +373,70 @@ pub(crate) fn extract_permission_request(
 ///
 /// Agents name their options differently (for example `allow`/`deny` in Antigravity vs
 /// `allow_once`/`reject_once` in other ACP agents), so selection matches the semantic `kind`
-/// advertised in the request and falls back to the standard id only when no options were offered.
+/// advertised in the request. When options were offered but none matches the decision, `None`
+/// lets the caller reply with the protocol's `cancelled` outcome instead of inventing an option id
+/// the agent never offered. Only an option-less request falls back to the standard id.
 pub(crate) fn select_permission_option_id(
     options: &[PermissionOption],
     decision: &ApprovalDecision,
-) -> String {
-    let preferred_kinds: &[PermissionOptionKind] = match decision.outcome {
-        ApprovalOutcome::Approved | ApprovalOutcome::Answered => {
-            if decision.modified_input.as_ref() == Some(&Value::String("always".to_owned())) {
-                &[
-                    PermissionOptionKind::AllowAlways,
-                    PermissionOptionKind::AllowOnce,
-                ]
-            } else {
-                &[
-                    PermissionOptionKind::AllowOnce,
-                    PermissionOptionKind::AllowAlways,
-                ]
+) -> Option<String> {
+    if !options.is_empty() {
+        let preferred_kinds: &[PermissionOptionKind] = match decision.outcome {
+            ApprovalOutcome::Approved | ApprovalOutcome::Answered => {
+                if decision.modified_input.as_ref() == Some(&Value::String("always".to_owned())) {
+                    &[
+                        PermissionOptionKind::AllowAlways,
+                        PermissionOptionKind::AllowOnce,
+                    ]
+                } else {
+                    &[
+                        PermissionOptionKind::AllowOnce,
+                        PermissionOptionKind::AllowAlways,
+                    ]
+                }
             }
-        }
-        _ => &[
-            PermissionOptionKind::RejectOnce,
-            PermissionOptionKind::RejectAlways,
-        ],
-    };
-
-    for kind in preferred_kinds {
-        if let Some(option) = options.iter().find(|entry| &entry.kind == kind) {
-            return option.option_id.0.as_ref().to_owned();
-        }
+            _ => &[
+                PermissionOptionKind::RejectOnce,
+                PermissionOptionKind::RejectAlways,
+            ],
+        };
+        return preferred_kinds.iter().find_map(|kind| {
+            options
+                .iter()
+                .find(|entry| &entry.kind == kind)
+                .map(|option| option.option_id.0.as_ref().to_owned())
+        });
     }
 
-    match decision.outcome {
-        ApprovalOutcome::Approved | ApprovalOutcome::Answered => {
-            if decision.modified_input.as_ref() == Some(&Value::String("always".to_owned())) {
-                "allow_always".to_owned()
-            } else {
-                "allow_once".to_owned()
+    Some(
+        match decision.outcome {
+            ApprovalOutcome::Approved | ApprovalOutcome::Answered => {
+                if decision.modified_input.as_ref() == Some(&Value::String("always".to_owned())) {
+                    "allow_always"
+                } else {
+                    "allow_once"
+                }
             }
+            _ => "reject_once",
         }
-        _ => "reject_once".to_owned(),
-    }
+        .to_owned(),
+    )
+}
+
+/// Encodes the spec's `cancelled` reply for a permission request that was cancelled or whose
+/// offered options carry no option matching the decision.
+pub(crate) fn permission_cancelled_reply(raw_id: Value) -> Value {
+    let response = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+    let result = serde_json::to_value(&response).unwrap_or_else(|_| {
+        json!({
+            "outcome": { "outcome": "cancelled" },
+        })
+    });
+    json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": result,
+    })
 }
 
 /// Builds the question payload of an ACP form elicitation, or nothing when the request uses a
@@ -582,12 +666,17 @@ pub(crate) fn session_update(frame: &Value) -> Option<(String, SessionUpdate)> {
     }
 }
 
-/// Parses a raw `compaction_update` frame, including variants with optional token counts.
+/// Parses a legacy `compaction_update` frame that carries token counts (or has no standard
+/// `compactionId`). Standard frames carrying `compactionId` go through the typed schema variant.
 pub(crate) fn compaction_update(frame: &Value) -> Option<(String, NormalizedAgentEvent)> {
     let params = frame.get("params")?;
     let session = params.get("sessionId")?.as_str()?.to_owned();
     let update = params.get("update")?;
     if update.get("sessionUpdate").and_then(Value::as_str) != Some("compaction_update") {
+        return None;
+    }
+    let has_tokens = update.get("beforeTokens").is_some() || update.get("afterTokens").is_some();
+    if !has_tokens && update.get("compactionId").is_some() {
         return None;
     }
     let failed = update.get("status").and_then(Value::as_str) == Some("failed");
@@ -623,10 +712,27 @@ pub(crate) fn extract_tool_call_input(frame: &Value, raw_input: Option<&Value>) 
 pub(crate) fn extract_tool_update_details(
     update: &ToolCallUpdate,
 ) -> (Option<String>, Option<i32>, Option<ToolCallMetadata>) {
+    extract_tool_details(
+        update.fields.content.as_deref(),
+        update.fields.raw_output.as_ref(),
+    )
+}
+
+/// Extracts output preview, exit code and file diff metadata from one initial `ToolCall`.
+pub(crate) fn extract_tool_call_details(
+    call: &ToolCall,
+) -> (Option<String>, Option<i32>, Option<ToolCallMetadata>) {
+    extract_tool_details(Some(&call.content), call.raw_output.as_ref())
+}
+
+fn extract_tool_details(
+    content: Option<&[ToolCallContent]>,
+    raw_output: Option<&Value>,
+) -> (Option<String>, Option<i32>, Option<ToolCallMetadata>) {
     let mut text_parts = Vec::new();
     let mut files = Vec::new();
 
-    if let Some(items) = update.fields.content.as_deref() {
+    if let Some(items) = content {
         for item in items {
             match item {
                 ToolCallContent::Content(content) => {
@@ -644,7 +750,7 @@ pub(crate) fn extract_tool_update_details(
         }
     }
 
-    let exit_code = update.fields.raw_output.as_ref().and_then(|raw| {
+    let exit_code = raw_output.and_then(|raw| {
         raw.get("exit_code")
             .or_else(|| raw.get("exitCode"))
             .and_then(Value::as_i64)
@@ -654,7 +760,7 @@ pub(crate) fn extract_tool_update_details(
     let preview = if !text_parts.is_empty() {
         Some(text_parts.join(""))
     } else {
-        update.fields.raw_output.as_ref().and_then(raw_output_text)
+        raw_output.and_then(raw_output_text)
     };
 
     let metadata = (!files.is_empty()).then_some(ToolCallMetadata {
@@ -679,30 +785,49 @@ fn raw_output_text(raw: &Value) -> Option<String> {
 
 fn tool_file_change_from_diff(diff: &Diff) -> ToolFileChange {
     let path = diff.path.to_string_lossy().into_owned();
-    let old_lines: Vec<&str> = diff
-        .old_text
-        .as_deref()
-        .map(|text| text.lines().collect())
-        .unwrap_or_default();
-    let new_lines: Vec<&str> = diff.new_text.lines().collect();
+    let old_text = diff.old_text.as_deref().unwrap_or("");
+    let old_normalized = old_text.replace("\r\n", "\n");
+    let new_normalized = diff.new_text.replace("\r\n", "\n");
+    let old_lines: Vec<&str> = old_normalized.lines().collect();
+    let new_lines: Vec<&str> = new_normalized.lines().collect();
 
-    let mut rendered = String::new();
-    rendered.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
-    for line in &old_lines {
-        rendered.push('-');
-        rendered.push_str(line);
-        rendered.push('\n');
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
     }
-    for line in &new_lines {
-        rendered.push('+');
-        rendered.push_str(line);
-        rendered.push('\n');
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
     }
+    let removed = &old_lines[prefix..old_end];
+    let added = &new_lines[prefix..new_end];
+    let context_before = &old_lines[prefix.saturating_sub(2)..prefix];
+    let context_after = &old_lines[old_end..old_lines.len().min(old_end + 2)];
+    let old_start = prefix.saturating_sub(context_before.len()) + 1;
+    let old_count = context_before.len() + removed.len() + context_after.len();
+    let new_count = context_before.len() + added.len() + context_after.len();
+
+    let mut lines = vec![
+        format!("--- a/{path}"),
+        format!("+++ b/{path}"),
+        format!("@@ -{old_start},{old_count} +{old_start},{new_count} @@"),
+    ];
+    lines.extend(context_before.iter().map(|line| format!(" {line}")));
+    lines.extend(removed.iter().map(|line| format!("-{line}")));
+    lines.extend(added.iter().map(|line| format!("+{line}")));
+    lines.extend(context_after.iter().map(|line| format!(" {line}")));
+    lines.truncate(120);
+    let rendered = lines.join("\n");
 
     ToolFileChange {
         path,
-        additions: u32::try_from(new_lines.len()).ok(),
-        deletions: u32::try_from(old_lines.len()).ok(),
+        additions: u32::try_from(added.len()).ok(),
+        deletions: u32::try_from(removed.len()).ok(),
         diff: Some(rendered),
         is_new: diff.old_text.is_none().then_some(true),
         edit_count: None,
@@ -823,5 +948,110 @@ mod tests {
         });
         let payload = elicitation_payload(&params).expect("renderable form");
         assert_eq!(payload["questions"][0]["isOther"], json!(false));
+    }
+
+    #[test]
+    fn permission_selection_never_invents_an_unoffered_option_and_cancels_instead() {
+        let options: Vec<PermissionOption> = serde_json::from_value(json!([
+            { "optionId": "allow-only", "name": "Allow", "kind": "allow_once" },
+        ]))
+        .expect("options");
+        let deny = ApprovalDecision {
+            outcome: ApprovalOutcome::Denied,
+            ..Default::default()
+        };
+        assert_eq!(select_permission_option_id(&options, &deny), None);
+        assert_eq!(
+            permission_cancelled_reply(json!(7))["result"]["outcome"]["outcome"],
+            json!("cancelled")
+        );
+
+        let approve = ApprovalDecision {
+            outcome: ApprovalOutcome::Approved,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_permission_option_id(&options, &approve).as_deref(),
+            Some("allow-only")
+        );
+        assert_eq!(
+            select_permission_option_id(&[], &approve).as_deref(),
+            Some("allow_once")
+        );
+    }
+
+    #[test]
+    fn resolve_target_mode_matches_agent_defined_mode_ids_by_name() {
+        let modes: SessionModeState = serde_json::from_value(json!({
+            "currentModeId": "chat",
+            "availableModes": [
+                { "id": "chat", "name": "Chat" },
+                { "id": "ask-approval", "name": "Default" },
+                { "id": "architect", "name": "Plan" },
+            ],
+        }))
+        .expect("modes");
+        assert_eq!(
+            resolve_target_mode(
+                Some(&modes),
+                PermissionMode::Supervised,
+                InteractionMode::Normal
+            )
+            .as_deref(),
+            Some("ask-approval")
+        );
+        assert_eq!(
+            resolve_target_mode(
+                Some(&modes),
+                PermissionMode::FullAccess,
+                InteractionMode::Plan
+            )
+            .as_deref(),
+            Some("architect")
+        );
+    }
+
+    #[test]
+    fn diff_metadata_counts_only_changed_lines_and_keeps_context() {
+        let diff: Diff = serde_json::from_value(json!({
+            "path": "/tmp/demo.txt",
+            "oldText": "keep\nold line\nkeep too",
+            "newText": "keep\nnew line\nkeep too",
+        }))
+        .expect("diff");
+        let change = tool_file_change_from_diff(&diff);
+        assert_eq!(change.additions, Some(1));
+        assert_eq!(change.deletions, Some(1));
+        let rendered = change.diff.expect("rendered diff");
+        assert!(rendered.contains("-old line"), "{rendered}");
+        assert!(rendered.contains("+new line"), "{rendered}");
+        assert!(rendered.contains(" keep"), "{rendered}");
+        assert!(!rendered.contains("-keep"), "{rendered}");
+        assert!(rendered.contains("@@ -1,3 +1,3 @@"), "{rendered}");
+    }
+
+    #[test]
+    fn initialize_capability_parsing_rejects_wrong_protocol_and_reads_bits() {
+        let response = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": { "image": true },
+                "mcpCapabilities": { "http": true },
+                "sessionCapabilities": { "resume": {}, "fork": {}, "close": {} },
+            },
+            "authMethods": [],
+        });
+        let caps = parse_initialize_capabilities(&response).expect("valid initialize");
+        assert!(caps.can_resume());
+        assert!(caps.fork && caps.close && caps.image && caps.mcp_http);
+
+        let wrong_version = json!({
+            "protocolVersion": 2,
+            "agentCapabilities": {},
+            "authMethods": [],
+        });
+        assert!(parse_initialize_capabilities(&wrong_version).is_err());
+        assert!(parse_initialize_capabilities(&json!({ "unexpected": true })).is_err());
     }
 }

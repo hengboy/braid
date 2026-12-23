@@ -863,6 +863,7 @@ impl ProviderAdapter for CodexAdapter {
             self.watchdog,
             tx,
             "codex",
+            None,
         );
 
         Ok(TurnHandle {
@@ -926,14 +927,13 @@ impl ProviderAdapter for CodexAdapter {
         Ok(())
     }
 
-    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
-        let cwd = std::env::current_dir().map_err(|error| AdapterError::Io(error.to_string()))?;
+    async fn fork_session(&self, session_id: &str, cwd: &Path) -> Result<String, AdapterError> {
         let AppServer {
             process,
             mut stdin,
             mut stdout,
             stderr,
-        } = self.open_app_server(&cwd, &[], &[]).await?;
+        } = self.open_app_server(cwd, &[], &[]).await?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let outcome = exchange_request(
             &mut stdin,

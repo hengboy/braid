@@ -495,9 +495,11 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Fork the named provider session into a new session, returning its identifier.
     ///
-    /// An adapter must report unavailability instead of silently reusing the source session, so a
+    /// `cwd` is the source thread's workspace directory; adapters whose sessions carry their own
+    /// location may ignore it, while stdio agents use it as the fork's working directory. An
+    /// adapter must report unavailability instead of silently reusing the source session, so a
     /// caller can decide whether a branch is safe before it starts a divergent turn.
-    async fn fork_session(&self, _session_id: &str) -> Result<String, AdapterError> {
+    async fn fork_session(&self, _session_id: &str, _cwd: &Path) -> Result<String, AdapterError> {
         Err(AdapterError::Unsupported(format!(
             "{} does not support session forking",
             self.provider_id()

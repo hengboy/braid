@@ -403,7 +403,11 @@ impl ProviderAdapter for MockProvider {
         Ok(())
     }
 
-    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+    async fn fork_session(
+        &self,
+        session_id: &str,
+        _cwd: &std::path::Path,
+    ) -> Result<String, AdapterError> {
         let mut state = self.state();
         state.forked_sessions.push(session_id.to_owned());
         Ok(format!("{session_id}-fork"))

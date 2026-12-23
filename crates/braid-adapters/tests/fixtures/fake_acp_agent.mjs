@@ -10,8 +10,16 @@ const SESSION = "acp-session-1";
 const logPath = process.env.FAKE_ACP_LOG;
 const hold = process.env.FAKE_ACP_HOLD === "1";
 const childPidFile = process.env.FAKE_ACP_CHILD_PID_FILE;
-const fullCaps = process.env.FAKE_ACP_CAPABILITIES === "full";
+const fullCaps =
+  process.env.FAKE_ACP_CAPABILITIES === "full" || process.argv.includes("--full-caps");
 const authError = process.env.FAKE_ACP_AUTH_ERROR === "1";
+const stopReason = process.env.FAKE_ACP_STOP_REASON;
+const skipTool = process.env.FAKE_ACP_SKIP_TOOL === "1";
+const completeToolAtStart = process.env.FAKE_ACP_COMPLETE_TOOL_AT_START === "1";
+const lateToolInput = process.env.FAKE_ACP_LATE_TOOL_INPUT === "1";
+const emitPlan = process.env.FAKE_ACP_PLAN === "1";
+const usageCost = process.env.FAKE_ACP_USAGE_COST;
+const initProbe = process.env.FAKE_ACP_INIT_PROBE === "1";
 
 function log(entry) {
   if (!logPath) return;
@@ -74,6 +82,14 @@ rl.on("line", (line) => {
 
   if (msg.method === "initialize") {
     log({ initialize_params: msg.params });
+    if (initProbe) {
+      emit({
+        jsonrpc: "2.0",
+        id: 8001,
+        method: "fs/read_text_file",
+        params: { sessionId: SESSION, path: "/tmp/x" },
+      });
+    }
     const agentCapabilities = fullCaps
       ? {
           loadSession: true,
@@ -90,6 +106,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/new") {
+    log({ "session/new_params": msg.params ?? null });
     if (authError) {
       replyError(msg.id, -32000, "Authentication required");
       return;
@@ -100,6 +117,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/resume") {
+    log({ "session/resume_params": msg.params ?? null });
     activeSession = msg.params?.sessionId ?? SESSION;
     log({ resumed_session: activeSession });
     reply(msg.id, { sessionId: activeSession });
@@ -107,6 +125,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/load") {
+    log({ "session/load_params": msg.params ?? null });
     activeSession = msg.params?.sessionId ?? SESSION;
     log({ loaded_session: activeSession });
     reply(msg.id, {});
@@ -114,6 +133,7 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/fork") {
+    log({ "session/fork_params": msg.params ?? null });
     const forked = `${msg.params?.sessionId ?? SESSION}-forked`;
     log({ forked_from: msg.params?.sessionId ?? null, forked_to: forked });
     reply(msg.id, { sessionId: forked });
@@ -129,6 +149,86 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     promptId = msg.id;
     log({ prompt_blocks: msg.params?.prompt ?? [] });
+    if (skipTool) {
+      if (emitPlan) {
+        update({
+          sessionUpdate: "plan",
+          entries: [
+            { content: "Inspect code", priority: "high", status: "completed" },
+            { content: "Implement fix", priority: "high", status: "in_progress" },
+            { content: "Run tests", priority: "medium", status: "pending" },
+          ],
+        });
+      }
+      if (usageCost) {
+        update({
+          sessionUpdate: "usage_update",
+          used: 12,
+          size: 100,
+          cost: { amount: Number(usageCost), currency: "USD" },
+        });
+      }
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "plain answer" },
+      });
+      reply(msg.id, {
+        stopReason: stopReason ?? "end_turn",
+        ...(fullCaps
+          ? { usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
+          : {}),
+      });
+      return;
+    }
+    if (completeToolAtStart) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tool-done",
+        title: "write file",
+        name: "write_file",
+        kind: "edit",
+        status: "completed",
+        content: [
+          { type: "content", content: { type: "text", text: "tool finished" } },
+          { type: "diff", path: "/tmp/one.txt", oldText: "a", newText: "b\nc" },
+        ],
+        rawInput: { path: "/tmp/one.txt" },
+        rawOutput: { output: "tool finished", exit_code: 2 },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "done at start" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+    if (lateToolInput) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "tool-late",
+        title: "bash",
+        kind: "execute",
+        status: "in_progress",
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tool-late",
+        status: "in_progress",
+        rawInput: { command: "echo late" },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tool-late",
+        status: "completed",
+        rawOutput: { output: "late", exit_code: 0 },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "late done" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
     update({
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "hello from acp" },
@@ -229,7 +329,7 @@ rl.on("line", (line) => {
     return;
   }
 
-  if (msg.method === undefined && msg.id !== undefined && [9001, 9002].includes(msg.id)) {
+  if (msg.method === undefined && msg.id !== undefined && [8001, 9001, 9002].includes(msg.id)) {
     log({ probe_response: msg });
     return;
   }

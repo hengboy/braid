@@ -1390,7 +1390,7 @@ async fn fork_session_issues_thread_fork_and_returns_provider_thread_id() {
     let adapter = adapter(&log);
 
     let forked = adapter
-        .fork_session("session-source")
+        .fork_session("session-source", &dir)
         .await
         .expect("fork_session should succeed");
     assert_eq!(

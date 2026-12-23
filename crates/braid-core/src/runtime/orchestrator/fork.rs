@@ -7,6 +7,7 @@ enum ForkBegin {
         provider: String,
         adapter: Arc<dyn ProviderAdapter>,
         session_id: String,
+        cwd: std::path::PathBuf,
     },
 }
 
@@ -27,12 +28,13 @@ impl Actor {
                 provider,
                 adapter,
                 session_id,
+                cwd,
             }) => {
                 let requests = self.requests.clone();
                 let task_command_id = command_id.clone();
                 let task_thread_id = thread_id.clone();
                 tokio::spawn(async move {
-                    let result = adapter.fork_session(&session_id).await.map(Some);
+                    let result = adapter.fork_session(&session_id, &cwd).await.map(Some);
                     let _ = requests
                         .send(RuntimeRequest::ThreadForkReady {
                             command_id: task_command_id,
@@ -98,11 +100,23 @@ impl Actor {
             )));
         }
         match source.provider_session_id.clone() {
-            Some(session_id) => Ok(ForkBegin::Forking {
-                provider: source.provider,
-                adapter,
-                session_id,
-            }),
+            Some(session_id) => {
+                let Some(workspace) = self.storage.get_workspace(&source.workspace_id).await?
+                else {
+                    return Ok(ForkBegin::Respond(fork_refusal(
+                        command_id,
+                        ErrorCode::InvalidState,
+                        "the source workspace no longer exists, so this conversation cannot be forked"
+                            .to_owned(),
+                    )));
+                };
+                Ok(ForkBegin::Forking {
+                    provider: source.provider,
+                    adapter,
+                    session_id,
+                    cwd: std::path::PathBuf::from(workspace.worktree_path),
+                })
+            }
             None => {
                 let response = self
                     .complete_thread_fork(command_id, thread_id, now, source.provider, Ok(None))

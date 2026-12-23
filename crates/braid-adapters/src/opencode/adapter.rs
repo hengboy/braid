@@ -2775,7 +2775,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         Ok(())
     }
 
-    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+    async fn fork_session(&self, session_id: &str, _cwd: &Path) -> Result<String, AdapterError> {
         // A fork may arrive after the managed server was reaped, so it starts the child again in the
         // neutral discovery directory instead of failing on a missing server. Every session carries
         // its own `location`, so the server's working directory never decides where a fork runs.

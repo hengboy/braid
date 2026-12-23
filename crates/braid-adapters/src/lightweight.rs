@@ -44,6 +44,7 @@ pub(crate) async fn generate_via_turn(
         env: Vec::new(),
         resolved_attachments: Vec::new(),
         session_instructions: None,
+        collab_leaf: false,
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let handle = match tokio::time::timeout_at(deadline, adapter.start_turn(context, tx)).await {
