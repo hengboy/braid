@@ -127,7 +127,7 @@ function archivedSection(hostId: string): HTMLElement {
 }
 
 describe("host-grouped sidebar", () => {
-  it("renders host headers with active counts and no new-thread button", async () => {
+  it("renders host headers with a status dot beside the name and no new-thread button", async () => {
     const user = userEvent.setup();
     const onSelectThread = vi.fn();
     const onCreateThread = vi.fn();
@@ -153,11 +153,15 @@ describe("host-grouped sidebar", () => {
     expect(localHeader).toHaveAttribute("data-host-id", "host-local");
     expect(localHeader).toHaveAttribute("aria-expanded", "true");
     expect(localHeader).toHaveTextContent("This Mac");
-    expect(localHeader).toHaveTextContent("Local");
-    expect(localHeader).toHaveTextContent("Connected");
-    expect(localHeader.querySelector("[data-host-count]")).toHaveTextContent(
-      "2",
-    );
+    expect(localHeader).not.toHaveTextContent("Connected");
+    expect(within(localHeader).queryByText("Local")).toBeNull();
+    expect(within(localHeader).queryByText("Connected")).toBeNull();
+    expect(localHeader.querySelector("[data-host-count]")).toBeNull();
+    const localDot = localHeader.querySelector("[data-host-status-dot]");
+    expect(localDot).toHaveAttribute("aria-label", "Connected");
+    expect(
+      localHeader.querySelector("[data-host-status-dot]")?.parentElement,
+    ).toHaveTextContent("This Mac");
     // Pinned + project rows count; archived rows do not.
     expect(localHeader.querySelectorAll("button")).toHaveLength(0);
     expect(
@@ -166,10 +170,12 @@ describe("host-grouped sidebar", () => {
 
     const remoteHeader = hostHeader("host-remote");
     expect(remoteHeader).toHaveTextContent("Remote Box");
-    expect(remoteHeader).toHaveTextContent("Remote");
-    expect(remoteHeader.querySelector("[data-host-count]")).toHaveTextContent(
-      "1",
-    );
+    expect(within(remoteHeader).queryByText("Remote")).toBeNull();
+    expect(within(remoteHeader).queryByText("Connected")).toBeNull();
+    expect(remoteHeader.querySelector("[data-host-count]")).toBeNull();
+    expect(
+      remoteHeader.querySelector("[data-host-status-dot]"),
+    ).toHaveAttribute("aria-label", "Connected");
 
     await user.click(card("active") as HTMLElement);
     expect(onSelectThread).toHaveBeenCalledWith(
@@ -472,8 +478,11 @@ describe("host-grouped sidebar", () => {
       "offline",
     );
     expect(
+      hostHeader("host-remote").querySelector("[data-host-status-dot]"),
+    ).toHaveAttribute("aria-label", "Offline");
+    expect(
       hostHeader("host-remote").querySelector("[data-host-count]"),
-    ).toHaveTextContent("0");
+    ).toBeNull();
     expect(remoteSection).toHaveTextContent("Credential rejected on this host");
     expect(remoteSection.querySelectorAll("[data-thread-card]")).toHaveLength(
       0,

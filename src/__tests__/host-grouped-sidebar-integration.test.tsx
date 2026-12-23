@@ -314,7 +314,7 @@ beforeEach(() => {
 });
 
 describe("host-grouped sidebar integration", () => {
-  it("renders two host groups with counts, no header add buttons, and hydrates the non-active host", async () => {
+  it("renders two host groups with status dots beside host names, no header add buttons, and hydrates the non-active host", async () => {
     renderHarness([hostA(), hostB()]);
 
     await waitForCard("thread-a");
@@ -325,15 +325,24 @@ describe("host-grouped sidebar integration", () => {
 
     const headerA = hostHeader("host-a");
     expect(headerA).toHaveTextContent("Alpha Mac");
-    expect(headerA).toHaveTextContent("Local");
-    expect(headerA).toHaveTextContent("Connected");
-    expect(headerA.querySelector("[data-host-count]")).toHaveTextContent("2");
+    expect(within(headerA).queryByText("Local")).toBeNull();
+    expect(within(headerA).queryByText("Connected")).toBeNull();
+    expect(headerA.querySelector("[data-host-count]")).toBeNull();
+    expect(headerA.querySelector("[data-host-status-dot]")).toHaveAttribute(
+      "aria-label",
+      "Connected",
+    );
     expect(headerA.querySelectorAll("button")).toHaveLength(0);
 
     const headerB = hostHeader("host-b");
     expect(headerB).toHaveTextContent("Beta Remote");
-    expect(headerB).toHaveTextContent("Remote");
-    expect(headerB.querySelector("[data-host-count]")).toHaveTextContent("1");
+    expect(within(headerB).queryByText("Remote")).toBeNull();
+    expect(within(headerB).queryByText("Connected")).toBeNull();
+    expect(headerB.querySelector("[data-host-count]")).toBeNull();
+    expect(headerB.querySelector("[data-host-status-dot]")).toHaveAttribute(
+      "aria-label",
+      "Connected",
+    );
     expect(headerB.querySelectorAll("button")).toHaveLength(0);
 
     expect(screen.queryByRole("heading", { name: /Hosts/ })).toBeNull();
@@ -357,9 +366,9 @@ describe("host-grouped sidebar integration", () => {
     expect(document.querySelectorAll("[data-host-group]")).toHaveLength(1);
     const header = hostHeader("host-a");
     expect(header).toHaveTextContent("Alpha Mac");
-    expect(header).toHaveTextContent("Local");
-    expect(header).toHaveTextContent("Connected");
-    expect(header.querySelector("[data-host-count]")).toHaveTextContent("2");
+    expect(within(header).queryByText("Local")).toBeNull();
+    expect(within(header).queryByText("Connected")).toBeNull();
+    expect(header.querySelector("[data-host-count]")).toBeNull();
     expect(header.querySelectorAll("button")).toHaveLength(0);
 
     expect(screen.queryByRole("heading", { name: "Projects" })).toBeNull();
@@ -668,7 +677,7 @@ describe("host-grouped sidebar integration", () => {
     expect(section.querySelector("[data-host-unavailable]")).not.toBeNull();
     expect(section.querySelector("[data-thread-card]")).toBeNull();
     const header = hostHeader("host-c");
-    expect(header.querySelector("[data-host-count]")).toHaveTextContent("0");
+    expect(header.querySelector("[data-host-count]")).toBeNull();
     expect(header.querySelectorAll("button")).toHaveLength(0);
   });
 });

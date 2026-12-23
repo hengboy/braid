@@ -459,17 +459,6 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
   );
 }
 
-/** Number of active rows a host header reports: pinned plus project rows. */
-function activeHostRowCount(view: ResolvedHostView): number {
-  return (
-    view.projectGroups.pinned.length +
-    view.projectGroups.groups.reduce(
-      (sum, group) => sum + group.threads.length,
-      0,
-    )
-  );
-}
-
 /**
  * Sidebar thread list. Pinned conversations of every project leave their group
  * for one fixed Pinned section outside the scroll area, above the projects
@@ -1526,29 +1515,20 @@ export function ThreadListColumn({
                         <Laptop className="size-3.5" />
                       )}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-none">
-                      {view.hostName}
-                    </span>
-                    <span className="shrink-0 rounded-full border border-border px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
-                      {view.kindLabel}
-                    </span>
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-none text-muted-foreground">
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span className="min-w-0 truncate text-[13px] font-semibold leading-none">
+                        {view.hostName}
+                      </span>
                       <span
-                        aria-hidden="true"
+                        data-host-status-dot=""
+                        role="img"
+                        aria-label={view.statusLabel}
+                        title={view.statusLabel}
                         className={cn(
-                          "size-[5px] rounded-full",
+                          "size-1.5 shrink-0 rounded-full",
                           hostStatusDotClass(view.status),
                         )}
                       />
-                      <span>{view.statusLabel}</span>
-                    </span>
-                    <span
-                      data-host-count={
-                        unavailable ? 0 : activeHostRowCount(view)
-                      }
-                      className="shrink-0 rounded-full bg-foreground/5 px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground/80"
-                    >
-                      {unavailable ? 0 : activeHostRowCount(view)}
                     </span>
                   </button>
                 ) : null}
