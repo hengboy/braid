@@ -474,6 +474,7 @@ wire_enum! {
     TurnOrigin {
         User => "user",
         BackgroundWake => "background_wake",
+        DirectedWake => "directed_wake",
     }
 }
 

@@ -1249,6 +1249,9 @@ pub struct OpenPreviewRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
     pub path: String,
 }
 

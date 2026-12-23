@@ -18,8 +18,8 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::domain::{
     ApprovalDecision, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
     BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, DeliveryIntent,
-    DispatchMode, InteractionMode, PermissionMode, ThreadStatus, Turn, TurnOrigin, TurnStatus,
-    UserMessage,
+    DispatchMode, InteractionMode, PermissionMode, ThreadStatus, ToolCallStatus, Turn, TurnOrigin,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
@@ -234,6 +234,18 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::new_with_runtime_config(RuntimeConfig::default()).await
+    }
+
+    async fn new_on_failure() -> Self {
+        Self::new_with_runtime_config(RuntimeConfig {
+            background_service_failure_wake: BackgroundTaskWakePolicy::OnFailure,
+            ..RuntimeConfig::default()
+        })
+        .await
+    }
+
+    async fn new_with_runtime_config(runtime_config: RuntimeConfig) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let storage = Storage::open(config(dir.path()))
             .await
@@ -262,7 +274,7 @@ impl Rig {
             RuntimeConfig {
                 outbox_poll_interval: Duration::from_millis(20),
                 maintenance_interval: Duration::from_millis(50),
-                ..RuntimeConfig::default()
+                ..runtime_config
             },
         )
         .await
@@ -334,7 +346,7 @@ impl Rig {
             .to_owned()
     }
 
-    async fn emit_wake(&self, source_turn_id: &str, wake_key: &str) {
+    async fn emit_event(&self, source_turn_id: &str, event: NormalizedAgentEvent) {
         let sender = self
             .state
             .lock()
@@ -343,13 +355,32 @@ impl Rig {
             .get(source_turn_id)
             .cloned()
             .expect("source turn sender recorded");
-        sender
-            .send(NormalizedAgentEvent::WakeRequested {
+        sender.send(event).await.expect("agent event sent");
+    }
+
+    async fn emit_wake(&self, source_turn_id: &str, wake_key: &str) {
+        self.emit_event(
+            source_turn_id,
+            NormalizedAgentEvent::WakeRequested {
                 wake_key: wake_key.to_owned(),
                 provider_session_id: "session-1".to_owned(),
-            })
-            .await
-            .expect("wake event sent");
+            },
+        )
+        .await;
+    }
+
+    async fn emit_failed_service_job(&self, source_turn_id: &str, job_id: &str) {
+        self.emit_event(
+            source_turn_id,
+            NormalizedAgentEvent::BackgroundJobUpdated {
+                job_id: job_id.to_owned(),
+                title: Some("Dev server".to_owned()),
+                command: Some("npm run dev".to_owned()),
+                output_preview: Some("port in use".to_owned()),
+                status: BackgroundTaskStatus::Failed,
+            },
+        )
+        .await;
     }
 
     async fn upsert_source_job_task(
@@ -725,6 +756,452 @@ async fn wake_queued_while_active_runs_before_ordinary_queued_turns() {
     assert!(
         wake_index < third_index,
         "queued wake should attach before the ordinary queued user turn: {calls:?}"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_failure_service_failure_creates_one_directed_wake_turn_without_attach_wake() {
+    let rig = Rig::new_on_failure().await;
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        rig.wait_turns(1, TurnStatus::Completed).await,
+        "source turn should complete"
+    );
+    assert!(rig.wait_thread_status(ThreadStatus::Idle).await);
+    rig.emit_failed_service_job(&first_turn, "job-service")
+        .await;
+    assert!(
+        rig.wait_turns(2, TurnStatus::Completed).await,
+        "directed wake should create and complete a second turn"
+    );
+    let turns = rig.turns().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].origin, Some(TurnOrigin::DirectedWake));
+    assert_eq!(
+        turns[1].wake_of_turn_id.as_deref(),
+        Some(first_turn.as_str())
+    );
+    assert_eq!(
+        turns[1].user_message.text,
+        "Background service failed: Dev server. Continuing automatically."
+    );
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(
+            state.started,
+            vec![first_turn.clone(), turns[1].turn_id.clone()]
+        );
+        assert!(state.attached.is_empty(), "directed wake must not attach");
+        assert!(
+            state.calls.iter().all(|(kind, _)| *kind == "start"),
+            "directed wake must dispatch through start_turn: {:?}",
+            state.calls
+        );
+    }
+
+    // A repeated terminal frame for the same task is inert.
+    rig.emit_failed_service_job(&first_turn, "job-service")
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rig.turns().await.len(), 2);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn notify_only_service_failure_does_not_create_a_directed_wake_turn() {
+    let rig = Rig::new().await;
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        rig.wait_turns(1, TurnStatus::Completed).await,
+        "source turn should complete"
+    );
+    assert!(rig.wait_thread_status(ThreadStatus::Idle).await);
+    rig.emit_failed_service_job(&first_turn, "job-service")
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig.turns().await.len(),
+        1,
+        "notify_only service failure must not create a wake turn"
+    );
+    let state = rig.state.lock().unwrap();
+    assert_eq!(state.started, vec![first_turn]);
+    assert!(state.attached.is_empty());
+    drop(state);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_completed_and_non_service_outcomes_do_not_create_directed_wake() {
+    let rig = Rig::new_on_failure().await;
+    rig.hold_next.store(true, Ordering::SeqCst);
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        wait_until(|| async { rig.state.lock().unwrap().started.contains(&first_turn) }).await,
+        "first turn should start"
+    );
+
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-completed".to_owned(),
+            name: "Bash".to_owned(),
+            input: serde_json::json!({ "command": "npm run dev" }),
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-completed")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.status == BackgroundTaskStatus::Running)
+        })
+        .await,
+        "service task should be projected as running"
+    );
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: "call-completed".to_owned(),
+            status: ToolCallStatus::Completed,
+            output_preview: Some("ok".to_owned()),
+            exit_code: Some(0),
+            metadata: None,
+        },
+    )
+    .await;
+
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-cancelled".to_owned(),
+            name: "Bash".to_owned(),
+            input: serde_json::json!({ "command": "pnpm dev" }),
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-cancelled")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.status == BackgroundTaskStatus::Running)
+        })
+        .await,
+        "cancellable service task should be projected as running"
+    );
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: "call-cancelled".to_owned(),
+            status: ToolCallStatus::Cancelled,
+            output_preview: Some("cancelled".to_owned()),
+            exit_code: None,
+            metadata: None,
+        },
+    )
+    .await;
+
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "job-nonservice".to_owned(),
+            title: Some("Verify".to_owned()),
+            command: Some("pnpm verify".to_owned()),
+            output_preview: Some("tests failed".to_owned()),
+            status: BackgroundTaskStatus::Failed,
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-completed")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.status == BackgroundTaskStatus::Completed)
+                && rig
+                    .storage
+                    .get_background_task("call-cancelled")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|task| task.status == BackgroundTaskStatus::Cancelled)
+                && rig
+                    .storage
+                    .get_background_task("job-nonservice")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|task| task.status == BackgroundTaskStatus::Failed)
+        })
+        .await,
+        "terminal outcomes should be projected before the active turn ends"
+    );
+
+    rig.release.notify_one();
+    rig.release.notify_waiters();
+    assert!(
+        rig.wait_turns(1, TurnStatus::Completed).await,
+        "source turn should complete"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig.turns().await.len(),
+        1,
+        "completed, cancelled and non-service outcomes must not create a directed wake"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_failure_tool_service_failure_creates_a_directed_wake_turn() {
+    let rig = Rig::new_on_failure().await;
+    rig.hold_next.store(true, Ordering::SeqCst);
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        wait_until(|| async { rig.state.lock().unwrap().started.contains(&first_turn) }).await,
+        "first turn should start"
+    );
+    rig.hold_next.store(false, Ordering::SeqCst);
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-dev".to_owned(),
+            name: "Bash".to_owned(),
+            input: serde_json::json!({ "command": "pnpm dev" }),
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-dev")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| {
+                    task.status == BackgroundTaskStatus::Running
+                        && task.wake_policy == BackgroundTaskWakePolicy::OnFailure
+                })
+        })
+        .await,
+        "service task should be projected with the on_failure policy"
+    );
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolCompleted {
+            tool_call_id: "call-dev".to_owned(),
+            status: ToolCallStatus::Failed,
+            output_preview: Some("port in use".to_owned()),
+            exit_code: Some(1),
+            metadata: None,
+        },
+    )
+    .await;
+    rig.release.notify_one();
+    rig.release.notify_waiters();
+    assert!(
+        wait_until(|| async {
+            let turns = rig.turns().await;
+            turns.len() == 2
+                && turns
+                    .iter()
+                    .all(|turn| turn.status == TurnStatus::Completed)
+        })
+        .await,
+        "directed wake should be queued and complete after the source turn"
+    );
+    let turns = rig.turns().await;
+    assert_eq!(turns[1].origin, Some(TurnOrigin::DirectedWake));
+    assert_eq!(
+        turns[1].wake_of_turn_id.as_deref(),
+        Some(first_turn.as_str())
+    );
+    assert_eq!(
+        turns[1].user_message.text,
+        "Background service failed: Service · dev (exit code 1). Continuing automatically."
+    );
+    let state = rig.state.lock().unwrap();
+    assert!(
+        state.calls.iter().all(|(kind, _)| *kind == "start"),
+        "directed wake must dispatch through start_turn: {:?}",
+        state.calls
+    );
+    drop(state);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn on_failure_service_job_update_from_running_to_failed_creates_one_directed_wake_turn() {
+    let rig = Rig::new_on_failure().await;
+    rig.hold_next.store(true, Ordering::SeqCst);
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        wait_until(|| async { rig.state.lock().unwrap().started.contains(&first_turn) }).await,
+        "first turn should start"
+    );
+    rig.hold_next.store(false, Ordering::SeqCst);
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-dev".to_owned(),
+            name: "Bash".to_owned(),
+            input: serde_json::json!({ "command": "pnpm dev" }),
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-dev")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| {
+                    task.status == BackgroundTaskStatus::Running
+                        && task.wake_policy == BackgroundTaskWakePolicy::OnFailure
+                })
+        })
+        .await,
+        "service tool task should be projected as running"
+    );
+    rig.emit_event(
+        &first_turn,
+        NormalizedAgentEvent::BackgroundJobUpdated {
+            job_id: "call-dev".to_owned(),
+            title: None,
+            command: None,
+            output_preview: Some("port in use".to_owned()),
+            status: BackgroundTaskStatus::Failed,
+        },
+    )
+    .await;
+    assert!(
+        wait_until(|| async {
+            rig.storage
+                .get_background_task("call-dev")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|task| task.status == BackgroundTaskStatus::Failed)
+        })
+        .await,
+        "service task should reach failed through the provider job update"
+    );
+    rig.release.notify_one();
+    rig.release.notify_waiters();
+    assert!(
+        wait_until(|| async {
+            let turns = rig.turns().await;
+            turns.len() == 2
+                && turns
+                    .iter()
+                    .all(|turn| turn.status == TurnStatus::Completed)
+        })
+        .await,
+        "directed wake should be queued and complete after the source turn"
+    );
+    let turns = rig.turns().await;
+    assert_eq!(turns[1].origin, Some(TurnOrigin::DirectedWake));
+    assert_eq!(
+        turns[1].wake_of_turn_id.as_deref(),
+        Some(first_turn.as_str())
+    );
+    let state = rig.state.lock().unwrap();
+    assert!(
+        state.calls.iter().all(|(kind, _)| *kind == "start"),
+        "directed wake must dispatch through start_turn: {:?}",
+        state.calls
+    );
+    drop(state);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn directed_wake_queues_behind_user_turn_and_runs_after_it() {
+    let rig = Rig::new_on_failure().await;
+    rig.hold_next.store(true, Ordering::SeqCst);
+    let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
+    assert!(
+        wait_until(|| async { rig.state.lock().unwrap().started.contains(&first_turn) }).await,
+        "first turn should start"
+    );
+    rig.hold_next.store(false, Ordering::SeqCst);
+    let user_turn = rig.submit("user", DispatchMode::QueueAfterActive).await;
+    rig.emit_failed_service_job(&first_turn, "job-queue").await;
+    assert!(
+        wait_until(|| async {
+            let turns = rig.turns().await;
+            turns.len() == 3
+                && turns
+                    .iter()
+                    .filter(|turn| turn.turn_id != first_turn)
+                    .all(|turn| turn.status == TurnStatus::Queued)
+        })
+        .await,
+        "directed wake and user turn should both be queued behind the active turn"
+    );
+    let turns = rig.turns().await;
+    let user = turns
+        .iter()
+        .find(|turn| turn.turn_id == user_turn)
+        .expect("queued user turn");
+    let directed = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("queued directed wake turn");
+    assert_eq!(
+        directed.wake_of_turn_id.as_deref(),
+        Some(first_turn.as_str())
+    );
+    assert!(
+        directed.queue_position > user.queue_position,
+        "directed wake must sit at the queue tail after the user turn: user={:?} directed={:?}",
+        user.queue_position,
+        directed.queue_position
+    );
+    let directed_turn_id = directed.turn_id.clone();
+
+    rig.release.notify_one();
+    rig.release.notify_waiters();
+    assert!(
+        wait_until(|| async {
+            rig.turns()
+                .await
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Completed)
+        })
+        .await,
+        "all turns should complete after releasing the active turn"
+    );
+    let calls = rig.state.lock().unwrap().calls.clone();
+    let first_index = calls
+        .iter()
+        .position(|(kind, turn_id)| *kind == "start" && *turn_id == first_turn)
+        .expect("first turn started");
+    let user_index = calls
+        .iter()
+        .position(|(kind, turn_id)| *kind == "start" && *turn_id == user_turn)
+        .expect("user turn started");
+    let directed_index = calls
+        .iter()
+        .position(|(kind, turn_id)| *kind == "start" && *turn_id == directed_turn_id)
+        .expect("directed turn started");
+    assert!(
+        first_index < user_index && user_index < directed_index,
+        "calls must start first, then user, then directed wake: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|(kind, _)| *kind == "start"),
+        "no provider attach_wake for directed wake: {calls:?}"
     );
     rig.shutdown().await;
 }

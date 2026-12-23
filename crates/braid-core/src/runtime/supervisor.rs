@@ -1310,6 +1310,9 @@ impl ActiveRunSupervisor {
             session_instructions,
             collab_leaf: false,
         };
+        // Only a provider background wake attaches the provider's already-started execution at
+        // position zero through `attach_wake`. Host-directed wakes (`DirectedWake`) are ordinary
+        // turns and always start through `start_turn`.
         let wake_key = if dispatch_turn.origin == Some(TurnOrigin::BackgroundWake) {
             match self.storage.turn_wake_key(&turn_id).await {
                 Ok(Some(key)) => Some(key),

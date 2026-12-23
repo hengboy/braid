@@ -23,7 +23,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use braid_core::auth::{AuthContext, TokenService};
+use braid_core::runtime::RuntimeHandle;
 use braid_protocol::browser::UpdateBrowserPolicyRequest;
+use braid_protocol::domain::BackgroundTaskStatus;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{OpenPreviewRequest, OpenPreviewResponse};
 use tokio::net::TcpListener;
@@ -39,6 +41,9 @@ const PREVIEW_GRANT_TTL: Duration = Duration::from_secs(60 * 60);
 /// Oldest grants are evicted past this many live grants.
 const MAX_PREVIEW_GRANTS: usize = 256;
 
+/// How often expired grants are swept even without a preview request.
+const PREVIEW_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Largest regular file the preview listener will serve.
 const PREVIEW_ASSET_CEILING_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -53,23 +58,29 @@ pub(crate) struct PreviewService {
     origin: String,
     /// Host data directory kept out of served roots when applicable.
     data_dir: PathBuf,
+    /// Runtime handle used to converge host-service tasks of ended grants.
+    runtime: RuntimeHandle,
     /// In-memory capability grants keyed by unguessable token.
     grants: Mutex<GrantTable>,
     /// Listener task aborted on shutdown.
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Periodic expired-grant sweeper aborted on shutdown.
+    sweep: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PreviewService {
     /// Bind `127.0.0.1:0` and start serving preview grants.
-    pub(crate) async fn start(data_dir: &Path) -> io::Result<Arc<Self>> {
+    pub(crate) async fn start(data_dir: &Path, runtime: RuntimeHandle) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let service = Arc::new(Self {
             port,
             origin: format!("http://127.0.0.1:{port}"),
             data_dir: data_dir.to_path_buf(),
+            runtime,
             grants: Mutex::new(GrantTable::default()),
             task: Mutex::new(None),
+            sweep: Mutex::new(None),
         });
         let router = Router::new()
             .route("/preview/{token}/{*path}", get(serve_preview))
@@ -83,6 +94,25 @@ impl PreviewService {
             .task
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(task);
+        let sweep_service = Arc::downgrade(&service);
+        let sweep = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PREVIEW_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(service) = sweep_service.upgrade() else {
+                    break;
+                };
+                let expired = service.purge_expired_tasks();
+                service
+                    .finish_tasks(expired, BackgroundTaskStatus::Completed)
+                    .await;
+            }
+        });
+        *service
+            .sweep
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(sweep);
         Ok(service)
     }
 
@@ -96,16 +126,81 @@ impl PreviewService {
         &self.origin
     }
 
-    /// Issue one random grant rooted at the canonical `root`.
-    pub(crate) fn issue_grant(&self, root: PathBuf, boundary: PreviewBoundary) -> String {
+    /// Issue one random grant rooted at the canonical `root`, returning its token and the task
+    /// ids of expired or evicted grants that ended with this issuance.
+    fn issue_grant(
+        &self,
+        root: PathBuf,
+        boundary: PreviewBoundary,
+        task_id: Option<String>,
+    ) -> (String, Vec<String>) {
         self.grants
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .issue(root, boundary)
+            .issue(root, boundary, task_id)
+    }
+
+    /// Attach the host-service task id to a live grant so its end converges the task.
+    fn attach_grant_task(&self, token: &str, task_id: String) {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .attach_task(token, task_id);
+    }
+
+    /// Revoke one grant whose host-service task could not be registered.
+    fn revoke_grant(&self, token: &str) {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .revoke(token);
+    }
+
+    /// Converge ended grants' host-service tasks, logging rather than propagating failures.
+    async fn finish_tasks(&self, task_ids: Vec<String>, status: BackgroundTaskStatus) {
+        for task_id in task_ids {
+            if let Err(error) = self
+                .runtime
+                .finish_host_service_task(task_id.clone(), status)
+                .await
+            {
+                tracing::warn!(%error, task_id = %task_id, "host preview task could not be finished");
+            }
+        }
+    }
+
+    /// Drop expired grants and return the host-service task ids they carried.
+    fn purge_expired_tasks(&self) -> Vec<String> {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .purge_expired(Instant::now())
+    }
+
+    /// Take every live grant's host-service task id for shutdown convergence.
+    fn take_all_grant_tasks(&self) -> Vec<String> {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take_all_task_ids()
     }
 
     /// Stop serving and release the listener.
     pub(crate) async fn shutdown(&self) {
+        // End every preview task before stopping the listener and sweeper, so no task stays
+        // running after the host stopped serving its preview.
+        let pending = self.take_all_grant_tasks();
+        self.finish_tasks(pending, BackgroundTaskStatus::Cancelled)
+            .await;
+        let sweep = self
+            .sweep
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(sweep) = sweep {
+            sweep.abort();
+            let _ = sweep.await;
+        }
         let task = self
             .task
             .lock()
@@ -117,8 +212,8 @@ impl PreviewService {
         }
     }
 
-    /// Look up a live grant's canonical root and boundary.
-    fn grant(&self, token: &str) -> Option<(PathBuf, PreviewBoundary)> {
+    /// Look up a live grant's canonical root, boundary and ended task ids.
+    fn grant(&self, token: &str) -> (Option<(PathBuf, PreviewBoundary)>, Vec<String>) {
         self.grants
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -128,6 +223,14 @@ impl PreviewService {
 
 impl Drop for PreviewService {
     fn drop(&mut self) {
+        let sweep = self
+            .sweep
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(sweep) = sweep {
+            sweep.abort();
+        }
         let task = self
             .task
             .lock()
@@ -147,6 +250,8 @@ struct Grant {
     boundary: PreviewBoundary,
     /// Instant after which the grant is refused.
     expires_at: Instant,
+    /// Host-service task registered for this grant, when the preview belongs to a thread.
+    task_id: Option<String>,
 }
 
 /// Bounded in-memory grant table ordered oldest first.
@@ -158,14 +263,25 @@ struct GrantTable {
 
 impl GrantTable {
     /// Create a random grant, evicting expired entries and then the oldest live grant past the cap.
-    fn issue(&mut self, root: PathBuf, boundary: PreviewBoundary) -> String {
+    ///
+    /// Returns the new token and the task ids of every expired or evicted grant.
+    fn issue(
+        &mut self,
+        root: PathBuf,
+        boundary: PreviewBoundary,
+        task_id: Option<String>,
+    ) -> (String, Vec<String>) {
         let now = Instant::now();
-        self.purge_expired(now);
+        let mut finished = self.purge_expired(now);
         while self.grants.len() >= MAX_PREVIEW_GRANTS {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.grants.remove(&oldest);
+            if let Some(grant) = self.grants.remove(&oldest)
+                && let Some(task_id) = grant.task_id
+            {
+                finished.push(task_id);
+            }
         }
         let token = TokenService::generate_token();
         self.order.push_back(token.clone());
@@ -175,24 +291,61 @@ impl GrantTable {
                 root,
                 boundary,
                 expires_at: now + PREVIEW_GRANT_TTL,
+                task_id,
             },
         );
-        token
+        (token, finished)
+    }
+
+    /// Attach the host-service task id to a live grant.
+    fn attach_task(&mut self, token: &str, task_id: String) {
+        if let Some(grant) = self.grants.get_mut(token) {
+            grant.task_id = Some(task_id);
+        }
+    }
+
+    /// Remove one grant and drop its order entry.
+    fn revoke(&mut self, token: &str) {
+        self.grants.remove(token);
+        self.order.retain(|candidate| candidate != token);
     }
 
     /// Look up a live grant, refusing missing and expired tokens alike.
-    fn lookup(&mut self, token: &str) -> Option<(PathBuf, PreviewBoundary)> {
-        self.purge_expired(Instant::now());
-        self.grants
+    ///
+    /// Returns the found grant and the task ids of grants that expired during the lookup.
+    fn lookup(&mut self, token: &str) -> (Option<(PathBuf, PreviewBoundary)>, Vec<String>) {
+        let finished = self.purge_expired(Instant::now());
+        let found = self
+            .grants
             .get(token)
-            .map(|grant| (grant.root.clone(), grant.boundary))
+            .map(|grant| (grant.root.clone(), grant.boundary));
+        (found, finished)
     }
 
-    /// Drop expired grants and their order entries.
-    fn purge_expired(&mut self, now: Instant) {
-        self.grants.retain(|_, grant| grant.expires_at > now);
+    /// Take every live grant's host-service task id without removing the grants.
+    fn take_all_task_ids(&mut self) -> Vec<String> {
+        self.grants
+            .values_mut()
+            .filter_map(|grant| grant.task_id.take())
+            .collect()
+    }
+
+    /// Drop expired grants and their order entries, returning their task ids.
+    fn purge_expired(&mut self, now: Instant) -> Vec<String> {
+        let mut finished = Vec::new();
+        self.grants.retain(|_, grant| {
+            if grant.expires_at <= now {
+                if let Some(task_id) = grant.task_id.take() {
+                    finished.push(task_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
         let grants = &self.grants;
         self.order.retain(|token| grants.contains_key(token));
+        finished
     }
 }
 
@@ -248,6 +401,28 @@ pub(crate) async fn open(
             ErrorCode::ValidationFailed,
             "path is required",
         ));
+    }
+    let thread_id = non_empty(request.thread_id.as_deref());
+    if let Some(thread_id) = thread_id {
+        let thread = state
+            .storage
+            .get_thread(thread_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("thread not found"))?;
+        if thread.project_id != project_id {
+            return Err(ApiError::bad_request(
+                ErrorCode::ValidationFailed,
+                "thread does not belong to the requested project",
+            ));
+        }
+        if let Some(workspace_id) = workspace_id
+            && thread.workspace_id != workspace_id
+        {
+            return Err(ApiError::bad_request(
+                ErrorCode::ValidationFailed,
+                "thread does not belong to the requested workspace",
+            ));
+        }
     }
     let extension = Path::new(&request.path)
         .extension()
@@ -321,7 +496,34 @@ pub(crate) async fn open(
             .await?;
     }
 
-    let token = preview.issue_grant(root, boundary);
+    let (token, ended_tasks) = preview.issue_grant(root, boundary, None);
+    preview
+        .finish_tasks(ended_tasks, BackgroundTaskStatus::Completed)
+        .await;
+    if let Some(thread_id) = thread_id {
+        let title = Path::new(&request.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(request.path.trim())
+            .to_owned();
+        match state
+            .runtime
+            .register_host_service_task(thread_id.to_owned(), title, origin.clone())
+            .await
+        {
+            Ok(task) => preview.attach_grant_task(&token, task.task_id),
+            Err(error) => {
+                preview.revoke_grant(&token);
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    format!("preview task could not be registered: {error}"),
+                ));
+            }
+        }
+    }
     let url = format!("{origin}/preview/{token}/{}", encode_path(&relative));
     Ok(Json(OpenPreviewResponse { url, origin, port }))
 }
@@ -334,7 +536,11 @@ async fn serve_preview(
     let Some(service) = service.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some((root, boundary)) = service.grant(&token) else {
+    let (grant, ended_tasks) = service.grant(&token);
+    service
+        .finish_tasks(ended_tasks, BackgroundTaskStatus::Completed)
+        .await;
+    let Some((root, boundary)) = grant else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match serve_preview_file(&service, &root, boundary, &path).await {
@@ -456,4 +662,67 @@ fn encode_path(path: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        PathBuf::from("/tmp/preview-root")
+    }
+
+    #[test]
+    fn purge_expired_returns_task_ids_of_expired_grants() {
+        let mut table = GrantTable::default();
+        let (expired, _) = table.issue(root(), PreviewBoundary::Workspace, Some("task-old".into()));
+        let (live, _) = table.issue(root(), PreviewBoundary::Workspace, Some("task-live".into()));
+        table.grants.get_mut(&expired).expect("grant").expires_at =
+            Instant::now() - Duration::from_secs(1);
+
+        let finished = table.purge_expired(Instant::now());
+        assert_eq!(finished, vec!["task-old".to_owned()]);
+        assert!(!table.grants.contains_key(&expired));
+        assert!(!table.order.contains(&expired));
+        assert!(table.grants.contains_key(&live));
+    }
+
+    #[test]
+    fn eviction_past_cap_returns_evicted_task_ids() {
+        let mut table = GrantTable::default();
+        for index in 0..MAX_PREVIEW_GRANTS {
+            let task_id = (index == 0).then(|| "task-evicted".to_owned());
+            table.issue(root(), PreviewBoundary::Project, task_id);
+        }
+        let (_, finished) = table.issue(root(), PreviewBoundary::Project, Some("task-new".into()));
+        assert_eq!(finished, vec!["task-evicted".to_owned()]);
+        assert_eq!(table.grants.len(), MAX_PREVIEW_GRANTS);
+    }
+
+    #[test]
+    fn lookup_returns_tasks_expired_during_the_lookup() {
+        let mut table = GrantTable::default();
+        let (expired, _) = table.issue(root(), PreviewBoundary::Project, Some("task-a".into()));
+        table.grants.get_mut(&expired).expect("grant").expires_at =
+            Instant::now() - Duration::from_secs(1);
+
+        let (found, finished) = table.lookup(&expired);
+        assert!(found.is_none());
+        assert_eq!(finished, vec!["task-a".to_owned()]);
+    }
+
+    #[test]
+    fn attach_revoke_and_take_task_ids_keep_grants_consistent() {
+        let mut table = GrantTable::default();
+        let (token, finished) = table.issue(root(), PreviewBoundary::Project, None);
+        assert!(finished.is_empty());
+        table.attach_task(&token, "task-1".into());
+        assert_eq!(table.take_all_task_ids(), vec!["task-1".to_owned()]);
+        assert!(table.take_all_task_ids().is_empty());
+        assert!(table.grants.contains_key(&token));
+
+        table.revoke(&token);
+        assert!(!table.grants.contains_key(&token));
+        assert!(table.order.is_empty());
+    }
 }

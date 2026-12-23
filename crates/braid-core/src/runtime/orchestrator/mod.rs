@@ -254,6 +254,7 @@ impl Runtime {
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
             host_id: config.host_id.clone(),
+            service_failure_wake: config.background_service_failure_wake,
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
             )),
@@ -667,6 +668,66 @@ impl RuntimeHandle {
         self.bus.clone()
     }
 
+    /// Register one host-owned preview service as a background task of `thread_id`.
+    ///
+    /// The task uses a synthetic `host-service:<task_id>` turn identifier, never wakes the thread
+    /// and is written through the serial actor so its committed update is published in order.
+    pub async fn register_host_service_task(
+        &self,
+        thread_id: String,
+        title: String,
+        service_url: String,
+    ) -> Result<BackgroundTaskSummary, CoreError> {
+        let (reply, response) = oneshot::channel();
+        if self
+            .tx
+            .send(RuntimeRequest::RegisterHostServiceTask {
+                thread_id,
+                title,
+                service_url,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(CoreError::InvalidState(
+                "runtime is not accepting commands".to_owned(),
+            ));
+        }
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
+    /// Converge one host-owned preview service task to `Completed` or `Cancelled`.
+    ///
+    /// Finishing an already terminal task is a no-op that returns `Ok(None)` without publishing a
+    /// second event.
+    pub async fn finish_host_service_task(
+        &self,
+        task_id: String,
+        status: BackgroundTaskStatus,
+    ) -> Result<Option<BackgroundTaskSummary>, CoreError> {
+        let (reply, response) = oneshot::channel();
+        if self
+            .tx
+            .send(RuntimeRequest::FinishHostServiceTask {
+                task_id,
+                status,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(CoreError::InvalidState(
+                "runtime is not accepting commands".to_owned(),
+            ));
+        }
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
     /// Shared approval router that holds the waiters of live turns.
     pub fn approval_router(&self) -> Arc<ApprovalRouter> {
         self.router.clone()
@@ -830,6 +891,19 @@ enum RuntimeRequest {
         thread_id: String,
         pull_requests: Vec<PullRequestRecord>,
         reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    /// Register one host-owned preview service as a background task of a thread.
+    RegisterHostServiceTask {
+        thread_id: String,
+        title: String,
+        service_url: String,
+        reply: oneshot::Sender<Result<BackgroundTaskSummary, CoreError>>,
+    },
+    /// Converge one host-owned preview service task to a terminal status.
+    FinishHostServiceTask {
+        task_id: String,
+        status: BackgroundTaskStatus,
+        reply: oneshot::Sender<Result<Option<BackgroundTaskSummary>, CoreError>>,
     },
     /// Restart the newest interrupted turn of every eligible thread.
     ResumeInterruptedTurns {
@@ -1316,6 +1390,8 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
+    /// Wake policy applied to newly classified background service tasks.
+    service_failure_wake: BackgroundTaskWakePolicy,
     /// Stable host identity addressed by host-scoped events.
     host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
@@ -1340,6 +1416,14 @@ struct Actor {
 }
 
 impl Actor {
+    /// Wake policy assigned to a background service task created under this actor.
+    fn service_wake_policy(&self) -> BackgroundTaskWakePolicy {
+        match self.service_failure_wake {
+            BackgroundTaskWakePolicy::OnFailure => BackgroundTaskWakePolicy::OnFailure,
+            _ => BackgroundTaskWakePolicy::NotifyOnly,
+        }
+    }
+
     async fn run(self, mut requests: mpsc::Receiver<RuntimeRequest>) {
         while let Some(request) = requests.recv().await {
             match request {
@@ -1840,6 +1924,25 @@ impl Actor {
                     reply,
                 } => {
                     let result = self.persist_pull_requests(thread_id, pull_requests).await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::RegisterHostServiceTask {
+                    thread_id,
+                    title,
+                    service_url,
+                    reply,
+                } => {
+                    let result = self
+                        .register_host_service_task(thread_id, title, service_url)
+                        .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::FinishHostServiceTask {
+                    task_id,
+                    status,
+                    reply,
+                } => {
+                    let result = self.finish_host_service_task(task_id, status).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::ResumeInterruptedTurns { reply } => {
@@ -3044,6 +3147,100 @@ impl Actor {
         )];
         self.finalize(transaction, &thread_id, &events, None, now)
             .await
+    }
+
+    /// Persist and publish one host-owned preview service task for an existing thread.
+    ///
+    /// The synthetic `host-service:<task_id>` turn identifier keeps the task out of per-turn
+    /// close, cancel and wake queries, and the task never exceeds `Running` on its own.
+    async fn register_host_service_task(
+        &self,
+        thread_id: String,
+        title: String,
+        service_url: String,
+    ) -> Result<BackgroundTaskSummary, CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        if load_thread(&mut transaction, &thread_id).await?.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        let task_id = uuid::Uuid::now_v7().to_string();
+        let task = BackgroundTaskSummary {
+            task_id: task_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: format!("host-service:{task_id}"),
+            turn_ordinal: None,
+            kind: BackgroundTaskKind::LocalService,
+            source: BackgroundTaskSource::HostService,
+            status: BackgroundTaskStatus::Running,
+            title: background_tasks::bounded_title(&title),
+            badge: Some("Host preview".to_owned()),
+            command: None,
+            cwd: None,
+            output_preview: None,
+            output_blob_sha256: None,
+            output_truncated: false,
+            exit_code: None,
+            returned_to_session: false,
+            can_cancel: false,
+            class: BackgroundTaskClass::HostService,
+            wake_policy: BackgroundTaskWakePolicy::Never,
+            service_url: Some(service_url),
+            service_ready: true,
+            started_at: now,
+            finished_at: None,
+            updated_at: now,
+        };
+        Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+        let events = vec![(
+            "background_task_updated",
+            ServerEvent::BackgroundTaskUpdated { task: task.clone() },
+        )];
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        Ok(task)
+    }
+
+    /// Converge one host-owned preview service task to `Completed` or `Cancelled`.
+    ///
+    /// `service_ready` stays as recorded: the preview listener is still alive, while the task
+    /// status carries the fact that its grant ended. An already terminal task returns `Ok(None)`
+    /// and publishes nothing.
+    async fn finish_host_service_task(
+        &self,
+        task_id: String,
+        status: BackgroundTaskStatus,
+    ) -> Result<Option<BackgroundTaskSummary>, CoreError> {
+        if !matches!(
+            status,
+            BackgroundTaskStatus::Completed | BackgroundTaskStatus::Cancelled
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "host service task `{task_id}` can only finish as completed or cancelled"
+            )));
+        }
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(mut task) = Storage::get_background_task_in_tx(&mut transaction, &task_id).await?
+        else {
+            return Err(CoreError::NotFound);
+        };
+        if task.status != BackgroundTaskStatus::Running {
+            return Ok(None);
+        }
+        task.status = status;
+        task.finished_at = Some(now);
+        task.updated_at = now;
+        task.can_cancel = false;
+        Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
+        let thread_id = task.thread_id.clone();
+        let events = vec![(
+            "background_task_updated",
+            ServerEvent::BackgroundTaskUpdated { task: task.clone() },
+        )];
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        Ok(Some(task))
     }
 
     /// Restart the newest interrupted turn of every eligible thread.

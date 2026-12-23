@@ -52,6 +52,31 @@ describe("background wake turn", () => {
     ).not.toContain("Background task completed. Continuing automatically.");
   });
 
+  it("renders a system notice for a host-directed service failure wake", () => {
+    const { container } = render(
+      <VirtualTimeline
+        turns={[
+          makeTurn({
+            origin: "directed_wake",
+            user_message: {
+              text: "Background service failed: Service · dev. Continuing automatically.",
+              attachments: [],
+            },
+          }),
+        ]}
+      />,
+    );
+    const notice = container.querySelector('[data-directed-wake="true"]');
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain(
+      "Background service failed · continued automatically",
+    );
+    expect(container.querySelector('[data-background-wake="true"]')).toBeNull();
+    expect(
+      container.querySelector('[data-prompt-turn-id="turn-wake"]')?.textContent,
+    ).not.toContain("Background service failed: Service · dev.");
+  });
+
   it("keeps an ordinary user turn as a user bubble", () => {
     const { container } = render(
       <VirtualTimeline

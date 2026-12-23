@@ -15,7 +15,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { GitFork, Hourglass, Minimize2 } from "lucide-react";
+import { GitFork, Hourglass, Minimize2, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -735,6 +735,23 @@ function BackgroundWakeNotice() {
       <span className="flex items-center gap-1 font-medium text-foreground">
         <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
         {t("Background task completed · continued automatically")}
+      </span>
+    </div>
+  );
+}
+
+/** Separator shown instead of a user bubble for a host-directed service failure wake. */
+function DirectedWakeNotice() {
+  const t = useT();
+  return (
+    <div
+      role="status"
+      data-directed-wake="true"
+      className="flex flex-wrap items-center gap-2 rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
+    >
+      <span className="flex items-center gap-1 font-medium">
+        <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
+        {t("Background service failed · continued automatically")}
       </span>
     </div>
   );
@@ -1517,6 +1534,8 @@ export function VirtualTimeline({
         <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
           {turn.origin === "background_wake" ? (
             <BackgroundWakeNotice />
+          ) : turn.origin === "directed_wake" ? (
+            <DirectedWakeNotice />
           ) : (
             <MessageBubble
               author="user"

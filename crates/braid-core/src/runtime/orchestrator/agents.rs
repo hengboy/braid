@@ -937,6 +937,10 @@ impl Actor {
             output_blob_sha256 = Some(self.blobs.put(preview.as_bytes()).await?);
         }
         let mut transaction = self.storage.begin_write().await?;
+        let previous_status =
+            Storage::get_background_task_in_tx(&mut transaction, &progress.tool_call_id)
+                .await?
+                .map(|task| task.status);
         let task = self
             .project_background_tool(
                 &mut transaction,
@@ -957,6 +961,13 @@ impl Actor {
                 now,
             )
             .await?;
+        let failed_task = task
+            .as_ref()
+            .filter(|task| {
+                previous_status == Some(BackgroundTaskStatus::Running)
+                    && task.status == BackgroundTaskStatus::Failed
+            })
+            .cloned();
         let mut events = vec![(
             "tool_progress",
             ServerEvent::ToolProgress {
@@ -983,7 +994,12 @@ impl Actor {
             ));
         }
         self.finalize(transaction, thread_id, &events, None, now)
-            .await
+            .await?;
+        if let Some(failed_task) = failed_task {
+            self.enqueue_directed_service_wake(&failed_task, now)
+                .await?;
+        }
+        Ok(())
     }
     pub(super) async fn agent_approval_requested(
         &self,
@@ -2123,6 +2139,193 @@ impl Actor {
         Ok(())
     }
 
+    /// Create one host-directed wake turn when an `on_failure` service task fails.
+    ///
+    /// The turn is an ordinary provider turn (`start_turn`, never `attach_wake`). It queues at the
+    /// tail of the thread's ordinary queue when another turn is active or the queue is held, and
+    /// dispatches immediately otherwise. A task outcome can therefore wake the thread once.
+    async fn enqueue_directed_service_wake(
+        &self,
+        task: &BackgroundTaskSummary,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if task.status != BackgroundTaskStatus::Failed
+            || task.class != BackgroundTaskClass::Service
+            || task.wake_policy != BackgroundTaskWakePolicy::OnFailure
+        {
+            return Ok(());
+        }
+        let thread_id = task.thread_id.clone();
+        let finished_at = task.finished_at.unwrap_or(task.updated_at);
+        let wake_key = truncate_utf8(
+            &format!("service-failure:{}:{finished_at}", task.task_id),
+            256,
+        )
+        .to_owned();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(thread) = load_thread(&mut transaction, &thread_id).await? else {
+            return Ok(());
+        };
+        let workspace = load_workspace(&mut transaction, &thread.workspace_id).await?;
+        if thread.archived_at.is_some()
+            || !workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
+        {
+            tracing::info!(
+                %thread_id,
+                task_id = %task.task_id,
+                "directed service wake ignored for an archived thread or inactive workspace"
+            );
+            return Ok(());
+        }
+        let Some(source_turn) = load_turn(&mut transaction, &task.turn_id).await? else {
+            tracing::info!(
+                %thread_id,
+                task_id = %task.task_id,
+                source_turn_id = %task.turn_id,
+                "directed service wake ignored because its source turn is unavailable"
+            );
+            return Ok(());
+        };
+        if thread.provider != source_turn.provider {
+            tracing::info!(
+                %thread_id,
+                task_id = %task.task_id,
+                source_turn_id = %source_turn.turn_id,
+                "directed service wake ignored because the thread provider changed"
+            );
+            return Ok(());
+        }
+        // A repeated failure projection for the same finished task is inert.
+        let duplicate: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
+                .bind(&wake_key)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if duplicate > 0 {
+            return Ok(());
+        }
+        let turns = list_turns(&mut transaction, &thread_id).await?;
+        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+        let exit_code_suffix = task
+            .exit_code
+            .map(|code| format!(" (exit code {code})"))
+            .unwrap_or_default();
+        let message = UserMessage {
+            text: format!(
+                "Background service failed: {}{}. Continuing automatically.",
+                task.title, exit_code_suffix
+            ),
+            attachments: Vec::new(),
+        };
+        if active.is_some() || thread.queue_held {
+            // Directed wakes are ordinary queued work: the tail position keeps them behind every
+            // user turn already queued for the thread.
+            let queue_position = next_queue_position(&mut transaction, &thread_id).await?;
+            let mut turn = build_turn(
+                &thread_id,
+                ordinal,
+                TurnStatus::Queued,
+                Some(queue_position),
+                None,
+                source_turn.provider.clone(),
+                source_turn.model.clone(),
+                source_turn.reasoning_effort.clone(),
+                message,
+                now,
+            );
+            turn.origin = Some(TurnOrigin::DirectedWake);
+            turn.wake_of_turn_id = Some(task.turn_id.clone());
+            insert_turn(&mut transaction, &turn).await?;
+            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+                .bind(&wake_key)
+                .bind(&turn.turn_id)
+                .execute(&mut *transaction)
+                .await?;
+            let thread_after = load_thread(&mut transaction, &thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            let events = vec![
+                ("turn_queued", ServerEvent::TurnQueued { turn }),
+                (
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ),
+                (
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread_id.clone(),
+                        queue_held: thread_after.queue_held,
+                        queued_turn_ids,
+                    },
+                ),
+            ];
+            self.finalize(transaction, &thread_id, &events, None, now)
+                .await?;
+            return Ok(());
+        }
+        let mut turn = build_turn(
+            &thread_id,
+            ordinal,
+            TurnStatus::Preparing,
+            None,
+            None,
+            source_turn.provider.clone(),
+            source_turn.model.clone(),
+            source_turn.reasoning_effort.clone(),
+            message,
+            now,
+        );
+        turn.origin = Some(TurnOrigin::DirectedWake);
+        turn.wake_of_turn_id = Some(task.turn_id.clone());
+        insert_turn(&mut transaction, &turn).await?;
+        sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+            .bind(&wake_key)
+            .bind(&turn.turn_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(&thread_id)
+        .execute(&mut *transaction)
+        .await?;
+        let thread_after = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let cwd = thread_cwd(&mut transaction, &thread_after).await?;
+        let events = vec![
+            (
+                "turn_started",
+                ServerEvent::TurnStarted { turn: turn.clone() },
+            ),
+            (
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ),
+        ];
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        self.execute(vec![Action::Dispatch {
+            thread: Box::new(thread_after),
+            turn: Box::new(turn),
+            cwd,
+            handoff: None,
+            host_restart_continuation: false,
+        }])
+        .await;
+        Ok(())
+    }
+
     /// Persist a started background wait and publish the refreshed turn projection.
     pub(super) async fn agent_wait_started(
         &self,
@@ -2499,10 +2702,7 @@ impl Actor {
                     .and_then(|command| background_tasks::classify_command_text(command, None))
                     .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
                 let (class, wake_policy) = if is_service {
-                    (
-                        BackgroundTaskClass::Service,
-                        BackgroundTaskWakePolicy::NotifyOnly,
-                    )
+                    (BackgroundTaskClass::Service, self.service_wake_policy())
                 } else {
                     (
                         BackgroundTaskClass::Task,
@@ -2547,6 +2747,8 @@ impl Actor {
                     updated_at: now,
                 };
                 task.can_cancel = self.can_cancel_background_task(&provider, &task);
+                let failed_task =
+                    (task.status == BackgroundTaskStatus::Failed).then(|| task.clone());
                 let mut transaction = self.storage.begin_write().await?;
                 Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
                 self.finalize(
@@ -2559,7 +2761,12 @@ impl Actor {
                     None,
                     now,
                 )
-                .await
+                .await?;
+                if let Some(failed_task) = failed_task {
+                    self.enqueue_directed_service_wake(&failed_task, now)
+                        .await?;
+                }
+                Ok(())
             }
             background_tasks::ProviderJobAdmission::Drop => {
                 self.take_pending_background_job(&job_id);
@@ -2663,6 +2870,7 @@ impl Actor {
             None => (None, false),
         };
         let mut task = existing;
+        let was_running = task.status == BackgroundTaskStatus::Running;
         // A cancelled task keeps its outcome even if a provider frame arrives late.
         if task.status != BackgroundTaskStatus::Cancelled {
             task.status = status;
@@ -2677,7 +2885,7 @@ impl Actor {
             .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
         if is_service {
             task.class = BackgroundTaskClass::Service;
-            task.wake_policy = BackgroundTaskWakePolicy::NotifyOnly;
+            task.wake_policy = self.service_wake_policy();
             if let Some(url) = task
                 .output_preview
                 .as_deref()
@@ -2705,6 +2913,8 @@ impl Actor {
         task.can_cancel = self.can_cancel_background_task(provider, &task);
         let task_id = task.task_id.clone();
         let running = task.status == BackgroundTaskStatus::Running;
+        let failed_task =
+            (was_running && task.status == BackgroundTaskStatus::Failed).then(|| task.clone());
         let mut transaction = self.storage.begin_write().await?;
         Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
         self.finalize(
@@ -2722,6 +2932,10 @@ impl Actor {
             self.mark_provider_managed_background_task(&task_id, &turn.turn_id);
         } else {
             self.clear_provider_managed_background_task(&task_id);
+        }
+        if let Some(failed_task) = failed_task {
+            self.enqueue_directed_service_wake(&failed_task, now)
+                .await?;
         }
         Ok(())
     }
@@ -2767,10 +2981,7 @@ impl Actor {
             .and_then(|command| background_tasks::classify_command_text(command, None))
             .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
         let (class, wake_policy) = if is_service {
-            (
-                BackgroundTaskClass::Service,
-                BackgroundTaskWakePolicy::NotifyOnly,
-            )
+            (BackgroundTaskClass::Service, self.service_wake_policy())
         } else {
             (
                 BackgroundTaskClass::Task,
@@ -3040,7 +3251,9 @@ impl Actor {
         }
         if task.kind == BackgroundTaskKind::LocalService {
             task.class = BackgroundTaskClass::Service;
-            task.wake_policy = BackgroundTaskWakePolicy::NotifyOnly;
+        }
+        if task.class == BackgroundTaskClass::Service {
+            task.wake_policy = self.service_wake_policy();
         }
         if task.class == BackgroundTaskClass::Unknown {
             task.class = BackgroundTaskClass::Task;

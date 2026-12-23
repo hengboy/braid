@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
+use braid_core::error::CoreError;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
     TurnContext, TurnHandle, UserInputAnswers,
@@ -18,8 +19,8 @@ use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::domain::{
     ApprovalDecision, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
     BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, DeliveryIntent,
-    DispatchMode, InteractionMode, PermissionMode, ServerEvent, ToolCallStatus, TurnStatus,
-    UserMessage,
+    DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus, ToolCallStatus,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -73,6 +74,13 @@ struct Rig {
 
 impl Rig {
     async fn new(script: Option<MockTurnScript>) -> Self {
+        Self::new_with_runtime_config(script, RuntimeConfig::default()).await
+    }
+
+    async fn new_with_runtime_config(
+        script: Option<MockTurnScript>,
+        runtime_config: RuntimeConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let storage = Storage::open(config(dir.path()))
             .await
@@ -83,7 +91,7 @@ impl Rig {
         }
         let registry: Arc<dyn ProviderRegistry> =
             Arc::new(MockRegistry::new(vec![provider.clone()]));
-        Self::start(dir, storage, provider, registry).await
+        Self::start_with_config(dir, storage, provider, registry, runtime_config).await
     }
 
     async fn new_post_turn_update() -> (Self, Arc<Notify>) {
@@ -120,15 +128,18 @@ impl Rig {
             after_completion,
         });
         let registry: Arc<dyn ProviderRegistry> = Arc::new(PostTurnRegistry { provider: custom });
-        let rig = Self::start(dir, storage, provider, registry).await;
+        let rig =
+            Self::start_with_config(dir, storage, provider, registry, RuntimeConfig::default())
+                .await;
         (rig, release)
     }
 
-    async fn start(
+    async fn start_with_config(
         dir: tempfile::TempDir,
         storage: Storage,
         provider: Arc<MockProvider>,
         registry: Arc<dyn ProviderRegistry>,
+        runtime_config: RuntimeConfig,
     ) -> Self {
         let repository = dir.path().join("repo");
         std::fs::create_dir_all(&repository).expect("fixture repository");
@@ -139,7 +150,7 @@ impl Rig {
             RuntimeConfig {
                 outbox_poll_interval: Duration::from_millis(20),
                 maintenance_interval: Duration::from_millis(50),
-                ..RuntimeConfig::default()
+                ..runtime_config
             },
         )
         .await
@@ -1628,6 +1639,158 @@ async fn provider_jobs_classify_service_commands_and_extract_local_url() {
 }
 
 #[tokio::test]
+async fn service_tasks_inherit_on_failure_wake_policy_when_configured() {
+    let rig = Rig::new_with_runtime_config(
+        Some(MockTurnScript {
+            events: vec![
+                NormalizedAgentEvent::ToolStarted {
+                    tool_call_id: "call-dev".to_owned(),
+                    name: "Bash".to_owned(),
+                    input: json!({ "command": "pnpm dev" }),
+                },
+                NormalizedAgentEvent::ToolCompleted {
+                    tool_call_id: "call-dev".to_owned(),
+                    status: ToolCallStatus::Completed,
+                    output_preview: Some("Local: http://localhost:5173/".to_owned()),
+                    exit_code: Some(0),
+                    metadata: None,
+                },
+                NormalizedAgentEvent::ToolStarted {
+                    tool_call_id: "call-run".to_owned(),
+                    name: "Bash".to_owned(),
+                    input: json!({ "command": "opencode run fix" }),
+                },
+                NormalizedAgentEvent::ToolCompleted {
+                    tool_call_id: "call-run".to_owned(),
+                    status: ToolCallStatus::Completed,
+                    output_preview: Some("done".to_owned()),
+                    exit_code: Some(0),
+                    metadata: None,
+                },
+                NormalizedAgentEvent::BackgroundJobUpdated {
+                    job_id: "job-service".to_owned(),
+                    title: Some("Dev server".to_owned()),
+                    command: Some("npm run dev".to_owned()),
+                    output_preview: Some("boom".to_owned()),
+                    status: BackgroundTaskStatus::Failed,
+                },
+                NormalizedAgentEvent::BackgroundJobUpdated {
+                    job_id: "job-task".to_owned(),
+                    title: Some("Verify".to_owned()),
+                    command: Some("pnpm verify".to_owned()),
+                    output_preview: Some("boom".to_owned()),
+                    status: BackgroundTaskStatus::Failed,
+                },
+            ],
+            ..Default::default()
+        }),
+        RuntimeConfig {
+            background_service_failure_wake: BackgroundTaskWakePolicy::OnFailure,
+            ..RuntimeConfig::default()
+        },
+    )
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the first turn must complete"
+    );
+    let tasks = rig.tasks().await;
+    let dev = tasks
+        .iter()
+        .find(|task| task.task_id == "call-dev")
+        .expect("tool service task");
+    assert_eq!(dev.class, BackgroundTaskClass::Service);
+    assert_eq!(dev.wake_policy, BackgroundTaskWakePolicy::OnFailure);
+    let run = tasks
+        .iter()
+        .find(|task| task.task_id == "call-run")
+        .expect("one-shot tool task");
+    assert_eq!(run.class, BackgroundTaskClass::Task);
+    assert_eq!(run.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    let service_job = tasks
+        .iter()
+        .find(|task| task.task_id == "job-service")
+        .expect("service provider job");
+    assert_eq!(service_job.class, BackgroundTaskClass::Service);
+    assert_eq!(service_job.wake_policy, BackgroundTaskWakePolicy::OnFailure);
+    let plain_job = tasks
+        .iter()
+        .find(|task| task.task_id == "job-task")
+        .expect("one-shot provider job");
+    assert_eq!(plain_job.class, BackgroundTaskClass::Task);
+    assert_eq!(
+        plain_job.wake_policy,
+        BackgroundTaskWakePolicy::OnCompletion
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_config_keeps_service_tasks_notify_only() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-default-dev".to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({ "command": "pnpm dev" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-default-dev".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("Local: http://localhost:5173/".to_owned()),
+                exit_code: Some(0),
+                metadata: None,
+            },
+        ],
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the turn must complete"
+    );
+    let task = rig
+        .tasks()
+        .await
+        .into_iter()
+        .find(|task| task.task_id == "call-default-dev")
+        .expect("default service task");
+    assert_eq!(task.class, BackgroundTaskClass::Service);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
 async fn existing_provider_job_update_reclassifies_service_and_sets_url() {
     let rig = Rig::new(Some(MockTurnScript {
         events: vec![
@@ -2427,5 +2590,151 @@ async fn ten_megabyte_tool_output_coalesces_persists_and_seals_for_background_ta
         .await
         .expect("sealed tool blob is readable");
     assert_eq!(stored, expected.as_bytes());
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_service_task_registers_finishes_and_survives_turn_cancel() {
+    let rig = Rig::new(Some(MockTurnScript {
+        events: vec![NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-live".to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": "pnpm dev" }),
+        }],
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+
+    let service_origin = "http://127.0.0.1:43210";
+    let task = rig
+        .handle
+        .register_host_service_task(
+            rig.thread_id.clone(),
+            "index.html".to_owned(),
+            service_origin.to_owned(),
+        )
+        .await
+        .expect("host service task registers");
+    assert_eq!(task.kind, BackgroundTaskKind::LocalService);
+    assert_eq!(task.source, BackgroundTaskSource::HostService);
+    assert_eq!(task.class, BackgroundTaskClass::HostService);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::Never);
+    assert!(!task.can_cancel);
+    assert_eq!(task.title, "index.html");
+    assert_eq!(task.badge.as_deref(), Some("Host preview"));
+    assert_eq!(task.turn_id, format!("host-service:{}", task.task_id));
+    assert_eq!(task.turn_ordinal, None);
+    assert_eq!(task.command, None);
+    assert_eq!(task.cwd, None);
+    assert_eq!(task.service_url.as_deref(), Some(service_origin));
+    assert!(task.service_ready);
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    assert!(task.finished_at.is_none());
+
+    let stored = rig.tasks().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].task_id, task.task_id);
+    let thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(thread.queued_count, 0);
+
+    // Cancelling an unrelated turn must not touch the host service task.
+    let turn_id = rig.send().await;
+    let response = rig
+        .handle
+        .submit(envelope(
+            "turn-cancel",
+            Command::TurnCancel {
+                thread_id: rig.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("turn cancel");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let storage = rig.storage.clone();
+    let turn = turn_id.clone();
+    assert!(
+        wait_until(|| {
+            let storage = storage.clone();
+            let turn = turn.clone();
+            async move {
+                storage
+                    .get_turn(&turn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.status == TurnStatus::Cancelled)
+            }
+        })
+        .await,
+        "the unrelated turn must reach cancelled"
+    );
+    let after_cancel = rig.tasks().await;
+    let host_service = after_cancel
+        .iter()
+        .find(|candidate| candidate.task_id == task.task_id)
+        .expect("host service task survives an unrelated turn cancel");
+    assert_eq!(host_service.status, BackgroundTaskStatus::Running);
+    assert!(host_service.finished_at.is_none());
+
+    let error = rig
+        .handle
+        .finish_host_service_task(task.task_id.clone(), BackgroundTaskStatus::Running)
+        .await
+        .expect_err("Running is not a terminal status");
+    assert!(matches!(error, CoreError::InvalidState(_)), "{error}");
+
+    let finished = rig
+        .handle
+        .finish_host_service_task(task.task_id.clone(), BackgroundTaskStatus::Completed)
+        .await
+        .expect("finish completed")
+        .expect("running task is returned");
+    assert_eq!(finished.status, BackgroundTaskStatus::Completed);
+    assert!(!finished.can_cancel);
+    assert!(finished.finished_at.is_some());
+    let second = rig
+        .handle
+        .finish_host_service_task(task.task_id.clone(), BackgroundTaskStatus::Completed)
+        .await
+        .expect("finish is idempotent");
+    assert!(second.is_none());
+
+    let cancelled_task = rig
+        .handle
+        .register_host_service_task(
+            rig.thread_id.clone(),
+            "docs/index.html".to_owned(),
+            service_origin.to_owned(),
+        )
+        .await
+        .expect("second host service task registers");
+    let cancelled = rig
+        .handle
+        .finish_host_service_task(
+            cancelled_task.task_id.clone(),
+            BackgroundTaskStatus::Cancelled,
+        )
+        .await
+        .expect("finish cancelled")
+        .expect("running task is returned");
+    assert_eq!(cancelled.status, BackgroundTaskStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+
+    let missing = rig
+        .handle
+        .finish_host_service_task("missing-task".to_owned(), BackgroundTaskStatus::Completed)
+        .await
+        .expect_err("missing task is rejected");
+    assert!(matches!(missing, CoreError::NotFound), "{missing}");
+
     rig.shutdown().await;
 }

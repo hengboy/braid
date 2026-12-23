@@ -938,6 +938,7 @@ describe("session detail integration", () => {
         expect(openFilePreview).toHaveBeenCalledWith({
           workspace_id: "ws-detail",
           project_id: null,
+          thread_id: THREAD_ID,
           path: "public/index.html",
         }),
       );

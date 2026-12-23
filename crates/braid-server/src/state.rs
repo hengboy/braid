@@ -276,7 +276,9 @@ impl ServerState {
     /// Return the lazily started loopback preview listener, binding it on first use.
     pub(crate) async fn preview_service(&self) -> std::io::Result<Arc<PreviewService>> {
         self.preview
-            .get_or_try_init(|| async { PreviewService::start(&self.data_dir).await })
+            .get_or_try_init(|| async {
+                PreviewService::start(&self.data_dir, self.runtime.clone()).await
+            })
             .await
             .cloned()
     }

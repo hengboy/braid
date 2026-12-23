@@ -498,6 +498,11 @@ export type TurnItem = { item_id: string, ordinal: number, kind: TurnItemKind, s
 export type TurnItemKind = "reasoning" | "assistant_text" | "tool_call" | "user_question" | "subagent" | "unknown";
 
 /**
+ * What started a persisted turn.
+ */
+export type TurnOrigin = "user" | "background_wake" | "directed_wake" | "unknown";
+
+/**
  * Persisted turn lifecycle state, including the first-class queued state.
  */
 export type TurnStatus = "queued" | "preparing" | "running" | "waiting_approval" | "completed" | "interrupted" | "failed" | "cancelled" | "unknown";

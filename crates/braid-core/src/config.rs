@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use braid_protocol::domain::BackgroundTaskWakePolicy;
 use toml::Table;
 
 use crate::error::CoreError;
@@ -113,6 +114,8 @@ pub struct HostConfig {
     pub sdk_bridge_use_bundled_cli: bool,
     /// Timeout for a lightweight generation request, in seconds.
     pub lightweight_generation_timeout_secs: u64,
+    /// Whether a failed background service task wakes a new host-directed turn.
+    pub background_service_failure_wake: BackgroundTaskWakePolicy,
 }
 
 impl Default for HostConfig {
@@ -150,6 +153,7 @@ impl Default for HostConfig {
             sdk_bridge_path: None,
             sdk_bridge_use_bundled_cli: false,
             lightweight_generation_timeout_secs: 15,
+            background_service_failure_wake: BackgroundTaskWakePolicy::NotifyOnly,
         }
     }
 }
@@ -362,6 +366,9 @@ impl HostConfig {
             "lightweight_generation_timeout_secs",
             defaults.lightweight_generation_timeout_secs,
         )?;
+        config.background_service_failure_wake =
+            optional_service_failure_wake(path, table, "background_service_failure_wake")?
+                .unwrap_or(defaults.background_service_failure_wake);
 
         Ok(config)
     }
@@ -525,6 +532,29 @@ fn optional_mcp_policy(
                 &format!("key `{key}` must be one of `remote_only`, `inherit` or `off`"),
             )
         })
+}
+
+/// Read the `background_service_failure_wake` policy, rejecting an unknown document string.
+fn optional_service_failure_wake(
+    path: &Path,
+    table: &Table,
+    key: &str,
+) -> Result<Option<BackgroundTaskWakePolicy>, CoreError> {
+    let Some(value) = table.get(key) else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some("notify_only") => Ok(Some(BackgroundTaskWakePolicy::NotifyOnly)),
+        Some("on_failure") => Ok(Some(BackgroundTaskWakePolicy::OnFailure)),
+        Some(other) => Err(invalid(
+            path,
+            &format!("key `{key}` must be one of `notify_only` or `on_failure`, got `{other}`"),
+        )),
+        None => Err(invalid(
+            path,
+            &format!("key `{key}` must be a string (`notify_only` or `on_failure`)"),
+        )),
+    }
 }
 
 /// Read the `[[acp_agents]]` array, rejecting an entry that lacks `id`, `command` or well-typed
@@ -763,6 +793,50 @@ mod tests {
         ] {
             let config = load(&format!("opencode_mcp = \"{document}\"\n"));
             assert_eq!(config.opencode_mcp, expected, "`{document}` must parse");
+        }
+    }
+
+    #[test]
+    fn background_service_failure_wake_defaults_to_notify_only_and_parses_both_values() {
+        use braid_protocol::domain::BackgroundTaskWakePolicy;
+
+        assert_eq!(
+            HostConfig::default().background_service_failure_wake,
+            BackgroundTaskWakePolicy::NotifyOnly
+        );
+        assert_eq!(
+            load("").background_service_failure_wake,
+            BackgroundTaskWakePolicy::NotifyOnly
+        );
+        assert_eq!(
+            load("background_service_failure_wake = \"notify_only\"\n")
+                .background_service_failure_wake,
+            BackgroundTaskWakePolicy::NotifyOnly
+        );
+        assert_eq!(
+            load("background_service_failure_wake = \"on_failure\"\n")
+                .background_service_failure_wake,
+            BackgroundTaskWakePolicy::OnFailure
+        );
+    }
+
+    #[test]
+    fn background_service_failure_wake_rejects_unknown_values() {
+        for contents in [
+            "background_service_failure_wake = \"always\"\n",
+            "background_service_failure_wake = \"on_completion\"\n",
+            "background_service_failure_wake = 1\n",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, contents).expect("write config");
+            let error = HostConfig::load_from(&path).expect_err("unknown policy must fail startup");
+            assert!(
+                error
+                    .to_string()
+                    .contains("background_service_failure_wake"),
+                "the error must name the rejected key: {error}"
+            );
         }
     }
 

@@ -251,7 +251,7 @@ export type NetworkProxyStatus = { mode: string, manual_url?: string | null, eff
 /**
  * Request body for opening one local HTML or SVG preview in the built-in browser.
  */
-export type OpenPreviewRequest = { workspace_id?: string | null, project_id?: string | null, path: string, };
+export type OpenPreviewRequest = { workspace_id?: string | null, project_id?: string | null, thread_id?: string | null, path: string, };
 
 /**
  * Loopback URL, origin and port of a served local preview.

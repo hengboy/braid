@@ -14,12 +14,16 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
+use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::ProviderRegistry;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
-use braid_protocol::domain::{InteractionMode, PermissionMode};
+use braid_protocol::domain::{
+    BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskWakePolicy, InteractionMode, PermissionMode, ThreadStatus,
+};
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router, serve};
 use serde_json::{Value, json};
@@ -38,6 +42,7 @@ struct Rig {
     router: axum::Router,
     project_id: String,
     workspace_id: String,
+    thread_id: String,
     workspace_root: PathBuf,
     project_root: PathBuf,
     data_dir: PathBuf,
@@ -143,7 +148,7 @@ async fn new_rig() -> Rig {
         .await
         .expect("project created");
     let project_root = std::fs::canonicalize(&project.root_path).expect("canonical project root");
-    let (_, workspace_id) =
+    let (thread_id, workspace_id) =
         create_thread(&storage, &runtime, &project.project_id, "preview-thread").await;
     let workspace = storage
         .get_workspace(&workspace_id)
@@ -180,6 +185,7 @@ async fn new_rig() -> Rig {
         router,
         project_id: project.project_id,
         workspace_id,
+        thread_id,
         workspace_root,
         project_root,
         data_dir: canonical_data,
@@ -521,6 +527,16 @@ async fn open_preview_works_for_project_files() {
     assert_eq!(served.status, 200);
     assert_eq!(served.header("content-type"), Some("text/html"));
     assert_eq!(served.body, html);
+    let tasks = rig
+        .state
+        .storage
+        .list_background_tasks_by_thread(&rig.thread_id)
+        .await
+        .expect("tasks");
+    assert!(
+        tasks.is_empty(),
+        "a project preview without a thread must not create a task"
+    );
 }
 
 #[tokio::test]
@@ -557,4 +573,302 @@ async fn open_preview_url_survives_spaces_and_shutdown_stops_listener() {
         }
     }
     assert!(closed, "preview listener must stop on host shutdown");
+}
+
+#[tokio::test]
+async fn threaded_preview_rejects_missing_or_mismatched_threads() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "index.html", b"<h1>Threaded</h1>");
+
+    let missing = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": "missing-thread",
+            "path": "index.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{:?}", missing.json);
+
+    let other_repo = rig._outer_dir.path().join("other-repo");
+    std::fs::create_dir_all(&other_repo).expect("other repo root");
+    let other_project = rig
+        .state
+        .storage
+        .create_project("Other", other_repo.to_str().expect("utf8"), "main")
+        .await
+        .expect("other project");
+    let (other_project_thread, _) = create_thread(
+        &rig.state.storage,
+        &rig.state.runtime,
+        &other_project.project_id,
+        "other-project-thread",
+    )
+    .await;
+    let cross_project = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": other_project_thread,
+            "path": "index.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(
+        cross_project.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        cross_project.json
+    );
+    let cross_project_by_project = post_preview(
+        &rig,
+        json!({
+            "project_id": rig.project_id,
+            "thread_id": other_project_thread,
+            "path": "index.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(
+        cross_project_by_project.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        cross_project_by_project.json
+    );
+
+    let other_workspace_id = format!("other-workspace-{}", now_ms());
+    let other_workspace_path = rig.project_root.to_string_lossy().replace('\'', "''");
+    rig.state
+        .storage
+        .execute_write(&format!(
+            "INSERT INTO proj_workspaces \
+             (workspace_id, project_id, kind, status, branch_name, worktree_path, created_at, \
+              updated_at) VALUES ('{other_workspace_id}', '{}', 'main', 'active', 'main', \
+              '{other_workspace_path}', 1, 1)",
+            rig.project_id
+        ))
+        .await
+        .expect("second workspace row");
+    rig.state
+        .storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET workspace_id = '{other_workspace_id}' \
+             WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("move thread to second workspace");
+    let cross_workspace = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": rig.thread_id,
+            "path": "index.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(
+        cross_workspace.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        cross_workspace.json
+    );
+
+    assert!(
+        rig.state
+            .storage
+            .list_background_tasks_by_thread(&rig.thread_id)
+            .await
+            .expect("tasks")
+            .is_empty(),
+        "rejected threading requests must not create host service tasks"
+    );
+}
+
+#[tokio::test]
+async fn threaded_preview_registers_host_service_task() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "docs/page.html", b"<h1>Threaded</h1>");
+
+    let opened = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": rig.thread_id,
+            "path": "docs/page.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json);
+    let url = opened.json["url"].as_str().expect("url");
+    let origin = opened.json["origin"].as_str().expect("origin");
+    let port = opened.json["port"].as_u64().expect("port") as u16;
+    let path = url
+        .strip_prefix(origin)
+        .expect("path under origin")
+        .to_owned();
+    let token = path
+        .strip_prefix("/preview/")
+        .and_then(|rest| rest.split('/').next())
+        .expect("token segment")
+        .to_owned();
+    let served = raw_get(port, &path).await;
+    assert_eq!(served.status, 200);
+    assert_eq!(served.body, b"<h1>Threaded</h1>");
+
+    let tasks = rig
+        .state
+        .storage
+        .list_background_tasks_by_thread(&rig.thread_id)
+        .await
+        .expect("tasks");
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.thread_id, rig.thread_id);
+    assert_eq!(task.turn_id, format!("host-service:{}", task.task_id));
+    assert_eq!(task.turn_ordinal, None);
+    assert_eq!(task.kind, BackgroundTaskKind::LocalService);
+    assert_eq!(task.source, BackgroundTaskSource::HostService);
+    assert_eq!(task.class, BackgroundTaskClass::HostService);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::Never);
+    assert_eq!(task.status, BackgroundTaskStatus::Running);
+    assert_eq!(task.title, "page.html");
+    assert_eq!(task.badge.as_deref(), Some("Host preview"));
+    assert_eq!(task.command, None);
+    assert_eq!(task.cwd, None);
+    assert_eq!(task.output_preview, None);
+    assert_eq!(task.output_blob_sha256, None);
+    assert!(!task.output_truncated);
+    assert_eq!(task.exit_code, None);
+    assert!(!task.returned_to_session);
+    assert!(!task.can_cancel);
+    assert_eq!(task.service_url.as_deref(), Some(origin));
+    assert!(
+        !task
+            .service_url
+            .as_deref()
+            .expect("service url")
+            .contains("/preview/"),
+        "service_url must be the origin only"
+    );
+    assert!(
+        !task
+            .service_url
+            .as_deref()
+            .expect("service url")
+            .contains(&token)
+    );
+    assert!(task.service_ready);
+    assert!(task.finished_at.is_none());
+
+    let thread = rig
+        .state
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(thread.queued_count, 0);
+}
+
+#[tokio::test]
+async fn host_preview_task_finishes_idempotently_and_cancels_on_shutdown() {
+    let rig = new_rig().await;
+    write_file(&rig.workspace_root, "index.html", b"<h1>One</h1>");
+    write_file(&rig.workspace_root, "two.html", b"<h1>Two</h1>");
+
+    let opened = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": rig.thread_id,
+            "path": "index.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.json);
+    let first_task = rig
+        .state
+        .storage
+        .list_background_tasks_by_thread(&rig.thread_id)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .next()
+        .expect("first task");
+
+    let error = rig
+        .state
+        .runtime
+        .finish_host_service_task(first_task.task_id.clone(), BackgroundTaskStatus::Running)
+        .await
+        .expect_err("Running is not terminal");
+    assert!(matches!(error, CoreError::InvalidState(_)), "{error}");
+
+    let finished = rig
+        .state
+        .runtime
+        .finish_host_service_task(first_task.task_id.clone(), BackgroundTaskStatus::Completed)
+        .await
+        .expect("finish completed")
+        .expect("running task is returned");
+    assert_eq!(finished.status, BackgroundTaskStatus::Completed);
+    assert!(finished.finished_at.is_some());
+    let again = rig
+        .state
+        .runtime
+        .finish_host_service_task(first_task.task_id.clone(), BackgroundTaskStatus::Completed)
+        .await
+        .expect("finish is idempotent");
+    assert!(again.is_none());
+
+    let handle = serve(rig.state.clone()).await.expect("host serves");
+    let second = post_preview(
+        &rig,
+        json!({
+            "workspace_id": rig.workspace_id,
+            "thread_id": rig.thread_id,
+            "path": "two.html",
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.json);
+    let second_task = rig
+        .state
+        .storage
+        .list_background_tasks_by_thread(&rig.thread_id)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .find(|task| task.task_id != first_task.task_id)
+        .expect("second task");
+    assert_eq!(second_task.status, BackgroundTaskStatus::Running);
+
+    handle.shutdown().await;
+    let cancelled = rig
+        .state
+        .storage
+        .get_background_task(&second_task.task_id)
+        .await
+        .expect("task lookup")
+        .expect("task exists");
+    assert_eq!(cancelled.status, BackgroundTaskStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+    let still_completed = rig
+        .state
+        .storage
+        .get_background_task(&first_task.task_id)
+        .await
+        .expect("task lookup")
+        .expect("task exists");
+    assert_eq!(still_completed.status, BackgroundTaskStatus::Completed);
 }

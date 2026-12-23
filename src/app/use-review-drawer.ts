@@ -662,11 +662,13 @@ export function useReviewDrawer(input: {
                 ? {
                     workspace_id: drawerWorkspaceId,
                     project_id: null,
+                    thread_id: selectedThread?.thread_id ?? null,
                     path: target,
                   }
                 : {
                     workspace_id: null,
                     project_id: drawerProjectId,
+                    thread_id: selectedThread?.thread_id ?? null,
                     path: target,
                   },
             );
@@ -677,6 +679,7 @@ export function useReviewDrawer(input: {
     drawerFilesRoot,
     drawerProjectId,
     drawerWorkspaceId,
+    selectedThread?.thread_id,
     fsFileRead,
     hasRealProject,
     listFs,
