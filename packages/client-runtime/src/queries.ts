@@ -2,6 +2,9 @@ import type {
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
+  CollabRoleListParams,
+  CollabRoleProfile,
+  CollabRoleScopeKind,
   FileSearchResponse,
   FsListResponse,
   PaginatedDiffResponse,
@@ -135,6 +138,36 @@ export const threadKeys = {
     descriptor(
       [hostId, "thread", "search", query, projectIds, limit],
       async () => requireClient(client).searchThreads(query, projectIds, limit),
+    ),
+};
+
+/** Collaborative role and child-run queries for one host. */
+export const collabKeys = {
+  all: (hostId: HostId): BraidQueryKey => [hostId, "collab"],
+  roles: (
+    hostId: HostId,
+    params: CollabRoleListParams & { scope_kind?: CollabRoleScopeKind } = {},
+    client?: HttpClient,
+  ): QueryDescriptor<CollabRoleProfile[]> =>
+    descriptor(
+      [
+        hostId,
+        "collab",
+        "roles",
+        params.scope_kind ?? null,
+        params.project_id ?? null,
+        params.thread_id ?? null,
+      ],
+      async () => requireClient(client).listCollabRoles(params),
+    ),
+  runDiff: (
+    hostId: HostId,
+    threadId: string,
+    runId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<PaginatedDiffResponse> =>
+    descriptor([hostId, "collab", "run-diff", threadId, runId], async () =>
+      requireClient(client).getCollabRunDiff(threadId, runId),
     ),
 };
 

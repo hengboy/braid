@@ -34,9 +34,11 @@ pub const ENV_BROWSER_SUBAGENT_ID: &str = "BRAID_BROWSER_SUBAGENT_ID";
 pub const ENV_BROWSER_RESTRICTED: &str = "BRAID_BROWSER_RESTRICTED";
 /// Environment variable carrying the comma-separated browser session ids boundary.
 pub const ENV_BROWSER_SESSION_IDS: &str = "BRAID_BROWSER_SESSION_IDS";
+/// Environment variable marking a leaf collaborative child session (`"1"`).
+pub const ENV_COLLAB_LEAF: &str = "BRAID_COLLAB_LEAF";
 
 /// Identity facts a host binds into one agent session's browser access token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserMcpBinding {
     pub provider: String,
     pub actor: String,
@@ -46,6 +48,7 @@ pub struct BrowserMcpBinding {
     pub subagent_id: Option<String>,
     pub restricted_browser_only: bool,
     pub session_ids: Vec<String>,
+    pub collab_leaf: bool,
 }
 
 /// Scoped browser access resolved for one running agent session.
@@ -175,6 +178,9 @@ pub fn apply_env_restrictions(binding: &mut BrowserMcpBinding, env: &[(String, S
     };
     if lookup(ENV_BROWSER_RESTRICTED).is_some_and(|value| value == "1") {
         binding.restricted_browser_only = true;
+    }
+    if lookup(ENV_COLLAB_LEAF).is_some_and(|value| value == "1") {
+        binding.collab_leaf = true;
     }
     if let Some(id) = lookup(ENV_BROWSER_SUBAGENT_ID)
         .map(|value| value.trim().to_owned())
@@ -644,6 +650,7 @@ mod tests {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
+            collab_leaf: false,
         };
         apply_env_restrictions(
             &mut binding,
@@ -654,8 +661,10 @@ mod tests {
                     ENV_BROWSER_SESSION_IDS.to_owned(),
                     "session-1, session-2".to_owned(),
                 ),
+                (ENV_COLLAB_LEAF.to_owned(), "1".to_owned()),
             ],
         );
+        assert!(binding.collab_leaf);
         assert!(binding.restricted_browser_only);
         assert_eq!(binding.subagent_id.as_deref(), Some("run-1"));
         assert_eq!(binding.session_ids, vec!["session-1", "session-2"]);

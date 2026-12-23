@@ -11,6 +11,7 @@ import {
   BrowserClient,
   type ComposerDefaultPreferences,
   checkpointKeys,
+  collabKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
   HttpError,
   NO_PROJECT_ID,
@@ -35,6 +36,23 @@ import type {
   BackgroundTaskSummary,
   CheckpointRecord,
   CliControlStatus,
+  CollabPolicy,
+  CollabPolicyUpdateParams,
+  CollabRoleDeleteParams,
+  CollabRoleListParams,
+  CollabRoleListResult,
+  CollabRolePreviewPromptParams,
+  CollabRolePreviewPromptResult,
+  CollabRoleProfile,
+  CollabRoleResetParams,
+  CollabRoleResetResult,
+  CollabRoleScopeKind,
+  CollabRoleUpsertParams,
+  CollabRoleUpsertResult,
+  CollabRunHistoryParams,
+  CollabRunHistoryResult,
+  CollabRunItem,
+  CollabRunSummary,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -111,6 +129,7 @@ import {
   providerDisplayName,
 } from "../features/agent-setup";
 import type { BrowserOpenUrlRequest } from "../features/browser";
+import type { CollaborationRpc, CollabScope } from "../features/collab";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { BrandMark } from "../features/host-status/BrandMark";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -349,6 +368,15 @@ export type AppHttp = {
     provider: string,
     projectId: string,
   ) => Promise<AgentExtensionList>;
+  /** Effective collaborative role profiles resolved for a scope. */
+  listCollabRoles?: (
+    params?: CollabRoleListParams & { scope_kind?: CollabRoleScopeKind },
+  ) => Promise<CollabRoleProfile[]>;
+  /** Changed files and patches of one collaborative run's isolated worktree. */
+  getCollabRunDiff?: (
+    threadId: string,
+    runId: string,
+  ) => Promise<PaginatedDiffResponse>;
 };
 
 /** Structural client contract the workbench drives. */
@@ -363,6 +391,36 @@ export type BraidClient = {
     subagentId: string,
     afterSequence?: number,
   ) => Promise<SubagentHistoryResult>;
+  /** Reads one collaborative child run's trace history. */
+  collabRunHistory?: (
+    params: CollabRunHistoryParams,
+  ) => Promise<CollabRunHistoryResult>;
+  /** Lists effective collaborative role profiles for a scope. */
+  collabRoleList?: (
+    params?: CollabRoleListParams,
+  ) => Promise<CollabRoleListResult>;
+  /** Creates or updates one collaborative role profile override. */
+  collabRoleUpsert?: (
+    params: CollabRoleUpsertParams,
+  ) => Promise<CollabRoleUpsertResult>;
+  /** Resets collaborative role overrides at one scope. */
+  collabRoleReset?: (
+    params: CollabRoleResetParams,
+  ) => Promise<CollabRoleResetResult>;
+  /** Deletes one custom collaborative role profile. */
+  collabRoleDelete?: (params: CollabRoleDeleteParams) => Promise<{
+    role_id: string;
+    deleted: boolean;
+    deleted_count: number;
+  }>;
+  /** Previews the composed prompt and host guardrails of one role. */
+  collabRolePreviewPrompt?: (
+    params: CollabRolePreviewPromptParams,
+  ) => Promise<CollabRolePreviewPromptResult>;
+  /** Updates one thread's collaboration scheduling and review policy. */
+  collabPolicyUpdate?: (
+    params: CollabPolicyUpdateParams,
+  ) => Promise<{ thread_id: string; policy: CollabPolicy }>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
@@ -749,6 +807,11 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
+const EMPTY_COLLAB_RUNS: CollabRunSummary[] = [];
+const EMPTY_COLLAB_ITEMS: Record<string, CollabRunItem[]> = {};
+const EMPTY_COLLAB_ROLES: CollabRoleProfile[] = [];
+const EMPTY_COLLAB_POLICY_BY_THREAD: Record<string, CollabPolicy> = {};
+const EMPTY_COLLAB_RUNS_BY_THREAD: Record<string, CollabRunSummary[]> = {};
 const EMPTY_BACKGROUND_TASKS: BackgroundTaskSummary[] = [];
 const EMPTY_SUBAGENT_ITEMS: Record<string, SubagentItem[]> = {};
 const EMPTY_WORKSPACES_BY_PROJECT: Record<string, Workspace[]> = {};
@@ -796,6 +859,7 @@ type HostSidebarSlice = {
   archivedThreads: Record<string, Thread>;
   workspacesByProject: Record<string, Workspace[]>;
   backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
+  collabRunsByThread: Record<string, CollabRunSummary[]>;
 };
 
 const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
@@ -804,6 +868,7 @@ const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
   archivedThreads: EMPTY_ARCHIVED_THREADS,
   workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
   backgroundTasksByThread: EMPTY_BACKGROUND_BY_THREAD,
+  collabRunsByThread: EMPTY_COLLAB_RUNS_BY_THREAD,
 };
 
 /** Localized catalog keys for each pooled host status label. */
@@ -832,6 +897,8 @@ function selectHostSidebarSlices(
             host.workspacesByProject ?? EMPTY_WORKSPACES_BY_PROJECT,
           backgroundTasksByThread:
             host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
+          collabRunsByThread:
+            host.collabRunsByThread ?? EMPTY_COLLAB_RUNS_BY_THREAD,
         }
       : EMPTY_HOST_SIDEBAR_SLICE;
   }
@@ -859,7 +926,9 @@ function sameHostSidebarSlices(
       leftSlice.threads !== rightSlice.threads ||
       leftSlice.archivedThreads !== rightSlice.archivedThreads ||
       leftSlice.workspacesByProject !== rightSlice.workspacesByProject ||
-      leftSlice.backgroundTasksByThread !== rightSlice.backgroundTasksByThread
+      leftSlice.backgroundTasksByThread !==
+        rightSlice.backgroundTasksByThread ||
+      leftSlice.collabRunsByThread !== rightSlice.collabRunsByThread
     ) {
       return false;
     }
@@ -1071,6 +1140,21 @@ function AppContent({
   const subagentItemsByRun = useBraidSlice(
     store,
     (state) => state.hosts[hostId]?.subagentItemsByRun ?? EMPTY_SUBAGENT_ITEMS,
+  );
+  const collabRunsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.collabRunsByThread ?? EMPTY_COLLAB_RUNS_BY_THREAD,
+  );
+  const collabItemsByRun = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.collabItemsByRun ?? EMPTY_COLLAB_ITEMS,
+  );
+  const collabPolicyByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.collabPolicyByThread ??
+      EMPTY_COLLAB_POLICY_BY_THREAD,
   );
   // An archived row never reaches the visible groups or the implicit selection
   // fallback, but an explicit selection may still name one: opening an archived
@@ -1294,6 +1378,8 @@ function AppContent({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] =
     useState<SettingsCategory>("appearance");
+  const [settingsCollabScope, setSettingsCollabScope] =
+    useState<CollabScope>("global");
   const [agentSetupOpen, setAgentSetupOpen] = useState<{
     open: boolean;
     providerId?: string;
@@ -1647,9 +1733,137 @@ function AppContent({
   const subagents: SubagentSummary[] = selectedThreadId
     ? (subagentRunsByThread[selectedThreadId] ?? EMPTY_SUBAGENTS)
     : EMPTY_SUBAGENTS;
+  const collabRuns: CollabRunSummary[] = selectedThreadId
+    ? (collabRunsByThread[selectedThreadId] ?? EMPTY_COLLAB_RUNS)
+    : EMPTY_COLLAB_RUNS;
+  const collabPolicy: CollabPolicy | null = selectedThreadId
+    ? (collabPolicyByThread[selectedThreadId] ?? null)
+    : null;
   const backgroundTasks: BackgroundTaskSummary[] = selectedThreadId
     ? (backgroundTasksByThread[selectedThreadId] ?? EMPTY_BACKGROUND_TASKS)
     : EMPTY_BACKGROUND_TASKS;
+  const collabRoleParams: CollabRoleListParams = {
+    project_id: selectedThread?.project_id ?? null,
+    thread_id: selectedThread?.thread_id ?? null,
+  };
+  const collabRolesQuery = useQuery<CollabRoleProfile[]>({
+    queryKey: collabKeys.roles(client.hostId, collabRoleParams).queryKey,
+    queryFn: async () => {
+      const listRoles = client.http.listCollabRoles;
+      if (!listRoles) {
+        return [];
+      }
+      return await listRoles(collabRoleParams);
+    },
+    enabled: Boolean(client.http.listCollabRoles),
+  });
+  const collabRoles = collabRolesQuery.data ?? EMPTY_COLLAB_ROLES;
+  const collabRpc = useMemo<Partial<CollaborationRpc>>(() => {
+    const submitCollab = (command: Record<string, unknown>) =>
+      client.submit({ ...command, command_id: nextCommandId() });
+    return {
+      collabRoleList: async (params = {}) => {
+        if (client.collabRoleList) {
+          return await client.collabRoleList(params);
+        }
+        const result = await submitCollab({
+          method: "collab_role_list",
+          project_id: params.project_id ?? null,
+          thread_id: params.thread_id ?? null,
+        });
+        const record = asRecord(result);
+        const roles = Array.isArray(record?.roles)
+          ? (record.roles as CollabRoleProfile[])
+          : [];
+        return { roles };
+      },
+      collabRoleUpsert: async (params) => {
+        if (client.collabRoleUpsert) {
+          return await client.collabRoleUpsert(params);
+        }
+        const result = await submitCollab({
+          method: "collab_role_upsert",
+          input: params.input,
+        });
+        const record = asRecord(result);
+        const role = record?.role;
+        return role && typeof role === "object"
+          ? { role: role as CollabRoleProfile }
+          : null;
+      },
+      collabRoleReset: async (params) => {
+        if (client.collabRoleReset) {
+          return await client.collabRoleReset(params);
+        }
+        const result = await submitCollab({
+          method: "collab_role_reset",
+          scope_kind: params.scope_kind,
+          scope_id: params.scope_id ?? null,
+          role_id: params.role_id ?? null,
+        });
+        const record = asRecord(result);
+        return Array.isArray(record?.roles)
+          ? { roles: record.roles as CollabRoleProfile[] }
+          : null;
+      },
+      collabRoleDelete: async (params) => {
+        if (client.collabRoleDelete) {
+          return await client.collabRoleDelete(params);
+        }
+        const result = await submitCollab({
+          method: "collab_role_delete",
+          scope_kind: params.scope_kind,
+          scope_id: params.scope_id ?? null,
+          role_id: params.role_id,
+        });
+        const record = asRecord(result);
+        return record && typeof record.role_id === "string"
+          ? (record as unknown as {
+              role_id: string;
+              deleted: boolean;
+              deleted_count: number;
+            })
+          : null;
+      },
+      collabRolePreviewPrompt: async (params) => {
+        if (client.collabRolePreviewPrompt) {
+          return await client.collabRolePreviewPrompt(params);
+        }
+        const result = await submitCollab({
+          method: "collab_role_preview_prompt",
+          project_id: params.project_id ?? null,
+          thread_id: params.thread_id ?? null,
+          role_id: params.role_id,
+          system_prompt_override: params.system_prompt_override ?? null,
+          permission_policy_override: params.permission_policy_override ?? null,
+        });
+        const record = asRecord(result);
+        return record && typeof record.composed_prompt === "string"
+          ? (record as unknown as CollabRolePreviewPromptResult)
+          : null;
+      },
+      collabPolicyUpdate: async (params) => {
+        if (client.collabPolicyUpdate) {
+          return await client.collabPolicyUpdate(params);
+        }
+        const result = await submitCollab({
+          method: "collab_policy_update",
+          thread_id: params.thread_id,
+          max_concurrency: params.max_concurrency ?? null,
+          auto_merge_if_clean: params.auto_merge_if_clean ?? null,
+          review_rounds_limit: params.review_rounds_limit ?? null,
+        });
+        const record = asRecord(result);
+        const policy = asRecord(record?.policy);
+        return record && policy && typeof record.thread_id === "string"
+          ? {
+              thread_id: record.thread_id,
+              policy: policy as unknown as CollabPolicy,
+            }
+          : null;
+      },
+    };
+  }, [client]);
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -1794,6 +2008,7 @@ function AppContent({
           : flattenWorkspacesById(slice.workspacesByProject),
         activitiesByThread: isActive ? activitiesByThread : undefined,
         turnsByThread: isActive ? turnsByThread : undefined,
+        collabRunsByThread: slice.collabRunsByThread,
         doneThreadTimes: isActive
           ? hostCompletionMarks
           : marksByHost[groupHostId],
@@ -2113,6 +2328,8 @@ function AppContent({
     canOpenDiff,
     openFile: openFileInTab,
     openSubagent,
+    openCollab,
+    openCollabDiff,
     openBackgroundTask,
     openToolCall,
     openBlob,
@@ -2721,6 +2938,37 @@ function AppContent({
             command_id: nextCommandId(),
           })) as SubagentHistoryResult);
       client.store.applySubagentHistory(client.hostId, threadId, result);
+      return result;
+    },
+    [client],
+  );
+
+  const loadCollabHistory = useCallback(
+    async (threadId: string, runId: string): Promise<unknown> => {
+      const result = client.collabRunHistory
+        ? await client.collabRunHistory({
+            thread_id: threadId,
+            run_id: runId,
+            after_sequence: 0,
+          })
+        : ((await client.submit({
+            method: "collab_run_history",
+            thread_id: threadId,
+            run_id: runId,
+            after_sequence: 0,
+            limit: null,
+            command_id: nextCommandId(),
+          })) as CollabRunHistoryResult);
+      if (
+        result &&
+        typeof result === "object" &&
+        Array.isArray((result as CollabRunHistoryResult).items)
+      ) {
+        client.store.applyCollabHistory(
+          client.hostId,
+          result as CollabRunHistoryResult,
+        );
+      }
       return result;
     },
     [client],
@@ -3393,9 +3641,18 @@ function AppContent({
   const openSettingsCategory = (category: SettingsCategory) => {
     hostSettingsDialog.preload();
     setFocusedProjectId(null);
+    setSettingsCollabScope("global");
     setSettingsCategory(category);
     setSettingsOpen(true);
   };
+
+  const openCollaborationRoles = useCallback(() => {
+    hostSettingsDialog.preload();
+    setFocusedProjectId(null);
+    setSettingsCollabScope("thread");
+    setSettingsCategory("collaboration");
+    setSettingsOpen(true);
+  }, []);
 
   const openSettings = () => {
     openSettingsCategory("appearance");
@@ -3957,6 +4214,23 @@ function AppContent({
             providers={descriptor?.available_providers}
             workspacesById={sidebarWorkspacesById}
             activitiesByThread={activitiesByThread}
+            collabRunsByThread={collabRunsByThread}
+            onOpenCollabRun={(threadId, runId, title, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              const target = knownThreadRows.find(
+                (row) => row.thread_id === threadId,
+              );
+              if (target && threadId !== selectedThreadId) {
+                selectSidebarThread(
+                  target.thread_id,
+                  target.project_id,
+                  targetHostId,
+                );
+              }
+              openCollab(runId, title, threadId);
+            }}
             capabilities={descriptor?.capabilities}
             remoteFs={remoteFs}
             noProjectThreads={
@@ -4233,6 +4507,16 @@ function AppContent({
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
+        collabRuns={collabRuns}
+        collabItemsByRun={collabItemsByRun}
+        collabPolicy={collabPolicy}
+        collabRoles={collabRoles}
+        onLoadCollabHistory={loadCollabHistory}
+        onOpenCollabRun={openCollab}
+        onOpenCollabDiff={(threadId, runId, title) =>
+          openCollabDiff(runId, title, threadId)
+        }
+        onOpenCollaborationRoles={openCollaborationRoles}
         backgroundTasks={backgroundTasks}
         onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
@@ -4366,6 +4650,26 @@ function AppContent({
     [approvals, subagents],
   );
 
+  const resolveCollabMeta = useCallback(
+    (runId: string) => {
+      const run = collabRuns.find((candidate) => candidate.run_id === runId);
+      const hasPendingApproval = approvals.some(
+        (approval) =>
+          approval.collab_run_id === runId && approval.status === "pending",
+      );
+      if (!run && !hasPendingApproval) {
+        return undefined;
+      }
+      return {
+        title: run?.title,
+        provider: run?.provider,
+        status: run?.status,
+        hasPendingApproval,
+      };
+    },
+    [approvals, collabRuns],
+  );
+
   const resolveBackgroundTask = useCallback(
     (taskId: string) => backgroundTasks.find((task) => task.task_id === taskId),
     [backgroundTasks],
@@ -4426,6 +4730,16 @@ function AppContent({
         resolveTool={resolveOpenTool}
         resolveAttachment={resolveOpenAttachment}
         resolveSubagentMeta={resolveSubagentMeta}
+        resolveCollabMeta={resolveCollabMeta}
+        collabRuns={collabRuns}
+        collabItemsByRun={collabItemsByRun}
+        collabApprovals={approvals}
+        collabRoles={collabRoles}
+        collabPolicy={collabPolicy}
+        onLoadCollabHistory={loadCollabHistory}
+        onOpenCollabDiff={(threadId, runId, title) =>
+          openCollabDiff(runId, title, threadId)
+        }
         resolveBackgroundTask={resolveBackgroundTask}
         renderSubagent={(tab) => {
           const run = subagents.find(
@@ -4801,6 +5115,17 @@ function AppContent({
             open
             hostId={client.hostId}
             initialCategory={settingsCategory}
+            initialCollabScope={settingsCollabScope}
+            collabRpc={collabRpc}
+            collabProjectId={
+              selectedThread && selectedThread.project_id !== NO_PROJECT_ID
+                ? selectedThread.project_id
+                : selectedProjectId && selectedProjectId !== NO_PROJECT_ID
+                  ? selectedProjectId
+                  : null
+            }
+            collabThreadId={selectedThread?.thread_id ?? null}
+            collabPolicy={collabPolicy}
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}
             onComposerDefaultsChange={updateComposerDefaults}

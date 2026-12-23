@@ -12,6 +12,7 @@ mod api_auth;
 mod api_blobs;
 mod api_browser;
 mod api_cli_control;
+mod api_collab;
 mod api_diagnostics;
 mod api_extensions;
 mod api_files;

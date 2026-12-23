@@ -15,6 +15,7 @@ import type {
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import type { ComposerDraft } from "../features/thread/Composer";
+import { collabTargetsForMessage } from "../features/thread/collab-runs";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import {
   isUnstartedThread,
@@ -606,8 +607,39 @@ export function useProjectActions(input: {
     }
   };
 
-  const submitMessage = (draft: ComposerDraft): Promise<boolean> => {
+  const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {
     if (selectedThread) {
+      const collabTargets =
+        draft.collabTargets && draft.collabTargets.length > 0
+          ? draft.collabTargets
+          : collabTargetsForMessage(draft.text, draft.permissionMode);
+      if (collabTargets.length > 0) {
+        try {
+          const result = await runCommand({
+            method: "collab_run_spawn",
+            thread_id: selectedThread.thread_id,
+            parent_turn_id: null,
+            trigger_source: "user_mention",
+            targets: collabTargets,
+          });
+          const record = asRecord(result);
+          if (
+            record?.ok === false ||
+            record?.status === "rejected" ||
+            record?.status === "failed"
+          ) {
+            setCommandError(
+              failureOf(result, t) ??
+                t("The collaboration run could not be started."),
+            );
+            return false;
+          }
+          return true;
+        } catch (error) {
+          setCommandError(describeError(error));
+          return false;
+        }
+      }
       void runCommand({
         method: "message_submit",
         thread_id: selectedThread.thread_id,
@@ -620,11 +652,11 @@ export function useProjectActions(input: {
         model: draft.model,
         reasoning_effort: draft.reasoningEffort,
       });
-      return Promise.resolve(true);
+      return true;
     }
     const targetProjectId = newThreadProjectTarget;
     if (!targetProjectId) {
-      return Promise.resolve(false);
+      return false;
     }
     return startThreadFromDraft(targetProjectId, draft);
   };
@@ -689,23 +721,42 @@ export function useProjectActions(input: {
         // message to be accepted.
         void refreshProjectProjections(projectId);
       }
-      const submitted = await runCommand({
-        method: "message_submit",
-        thread_id: created.thread_id,
-        message: { text: draft.text, attachments: draft.attachments },
-        dispatch_mode: draft.dispatchMode,
-        delivery_intent: draft.deliveryIntent,
-        interaction_mode: draft.interactionMode,
-        permission_mode: draft.permissionMode,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
-      });
-      if (asRecord(submitted)?.ok === false) {
+      const collabTargets =
+        draft.collabTargets && draft.collabTargets.length > 0
+          ? draft.collabTargets
+          : collabTargetsForMessage(draft.text, draft.permissionMode);
+      const submitted =
+        collabTargets.length > 0
+          ? await runCommand({
+              method: "collab_run_spawn",
+              thread_id: created.thread_id,
+              parent_turn_id: null,
+              trigger_source: "user_mention",
+              targets: collabTargets,
+            })
+          : await runCommand({
+              method: "message_submit",
+              thread_id: created.thread_id,
+              message: { text: draft.text, attachments: draft.attachments },
+              dispatch_mode: draft.dispatchMode,
+              delivery_intent: draft.deliveryIntent,
+              interaction_mode: draft.interactionMode,
+              permission_mode: draft.permissionMode,
+              provider: draft.provider,
+              model: draft.model,
+              reasoning_effort: draft.reasoningEffort,
+            });
+      const submittedRecord = asRecord(submitted);
+      if (
+        submittedRecord?.ok === false ||
+        submittedRecord?.status === "rejected" ||
+        submittedRecord?.status === "failed"
+      ) {
         setCommandError(
-          describeError(
-            asRecord(submitted)?.error ?? t("The message could not be sent."),
-          ),
+          failureOf(submitted, t) ??
+            describeError(
+              asRecord(submitted)?.error ?? t("The message could not be sent."),
+            ),
         );
         return false;
       }

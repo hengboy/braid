@@ -31,7 +31,7 @@ pub use pr_sync::GitPullRequestService;
 pub use push::{CheckoutProgress, checkout_progress, push_preview};
 pub use resources::{WorktreeResourceUsage, worktree_resource_usage};
 pub use watcher::{WorkspaceFileChange, WorkspaceWatcher, WorkspaceWatcherConfig};
-pub use worktree::{GitWorkspace, GitWorkspaceConfig};
+pub use worktree::{GitWorkspace, GitWorkspaceConfig, WorktreeDiffRequest, worktree_diff};
 
 pub(crate) fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()

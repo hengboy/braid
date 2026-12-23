@@ -690,9 +690,11 @@ pub(crate) async fn mint_token(
         provider: request.provider,
         project_id: request.project_id,
         thread_id: request.thread_id,
+        turn_id: None,
         space_id: request.space_id,
         session_ids,
         role,
+        collab_leaf: false,
         ttl_ms: request.ttl_ms.unwrap_or(600_000),
     };
     let (token, record) = gateway.mint_token(binding);

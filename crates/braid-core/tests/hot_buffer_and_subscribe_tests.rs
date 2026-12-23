@@ -176,6 +176,7 @@ fn pending_approval(thread_id: &str, approval_id: &str) -> Approval {
         thread_id: thread_id.to_owned(),
         turn_id: format!("turn-{approval_id}"),
         subagent_id: None,
+        collab_run_id: None,
         kind: ApprovalKind::ToolApproval,
         status: ApprovalStatus::Pending,
         request: ApprovalRequest::default(),

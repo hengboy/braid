@@ -77,6 +77,7 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         env: vec![("CLAUDE_CONFIG_DIR".to_owned(), "/isolated".to_owned())],
         resolved_attachments: vec![],
         session_instructions: None,
+        collab_leaf: false,
     };
     let (tx, mut rx) = mpsc::channel(32);
     let handle = adapter
@@ -149,6 +150,7 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         ],
         resolved_attachments: vec![],
         session_instructions: None,
+        collab_leaf: false,
     };
     let (restricted_tx, mut restricted_rx) = mpsc::channel(32);
     let restricted_handle = adapter

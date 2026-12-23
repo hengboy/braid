@@ -4,6 +4,29 @@ import type {
   ApprovalDecision,
   CheckpointRestoreResult,
   CheckpointUndoResult,
+  CollabPolicy,
+  CollabRoleDeleteParams,
+  CollabRoleListParams,
+  CollabRoleListResult,
+  CollabRolePreviewPromptParams,
+  CollabRolePreviewPromptResult,
+  CollabRoleResetParams,
+  CollabRoleResetResult,
+  CollabRoleUpsertParams,
+  CollabRoleUpsertResult,
+  CollabRunCancelParams,
+  CollabRunFollowupParams,
+  CollabRunHandoffParams,
+  CollabRunHistoryParams,
+  CollabRunHistoryResult,
+  CollabRunRetryParams,
+  CollabRunSpawnParams,
+  CollabRunSpawnResult,
+  CollabRunSteerParams,
+  CollabRunSummary,
+  CollabWorktreeDiscardParams,
+  CollabWorktreeMergeParams,
+  CollabWorktreeMergeResult,
   GlobalSubscribeResult,
   HelloParams,
   HelloResult,
@@ -370,6 +393,163 @@ export class RpcClient {
       thread_id: threadId,
       subagent_id: subagentId,
       after_sequence: afterSequence ?? null,
+    });
+  }
+
+  /** Lists effective collaborative role profiles for an optional scope. */
+  collabRoleList(
+    params: CollabRoleListParams = {},
+  ): Promise<CollabRoleListResult> {
+    return this.request("collab_role_list", {
+      project_id: params.project_id ?? null,
+      thread_id: params.thread_id ?? null,
+    });
+  }
+
+  /** Creates or updates one collaborative role profile override. */
+  collabRoleUpsert(
+    params: CollabRoleUpsertParams,
+  ): Promise<CollabRoleUpsertResult> {
+    return this.request("collab_role_upsert", { input: params.input });
+  }
+
+  /** Resets collaborative role overrides at one scope. */
+  collabRoleReset(
+    params: CollabRoleResetParams,
+  ): Promise<CollabRoleResetResult> {
+    return this.request("collab_role_reset", {
+      scope_kind: params.scope_kind,
+      scope_id: params.scope_id ?? null,
+      role_id: params.role_id ?? null,
+    });
+  }
+
+  /** Deletes one custom collaborative role profile. */
+  collabRoleDelete(
+    params: CollabRoleDeleteParams,
+  ): Promise<{ role_id: string; deleted: boolean; deleted_count: number }> {
+    return this.request("collab_role_delete", {
+      scope_kind: params.scope_kind,
+      scope_id: params.scope_id ?? null,
+      role_id: params.role_id,
+    });
+  }
+
+  /** Previews the composed prompt and host guardrails of one role. */
+  collabRolePreviewPrompt(
+    params: CollabRolePreviewPromptParams,
+  ): Promise<CollabRolePreviewPromptResult> {
+    return this.request("collab_role_preview_prompt", {
+      project_id: params.project_id ?? null,
+      thread_id: params.thread_id ?? null,
+      role_id: params.role_id,
+      system_prompt_override: params.system_prompt_override ?? null,
+      permission_policy_override: params.permission_policy_override ?? null,
+    });
+  }
+
+  /** Spawns one or more collaborative child runs attached to a thread. */
+  collabRunSpawn(params: CollabRunSpawnParams): Promise<CollabRunSpawnResult> {
+    return this.request("collab_run_spawn", {
+      thread_id: params.thread_id,
+      parent_turn_id: params.parent_turn_id ?? null,
+      trigger_source: params.trigger_source,
+      targets: params.targets,
+    });
+  }
+
+  /** Reads one page of trace items for a collaborative child run. */
+  collabRunHistory(
+    params: CollabRunHistoryParams,
+  ): Promise<CollabRunHistoryResult> {
+    return this.request("collab_run_history", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+      after_sequence: params.after_sequence,
+      limit: params.limit ?? null,
+    });
+  }
+
+  /** Sends a steering instruction to an active collaborative child run. */
+  collabRunSteer(params: CollabRunSteerParams): Promise<CollabRunSummary> {
+    return this.request("collab_run_steer", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+      text: params.text,
+    });
+  }
+
+  /** Sends a follow-up prompt to a finished collaborative child run. */
+  collabRunFollowup(
+    params: CollabRunFollowupParams,
+  ): Promise<CollabRunSummary> {
+    return this.request("collab_run_followup", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+      text: params.text,
+    });
+  }
+
+  /** Cancels an active or queued collaborative child run. */
+  collabRunCancel(params: CollabRunCancelParams): Promise<CollabRunSummary> {
+    return this.request("collab_run_cancel", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+    });
+  }
+
+  /** Retries a finished collaborative child run with optional overrides. */
+  collabRunRetry(params: CollabRunRetryParams): Promise<CollabRunSummary> {
+    return this.request("collab_run_retry", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+      provider: params.provider ?? null,
+      model: params.model ?? null,
+      reasoning_effort: params.reasoning_effort ?? null,
+    });
+  }
+
+  /** Hands a collaborative child run's result back to the lead thread. */
+  collabRunHandoff(params: CollabRunHandoffParams): Promise<CollabRunSummary> {
+    return this.request("collab_run_handoff", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+      note: params.note ?? null,
+    });
+  }
+
+  /** Merges an isolated collaborative child run worktree back into the workspace. */
+  collabWorktreeMerge(
+    params: CollabWorktreeMergeParams,
+  ): Promise<CollabWorktreeMergeResult> {
+    return this.request("collab_worktree_merge", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+    });
+  }
+
+  /** Discards an isolated collaborative child run worktree. */
+  collabWorktreeDiscard(
+    params: CollabWorktreeDiscardParams,
+  ): Promise<CollabRunSummary> {
+    return this.request("collab_worktree_discard", {
+      thread_id: params.thread_id,
+      run_id: params.run_id,
+    });
+  }
+
+  /** Updates one thread's collaboration scheduling and review policy. */
+  collabPolicyUpdate(params: {
+    thread_id: string;
+    max_concurrency?: number | null;
+    auto_merge_if_clean?: boolean | null;
+    review_rounds_limit?: number | null;
+  }): Promise<{ thread_id: string; policy: CollabPolicy }> {
+    return this.request("collab_policy_update", {
+      thread_id: params.thread_id,
+      max_concurrency: params.max_concurrency ?? null,
+      auto_merge_if_clean: params.auto_merge_if_clean ?? null,
+      review_rounds_limit: params.review_rounds_limit ?? null,
     });
   }
 

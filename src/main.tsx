@@ -362,6 +362,12 @@ async function bootstrap(): Promise<void> {
         store.setHostDescriptor(hostId, descriptor);
         store.setProjects(hostId, await http.listProjects());
       },
+      collabRoleList: (params) => rpc.collabRoleList(params),
+      collabRoleUpsert: (params) => rpc.collabRoleUpsert(params),
+      collabRoleReset: (params) => rpc.collabRoleReset(params),
+      collabRoleDelete: (params) => rpc.collabRoleDelete(params),
+      collabRolePreviewPrompt: (params) => rpc.collabRolePreviewPrompt(params),
+      collabPolicyUpdate: (params) => rpc.collabPolicyUpdate(params),
       http,
       wsUrl: connection.wsUrl,
       baseUrl: http.baseUrl,

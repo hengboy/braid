@@ -48,6 +48,24 @@ export type SubagentTab = {
   title: string;
 };
 
+/** Collaborative child run trace tab, unique per thread + run id. */
+export type CollabTab = {
+  id: string;
+  kind: "collab";
+  threadId: string;
+  runId: string;
+  title: string;
+};
+
+/** Collaborative child run worktree diff tab, unique per thread + run id. */
+export type CollabDiffTab = {
+  id: string;
+  kind: "collab_diff";
+  threadId: string;
+  runId: string;
+  title: string;
+};
+
 /** Background task detail tab, unique per thread + task id. */
 export type BackgroundTaskTab = {
   id: string;
@@ -103,6 +121,8 @@ export type WorkbenchTab =
   | FilesTab
   | FileTab
   | SubagentTab
+  | CollabTab
+  | CollabDiffTab
   | BackgroundTaskTab
   | ToolTab
   | BlobTab
@@ -178,6 +198,14 @@ export function fileTabId(
 
 export function subagentTabId(threadId: string, subagentId: string): string {
   return `subagent:${threadId}:${subagentId}`;
+}
+
+export function collabTabId(threadId: string, runId: string): string {
+  return `collab:${threadId}:${runId}`;
+}
+
+export function collabDiffTabId(threadId: string, runId: string): string {
+  return `collab_diff:${threadId}:${runId}`;
 }
 
 export function backgroundTaskTabId(threadId: string, taskId: string): string {

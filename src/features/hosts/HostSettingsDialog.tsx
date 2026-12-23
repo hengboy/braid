@@ -8,6 +8,7 @@ import type {
 import type {
   AuthTokenInfo,
   CliControlStatus,
+  CollabPolicy,
   HostDescriptor,
   NetworkProxyStatus,
   Project,
@@ -35,6 +36,7 @@ import {
   Snowflake,
   Sun,
   Terminal,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -50,6 +52,11 @@ import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import {
+  type CollaborationRpc,
+  CollaborationSettingsPanel,
+  type CollabScope,
+} from "../collab";
 import { AboutSettingsPanel } from "./AboutSettings";
 import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
@@ -70,6 +77,7 @@ export type SettingsCategory =
   | "network"
   | "projects"
   | "providers"
+  | "collaboration"
   | "hosts"
   | "cli"
   | "devices"
@@ -158,6 +166,18 @@ export type HostSettingsDialogProps = {
   onSeasonalEffectsChange?: (enabled: boolean) => void;
   /** Category shown when the dialog first mounts. */
   initialCategory?: SettingsCategory;
+  /** Initial scope shown in the Collaboration category. */
+  initialCollabScope?: CollabScope;
+  /** RPC bindings consumed by the Collaboration panel. */
+  collabRpc?: Partial<CollaborationRpc> | null;
+  /** Project whose collaboration role overrides can be edited. */
+  collabProjectId?: string | null;
+  /** Current thread whose role overrides and collaboration policy can be edited. */
+  collabThreadId?: string | null;
+  /** Effective collaboration policy of the current thread. */
+  collabPolicy?: CollabPolicy | null;
+  /** Persists the effective collaboration policy after a successful update. */
+  onCollabPolicyUpdated?: (threadId: string, policy: CollabPolicy) => void;
   /** Active host descriptor used by Hosts and About panes. */
   descriptor?: HostDescriptor | null;
   composerDefaults?: ComposerDefaultPreferences;
@@ -225,6 +245,13 @@ const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
     label: "Providers",
     description: "Agent providers installed on this host.",
     icon: Package,
+  },
+  {
+    id: "collaboration",
+    label: "Collaboration",
+    description:
+      "Role profiles, prompt composition and per-thread collaboration policy.",
+    icon: Users,
   },
   {
     id: "hosts",
@@ -373,6 +400,12 @@ export function HostSettingsDialog({
   seasonalEffects = true,
   onSeasonalEffectsChange,
   initialCategory,
+  initialCollabScope,
+  collabRpc,
+  collabProjectId,
+  collabThreadId,
+  collabPolicy,
+  onCollabPolicyUpdated,
   descriptor,
   composerDefaults,
   onComposerDefaultsChange,
@@ -816,6 +849,18 @@ export function HostSettingsDialog({
           <p className="text-xs text-muted-foreground">
             {t("Provider updates are not available for this host.")}
           </p>
+        );
+      case "collaboration":
+        return (
+          <CollaborationSettingsPanel
+            rpc={collabRpc}
+            availableProviders={availableProviders}
+            projectId={collabProjectId}
+            threadId={collabThreadId}
+            policy={collabPolicy}
+            initialScope={initialCollabScope}
+            onPolicyUpdated={onCollabPolicyUpdated}
+          />
         );
       case "hosts":
         return (

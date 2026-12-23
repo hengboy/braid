@@ -60,6 +60,7 @@ fn make_ctx(dir: &Path, log: &Path) -> TurnContext {
         )],
         resolved_attachments: Vec::new(),
         session_instructions: None,
+        collab_leaf: false,
     }
 }
 

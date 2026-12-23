@@ -571,6 +571,7 @@ function seedThread(
     subagents,
     background_tasks: [],
     activities: [],
+    collab_runs: [],
     replay_truncated: false,
     turns_truncated: false,
   };

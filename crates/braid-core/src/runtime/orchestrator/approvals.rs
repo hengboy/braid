@@ -80,6 +80,100 @@ impl Actor {
         } else {
             None
         };
+        if let Some(collab_run_id) = approval.collab_run_id.clone() {
+            let run = super::collab::load_collab_run_in_tx(transaction, &collab_run_id).await?;
+            let actionable = run
+                .as_ref()
+                .is_some_and(|run| !collab_run_is_terminal(run.status));
+            if !actionable {
+                let mut late = decision.clone();
+                late.outcome = ApprovalOutcome::Cancelled;
+                sqlx::query(
+                    "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, \
+                     resolved_by_client = ?, resolved_at = ? WHERE approval_id = ?",
+                )
+                .bind(serde_json::to_string(&late)?)
+                .bind(client_id.as_deref())
+                .bind(now)
+                .bind(approval_id)
+                .execute(&mut **transaction)
+                .await?;
+                approval.status = ApprovalStatus::Cancelled;
+                approval.decision = Some(late);
+                approval.resolved_by_client = client_id;
+                approval.resolved_at = Some(now);
+                let mut outcome = Outcome::accepted(approval.thread_id.clone());
+                outcome.data = json!({
+                    "status": "cancelled",
+                    "no_longer_actionable": true,
+                    "collab_run_id": collab_run_id,
+                });
+                outcome.events.push((
+                    "approval_resolved",
+                    ServerEvent::ApprovalResolved { approval },
+                ));
+                return Ok(outcome);
+            }
+            let status = resolved_status(decision.outcome);
+            sqlx::query(
+                "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
+                 resolved_at = ? WHERE approval_id = ?",
+            )
+            .bind(status.as_str())
+            .bind(serde_json::to_string(&decision)?)
+            .bind(client_id.as_deref())
+            .bind(now)
+            .bind(approval_id)
+            .execute(&mut **transaction)
+            .await?;
+            approval.status = status;
+            approval.decision = Some(decision.clone());
+            approval.resolved_by_client = client_id;
+            approval.resolved_at = Some(now);
+
+            let request_id = approval_id
+                .split_once(':')
+                .map(|(_, request)| request.to_owned())
+                .unwrap_or_else(|| approval_id.to_owned());
+            let reply_status = match status {
+                ApprovalStatus::Denied => "denied",
+                ApprovalStatus::Answered => "answered",
+                _ => "approved",
+            };
+            let mut outcome = Outcome::accepted(approval.thread_id.clone());
+            outcome.events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
+                },
+            ));
+            if let Some(mut run) = run
+                && run.status == CollabRunStatus::WaitingApproval
+            {
+                sqlx::query(
+                    "UPDATE proj_collab_runs SET status = 'running' \
+                     WHERE run_id = ? AND status = 'waiting_approval'",
+                )
+                .bind(&collab_run_id)
+                .execute(&mut **transaction)
+                .await?;
+                run.status = CollabRunStatus::Running;
+                outcome
+                    .events
+                    .push(("collab_run_updated", ServerEvent::CollabRunUpdated { run }));
+            }
+            outcome.actions.push(Action::CollabRespondApproval {
+                run_id: collab_run_id.clone(),
+                request_id,
+                decision,
+            });
+            outcome.data = json!({
+                "status": reply_status,
+                "already_resolved": false,
+                "collab_run_id": collab_run_id,
+            });
+            return Ok(outcome);
+        }
         let status = resolved_status(decision.outcome);
         sqlx::query(
             "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \

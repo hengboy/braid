@@ -286,6 +286,7 @@ function seedThread(client: FakeClient, row: Thread, turns: Turn[] = []): void {
     subagents: [],
     background_tasks: [],
     activities: [],
+    collab_runs: [],
     replay_truncated: false,
     turns_truncated: false,
     committed_seq: 1,

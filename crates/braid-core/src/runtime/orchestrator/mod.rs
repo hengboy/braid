@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use braid_protocol::collab::{CollabRunStatus, CollabRunSummary};
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
@@ -77,6 +78,7 @@ use effects::*;
 use support::*;
 
 mod approvals;
+mod collab;
 mod fork;
 mod messages;
 mod projects;
@@ -418,6 +420,17 @@ async fn run_metrics_loop(mut stop: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Whether a collaborative child run already reached a terminal lifecycle state.
+pub(crate) fn collab_run_is_terminal(status: CollabRunStatus) -> bool {
+    matches!(
+        status,
+        CollabRunStatus::Completed
+            | CollabRunStatus::Failed
+            | CollabRunStatus::Cancelled
+            | CollabRunStatus::Interrupted
+    )
+}
+
 /// Cloneable surface a host server uses to talk to its one runtime.
 #[derive(Clone)]
 pub struct RuntimeHandle {
@@ -474,6 +487,44 @@ impl RuntimeHandle {
         response
             .await
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
+    /// Wait until every named collaborative child run reached a terminal state.
+    pub async fn wait_collab_runs(
+        &self,
+        thread_id: &str,
+        run_ids: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut runs = Vec::with_capacity(run_ids.len());
+            let mut all_terminal = true;
+            for run_id in run_ids {
+                let run = self
+                    .storage
+                    .get_collab_run(run_id)
+                    .await?
+                    .filter(|run| run.parent_thread_id == thread_id)
+                    .ok_or(CoreError::NotFound)?;
+                if !collab_run_is_terminal(run.status) {
+                    all_terminal = false;
+                }
+                runs.push(run);
+            }
+            if all_terminal {
+                return Ok(runs);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CoreError::InvalidState(
+                    "timed out waiting for collaborative child runs".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Live stream of committed and transient events.
@@ -659,6 +710,18 @@ impl RuntimeHandle {
             threads = drained,
             "dispatched legacy idle threads with unheld queued turns"
         );
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::ScheduleQueuedCollabRuns { reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
+        let scheduled = response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        tracing::info!(
+            threads = scheduled,
+            "scheduled queued collaborative child runs of unarchived threads"
+        );
         Ok(report)
     }
 }
@@ -717,6 +780,16 @@ enum RuntimeRequest {
         turn_id: String,
         event: NormalizedAgentEvent,
     },
+    /// A normalised provider event for one collaborative child run.
+    CollabAgent {
+        run_id: String,
+        event: NormalizedAgentEvent,
+    },
+    /// Notice from a collab worker that its scheduler slot ended.
+    CollabSlotReleased {
+        parent_thread_id: String,
+        run_id: String,
+    },
     /// Rewrite a thread's title and publish the committed update.
     RenameThread {
         thread_id: String,
@@ -747,6 +820,10 @@ enum RuntimeRequest {
     },
     /// Dispatch legacy idle threads whose persisted queue is unheld and non-empty.
     NormalizeQueuedThreads {
+        reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    /// Promote queued collaborative child runs of every unarchived thread.
+    ScheduleQueuedCollabRuns {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
     /// Notice from a worker that one supervised turn slot ended, so a waiting queue can drain.
@@ -838,6 +915,20 @@ enum RuntimeRequest {
         result: Result<crate::ports::WorktreeMergeOutcome, PortError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
+    /// Complete a collaborative worktree merge after its checkpoint and Git merge calls.
+    CollabWorktreeMergeReady {
+        command_id: String,
+        plan: collab::CollabWorktreeMergePlan,
+        result: collab::CollabWorktreeMergeExecution,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete a collaborative worktree discard after its forced Git removal.
+    CollabWorktreeDiscardReady {
+        command_id: String,
+        plan: collab::CollabWorktreeDiscardPlan,
+        result: Result<(), PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
     /// Complete a workspace clean after its terminal and Git checks.
     WorkspaceCleanReady {
         command_id: String,
@@ -925,6 +1016,29 @@ impl RuntimeSink for ChannelSink {
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
+
+    async fn collab_agent_event(&self, run_id: String, event: NormalizedAgentEvent) {
+        let _ = self
+            .tx
+            .send(RuntimeRequest::CollabAgent { run_id, event })
+            .await;
+    }
+
+    async fn collab_slot_released(&self, parent_thread_id: String, run_id: String) {
+        match self.tx.try_send(RuntimeRequest::CollabSlotReleased {
+            parent_thread_id,
+            run_id,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(request).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
 }
 
 /// An asynchronous follow-up that runs only after the command transaction commits.
@@ -974,6 +1088,34 @@ enum Action {
     },
     /// Drain the idle queue of a thread after its setup gate released.
     DrainThread {
+        thread_id: String,
+    },
+    /// Forward a committed steering message to one collaborative child run.
+    CollabSteer {
+        run_id: String,
+        text: String,
+    },
+    /// Cancel one committed collaborative child run in the supervisor.
+    CollabCancel {
+        run_id: String,
+    },
+    /// Deliver one committed approval decision to a collaborative child run.
+    CollabRespondApproval {
+        run_id: String,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+    /// Release pending mirror entries and waiters of cancelled collaborative approvals.
+    ReleaseCollabApprovals {
+        thread_id: String,
+        approvals: Vec<Approval>,
+    },
+    /// Dispatch one committed collaborative child run that entered `preparing`.
+    CollabDispatch {
+        run_id: String,
+    },
+    /// Promote the oldest queued collaborative child run when a slot is free.
+    DrainCollabQueue {
         thread_id: String,
     },
 }
@@ -1224,6 +1366,14 @@ impl Actor {
                             self.handle_message_submit_command(command_id, params, reply)
                                 .await;
                         }
+                        Command::CollabWorktreeMerge(params) => {
+                            self.handle_collab_worktree_merge_command(command_id, params, reply)
+                                .await;
+                        }
+                        Command::CollabWorktreeDiscard(params) => {
+                            self.handle_collab_worktree_discard_command(command_id, params, reply)
+                                .await;
+                        }
                         Command::WorkspaceReopen {
                             project_id,
                             workspace_id,
@@ -1354,6 +1504,27 @@ impl Actor {
                         tracing::warn!(%error, "agent event was not applied");
                     }
                 }
+                RuntimeRequest::CollabAgent { run_id, event } => {
+                    if let Err(error) = self.handle_collab_agent(run_id, event).await {
+                        tracing::warn!(%error, "collab agent event was not applied");
+                    }
+                }
+                RuntimeRequest::CollabSlotReleased {
+                    parent_thread_id,
+                    run_id,
+                } => {
+                    if let Err(error) = self
+                        .handle_collab_slot_released(&parent_thread_id, &run_id)
+                        .await
+                    {
+                        tracing::warn!(
+                            %parent_thread_id,
+                            %run_id,
+                            %error,
+                            "releasing a collaborative slot failed"
+                        );
+                    }
+                }
                 RuntimeRequest::HandoffSettled { handoff, reply } => {
                     let accepted = match self.persist_settled_handoff(handoff).await {
                         Ok(accepted) => accepted,
@@ -1469,6 +1640,30 @@ impl Actor {
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
+                RuntimeRequest::CollabWorktreeMergeReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_collab_worktree_merge(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::CollabWorktreeDiscardReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_collab_worktree_discard(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
                 RuntimeRequest::WorkspaceCleanReady {
                     command_id,
                     plan,
@@ -1579,6 +1774,10 @@ impl Actor {
                 }
                 RuntimeRequest::NormalizeQueuedThreads { reply } => {
                     let result = self.normalize_idle_queued_threads().await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::ScheduleQueuedCollabRuns { reply } => {
+                    let result = self.schedule_queued_collab_runs().await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::TurnSlotReleased { thread_id } => {
@@ -1707,6 +1906,10 @@ impl Actor {
         format!("project:{project_id}")
     }
 
+    fn collab_merge_operation_key(run_id: &str) -> String {
+        format!("collab_merge:{run_id}")
+    }
+
     fn approval_operation_key(approval_id: &str) -> String {
         format!("approval:{approval_id}")
     }
@@ -1814,6 +2017,21 @@ impl Actor {
                 Err(error) => Err(error),
             };
         }
+        if let Command::CollabRoleList(params) = &envelope.command {
+            return self
+                .handle_collab_role_list(command_id, params.clone())
+                .await;
+        }
+        if let Command::CollabRolePreviewPrompt(params) = &envelope.command {
+            return self
+                .handle_collab_role_preview_prompt(command_id, params.clone())
+                .await;
+        }
+        if let Command::CollabRunHistory(params) = &envelope.command {
+            return self
+                .handle_collab_run_history(command_id, params.clone())
+                .await;
+        }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
             return Ok(CommandResponse {
                 command_id,
@@ -1859,6 +2077,22 @@ impl Actor {
                 self.prepare_thread_session_close(thread_id).await
             }
             _ => None,
+        };
+        let prepared_collab_worktrees = match &envelope.command {
+            Command::ThreadDelete { thread_id } => {
+                match collab::load_orphaned_collab_worktrees(&self.storage, thread_id).await {
+                    Ok(workspaces) => workspaces,
+                    Err(error) => {
+                        tracing::warn!(
+                            %thread_id,
+                            %error,
+                            "listing collaborative worktrees for thread deletion failed"
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            _ => Vec::new(),
         };
         let prepared_project_closes = match &envelope.command {
             Command::ProjectDelete { project_id } => {
@@ -1949,10 +2183,55 @@ impl Actor {
             | Command::CheckpointRestore { .. }
             | Command::CheckpointUndoRestore { .. }
             | Command::QuickActionRun { .. }
-            | Command::ActionApprovalRespond { .. }
+            | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
+            Command::CollabRunSpawn(params) => {
+                self.plan_collab_run_spawn(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRunSteer(params) => {
+                self.plan_collab_run_steer(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRunFollowup(params) => {
+                self.plan_collab_run_followup(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRunCancel(params) => {
+                self.plan_collab_run_cancel(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRunRetry(params) => {
+                self.plan_collab_run_retry(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRunHandoff(params) => {
+                self.plan_collab_run_handoff(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabWorktreeMerge(_)
+            | Command::CollabWorktreeDiscard(_)
             | Command::GlobalSubscribe
             | Command::SessionPing
+            | Command::CollabRoleList(_)
+            | Command::CollabRolePreviewPrompt(_)
+            | Command::CollabRunHistory(_)
             | Command::Unknown => not_handled_by_runtime(),
+            Command::CollabRoleUpsert(params) => {
+                self.plan_collab_role_upsert(&mut transaction, params, now)
+                    .await?
+            }
+            Command::CollabRoleReset(params) => {
+                self.plan_collab_role_reset(&mut transaction, params)
+                    .await?
+            }
+            Command::CollabRoleDelete(params) => {
+                self.plan_collab_role_delete(&mut transaction, params)
+                    .await?
+            }
+            Command::CollabPolicyUpdate(params) => {
+                self.plan_collab_policy_update(&mut transaction, params, now)
+                    .await?
+            }
             Command::ThreadRename { thread_id, title } => {
                 self.plan_thread_rename(&mut transaction, &thread_id, title, now)
                     .await?
@@ -2118,6 +2397,39 @@ impl Actor {
             }
         }
         self.execute(actions).await;
+        if outcome.status == CommandStatus::Accepted {
+            for orphan in prepared_collab_worktrees {
+                match self
+                    .ports
+                    .git
+                    .remove_worktree(&orphan.project_id, Path::new(&orphan.worktree_path), true)
+                    .await
+                {
+                    Ok(()) => {
+                        if let Err(error) = collab::mark_collab_workspace_cleaned(
+                            &self.storage,
+                            &orphan.workspace_id,
+                            crate::now_ms(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                workspace_id = %orphan.workspace_id,
+                                %error,
+                                "marking a deleted thread's collaborative workspace cleaned failed"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            workspace_id = %orphan.workspace_id,
+                            %error,
+                            "cleaning a deleted thread's collaborative worktree failed"
+                        );
+                    }
+                }
+            }
+        }
 
         Ok(CommandResponse {
             command_id,
@@ -2839,6 +3151,52 @@ impl Actor {
                             }
                             TrySendError::Closed(_) => {}
                         }
+                    }
+                }
+                Action::CollabSteer { run_id, text } => {
+                    self.supervisor.steer_collab(&run_id, &text);
+                }
+                Action::CollabCancel { run_id } => {
+                    self.supervisor.cancel_collab(&run_id);
+                }
+                Action::CollabRespondApproval {
+                    run_id,
+                    request_id,
+                    decision,
+                } => {
+                    self.supervisor
+                        .respond_collab_approval(&run_id, &request_id, decision);
+                }
+                Action::ReleaseCollabApprovals {
+                    thread_id,
+                    approvals,
+                } => {
+                    for approval in &approvals {
+                        let request_id = approval
+                            .approval_id
+                            .split_once(':')
+                            .map(|(_, request)| request)
+                            .unwrap_or(&approval.approval_id);
+                        self.router.cancel(request_id);
+                    }
+                    let ids: Vec<String> = approvals
+                        .iter()
+                        .map(|approval| approval.approval_id.clone())
+                        .collect();
+                    self.bus.remove_pending_approvals(&thread_id, &ids);
+                }
+                Action::CollabDispatch { run_id } => {
+                    if let Err(error) = self.dispatch_collab_run_by_id(&run_id).await {
+                        tracing::warn!(%run_id, %error, "dispatching collaborative child run failed");
+                    }
+                }
+                Action::DrainCollabQueue { thread_id } => {
+                    if let Err(error) = self.schedule_collab_queue(&thread_id).await {
+                        tracing::warn!(
+                            %thread_id,
+                            %error,
+                            "promoting queued collaborative child runs failed"
+                        );
                     }
                 }
             }

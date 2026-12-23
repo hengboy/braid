@@ -10,6 +10,7 @@ use crate::browser::{
     BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession, BrowserSpace,
     BrowserSubagentRun, BrowserSubagentStep, ControlLease,
 };
+use crate::collab::{CollabPolicy, CollabRunItem, CollabRunSummary};
 use crate::host::ProviderSummary;
 use crate::http::{PullRequestRecord, RemoteHostSummary};
 use crate::rpc::TurnHotSnapshot;
@@ -543,6 +544,10 @@ pub struct Approval {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub subagent_id: Option<String>,
+    /// Collaborative child run the approval belongs to, when a collab worker raised it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub collab_run_id: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub request: ApprovalRequest,
@@ -1590,6 +1595,21 @@ pub enum ServerEvent {
         run_id: String,
         step: BrowserSubagentStep,
     },
+    CollabRunUpdated {
+        run: CollabRunSummary,
+    },
+    CollabRunItemAppended {
+        item: CollabRunItem,
+    },
+    CollabGuardrailBlocked {
+        run_id: String,
+        reason: String,
+        detail: String,
+    },
+    CollabPolicyUpdated {
+        thread_id: String,
+        policy: CollabPolicy,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1642,6 +1662,10 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "browser_runtime_download_progress",
     "browser_subagent_updated",
     "browser_subagent_step_recorded",
+    "collab_run_updated",
+    "collab_run_item_appended",
+    "collab_guardrail_blocked",
+    "collab_policy_updated",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1824,6 +1848,21 @@ enum KnownServerEvent {
     BrowserSubagentStepRecorded {
         run_id: String,
         step: BrowserSubagentStep,
+    },
+    CollabRunUpdated {
+        run: CollabRunSummary,
+    },
+    CollabRunItemAppended {
+        item: CollabRunItem,
+    },
+    CollabGuardrailBlocked {
+        run_id: String,
+        reason: String,
+        detail: String,
+    },
+    CollabPolicyUpdated {
+        thread_id: String,
+        policy: CollabPolicy,
     },
 }
 
@@ -2020,6 +2059,22 @@ impl From<KnownServerEvent> for ServerEvent {
             }
             KnownServerEvent::BrowserSubagentStepRecorded { run_id, step } => {
                 Self::BrowserSubagentStepRecorded { run_id, step }
+            }
+            KnownServerEvent::CollabRunUpdated { run } => Self::CollabRunUpdated { run },
+            KnownServerEvent::CollabRunItemAppended { item } => {
+                Self::CollabRunItemAppended { item }
+            }
+            KnownServerEvent::CollabGuardrailBlocked {
+                run_id,
+                reason,
+                detail,
+            } => Self::CollabGuardrailBlocked {
+                run_id,
+                reason,
+                detail,
+            },
+            KnownServerEvent::CollabPolicyUpdated { thread_id, policy } => {
+                Self::CollabPolicyUpdated { thread_id, policy }
             }
         }
     }

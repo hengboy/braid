@@ -3,6 +3,7 @@ import type {
   Approval,
   ApprovalDecision,
   AttachmentInfo,
+  CollabRunSummary,
   SubagentItem,
   SubagentSummary,
   ToolCallProgress,
@@ -44,6 +45,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { CollabRunRow } from "./CollabRunRow";
 import {
   buildSessionChangedFilesIndex,
   latestImplementationTurn,
@@ -95,6 +97,12 @@ export type VirtualTimelineProps = {
   subagents?: SubagentSummary[];
   /** Opens a child subagent run trace in the right-pane tab. */
   onOpenSubagent?: (subagentId: string) => void;
+  /** Collaborative child runs attached to this thread. */
+  collabRuns?: readonly CollabRunSummary[];
+  /** Opens a collaborative child run trace in the right-pane tab. */
+  onOpenCollabRun?: (runId: string, title?: string) => void;
+  /** Opens a collaborative child run's worktree diff tab. */
+  onOpenCollabDiff?: (runId: string, title?: string) => void;
   /** Focuses the sticky pending question panel above the composer. */
   onFocusPendingQuestion?: () => void;
   /** Opens the review tab, optionally focused on one changed path. */
@@ -152,6 +160,7 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
+const EMPTY_COLLAB_RUNS: readonly CollabRunSummary[] = [];
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TurnRow = {
@@ -165,6 +174,7 @@ type TurnRow = {
   pendingQuestions: Approval[];
 };
 type TimelineRow =
+  | { type: "collab"; run: CollabRunSummary }
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
@@ -178,6 +188,9 @@ type TimelineRow =
   | RolledBackGroup;
 
 function turnKey(row: TimelineRow): string {
+  if (row.type === "collab") {
+    return `collab-${row.run.run_id}`;
+  }
   if (row.type === "turn") {
     return `turn-${row.turn.turn_id}`;
   }
@@ -729,6 +742,9 @@ export function VirtualTimeline({
   activities = EMPTY_ACTIVITIES,
   subagents = EMPTY_SUBAGENTS,
   subagentItemsByRun = {},
+  collabRuns = EMPTY_COLLAB_RUNS,
+  onOpenCollabRun,
+  onOpenCollabDiff,
   projectRootPath = null,
   threadTitle,
   onOpenSubagent,
@@ -849,6 +865,17 @@ export function VirtualTimeline({
     : undefined;
   // Only the hot row is re-derived for a streaming delta; the history array
   // keeps its identity so untouched timeline rows and measurements survive.
+  const collabRows = useMemo<TimelineRow[]>(
+    () =>
+      [...collabRuns]
+        .sort(
+          (left, right) =>
+            left.created_at - right.created_at ||
+            left.run_id.localeCompare(right.run_id),
+        )
+        .map((run) => ({ type: "collab" as const, run })),
+    [collabRuns],
+  );
   const rows = useMemo(() => {
     const hotRow = buildHotRow(
       hot,
@@ -856,9 +883,12 @@ export function VirtualTimeline({
       liveQuestionActivities,
       livePendingQuestions,
     );
-    return hotRow ? [...historyRows, hotRow] : historyRows;
+    return hotRow
+      ? [...historyRows, ...collabRows, hotRow]
+      : [...historyRows, ...collabRows];
   }, [
     historyRows,
+    collabRows,
     hot,
     runningTurn,
     liveQuestionActivities,
@@ -1517,6 +1547,19 @@ export function VirtualTimeline({
   };
 
   const renderRow = (row: TimelineRow) => {
+    if (row.type === "collab") {
+      return (
+        <div className="py-1">
+          <CollabRunRow
+            run={row.run}
+            approvals={approvals}
+            onOpenTrace={onOpenCollabRun}
+            onOpenDiff={onOpenCollabDiff}
+            onCommand={onCommand ?? (() => undefined)}
+          />
+        </div>
+      );
+    }
     if (row.type === "turn") {
       return renderTurn(row);
     }

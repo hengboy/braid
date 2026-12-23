@@ -7,6 +7,9 @@ import type {
   AgentExtensionEntry,
   AgentExtensionList,
   AttachmentInfo,
+  CollabRoleListResult,
+  CollabRoleProfile,
+  CollabRunSpawnTarget,
   DeliveryIntent,
   DispatchMode,
   HostDescriptor,
@@ -32,6 +35,7 @@ import {
   SquareSlash,
   Star,
   User,
+  Users,
 } from "lucide-react";
 import {
   type ReactNode,
@@ -53,6 +57,8 @@ import {
   useProviderQuotas,
 } from "../provider-quota";
 import {
+  type ComposerMention,
+  type ComposerPill,
   composeExtensionMessage,
   extensionToken,
   filterAgentExtensions,
@@ -69,6 +75,7 @@ import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
 } from "./ComposerSeasonalEffect";
+import { collabTargetsForMessage } from "./collab-runs";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import { continueListPrefix } from "./composerListContinuation";
 import {
@@ -104,6 +111,8 @@ export type ComposerDraft = {
   worktreeBaseBranch?: string;
   /** Starts the new conversation in the main checkout instead of `auto`. */
   mainCheckout?: boolean;
+  /** Collaborative spawn targets extracted from `@agent:` / `@role:` mentions. */
+  collabTargets?: CollabRunSpawnTarget[];
 };
 
 /**
@@ -116,6 +125,7 @@ export type ComposerInputState = {
   text: string;
   attachments: AttachmentInfo[];
   selectedExtensions: AgentExtensionEntry[];
+  selectedMentions?: ComposerMention[];
   providerId: string;
   modelId: string;
   reasoningEffort: string;
@@ -211,6 +221,12 @@ export type ComposerProps = {
    * project. Absent, or a capability bit of false, keeps the `@` menu hidden.
    */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
+  /** Effective collaborative role profiles offered by `@role:` mentions. */
+  collabRoles?: readonly CollabRoleProfile[];
+  /** Loads the effective collaborative roles when the caller has no ready list. */
+  onLoadCollabRoles?: () => Promise<
+    readonly CollabRoleProfile[] | CollabRoleListResult
+  >;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
   /** Posture a fresh conversation starts from, resolved from the last used one. */
@@ -582,6 +598,8 @@ export function Composer({
   quotaHostId,
   onOpenUsage,
   onLoadAgentExtensions,
+  collabRoles,
+  onLoadCollabRoles,
   hideContextBar = false,
   defaults,
   onDefaultsChange,
@@ -645,6 +663,13 @@ export function Composer({
       ? initialInput.selectedExtensions
       : [],
   );
+  const [selectedMentions, setSelectedMentions] = useState<ComposerMention[]>(
+    initialInput?.selectedMentions ?? [],
+  );
+  const [loadedCollabRoles, setLoadedCollabRoles] = useState<
+    CollabRoleProfile[] | null
+  >(null);
+  const [collabRolesLoading, setCollabRolesLoading] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
@@ -689,6 +714,7 @@ export function Composer({
   const permissionsListRef = useRef<HTMLDivElement | null>(null);
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
+  const collabRolesRequestedRef = useRef(false);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
   // Whether the operator changed the posture in this composer, so a later resolved
@@ -772,6 +798,10 @@ export function Composer({
   const extensionsSupported =
     Boolean(onLoadAgentExtensions) &&
     capabilities?.supports_agent_extensions === true;
+  const collabMenuEnabled =
+    collabRoles !== undefined || onLoadCollabRoles !== undefined;
+  const effectiveCollabRoles = collabRoles ?? loadedCollabRoles ?? [];
+  const extensionMenuAvailable = extensionsSupported || collabMenuEnabled;
 
   // Column traversal focuses the first option of the requested column after the
   // state update has rendered that column.
@@ -894,9 +924,36 @@ export function Composer({
   const visibleExtensions = extensionEntries
     ? filterAgentExtensions(extensionEntries, extensionQuery)
     : [];
+  const normalizedPillQuery = extensionQuery.trim().toLowerCase();
+  const matchesPill = (pill: ComposerPill): boolean =>
+    normalizedPillQuery.length === 0 ||
+    `${pill.kind} ${pill.kind}:${pill.name} ${pill.name} ${pill.description ?? ""}`
+      .toLowerCase()
+      .includes(normalizedPillQuery);
+  const agentPills: ComposerPill[] = collabMenuEnabled
+    ? (descriptor?.available_providers ?? []).map((provider) => ({
+        kind: "agent",
+        name: provider.provider_id,
+        description: provider.display_name,
+      }))
+    : [];
+  const rolePills: ComposerPill[] = collabMenuEnabled
+    ? effectiveCollabRoles.map((role) => ({
+        kind: "role",
+        name: role.role_id,
+        description: `${role.display_name} · ${role.provider}/${role.model}`,
+      }))
+    : [];
+  const visibleAgents = agentPills.filter(matchesPill);
+  const visibleRoles = rolePills.filter(matchesPill);
+  const visibleOptions: ComposerPill[] = [
+    ...visibleAgents,
+    ...visibleRoles,
+    ...visibleExtensions,
+  ];
   const activeExtensionIndex = Math.min(
     extensionActive,
-    Math.max(visibleExtensions.length - 1, 0),
+    Math.max(visibleOptions.length - 1, 0),
   );
   // A different agent loads a different catalog, and its invocation syntax
   // differs too, so the draft never keeps a selection across a switch. The
@@ -931,6 +988,7 @@ export function Composer({
       text,
       attachments,
       selectedExtensions,
+      selectedMentions,
       providerId,
       modelId,
       reasoningEffort: reasoning,
@@ -944,6 +1002,7 @@ export function Composer({
     providerId,
     reasoning,
     selectedExtensions,
+    selectedMentions,
     text,
   ]);
 
@@ -978,7 +1037,7 @@ export function Composer({
   // An `@` token at the caret opens the menu and asks the host once per
   // provider; later opens reuse the loaded list.
   useEffect(() => {
-    if (!extensionsSupported || readOnly) {
+    if (!extensionMenuAvailable || readOnly) {
       setExtensionOpen(false);
       return;
     }
@@ -990,7 +1049,36 @@ export function Composer({
     setExtensionOpen(true);
     setExtensionQuery(trigger.query);
     setExtensionActive(0);
-    if (extensionRequestRef.current === providerId || !onLoadAgentExtensions) {
+    if (
+      collabMenuEnabled &&
+      collabRoles === undefined &&
+      onLoadCollabRoles &&
+      !collabRolesRequestedRef.current &&
+      loadedCollabRoles === null
+    ) {
+      collabRolesRequestedRef.current = true;
+      setCollabRolesLoading(true);
+      void onLoadCollabRoles()
+        .then((result) => {
+          setLoadedCollabRoles(
+            Array.isArray(result)
+              ? [...result]
+              : [...(result as CollabRoleListResult).roles],
+          );
+        })
+        .catch(() => {
+          collabRolesRequestedRef.current = false;
+          setLoadedCollabRoles([]);
+        })
+        .finally(() => {
+          setCollabRolesLoading(false);
+        });
+    }
+    if (
+      !extensionsSupported ||
+      extensionRequestRef.current === providerId ||
+      !onLoadAgentExtensions
+    ) {
       return;
     }
     extensionRequestRef.current = providerId;
@@ -1002,7 +1090,7 @@ export function Composer({
           return;
         }
         setExtensionEntries(list.extensions);
-        if (!list.supported) {
+        if (!list.supported && !collabMenuEnabled) {
           setExtensionOpen(false);
         }
       })
@@ -1012,7 +1100,9 @@ export function Composer({
         }
         extensionRequestRef.current = null;
         setExtensionEntries([]);
-        setExtensionOpen(false);
+        if (!collabMenuEnabled) {
+          setExtensionOpen(false);
+        }
       })
       .finally(() => {
         if (providerIdRef.current === requested) {
@@ -1021,8 +1111,13 @@ export function Composer({
       });
   }, [
     caret,
+    collabMenuEnabled,
+    collabRoles,
+    extensionMenuAvailable,
     extensionsSupported,
+    loadedCollabRoles,
     onLoadAgentExtensions,
+    onLoadCollabRoles,
     providerId,
     readOnly,
     text,
@@ -1347,7 +1442,7 @@ export function Composer({
   };
 
   /** Replaces the typed `@query` with the visible token at that position. */
-  const chooseExtension = (entry: AgentExtensionEntry) => {
+  const insertComposerPill = (entry: ComposerPill) => {
     const trigger = matchExtensionTrigger(text, caret);
     if (trigger) {
       const next = insertExtensionToken(text, trigger, entry);
@@ -1358,6 +1453,12 @@ export function Composer({
         caret: { offset: text.length, nonce: current.revision + 1 },
       }));
     }
+    setExtensionOpen(false);
+    setExtensionQuery("");
+  };
+
+  const chooseExtension = (entry: AgentExtensionEntry) => {
+    insertComposerPill(entry);
     setSelectedExtensions((current) =>
       current.some(
         (candidate) =>
@@ -1366,8 +1467,36 @@ export function Composer({
         ? current
         : [...current, entry],
     );
-    setExtensionOpen(false);
-    setExtensionQuery("");
+  };
+
+  const chooseMention = (pill: ComposerPill) => {
+    if (pill.kind !== "agent" && pill.kind !== "role") {
+      return;
+    }
+    const mention: ComposerMention = { kind: pill.kind, name: pill.name };
+    insertComposerPill(mention);
+    setSelectedMentions((current) =>
+      current.some(
+        (candidate) =>
+          candidate.kind === mention.kind && candidate.name === mention.name,
+      )
+        ? current
+        : [...current, mention],
+    );
+  };
+
+  const chooseOption = (option: ComposerPill) => {
+    if (option.kind === "agent" || option.kind === "role") {
+      chooseMention(option);
+      return;
+    }
+    const entry = extensionEntries?.find(
+      (candidate) =>
+        candidate.kind === option.kind && candidate.name === option.name,
+    );
+    if (entry) {
+      chooseExtension(entry);
+    }
   };
 
   const send = () => {
@@ -1385,12 +1514,14 @@ export function Composer({
       rewrite("", 0);
       setAttachments([]);
       setSelectedExtensions([]);
+      setSelectedMentions([]);
       // The accepted submission clears the owner's copy too, even when the
       // composer unmounted while the host acknowledged it.
       onInputChange?.({
         text: "",
         attachments: [],
         selectedExtensions: [],
+        selectedMentions: [],
         providerId,
         modelId,
         reasoningEffort: reasoning,
@@ -1406,10 +1537,15 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
+    const collabTargets = collabTargetsForMessage(
+      message,
+      effectivePermissionMode,
+    );
     let outcome: void | boolean | Promise<void | boolean>;
     try {
       outcome = onSubmit({
         text: message,
+        ...(collabTargets.length > 0 ? { collabTargets } : {}),
         provider: providerId,
         model: modelId,
         reasoningEffort: submittedReasoning,
@@ -1730,6 +1866,96 @@ export function Composer({
           </span>
         </div>
         {inlineEfforts ? renderEffortList(agent, model) : null}
+      </div>
+    );
+  };
+
+  const renderExtensionMenuOption = (option: ComposerPill, index: number) => {
+    const isMention = option.kind === "agent" || option.kind === "role";
+    const sourceLabel =
+      !isMention && option.source === "project" ? t("Project") : t("User");
+    const description = option.description ?? "";
+    return (
+      <div
+        key={`${option.kind}:${isMention ? "" : `${option.source ?? ""}:`}${option.name}`}
+        role="option"
+        data-extension-row={index}
+        data-extension-option-kind={option.kind}
+        aria-label={
+          description
+            ? `${extensionToken(option)} — ${description}`
+            : extensionToken(option)
+        }
+        aria-selected={index === activeExtensionIndex}
+        tabIndex={0}
+        title={
+          description
+            ? `${extensionToken(option)} — ${description}`
+            : extensionToken(option)
+        }
+        className={cn(
+          CASCADE_OPTION,
+          "py-1.5",
+          index === activeExtensionIndex
+            ? "bg-surface-muted ring-1 ring-border-strong"
+            : null,
+        )}
+        onMouseEnter={() => setExtensionActive(index)}
+        onClick={() => chooseOption(option)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            chooseOption(option);
+          }
+        }}
+      >
+        {option.kind === "command" ? (
+          <SquareSlash
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        ) : option.kind === "agent" ? (
+          <AgentLogo
+            providerId={option.name}
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        ) : option.kind === "role" ? (
+          <Users
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        ) : (
+          <Sparkles
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        )}
+        <span className="shrink-0 font-mono text-xs">
+          <span className="text-muted-foreground">{`@${option.kind}:`}</span>
+          <span className="font-semibold text-foreground">{option.name}</span>
+        </span>
+        <span
+          className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+          title={description}
+        >
+          {description || t("No description")}
+        </span>
+        {isMention ? null : (
+          <span className="shrink-0" title={sourceLabel}>
+            {option.source === "project" ? (
+              <Folder
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground"
+              />
+            ) : (
+              <User
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground"
+              />
+            )}
+            <span className="sr-only">{sourceLabel}</span>
+          </span>
+        )}
       </div>
     );
   };
@@ -2376,87 +2602,55 @@ export function Composer({
         ) : null}
 
         <div className="relative" ref={extensionMenuRef}>
-          {extensionOpen && extensionsSupported ? (
+          {extensionOpen && extensionMenuAvailable ? (
             <div className="absolute bottom-full left-0 z-30 mb-1.5 max-h-72 w-full min-w-64 overflow-y-auto rounded-md border border-border-strong bg-surface-raised p-1 shadow-2xl">
               <div
                 role="listbox"
                 aria-label={t("Skills and commands")}
                 ref={extensionListRef}
               >
-                {visibleExtensions.length === 0 ? (
+                {visibleOptions.length === 0 ? (
                   <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                    {extensionLoading
+                    {extensionLoading || collabRolesLoading
                       ? t("Loading skills and commands…")
                       : t("No matching skills or commands.")}
                   </p>
                 ) : null}
-                {visibleExtensions.map((entry, index) => {
-                  const sourceLabel =
-                    entry.source === "project" ? t("Project") : t("User");
-                  return (
-                    <div
-                      key={`${entry.kind}:${entry.source}:${entry.name}`}
-                      role="option"
-                      data-extension-row={index}
-                      aria-selected={index === activeExtensionIndex}
-                      tabIndex={0}
-                      title={`${extensionToken(entry)} — ${entry.description}`}
-                      className={cn(
-                        CASCADE_OPTION,
-                        "py-1.5",
-                        index === activeExtensionIndex
-                          ? "bg-surface-muted ring-1 ring-border-strong"
-                          : null,
-                      )}
-                      onMouseEnter={() => setExtensionActive(index)}
-                      onClick={() => chooseExtension(entry)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          chooseExtension(entry);
-                        }
-                      }}
-                    >
-                      {entry.kind === "command" ? (
-                        <SquareSlash
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0 text-muted-foreground"
-                        />
-                      ) : (
-                        <Sparkles
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0 text-muted-foreground"
-                        />
-                      )}
-                      <span className="shrink-0 font-mono text-xs">
-                        <span className="text-muted-foreground">{`@${entry.kind}:`}</span>
-                        <span className="font-semibold text-foreground">
-                          {entry.name}
-                        </span>
-                      </span>
-                      <span
-                        className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
-                        title={entry.description}
-                      >
-                        {entry.description || t("No description")}
-                      </span>
-                      <span className="shrink-0" title={sourceLabel}>
-                        {entry.source === "project" ? (
-                          <Folder
-                            aria-hidden="true"
-                            className="size-3.5 text-muted-foreground"
-                          />
-                        ) : (
-                          <User
-                            aria-hidden="true"
-                            className="size-3.5 text-muted-foreground"
-                          />
-                        )}
-                        <span className="sr-only">{sourceLabel}</span>
-                      </span>
+                {visibleAgents.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Agents")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Agents")}
                     </div>
-                  );
-                })}
+                    {visibleAgents.map((pill, index) =>
+                      renderExtensionMenuOption(pill, index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleRoles.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Roles")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Roles")}
+                    </div>
+                    {visibleRoles.map((pill, index) =>
+                      renderExtensionMenuOption(
+                        pill,
+                        visibleAgents.length + index,
+                      ),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleExtensions.map((entry, index) =>
+                  renderExtensionMenuOption(
+                    entry,
+                    visibleAgents.length + visibleRoles.length + index,
+                  ),
+                )}
               </div>
             </div>
           ) : null}
@@ -2464,7 +2658,7 @@ export function Composer({
           <div className="flex items-start gap-1.5">
             <ComposerInput
               value={text}
-              tokens={selectedExtensions}
+              tokens={[...selectedExtensions, ...selectedMentions]}
               revision={sync.revision}
               caret={sync.caret}
               placeholder={t("Ask anything, @ for skills and commands")}
@@ -2502,10 +2696,10 @@ export function Composer({
                 if (isComposingKey(event.nativeEvent)) {
                   return;
                 }
-                if (extensionOpen && extensionsSupported) {
+                if (extensionOpen && extensionMenuAvailable) {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
-                    const count = visibleExtensions.length;
+                    const count = visibleOptions.length;
                     if (count > 0) {
                       const delta = event.key === "ArrowDown" ? 1 : -1;
                       setExtensionActive(
@@ -2515,10 +2709,10 @@ export function Composer({
                     return;
                   }
                   if (event.key === "Enter" || event.key === "Tab") {
-                    const entry = visibleExtensions[activeExtensionIndex];
-                    if (entry) {
+                    const option = visibleOptions[activeExtensionIndex];
+                    if (option) {
                       event.preventDefault();
-                      chooseExtension(entry);
+                      chooseOption(option);
                       return;
                     }
                   }

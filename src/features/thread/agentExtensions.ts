@@ -1,4 +1,23 @@
-import type { AgentExtensionEntry } from "@braid/protocol-ts";
+import type {
+  AgentExtensionEntry,
+  AgentExtensionKind,
+  AgentExtensionSource,
+} from "@braid/protocol-ts";
+
+/** One inline composer pill: a skill/command extension or an agent/role mention. */
+export type ComposerPill = {
+  kind: AgentExtensionKind | "agent" | "role";
+  name: string;
+  description?: string;
+  source?: AgentExtensionSource;
+  invocation?: string;
+};
+
+/** Mention pills persisted with a draft, separate from provider extensions. */
+export type ComposerMention = {
+  kind: "agent" | "role";
+  name: string;
+};
 
 /**
  * The `@query` token currently being typed at the caret.
@@ -43,7 +62,7 @@ export function filterAgentExtensions(
 export function insertExtensionToken(
   text: string,
   trigger: ExtensionTrigger,
-  entry: AgentExtensionEntry,
+  entry: ComposerPill,
 ): { text: string; caret: number } {
   const end = trigger.start + 1 + trigger.query.length;
   const rest = text.slice(end);
@@ -59,7 +78,7 @@ export function insertExtensionToken(
 }
 
 /** Display token shown in the menu, e.g. `@skill:bro` or `@command:review`. */
-export function extensionToken(entry: AgentExtensionEntry): string {
+export function extensionToken(entry: { kind: string; name: string }): string {
   return `@${entry.kind}:${entry.name}`;
 }
 
@@ -69,7 +88,7 @@ const TOKEN_CHARACTER = /[\w./:-]/;
 /** One run of the draft: plain text or a whole selected extension token. */
 export type ExtensionSegment =
   | { kind: "text"; text: string }
-  | { kind: "extension"; entry: AgentExtensionEntry };
+  | { kind: "extension"; entry: ComposerPill };
 
 /**
  * Splits a draft into plain runs and whole extension tokens.
@@ -80,7 +99,7 @@ export type ExtensionSegment =
  */
 export function splitExtensionSegments(
   text: string,
-  entries: AgentExtensionEntry[],
+  entries: readonly ComposerPill[],
 ): ExtensionSegment[] {
   const candidates = entries
     .map((entry) => ({ entry, token: extensionToken(entry) }))
@@ -206,7 +225,7 @@ function removeToken(text: string, token: string): string {
 /** Removes every delimited occurrence of the selected tokens from `text`. */
 export function removeExtensionTokens(
   text: string,
-  entries: AgentExtensionEntry[],
+  entries: readonly ComposerPill[],
 ): string {
   let result = text;
   for (const entry of entries) {
@@ -224,11 +243,11 @@ export function removeExtensionTokens(
  */
 export function composeExtensionMessage(
   text: string,
-  selected: AgentExtensionEntry[],
+  selected: readonly ComposerPill[],
 ): string {
   let result = text;
   for (const entry of selected) {
-    const invocation = entry.invocation.trim();
+    const invocation = entry.invocation?.trim() ?? "";
     if (invocation.length === 0) {
       continue;
     }

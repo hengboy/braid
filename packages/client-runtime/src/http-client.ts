@@ -7,6 +7,9 @@ import type {
   CheckpointRecord,
   CheckpointsResponse,
   CliControlStatus,
+  CollabRoleListResult,
+  CollabRoleProfile,
+  CollabRoleScopeKind,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -540,6 +543,36 @@ export class HttpClient {
     await this.send<void>(
       "DELETE",
       `/api/pty/${encodeURIComponent(sessionId)}`,
+    );
+  }
+
+  /** Effective collaborative role profiles resolved for an optional scope. */
+  async listCollabRoles(
+    params: {
+      project_id?: string | null;
+      thread_id?: string | null;
+      scope_kind?: CollabRoleScopeKind;
+    } = {},
+  ): Promise<CollabRoleProfile[]> {
+    const response = await this.send<CollabRoleListResult>(
+      "GET",
+      `/api/collab/roles${queryString({
+        scope_kind: params.scope_kind,
+        project_id: params.project_id ?? undefined,
+        thread_id: params.thread_id ?? undefined,
+      })}`,
+    );
+    return response.roles;
+  }
+
+  /** Changed files and patches of one collaborative child run's isolated worktree. */
+  getCollabRunDiff(
+    threadId: string,
+    runId: string,
+  ): Promise<PaginatedDiffResponse> {
+    return this.send<PaginatedDiffResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/collab-runs/${encodeURIComponent(runId)}/diff`,
     );
   }
 

@@ -1,0 +1,702 @@
+//! End-to-end coverage for the `braid-collab` MCP tool family, main/leaf token scoping and
+//! confirmation-gated worktree merging through the host `/mcp` endpoint.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use braid_adapters::acp::browser_mcp::{BrowserMcpBinding, BrowserMcpProvider};
+use braid_core::auth::{PairingStore, TokenService};
+use braid_core::blob_store::BlobStore;
+use braid_core::host_identity::HostIdentity;
+use braid_core::ports::{
+    COLLAB_WORKTREE_ID_PREFIX, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PortError, ProviderRegistry,
+    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
+    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
+use braid_protocol::collab::{CollabRunStatus, CollabWorktreeMergeState};
+use braid_protocol::domain::{InteractionMode, PermissionMode};
+use braid_protocol::error::ErrorCode;
+use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::rpc::{
+    CollabPolicyUpdateParams, Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
+};
+use braid_server::mcp::BrowserGateway;
+use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const DEVICE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
+    CommandEnvelope {
+        command_id: command_id.to_owned(),
+        command,
+    }
+}
+
+#[derive(Default)]
+struct FakeGitCalls {
+    created: Vec<WorktreeRequest>,
+    merged: Vec<WorktreeMergeRequest>,
+    removed: Vec<PathBuf>,
+    checkpoints: Vec<CheckpointRequest>,
+}
+
+struct FakeGit {
+    root: PathBuf,
+    calls: Mutex<FakeGitCalls>,
+}
+
+impl FakeGit {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            calls: Mutex::new(FakeGitCalls::default()),
+        }
+    }
+
+    fn created(&self) -> Vec<WorktreeRequest> {
+        self.calls.lock().expect("git calls").created.clone()
+    }
+
+    fn merged(&self) -> Vec<WorktreeMergeRequest> {
+        self.calls.lock().expect("git calls").merged.clone()
+    }
+
+    fn removed(&self) -> Vec<PathBuf> {
+        self.calls.lock().expect("git calls").removed.clone()
+    }
+
+    fn checkpoints(&self) -> Vec<CheckpointRequest> {
+        self.calls.lock().expect("git calls").checkpoints.clone()
+    }
+}
+
+#[async_trait]
+impl GitWorkspacePort for FakeGit {
+    async fn create_worktree(
+        &self,
+        request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError> {
+        self.calls
+            .lock()
+            .expect("git calls")
+            .created
+            .push(request.clone());
+        let path = self.root.join(&request.workspace_id);
+        std::fs::create_dir_all(&path).map_err(|error| {
+            PortError::new(
+                ErrorCode::Internal,
+                format!("create fake collab worktree failed: {error}"),
+            )
+        })?;
+        let branch_name = request
+            .thread_id
+            .strip_prefix(COLLAB_WORKTREE_ID_PREFIX)
+            .map(|run_id| format!("braid/collab-{run_id}"))
+            .unwrap_or_else(|| format!("braid/thread-{}", request.thread_id));
+        Ok(WorktreeCheckout {
+            branch_name,
+            worktree_path: path,
+            base_branch: request.base_branch.unwrap_or_else(|| "main".to_owned()),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _project_id: &str,
+        worktree_path: &Path,
+        _force: bool,
+    ) -> Result<(), PortError> {
+        self.calls
+            .lock()
+            .expect("git calls")
+            .removed
+            .push(worktree_path.to_path_buf());
+        if worktree_path.exists() {
+            std::fs::remove_dir_all(worktree_path).map_err(|error| {
+                PortError::new(
+                    ErrorCode::Internal,
+                    format!("remove fake collab worktree failed: {error}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn reopen_worktree(
+        &self,
+        _request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError> {
+        Err(PortError::git_unavailable("not used"))
+    }
+
+    async fn ensure_worktree_locked(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _reason: &str,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn merge_worktree(
+        &self,
+        request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        self.calls.lock().expect("git calls").merged.push(request);
+        Ok(WorktreeMergeOutcome {
+            merged_commit_sha: "merged-sha".to_owned(),
+        })
+    }
+
+    async fn finish_worktree(
+        &self,
+        request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError> {
+        self.calls
+            .lock()
+            .expect("git calls")
+            .merged
+            .push(WorktreeMergeRequest {
+                project_id: request.project_id,
+                worktree_path: request.worktree_path,
+                merge_target_branch: request.merge_target_branch,
+            });
+        Ok(WorktreeFinishOutcome {
+            commit_sha: None,
+            merged_commit_sha: "merged-sha".to_owned(),
+        })
+    }
+
+    async fn create_checkpoint(
+        &self,
+        request: CheckpointRequest,
+    ) -> Result<CheckpointSnapshot, PortError> {
+        self.calls
+            .lock()
+            .expect("git calls")
+            .checkpoints
+            .push(request.clone());
+        Ok(CheckpointSnapshot {
+            git_ref: format!(
+                "refs/braid/checkpoints/{}/{}",
+                request.thread_id, request.checkpoint_id
+            ),
+            commit_sha: "checkpoint-sha".to_owned(),
+            skipped_files: Vec::new(),
+        })
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        _request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError> {
+        Err(PortError::git_unavailable("not used"))
+    }
+
+    async fn delete_checkpoint(&self, _request: CheckpointDeletion) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+struct Rig {
+    _dir: TempDir,
+    storage: Storage,
+    runtime: RuntimeHandle,
+    gateway: Arc<BrowserGateway>,
+    router: Router,
+    thread_id: String,
+    project_id: String,
+    provider: Arc<MockProvider>,
+    git: Arc<FakeGit>,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(StorageConfig {
+            data_dir: dir.path().to_path_buf(),
+            read_timeout: Duration::from_secs(5),
+            receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+        })
+        .await
+        .expect("storage opens");
+        let blobs = BlobStore::new(dir.path().join("blobs"));
+        let provider = Arc::new(MockProvider::new("alpha", ProviderCapabilities::default()));
+        let providers: Arc<dyn ProviderRegistry> =
+            Arc::new(MockRegistry::new(vec![provider.clone()]));
+        let git = Arc::new(FakeGit::new(dir.path().join("worktrees")));
+        let ports = RuntimePorts {
+            git: git.clone(),
+            ..RuntimePorts::default()
+        };
+        let runtime = Runtime::spawn_with_ports(
+            storage.clone(),
+            providers.clone(),
+            blobs.clone(),
+            RuntimeConfig::default(),
+            ports,
+        )
+        .await
+        .expect("runtime spawns");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).expect("project root");
+        let project = storage
+            .create_project("Collab MCP", root.to_str().expect("utf8"), "main")
+            .await
+            .expect("project created");
+        let created = runtime
+            .submit(envelope(
+                "thread-create",
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: project.project_id.clone(),
+                    title: "Collab Parent".to_owned(),
+                    provider: "alpha".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: None,
+                    worktree_base_branch: None,
+                }),
+            ))
+            .await
+            .expect("thread create");
+        assert_eq!(created.status, CommandStatus::Accepted, "{created:?}");
+        let thread_id = created.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let tokens = TokenService::with_memory_token(storage.clone(), DEVICE_TOKEN);
+        let pairing = PairingStore::new(dir.path().join("pairing_codes.json"));
+        let identity =
+            HostIdentity::load_or_create(&dir.path().join("host.json")).expect("identity");
+        let state = ServerState::with_collaborators(
+            storage.clone(),
+            tokens,
+            pairing,
+            blobs,
+            runtime.clone(),
+            providers,
+            identity,
+            ServerConfig::loopback(),
+            ServerCollaborators {
+                data_dir: dir.path().to_path_buf(),
+                ..ServerCollaborators::default()
+            },
+        );
+        let gateway = BrowserGateway::new(&state);
+        state.install_browser_gateway(gateway.clone());
+        let router = build_router(state);
+        Self {
+            _dir: dir,
+            storage,
+            runtime,
+            gateway,
+            router,
+            thread_id,
+            project_id: project.project_id,
+            provider,
+            git,
+        }
+    }
+
+    async fn issue_token(&self, turn_id: Option<&str>, collab_leaf: bool) -> String {
+        let binding = BrowserMcpBinding {
+            provider: "alpha".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(self.thread_id.clone()),
+            turn_id: turn_id.map(str::to_owned),
+            project_id: Some(self.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            collab_leaf,
+        };
+        let access = self
+            .gateway
+            .issue_access(&binding)
+            .await
+            .expect("browser access issued");
+        let record = self
+            .gateway
+            .verify_token(&access.token)
+            .expect("token stored");
+        assert_eq!(record.turn_id.as_deref(), turn_id);
+        assert_eq!(record.collab_leaf, collab_leaf);
+        if collab_leaf {
+            assert_eq!(record.role, "collab_leaf");
+        } else {
+            assert_eq!(record.role, "controller");
+        }
+        access.token
+    }
+}
+
+async fn mcp(rig: &Rig, token: &str, body: Value) -> Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&bytes).expect("JSON response")
+}
+
+async fn tool_names(rig: &Rig, token: &str) -> Vec<String> {
+    let body = mcp(
+        rig,
+        token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn call_tool(rig: &Rig, token: &str, name: &str, arguments: Value) -> Value {
+    let body = mcp(
+        rig,
+        token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await;
+    assert!(body.get("error").is_none(), "unexpected rpc error: {body}");
+    body["result"].clone()
+}
+
+async fn wait_until<F, Fut>(mut predicate: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..500 {
+        if predicate().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-main"), false).await;
+    let names = tool_names(&rig, &token).await;
+    assert_eq!(names.len(), 24, "17 browser tools plus 7 collab tools");
+    for expected in [
+        "collab_list_roles",
+        "collab_spawn",
+        "collab_wait",
+        "collab_status",
+        "collab_steer",
+        "collab_cancel",
+        "collab_merge_worktree",
+    ] {
+        assert!(names.contains(&expected.to_owned()), "missing {expected}");
+    }
+    assert!(names.contains(&"browser_snapshot".to_owned()));
+
+    let listed = call_tool(&rig, &token, "collab_list_roles", json!({})).await;
+    assert_eq!(listed["isError"], json!(false), "{listed}");
+    let structured = &listed["structuredContent"];
+    let roles = structured["roles"].as_array().expect("roles");
+    for expected in ["scout", "implementer", "reviewer"] {
+        let role = roles
+            .iter()
+            .find(|role| role["role_id"] == json!(expected))
+            .unwrap_or_else(|| panic!("missing built-in role {expected}: {roles:?}"));
+        assert!(role["provider"].is_string());
+        assert!(role["model"].is_string());
+        assert!(role.get("reasoning_effort").is_some());
+        assert!(role["permission_policy"].is_string());
+    }
+    assert_eq!(structured["policy"]["max_concurrency"], json!(4));
+    assert_eq!(structured["remaining_slots"], json!(4));
+
+    rig.provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let spawn_held = call_tool(
+        &rig,
+        &token,
+        "collab_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "title": "Held scout",
+                "goal": "stay active until cancelled"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawn_held["isError"], json!(false), "{spawn_held}");
+    let held_run = &spawn_held["structuredContent"]["runs"][0];
+    let held_id = held_run["run_id"].as_str().expect("held run id").to_owned();
+    assert_eq!(held_run["parent_turn_id"], json!("turn-main"));
+    assert_eq!(held_run["trigger_source"], json!("lead_mcp"));
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            async move { !provider.contexts().is_empty() }
+        })
+        .await,
+        "held collab run should start before the quick run"
+    );
+
+    let spawn_quick = call_tool(
+        &rig,
+        &token,
+        "collab_spawn",
+        json!({
+            "targets": [{
+                "role_id": "scout",
+                "goal": "finish quickly",
+                "read_scope": ["crates/braid-server"]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawn_quick["isError"], json!(false), "{spawn_quick}");
+    let quick_run = &spawn_quick["structuredContent"]["runs"][0];
+    let quick_id = quick_run["run_id"]
+        .as_str()
+        .expect("quick run id")
+        .to_owned();
+    assert_eq!(quick_run["role_id"], json!("scout"));
+
+    let waited = call_tool(
+        &rig,
+        &token,
+        "collab_wait",
+        json!({ "run_ids": [quick_id.clone()], "timeout_ms": 10_000 }),
+    )
+    .await;
+    assert_eq!(waited["isError"], json!(false), "{waited}");
+    assert_eq!(
+        waited["structuredContent"]["runs"][0]["status"],
+        json!("completed")
+    );
+
+    let status = call_tool(&rig, &token, "collab_status", json!({})).await;
+    assert_eq!(status["isError"], json!(false), "{status}");
+    let runs = status["structuredContent"]["runs"]
+        .as_array()
+        .expect("runs");
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().any(|run| run["run_id"] == json!(held_id)));
+    assert!(
+        runs.iter()
+            .any(|run| run["run_id"] == json!(quick_id) && run["status"] == json!("completed"))
+    );
+
+    let steered = call_tool(
+        &rig,
+        &token,
+        "collab_steer",
+        json!({ "run_id": held_id, "text": "focus on the scheduler" }),
+    )
+    .await;
+    assert_eq!(steered["isError"], json!(false), "{steered}");
+
+    let cancelled = call_tool(&rig, &token, "collab_cancel", json!({ "run_id": held_id })).await;
+    assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
+    assert_eq!(
+        cancelled["structuredContent"]["run"]["status"],
+        json!("cancelled")
+    );
+}
+
+#[tokio::test]
+async fn collab_leaf_token_hides_collab_tools_and_rejects_direct_calls() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-leaf"), true).await;
+    let names = tool_names(&rig, &token).await;
+    assert_eq!(names.len(), 17);
+    assert!(names.iter().all(|name| !name.starts_with("collab_")));
+
+    for tool in [
+        "collab_list_roles",
+        "collab_spawn",
+        "collab_wait",
+        "collab_status",
+        "collab_steer",
+        "collab_cancel",
+        "collab_merge_worktree",
+    ] {
+        let result = call_tool(
+            &rig,
+            &token,
+            tool,
+            json!({
+                "targets": [{ "provider": "alpha", "goal": "nested run" }],
+                "run_ids": ["run-1"],
+                "run_id": "run-1",
+                "text": "nested"
+            }),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("policy_denied"),
+            "{tool} must be denied by policy: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-merge"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    let spawned = call_tool(
+        &rig,
+        &token,
+        "collab_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "isolated_write",
+                "goal": "isolated work"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let run = &spawned["structuredContent"]["runs"][0];
+    let run_id = run["run_id"].as_str().expect("run id").to_owned();
+    assert_eq!(run["isolation_mode"], json!("isolated_worktree"));
+
+    let finished = rig
+        .runtime
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("run terminal");
+    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(
+        finished[0].worktree_merge_state,
+        CollabWorktreeMergeState::Pending
+    );
+    let workspace = rig
+        .storage
+        .get_workspace(&finished[0].workspace_id)
+        .await
+        .expect("workspace lookup")
+        .expect("workspace row");
+    assert!(Path::new(&workspace.worktree_path).is_dir());
+    assert_eq!(rig.git.created().len(), 1);
+
+    let blocked = call_tool(
+        &rig,
+        &token,
+        "collab_merge_worktree",
+        json!({ "run_id": run_id }),
+    )
+    .await;
+    assert_eq!(blocked["isError"], json!(false), "{blocked}");
+    assert_eq!(blocked["structuredContent"]["merged"], json!(false));
+    assert_eq!(
+        blocked["structuredContent"]["requires_user_confirmation"],
+        json!(true)
+    );
+    assert!(rig.git.merged().is_empty());
+    assert!(rig.git.checkpoints().is_empty());
+    let stored = rig
+        .storage
+        .get_collab_run(&run_id)
+        .await
+        .expect("run lookup")
+        .expect("run");
+    assert_eq!(
+        stored.worktree_merge_state,
+        CollabWorktreeMergeState::Pending
+    );
+
+    let policy = rig
+        .runtime
+        .submit(envelope(
+            "enable-auto-merge",
+            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                thread_id: rig.thread_id.clone(),
+                max_concurrency: None,
+                auto_merge_if_clean: Some(true),
+                review_rounds_limit: None,
+            }),
+        ))
+        .await
+        .expect("policy update");
+    assert_eq!(policy.status, CommandStatus::Accepted, "{policy:?}");
+
+    let merged = call_tool(
+        &rig,
+        &token,
+        "collab_merge_worktree",
+        json!({ "run_id": run_id }),
+    )
+    .await;
+    assert_eq!(merged["isError"], json!(false), "{merged}");
+    assert_eq!(merged["structuredContent"]["merged"], json!(true));
+    assert_eq!(
+        merged["structuredContent"]["requires_user_confirmation"],
+        json!(false)
+    );
+    assert!(merged["structuredContent"]["checkpoint_id"].is_string());
+    assert_eq!(
+        merged["structuredContent"]["run"]["worktree_merge_state"],
+        json!("merged")
+    );
+    assert_eq!(rig.git.merged().len(), 1);
+    assert_eq!(rig.git.checkpoints().len(), 1);
+    assert_eq!(rig.git.removed().len(), 1);
+    let stored = rig
+        .storage
+        .get_collab_run(&run_id)
+        .await
+        .expect("run lookup")
+        .expect("run");
+    assert_eq!(
+        stored.worktree_merge_state,
+        CollabWorktreeMergeState::Merged
+    );
+}

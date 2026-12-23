@@ -1,7 +1,7 @@
 //! Scriptable `braid` CLI commands backed by a running host over HTTP and `/ws/rpc`.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -39,6 +39,11 @@ pub enum ClientAction {
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
+    },
+    /// Manage collaborative child runs on a running-host thread.
+    Collab {
+        #[command(subcommand)]
+        action: CollabAction,
     },
 }
 
@@ -178,6 +183,96 @@ pub enum CheckpointAction {
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+pub enum CollabAction {
+    /// List effective collaborative roles for a project or thread.
+    Roles {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn one collaborative child run on a thread.
+    Spawn {
+        #[arg(long)]
+        thread: String,
+        #[arg(
+            long,
+            conflicts_with = "provider",
+            required_unless_present = "provider"
+        )]
+        role: Option<String>,
+        #[arg(long, conflicts_with = "role", required_unless_present = "role")]
+        provider: Option<String>,
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(
+            long,
+            value_parser = ["read_only", "auto_write", "isolated_write"]
+        )]
+        permission: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show collaborative child runs of a thread.
+    Status {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a live steering message to a collaborative child run.
+    Steer {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a collaborative child run.
+    Cancel {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge an isolated collaborative child run worktree.
+    Merge {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard an isolated collaborative child run worktree.
+    Discard {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn wants_json(action: &ClientAction) -> bool {
     match action {
         ClientAction::Project {
@@ -202,6 +297,15 @@ fn wants_json(action: &ClientAction) -> bool {
             action: CheckpointAction::List { json, .. },
         } => *json,
         ClientAction::Skills { action } => skills::wants_json(action),
+        ClientAction::Collab { action } => match action {
+            CollabAction::Roles { json, .. }
+            | CollabAction::Spawn { json, .. }
+            | CollabAction::Status { json, .. }
+            | CollabAction::Steer { json, .. }
+            | CollabAction::Cancel { json, .. }
+            | CollabAction::Merge { json, .. }
+            | CollabAction::Discard { json, .. } => *json,
+        },
     }
 }
 
@@ -291,6 +395,7 @@ async fn run_inner(action: ClientAction, data_dir: &Path) -> Result<Value, CliEr
             Ok(response.get("checkpoints").cloned().unwrap_or(json!([])))
         }
         ClientAction::Skills { action } => skills::run(action),
+        ClientAction::Collab { action } => run_collab(action, data_dir).await,
     }
 }
 
@@ -531,6 +636,186 @@ async fn run_thread(action: ThreadAction, data_dir: &Path) -> Result<Value, CliE
                 "status": result.get("status").cloned().unwrap_or(json!("cancelled")),
             }))
         }
+    }
+}
+
+async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliError> {
+    let endpoint = HostEndpoint::discover(data_dir)?;
+    match action {
+        CollabAction::Roles {
+            project, thread, ..
+        } => {
+            let mut query = Vec::new();
+            if let Some(project) = project {
+                query.push(format!("project_id={}", segment(&project)));
+            }
+            if let Some(thread) = thread {
+                query.push(format!("thread_id={}", segment(&thread)));
+            }
+            let path = if query.is_empty() {
+                "/api/collab/roles".to_owned()
+            } else {
+                format!("/api/collab/roles?{}", query.join("&"))
+            };
+            let http = Http::new(endpoint)?;
+            let response = http.get(&path).await?;
+            Ok(response.get("roles").cloned().unwrap_or(json!([])))
+        }
+        CollabAction::Spawn {
+            thread,
+            role,
+            provider,
+            goal,
+            title,
+            model,
+            effort,
+            permission,
+            wait,
+            ..
+        } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            let target = json!({
+                "role_id": role,
+                "provider": provider,
+                "model": model,
+                "reasoning_effort": effort,
+                "permission_policy": permission,
+                "title": title,
+                "task_packet": { "goal": goal },
+            });
+            let mut result = rpc
+                .request(
+                    "collab_run_spawn",
+                    json!({
+                        "thread_id": thread,
+                        "parent_turn_id": null,
+                        "trigger_source": "user_mention",
+                        "targets": [target],
+                    }),
+                )
+                .await?;
+            if wait {
+                let run_ids = result
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .map(|runs| {
+                        runs.iter()
+                            .filter_map(|run| run.get("run_id").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let waited =
+                    wait_collab_runs(&mut rpc, &thread, &run_ids, Duration::from_secs(300)).await?;
+                result["runs"] = waited;
+            }
+            Ok(result)
+        }
+        CollabAction::Status { thread, run, .. } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            let snapshot = rpc.subscribe_snapshot(&thread).await?;
+            let runs = snapshot.get("collab_runs").cloned().unwrap_or(json!([]));
+            if let Some(run_id) = run {
+                let selected = runs
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter().find(|row| {
+                            row.get("run_id").and_then(Value::as_str) == Some(run_id.as_str())
+                        })
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        CliError::new(
+                            "not_found",
+                            format!("collab run `{run_id}` was not found on thread `{thread}`"),
+                        )
+                    })?;
+                Ok(selected)
+            } else {
+                Ok(json!({ "thread_id": thread, "runs": runs }))
+            }
+        }
+        CollabAction::Steer {
+            thread, run, text, ..
+        } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            rpc.request(
+                "collab_run_steer",
+                json!({ "thread_id": thread, "run_id": run, "text": text }),
+            )
+            .await
+        }
+        CollabAction::Cancel { thread, run, .. } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            rpc.request(
+                "collab_run_cancel",
+                json!({ "thread_id": thread, "run_id": run }),
+            )
+            .await
+        }
+        CollabAction::Merge { thread, run, .. } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            rpc.request(
+                "collab_worktree_merge",
+                json!({ "thread_id": thread, "run_id": run }),
+            )
+            .await
+        }
+        CollabAction::Discard { thread, run, .. } => {
+            let mut rpc = RpcSession::connect(&endpoint).await?;
+            rpc.request(
+                "collab_worktree_discard",
+                json!({ "thread_id": thread, "run_id": run }),
+            )
+            .await
+        }
+    }
+}
+
+async fn wait_collab_runs(
+    rpc: &mut RpcSession,
+    thread_id: &str,
+    run_ids: &[String],
+    timeout: Duration,
+) -> Result<Value, CliError> {
+    if run_ids.is_empty() {
+        return Ok(json!([]));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = rpc.subscribe_snapshot(thread_id).await?;
+        let rows = snapshot
+            .get("collab_runs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let selected = run_ids
+            .iter()
+            .filter_map(|run_id| {
+                rows.iter()
+                    .find(|row| row.get("run_id").and_then(Value::as_str) == Some(run_id.as_str()))
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        let all_terminal = selected.len() == run_ids.len()
+            && selected.iter().all(|row| {
+                matches!(
+                    row.get("status").and_then(Value::as_str),
+                    Some("completed" | "failed" | "cancelled" | "interrupted")
+                )
+            });
+        if all_terminal {
+            return Ok(Value::Array(selected));
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timeout",
+                format!(
+                    "collaborative runs on thread `{thread_id}` did not finish before the timeout"
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 

@@ -619,6 +619,7 @@ function seed(
     subagents: [],
     background_tasks: [],
     activities: [],
+    collab_runs: [],
     replay_truncated: false,
     turns_truncated: false,
   });
@@ -5576,6 +5577,7 @@ describe("Step 8 composer references and partial batch results", () => {
         subagents: [],
         background_tasks: [],
         activities: [],
+        collab_runs: [],
         replay_truncated: false,
         turns_truncated: false,
         committed_seq: 1,
@@ -5614,6 +5616,7 @@ describe("Step 8 composer references and partial batch results", () => {
         subagents: [],
         background_tasks: [],
         activities: [],
+        collab_runs: [],
         replay_truncated: false,
         turns_truncated: false,
         committed_seq: 1,

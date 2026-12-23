@@ -276,6 +276,21 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "review_note_create",
     "review_note_update",
     "review_note_delete",
+    "collab_role_list",
+    "collab_role_upsert",
+    "collab_role_reset",
+    "collab_role_delete",
+    "collab_role_preview_prompt",
+    "collab_run_spawn",
+    "collab_run_history",
+    "collab_run_steer",
+    "collab_run_followup",
+    "collab_run_cancel",
+    "collab_run_retry",
+    "collab_run_handoff",
+    "collab_worktree_merge",
+    "collab_worktree_discard",
+    "collab_policy_update",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
@@ -1189,6 +1204,8 @@ async fn open_subscription(
         replay_truncated: live.replay_truncated,
         turns_truncated: snapshot.turns_truncated,
         oldest_turn_ordinal: snapshot.oldest_turn_ordinal,
+        collab_runs: snapshot.collab_runs,
+        collab_policy: snapshot.collab_policy,
     };
     // The hidden "No Project" space runs in a shared scratch root, so its threads never attach a
     // workspace watcher for that root.

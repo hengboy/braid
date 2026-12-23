@@ -534,15 +534,22 @@ describe("session context panel", () => {
     ).toHaveLength(0);
   });
 
-  it("hides the Subagents section when the conversation launched no subagents", async () => {
+  it("keeps a compact Subagents roles entry without subagent history", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { turns: [usageTurn()] });
     renderApp(client);
     await openThread("Auth refactor");
     const panel = contextPanel();
-    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).getByText("Subagents")).toBeVisible();
+    expect(within(panel).getByRole("button", { name: "Roles" })).toBeVisible();
     expect(within(panel).queryByText("No subagents")).toBeNull();
+    expect(
+      panel.querySelectorAll("[data-session-context-history-run]"),
+    ).toHaveLength(0);
+    expect(
+      panel.querySelectorAll("[data-session-context-running-run]"),
+    ).toHaveLength(0);
   });
 
   it("renders the latest todo list with a progress count and per-step status", async () => {
@@ -1034,7 +1041,7 @@ describe("session context panel", () => {
     ).toBeNull();
   });
 
-  it("renders the card without a Subagents section for a zero-turn conversation", async () => {
+  it("renders the compact Subagents roles entry without history for a zero-turn conversation", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { thread: { title: "Empty chat" } });
@@ -1043,8 +1050,12 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     expect(panel).toBeInTheDocument();
-    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).getByText("Subagents")).toBeVisible();
+    expect(within(panel).getByRole("button", { name: "Roles" })).toBeVisible();
     expect(within(panel).queryByText("No subagents")).toBeNull();
+    expect(
+      panel.querySelectorAll("[data-session-context-history-run]"),
+    ).toHaveLength(0);
   });
 
   it("keeps the composer on the workspace axis, outside the context column", async () => {

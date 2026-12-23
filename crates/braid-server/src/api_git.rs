@@ -48,7 +48,7 @@ const DEFAULT_PTY_ROWS: u16 = 24;
 const PUSH_PREVIEW_LIMIT: usize = 20;
 /// Largest number of changed files one diff response may carry, even when `limit` is omitted or
 /// larger. A caller that needs more pages past `next_cursor`.
-const MAX_DIFF_FILES: u32 = 200;
+pub(crate) const MAX_DIFF_FILES: u32 = 200;
 /// Largest total patch bytes one diff response may carry before it is refused as too large.
 const MAX_DIFF_PATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Outbox effect type that refreshes one thread's pull request stack.
@@ -574,7 +574,7 @@ pub(crate) async fn diff(
 }
 
 /// Refuse one diff page whose rendered patches exceed the response-size ceiling.
-fn ensure_diff_patch_bound(page: &PaginatedDiffResponse) -> Result<(), ApiError> {
+pub(crate) fn ensure_diff_patch_bound(page: &PaginatedDiffResponse) -> Result<(), ApiError> {
     let patch_bytes = page.patches.iter().fold(0usize, |total, patch| {
         total.saturating_add(patch.patch.len())
     });
@@ -903,7 +903,7 @@ fn sql_text_literal(value: &str) -> String {
 }
 
 /// Map a Git failure onto the HTTP status that describes it.
-fn git_error(error: GitError) -> ApiError {
+pub(crate) fn git_error(error: GitError) -> ApiError {
     let code = error.code();
     let status = match code {
         ErrorCode::Forbidden => StatusCode::FORBIDDEN,

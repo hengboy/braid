@@ -1,4 +1,17 @@
 export {
+  CollabDiffPanel,
+  type CollabDiffPanelProps,
+  CollabRunPanel,
+  type CollabRunPanelProps,
+} from "./CollabRunPanel";
+export {
+  CollabApprovalBars,
+  CollabRunRow,
+  type CollabRunRowProps,
+  CollabWorktreeActions,
+  type CollabWorktreeActionsProps,
+} from "./CollabRunRow";
+export {
   type AnalysisRunnerResolution,
   type AnalysisRunnerWire,
   type ResolvedComposerDefaults,
