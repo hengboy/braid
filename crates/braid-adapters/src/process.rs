@@ -1074,6 +1074,9 @@ pub struct ActivityMonitor {
     finished: AtomicBool,
     finished_at: Mutex<Option<Instant>>,
     cancelled: AtomicBool,
+    /// Set while the provider is waiting for provider-managed background work (a backgrounded
+    /// command or an awaited subagent). Every staged silence budget is suspended while set.
+    waiting_background: AtomicBool,
 }
 
 impl Default for ActivityMonitor {
@@ -1091,6 +1094,7 @@ impl ActivityMonitor {
             finished: AtomicBool::new(false),
             finished_at: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            waiting_background: AtomicBool::new(false),
         }
     }
 
@@ -1196,6 +1200,20 @@ impl ActivityMonitor {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Reports whether the turn is suspended waiting for provider-managed background work.
+    pub fn is_waiting_background(&self) -> bool {
+        self.waiting_background.load(Ordering::Relaxed)
+    }
+
+    /// Suspends or resumes the staged silence budgets for provider-managed background work.
+    ///
+    /// Leaving the wait records activity so the resumed timer never expires on stale elapsed time.
+    pub fn set_waiting_background(&self, waiting: bool) {
+        if self.waiting_background.swap(waiting, Ordering::Relaxed) != waiting {
+            self.touch();
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         self.stage() == ActivityStage::WaitingApproval
     }
@@ -1244,6 +1262,9 @@ pub fn spawn_streaming_watchdog(
             tokio::time::sleep(tick).await;
             if monitor.is_finished() || monitor.is_cancelled() {
                 return;
+            }
+            if monitor.is_waiting_background() {
+                continue;
             }
             let stage = monitor.stage();
             let Some(limit) = timeouts.for_stage(stage) else {

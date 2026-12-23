@@ -22,9 +22,10 @@ use braid_core::ports::{
     UserInputAnswers,
 };
 use braid_core::redaction::redact;
+use braid_core::runtime::tool_activity;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    ToolCallStatus,
+    ToolCallCategory, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -70,6 +71,34 @@ pub(crate) struct AcpTurnLaunch {
     pub apply_session_config: bool,
     pub desired_model: Option<String>,
     pub desired_effort: Option<String>,
+    /// Whether this provider can leave the ACP stream silent while waiting for provider-managed
+    /// background work (a backgrounded command or an awaited subagent).
+    pub waits_for_background_work: bool,
+}
+
+/// Which tracked tool call keeps the background wait alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundToolKind {
+    Command,
+    SubagentLaunch,
+}
+
+/// Per-turn background-work state driving the suspended silence watchdog.
+#[derive(Default)]
+struct BackgroundWaitState {
+    tools: HashMap<String, BackgroundToolKind>,
+    awaiting_subagent: bool,
+    subagent_message_id: Option<String>,
+}
+
+impl BackgroundWaitState {
+    fn is_waiting(&self) -> bool {
+        self.awaiting_subagent
+            || self
+                .tools
+                .values()
+                .any(|kind| matches!(kind, BackgroundToolKind::Command))
+    }
 }
 
 /// Stored metadata for one pending permission prompt awaiting a human decision.
@@ -96,6 +125,9 @@ struct TurnRuntime {
     supports_active_steering: bool,
     supports_image: bool,
     supports_close: bool,
+    /// Whether this provider tracks background work and suspends the silence watchdog for it.
+    track_background_work: bool,
+    background: Mutex<BackgroundWaitState>,
     /// Latest in-flight `session/prompt` JSON-RPC id. Older ids answered early after a steer are
     /// treated as acceptance acknowledgements rather than turn completion.
     active_prompt_id: AtomicU64,
@@ -114,6 +146,55 @@ impl TurnRuntime {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
     }
+
+    /// Mutates the background-work state and publishes the resulting wait to the watchdog.
+    ///
+    /// The state lock is released before `set_waiting_background` so no lock is held across it.
+    fn update_background(&self, update: impl FnOnce(&mut BackgroundWaitState)) {
+        if !self.track_background_work {
+            return;
+        }
+        let waiting = {
+            let mut state = self
+                .background
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            update(&mut state);
+            state.is_waiting()
+        };
+        self.monitor.set_waiting_background(waiting);
+    }
+}
+
+/// Normalizes a tool name for detached-subagent detection (strip separators, lowercase).
+fn normalize_tool_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Applies one non-empty assistant text or thought chunk to the awaited-subagent state.
+///
+/// The first chunk step after the launch is the acknowledgement and stays suspended; a different
+/// message id starts a new model step, which is the wake and clears the wait.
+fn observe_background_chunk(runtime: &TurnRuntime, message_id: Option<&str>) {
+    runtime.update_background(|state| {
+        if !state.awaiting_subagent {
+            return;
+        }
+        let Some(id) = message_id else {
+            return;
+        };
+        match state.subagent_message_id.as_deref() {
+            None => state.subagent_message_id = Some(id.to_owned()),
+            Some(current) if current == id => {}
+            Some(_) => {
+                state.awaiting_subagent = false;
+                state.subagent_message_id = None;
+            }
+        }
+    });
 }
 
 /// Live turns and remembered session working directories for one adapter instance.
@@ -397,6 +478,8 @@ impl AcpClientEngine {
             supports_active_steering: launch.supports_active_steering,
             supports_image,
             supports_close,
+            track_background_work: launch.waits_for_background_work,
+            background: Mutex::new(BackgroundWaitState::default()),
             active_prompt_id: AtomicU64::new(prompt_id),
             next_request_id: AtomicU64::new(next_id),
         });
@@ -1048,6 +1131,14 @@ async fn apply_update(
                 && !text.text.is_empty()
             {
                 runtime.monitor.set_stage(ActivityStage::Streaming);
+                observe_background_chunk(
+                    runtime,
+                    chunk
+                        .message_id
+                        .as_ref()
+                        .map(|id| id.0.to_string())
+                        .as_deref(),
+                );
                 send(
                     tx,
                     NormalizedAgentEvent::TextDelta {
@@ -1063,6 +1154,14 @@ async fn apply_update(
                 && !text.text.is_empty()
             {
                 runtime.monitor.set_stage(ActivityStage::Reasoning);
+                observe_background_chunk(
+                    runtime,
+                    chunk
+                        .message_id
+                        .as_ref()
+                        .map(|id| id.0.to_string())
+                        .as_deref(),
+                );
                 send(
                     tx,
                     NormalizedAgentEvent::ReasoningDelta {
@@ -1076,11 +1175,48 @@ async fn apply_update(
         SessionUpdate::ToolCall(call) => {
             runtime.monitor.set_stage(ActivityStage::ToolRunning);
             let input = protocol::extract_tool_call_input(raw_frame, call.raw_input.as_ref());
+            let tool_call_id = call.tool_call_id.to_string();
+            let name = call.name.clone().unwrap_or_else(|| call.title.clone());
+            if runtime.track_background_work {
+                let is_command =
+                    tool_activity::classify(&name, &input).category == ToolCallCategory::Command;
+                let is_subagent_launch = normalize_tool_name(&name) == "invokesubagent";
+                let terminal_status = matches!(
+                    call.status,
+                    AcpToolCallStatus::Completed | AcpToolCallStatus::Failed
+                );
+                runtime.update_background(|state| {
+                    if state.awaiting_subagent && state.subagent_message_id.is_some() {
+                        state.awaiting_subagent = false;
+                        state.subagent_message_id = None;
+                    }
+                    if is_command && !terminal_status {
+                        state
+                            .tools
+                            .insert(tool_call_id.clone(), BackgroundToolKind::Command);
+                    }
+                    if is_subagent_launch {
+                        match call.status {
+                            AcpToolCallStatus::Completed => {
+                                state.awaiting_subagent = true;
+                                state.subagent_message_id = None;
+                            }
+                            AcpToolCallStatus::Failed => {}
+                            _ => {
+                                state.tools.insert(
+                                    tool_call_id.clone(),
+                                    BackgroundToolKind::SubagentLaunch,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
             send(
                 tx,
                 NormalizedAgentEvent::ToolStarted {
-                    tool_call_id: call.tool_call_id.to_string(),
-                    name: call.name.clone().unwrap_or_else(|| call.title.clone()),
+                    tool_call_id,
+                    name,
                     input,
                 },
             )
@@ -1089,6 +1225,33 @@ async fn apply_update(
         SessionUpdate::ToolCallUpdate(update) => {
             runtime.monitor.set_stage(ActivityStage::ToolRunning);
             let tool_call_id = update.tool_call_id.to_string();
+            let status = update.fields.status;
+            runtime.update_background(|state| {
+                let Some(kind) = state.tools.get(&tool_call_id).copied() else {
+                    return;
+                };
+                match kind {
+                    BackgroundToolKind::Command => {
+                        if matches!(
+                            status,
+                            Some(AcpToolCallStatus::Completed | AcpToolCallStatus::Failed)
+                        ) {
+                            state.tools.remove(&tool_call_id);
+                        }
+                    }
+                    BackgroundToolKind::SubagentLaunch => match status {
+                        Some(AcpToolCallStatus::Completed) => {
+                            state.tools.remove(&tool_call_id);
+                            state.awaiting_subagent = true;
+                            state.subagent_message_id = None;
+                        }
+                        Some(AcpToolCallStatus::Failed) => {
+                            state.tools.remove(&tool_call_id);
+                        }
+                        _ => {}
+                    },
+                }
+            });
             let (preview, exit_code, metadata) = protocol::extract_tool_update_details(update);
             match update.fields.status {
                 Some(AcpToolCallStatus::Completed) => {

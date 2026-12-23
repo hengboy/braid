@@ -128,6 +128,7 @@ impl ProviderAdapter for AcpAdapter {
             apply_session_config: false,
             desired_model: None,
             desired_effort: None,
+            waits_for_background_work: false,
         };
         self.engine.start_turn(launch, ctx, tx).await
     }

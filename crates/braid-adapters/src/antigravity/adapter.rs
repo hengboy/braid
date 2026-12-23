@@ -316,6 +316,7 @@ impl ProviderAdapter for AntigravityAdapter {
             apply_session_config: true,
             desired_model,
             desired_effort,
+            waits_for_background_work: true,
         };
         self.engine.start_turn(launch, ctx, tx).await
     }

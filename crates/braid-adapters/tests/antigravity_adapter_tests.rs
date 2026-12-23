@@ -31,6 +31,21 @@ fn fake_adapter(env: Vec<(String, String)>) -> AntigravityAdapter {
         .with_env(env)
 }
 
+fn watchdog_adapter() -> AntigravityAdapter {
+    fake_adapter(Vec::new()).with_watchdog_timeouts(
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+    )
+}
+
+fn failure_code(events: &[NormalizedAgentEvent]) -> Option<&str> {
+    events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::TurnFailed { error_code, .. } => Some(error_code.as_str()),
+        _ => None,
+    })
+}
+
 fn log_lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("read log {}: {error}", path.display()))
@@ -462,5 +477,127 @@ async fn antigravity_supports_session_fork_and_merged_active_steering() {
         usage.expect("steered turn usage").total_tokens,
         360,
         "only the final steered prompt response should complete the turn"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_background_command_wait_suspends_the_watchdog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("background-command.log");
+    let adapter = watchdog_adapter();
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env.push((
+        "FAKE_AGY_BACKGROUND_COMMAND_WAIT_MS".to_owned(),
+        "450".to_owned(),
+    ));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "background command wait must complete the turn: {events:?}"
+    );
+    assert!(
+        failure_code(&events).is_none(),
+        "background command wait must not fail the turn: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "background command done"
+        )),
+        "background command completion text must arrive: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_subagent_wait_suspends_the_watchdog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("subagent-wait.log");
+    let adapter = watchdog_adapter();
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env
+        .push(("FAKE_AGY_SUBAGENT_WAIT_MS".to_owned(), "450".to_owned()));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "subagent wait must complete the turn: {events:?}"
+    );
+    assert!(
+        failure_code(&events).is_none(),
+        "subagent wait must not fail the turn: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. }
+                if text == "subagent finished" || text == "done"
+        )),
+        "subagent wake text must arrive: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_watchdog_resumes_after_subagent_wake_step() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("subagent-wake-stall.log");
+    let adapter = watchdog_adapter();
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env
+        .push(("FAKE_AGY_SUBAGENT_WAIT_MS".to_owned(), "40".to_owned()));
+    ctx.env.push((
+        "FAKE_AGY_SUBAGENT_WAKE_STALL_MS".to_owned(),
+        "600".to_owned(),
+    ));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "subagent finished"
+        )),
+        "the wake step must arrive before the timeout: {events:?}"
+    );
+    assert_eq!(
+        failure_code(&events),
+        Some("streaming_timeout"),
+        "post-wake silence must time out: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "the stalled turn must not complete: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_plain_silence_times_out_without_background_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("plain-stall.log");
+    let adapter = watchdog_adapter();
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.env
+        .push(("FAKE_AGY_STALL_MS".to_owned(), "450".to_owned()));
+
+    let (_handle, events) = run_turn(&adapter, ctx, None).await;
+
+    assert_eq!(
+        failure_code(&events),
+        Some("streaming_timeout"),
+        "plain silence must time out: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "the stalled turn must not complete: {events:?}"
     );
 }

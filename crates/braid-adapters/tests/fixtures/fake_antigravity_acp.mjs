@@ -79,6 +79,15 @@ function update(payload) {
   });
 }
 
+function envMs(name) {
+  const value = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function thoughtOptionsFor(model) {
   if (model.startsWith("claude-")) {
     return [
@@ -180,7 +189,7 @@ function finishNormalPrompt(id) {
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-rl.on("line", (line) => {
+rl.on("line", async (line) => {
   if (!line.trim()) return;
   let msg;
   try {
@@ -315,6 +324,89 @@ rl.on("line", (line) => {
     }
 
     pendingPromptId = msg.id;
+    const backgroundCommandWaitMs = envMs("FAKE_AGY_BACKGROUND_COMMAND_WAIT_MS");
+    if (backgroundCommandWaitMs > 0) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-bg",
+        name: "run_command",
+        title: "sleep 300",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { CommandLine: "sleep 300" },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-bg-ack",
+        content: { type: "text", text: "background command dispatched" },
+      });
+      await sleep(backgroundCommandWaitMs);
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-bg",
+        status: "completed",
+        rawOutput: { output: "finished", exit_code: 0 },
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-bg-done",
+        content: { type: "text", text: "background command done" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    const subagentWaitMs = envMs("FAKE_AGY_SUBAGENT_WAIT_MS");
+    if (subagentWaitMs > 0) {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-sub",
+        name: "invoke_subagent",
+        title: "Invoke Implementer subagent",
+        kind: "other",
+        status: "pending",
+        rawInput: { Role: "Implementer", Prompt: "do work", TypeName: "implementer" },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-sub",
+        status: "completed",
+      });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-sub-ack",
+        content: { type: "text", text: "subagent dispatched" },
+      });
+      await sleep(subagentWaitMs);
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-sub-wake",
+        content: { type: "text", text: "subagent finished" },
+      });
+      const wakeStallMs = envMs("FAKE_AGY_SUBAGENT_WAKE_STALL_MS");
+      if (wakeStallMs > 0) {
+        await sleep(wakeStallMs);
+      }
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-sub-wake",
+        content: { type: "text", text: "done" },
+      });
+      reply(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    const stallMs = envMs("FAKE_AGY_STALL_MS");
+    if (stallMs > 0) {
+      update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-plain-1",
+        content: { type: "text", text: "working" },
+      });
+      await sleep(stallMs);
+      return;
+    }
+
     if (process.env.FAKE_AGY_QUESTION === "1") {
       const questions = {
         type: "object",
