@@ -335,15 +335,25 @@ export function useUpdateCenter(
     providerId: string;
     error: LocalizedError;
   } | null>(null);
-  const [runningProviderId, setRunningProviderId] = useState<string | null>(
-    null,
-  );
+  const [runningProviderIds, setRunningProviderIds] = useState<string[]>([]);
   const sequence = useRef(0);
-  const runningProviderRef = useRef<string | null>(null);
+  const runningProvidersRef = useRef<Set<string>>(new Set());
   const checkingRef = useRef(false);
 
+  const setProviderRunning = useCallback(
+    (providerId: string, running: boolean) => {
+      if (running) {
+        runningProvidersRef.current.add(providerId);
+      } else {
+        runningProvidersRef.current.delete(providerId);
+      }
+      setRunningProviderIds(Array.from(runningProvidersRef.current));
+    },
+    [],
+  );
+
   const checkProviders = useCallback(async () => {
-    if (checkingRef.current || runningProviderRef.current !== null) {
+    if (checkingRef.current || runningProvidersRef.current.size > 0) {
       return;
     }
     sequence.current += 1;
@@ -387,8 +397,8 @@ export function useUpdateCenter(
     setProviderJob(null);
     setProviderError(null);
     setStartError(null);
-    runningProviderRef.current = null;
-    setRunningProviderId(null);
+    runningProvidersRef.current = new Set();
+    setRunningProviderIds([]);
     return () => {
       sequence.current += 1;
     };
@@ -451,7 +461,10 @@ export function useUpdateCenter(
 
   const startProviderUpdate = useCallback(
     async (check: ProviderUpdateCheck): Promise<ProviderUpdateOutcome> => {
-      if (checkingRef.current || runningProviderRef.current !== null) {
+      if (
+        checkingRef.current ||
+        runningProvidersRef.current.has(check.provider_id)
+      ) {
         const error: LocalizedError = {
           kind: "source",
           source: "Another provider update is already running.",
@@ -473,13 +486,11 @@ export function useUpdateCenter(
         setStartError({ providerId: check.provider_id, error });
         return { ok: false, job: null, error: message };
       }
-      sequence.current += 1;
       const seq = sequence.current;
       setStartError(null);
       setProviderError(null);
       setProviderJob(null);
-      runningProviderRef.current = check.provider_id;
-      setRunningProviderId(check.provider_id);
+      setProviderRunning(check.provider_id, true);
       try {
         const start = parseStart(
           await client.submit({
@@ -496,16 +507,14 @@ export function useUpdateCenter(
           const error = startMessage(start.reason);
           const message = resolveMessage(error, t);
           setStartError({ providerId: check.provider_id, error });
-          runningProviderRef.current = null;
-          setRunningProviderId(null);
+          setProviderRunning(check.provider_id, false);
           return { ok: false, job: null, error: message };
         }
         const job = await pollJob(start.job_id, seq);
         if (seq !== sequence.current) {
           return { ok: false, job, error: null };
         }
-        runningProviderRef.current = null;
-        setRunningProviderId(null);
+        setProviderRunning(check.provider_id, false);
         return {
           ok: job?.status === "succeeded",
           job,
@@ -515,8 +524,7 @@ export function useUpdateCenter(
         const localized = toLocalizedError(error);
         if (seq === sequence.current) {
           setProviderError(localized);
-          runningProviderRef.current = null;
-          setRunningProviderId(null);
+          setProviderRunning(check.provider_id, false);
         }
         return {
           ok: false,
@@ -525,7 +533,7 @@ export function useUpdateCenter(
         };
       }
     },
-    [client, pollJob, t],
+    [client, pollJob, setProviderRunning, t],
   );
 
   const rows = providerRows(descriptor, checks);
@@ -549,7 +557,7 @@ export function useUpdateCenter(
     providerJob,
     providerError: resolveLocalizedError(providerError, t),
     startError: resolvedStartError,
-    runningProviderId,
+    runningProviderId: runningProviderIds[0] ?? null,
     checkProviders,
     startProviderUpdate,
   };

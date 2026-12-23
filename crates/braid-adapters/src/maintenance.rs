@@ -3,17 +3,17 @@
 //! The service checks the installed built-in Codex, Claude Code, OpenCode and Antigravity CLIs
 //! against their published versions, then runs the one compiled update command a client confirms
 //! by digest. Only these compiled descriptors can execute; ACP agents and the Claude SDK bridge
-//! report an unsupported state and never reach a process. A single host-wide slot serializes
-//! updates, output is bounded to a trailing window, and success is reported only after a bounded
+//! report an unsupported state and never reach a process. Per-provider slots allow updates for
+//! different providers to run in parallel while rejecting a duplicate for the same provider, output
+//! is bounded to a trailing window, and success is reported only after a bounded
 //! installed-version probe shows the fetched latest version. OpenCode's latest version is the v2
 //! GitHub Releases channel (`anomalyco/opencode`), not the legacy npm package, and Antigravity's
 //! comes from the official CLI auto-updater's stable-version banner.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,7 +78,7 @@ pub enum StartError {
     NotReady,
     /// The confirmed digest is not this provider's compiled command digest.
     DigestMismatch,
-    /// Another provider update is already running on this host.
+    /// An update for this provider is already running on this host.
     Busy,
 }
 
@@ -370,12 +370,18 @@ impl JobStore {
     }
 }
 
-/// Clears the host-wide update slot when the job task ends, including an unwound path.
-struct RunningGuard(Arc<AtomicBool>);
+/// Clears the provider's update slot when the job task ends, including an unwound path.
+struct RunningGuard {
+    running: Arc<Mutex<HashSet<String>>>,
+    provider_id: String,
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.provider_id);
     }
 }
 
@@ -387,7 +393,7 @@ pub struct ProviderMaintenanceService {
     clock: Arc<dyn Clock>,
     cache: Mutex<HashMap<String, CachedLatest>>,
     jobs: Arc<Mutex<JobStore>>,
-    running: Arc<AtomicBool>,
+    running: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ProviderMaintenanceService {
@@ -405,7 +411,7 @@ impl ProviderMaintenanceService {
             clock,
             cache: Mutex::new(HashMap::new()),
             jobs: Arc::new(Mutex::new(JobStore::default())),
-            running: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -532,8 +538,11 @@ impl ProviderMaintenanceService {
         let Some(expected_latest) = self.fetched_latest(provider_id).await else {
             return Err(StartError::NotReady);
         };
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Err(StartError::Busy);
+        {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if !running.insert(provider_id.to_owned()) {
+                return Err(StartError::Busy);
+            }
         }
 
         let job_id = uuid::Uuid::now_v7().to_string();
@@ -561,7 +570,10 @@ impl ProviderMaintenanceService {
             .map(|arg| (*arg).to_owned())
             .collect();
         tokio::spawn(async move {
-            let _running = RunningGuard(running);
+            let _running = RunningGuard {
+                running,
+                provider_id: provider.clone(),
+            };
             let outcome = tokio::time::timeout(JOB_BOUND, runner.run(&program, &args)).await;
             let (exit_code, output_tail) = match outcome {
                 Ok(Ok(outcome)) => {

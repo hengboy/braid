@@ -705,7 +705,8 @@ pub trait ProviderRegistry: Send + Sync {
 ///
 /// The boxed futures keep the trait usable as `Arc<dyn ProviderMaintenance>` from the server, which
 /// answers update checks off its serialized runtime command path. Implementations own the latest
-/// version probe, the confined set of compiled update commands and the single running job slot.
+/// version probe, the confined set of compiled update commands and the per-provider running job
+/// slots.
 pub trait ProviderMaintenance: Send + Sync {
     /// Report every registered provider's installed and published versions.
     fn check<'a>(&'a self) -> Pin<Box<dyn Future<Output = Vec<ProviderUpdateCheck>> + Send + 'a>>;

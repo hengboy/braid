@@ -53,7 +53,8 @@ const VERSION_LINE_CLASS =
   "flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono text-[11px] leading-normal tabular-nums text-muted-foreground";
 
 function formatVersion(version: string): string {
-  return /^\d/.test(version) ? `v${version}` : version;
+  const bare = version.match(/\d+(?:\.\d+)+/)?.[0] ?? version;
+  return /^\d/.test(bare) ? `v${bare}` : bare;
 }
 
 function SuccessCheck({ label }: { label: string }) {
@@ -184,8 +185,8 @@ function DownloadProgress({ progress }: { progress: AppUpdateProgress }) {
 /**
  * Sidebar update center: a fixed footer trigger with a portal popover that
  * combines Braid desktop app updates and Agent CLI provider updates in compact
- * rows. Provider updates run one at a time through the digest-confirmed flow
- * while a Braid app download starts in parallel.
+ * rows. Provider updates run in parallel through the digest-confirmed flow
+ * alongside a Braid app download.
  */
 export function SidebarUpdateCenter({
   updateCenter,
@@ -346,7 +347,7 @@ export function SidebarUpdateCenter({
   };
 
   const startProviderUpdate = async (row: ProviderUpdateRow) => {
-    if (!activeRef.current || providerBusy) {
+    if (!activeRef.current) {
       return;
     }
     setResults((current) => ({
@@ -385,15 +386,9 @@ export function SidebarUpdateCenter({
       if (appPhase.kind === "available") {
         void appUpdate.installUpdate(appPhase.info);
       }
-      for (const row of availableRows) {
-        if (!activeRef.current) {
-          return;
-        }
-        await startProviderUpdate(row);
-        if (!activeRef.current) {
-          return;
-        }
-      }
+      await Promise.allSettled(
+        availableRows.map((row) => startProviderUpdate(row)),
+      );
     } finally {
       if (activeRef.current) {
         setQueueRunning(false);

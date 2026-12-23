@@ -40,7 +40,7 @@ use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Barrier, Notify, mpsc};
 
 const TAIL_CAP: usize = 16 * 1024;
 
@@ -371,6 +371,34 @@ impl UpdateCommandRunner for FakeRunner {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = version;
         }
         Ok(self.outcome.clone())
+    }
+}
+
+/// Runner that holds every update at a shared barrier and upgrades the program's slot.
+struct ParallelRunner {
+    barrier: Arc<Barrier>,
+    slots: HashMap<String, (Arc<Mutex<String>>, String)>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl ParallelRunner {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl UpdateCommandRunner for ParallelRunner {
+    async fn run(&self, program: &str, _args: &[String]) -> Result<CommandOutcome, String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(program.to_owned());
+        self.barrier.wait().await;
+        if let Some((slot, version)) = self.slots.get(program) {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = version.clone();
+        }
+        Ok(success("ok"))
     }
 }
 
@@ -950,6 +978,66 @@ async fn start_reports_busy_while_a_job_runs_without_executing_a_second_time() {
 
     gate.notify_one();
     wait_status(&maintenance, &first, UpdateJobStatus::Succeeded).await;
+}
+
+#[tokio::test]
+async fn updates_for_different_providers_run_in_parallel() {
+    let codex = FakeProvider::new("codex", "1.0.0", true);
+    let claude = FakeProvider::new("claude", "1.0.0", true);
+    let lookup = FakeLookup::new();
+    lookup.push("codex", Ok("2.0.0".to_owned()));
+    lookup.push("claude", Ok("2.0.0".to_owned()));
+    let barrier = Arc::new(Barrier::new(3));
+    let slots = HashMap::from([
+        (
+            "codex".to_owned(),
+            (codex.version_slot(), "2.0.0".to_owned()),
+        ),
+        (
+            "claude".to_owned(),
+            (claude.version_slot(), "2.0.0".to_owned()),
+        ),
+    ]);
+    let runner = Arc::new(ParallelRunner {
+        barrier: Arc::clone(&barrier),
+        slots,
+        calls: Mutex::new(Vec::new()),
+    });
+    let (maintenance, _) = service(
+        vec![codex, claude],
+        lookup,
+        runner.clone(),
+        FakeClock::new(),
+    );
+
+    let checks = maintenance.check().await;
+    let codex_digest = check_for(&checks, "codex")
+        .command_digest
+        .clone()
+        .expect("codex update digest");
+    let claude_digest = check_for(&checks, "claude")
+        .command_digest
+        .clone()
+        .expect("claude update digest");
+
+    let codex_job = maintenance
+        .start("codex", &codex_digest)
+        .await
+        .expect("codex start accepted");
+    let claude_job = maintenance
+        .start("claude", &claude_digest)
+        .await
+        .expect("claude start accepted while codex runs");
+
+    tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+        .await
+        .expect("both provider updates must reach the runner concurrently");
+    assert_eq!(runner.calls(), vec!["codex", "claude"]);
+
+    let codex_done = wait_status(&maintenance, &codex_job, UpdateJobStatus::Succeeded).await;
+    let claude_done = wait_status(&maintenance, &claude_job, UpdateJobStatus::Succeeded).await;
+    assert_eq!(codex_done.provider_id, "codex");
+    assert_eq!(claude_done.provider_id, "claude");
 }
 
 #[tokio::test]

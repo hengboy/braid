@@ -2878,6 +2878,57 @@ describe("provider update chrome", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows only bare version numbers for agent tools", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, {
+      ...descriptor(),
+      available_providers: [
+        offer("codex", "Codex"),
+        offer("opencode", "OpenCode"),
+        offer("claude", "Claude Code"),
+      ],
+    });
+    programUpdates(client, {
+      check: () => ({
+        providers: [
+          {
+            ...behind("codex"),
+            installed_version: "codex-cli 0.179.0",
+            latest_version: "v0.180.0",
+          },
+          {
+            ...current("opencode"),
+            installed_version: "opencode v2.6.7",
+          },
+          {
+            ...current("claude"),
+            installed_version: "2.1.356 (Claude Code)",
+          },
+        ],
+      }),
+    });
+    renderApp(client);
+    const rootSidebar = await sidebar();
+    await waitFor(() =>
+      expect(dispatched(client, "provider_update_check")).toHaveLength(1),
+    );
+    await user.click(
+      within(rootSidebar).getByRole("button", { name: "Updates" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Updates" });
+
+    const codexRow = providerRow(dialog, "codex");
+    expect(codexRow).toHaveTextContent("v0.179.0 → v0.180.0");
+    expect(codexRow).not.toHaveTextContent("codex-cli");
+    const opencodeRow = providerRow(dialog, "opencode");
+    expect(opencodeRow).toHaveTextContent("v2.6.7");
+    expect(opencodeRow).not.toHaveTextContent("opencode v2.6.7");
+    const claudeRow = providerRow(dialog, "claude");
+    expect(claudeRow).toHaveTextContent("v2.1.356");
+    expect(claudeRow).not.toHaveTextContent("(Claude Code)");
+  });
+
   it("waits for the active host connection before checking providers", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
@@ -3456,7 +3507,7 @@ describe("provider update chrome", () => {
     );
   });
 
-  it("updates the Braid app in parallel with serial agent tool updates", async () => {
+  it("updates the Braid app and all agent tools in parallel", async () => {
     const user = userEvent.setup();
     platformHarness.mode = "tauri";
     platformHarness.checkAppUpdate.mockResolvedValue({
@@ -3557,20 +3608,6 @@ describe("provider update chrome", () => {
       ),
     );
     await waitFor(() =>
-      expect(dispatched(client, "provider_update_start")).toHaveLength(1),
-    );
-    expect(dispatched(client, "provider_update_start")[0].provider_id).toBe(
-      "codex",
-    );
-    await waitFor(() => expect(statusCalls).toContain("job-codex"));
-    expect(dispatched(client, "provider_update_start")).toHaveLength(1);
-
-    jobs.get("job-codex")?.resolve({
-      ...job("succeeded", "ok"),
-      job_id: "job-codex",
-      provider_id: "codex",
-    });
-    await waitFor(() =>
       expect(dispatched(client, "provider_update_start")).toHaveLength(2),
     );
     expect(
@@ -3578,21 +3615,42 @@ describe("provider update chrome", () => {
         (record) => record.provider_id,
       ),
     ).toEqual(["codex", "claude"]);
+    await waitFor(() => expect(statusCalls).toContain("job-codex"));
     await waitFor(() => expect(statusCalls).toContain("job-claude"));
-    jobs.get("job-claude")?.resolve({
+    expect(providerRow(dialog, "codex")).toHaveTextContent("Updating…");
+    expect(providerRow(dialog, "claude")).toHaveTextContent("Updating…");
+
+    jobs.get("job-codex")?.resolve({
       ...job("succeeded", "ok"),
-      job_id: "job-claude",
-      provider_id: "claude",
+      job_id: "job-codex",
+      provider_id: "codex",
     });
     await waitFor(() =>
       expect(providerRow(dialog, "codex")).toHaveTextContent(
         "Takes effect in new sessions",
       ),
     );
+    expect(providerRow(dialog, "claude")).toHaveTextContent("Updating…");
     const updatedCodex = providerRow(dialog, "codex");
     expect(updatedCodex).toHaveTextContent("v2.0.0");
     expect(
       within(updatedCodex).getByRole("img", { name: "Up to date" }),
+    ).toBeInTheDocument();
+
+    jobs.get("job-claude")?.resolve({
+      ...job("succeeded", "ok"),
+      job_id: "job-claude",
+      provider_id: "claude",
+    });
+    await waitFor(() =>
+      expect(providerRow(dialog, "claude")).toHaveTextContent(
+        "Takes effect in new sessions",
+      ),
+    );
+    const updatedClaude = providerRow(dialog, "claude");
+    expect(updatedClaude).toHaveTextContent("v2.0.0");
+    expect(
+      within(updatedClaude).getByRole("img", { name: "Up to date" }),
     ).toBeInTheDocument();
 
     download.resolve();
