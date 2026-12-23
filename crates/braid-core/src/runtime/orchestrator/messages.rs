@@ -1363,6 +1363,18 @@ impl Actor {
             });
             outcome.data = json!({ "turn_id": turn_id, "status": "cancelled" });
         } else if turn.status == TurnStatus::Queued {
+            let wake_key: Option<String> =
+                sqlx::query_scalar("SELECT wake_key FROM proj_turns WHERE turn_id = ?")
+                    .bind(turn_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?
+                    .flatten();
+            if let Some(wake_key) = wake_key {
+                outcome.actions.push(Action::CancelWake {
+                    provider: turn.provider.clone(),
+                    wake_key,
+                });
+            }
             sqlx::query(
                 "UPDATE proj_turns SET queue_position = NULL, steer_when_ready_turn_id = NULL \
                  WHERE turn_id = ?",

@@ -451,7 +451,15 @@ export type TrustWarning = { action_id: string, message: string, };
 /**
  * One user-agent exchange, including first-class queued turns.
  */
-export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, usage: TurnUsage | null, error_code: string | null, 
+export type Turn = { turn_id: string, thread_id: string, ordinal: number, status: TurnStatus, queue_position: number | null, steer_when_ready_turn_id: string | null, provider: string, model: string, reasoning_effort: string | null, user_message: UserMessage, 
+/**
+ * What started this turn; absent on older peers and ordinary user turns.
+ */
+origin?: TurnOrigin | null, 
+/**
+ * Source turn whose background job woke this turn, when it was created by a provider wake.
+ */
+wake_of_turn_id?: string | null, usage: TurnUsage | null, error_code: string | null, 
 /**
  * Human-readable failure message recorded when the turn failed.
  */

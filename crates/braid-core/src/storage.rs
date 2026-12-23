@@ -13,8 +13,8 @@ use braid_protocol::domain::{
     InteractionMode, MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote,
     ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem,
     SubagentItemKind, SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus,
-    ToolCallProgress, Turn, TurnItem, TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary,
-    UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
+    ToolCallProgress, Turn, TurnItem, TurnOrigin, TurnStatus, TurnUsage, TurnWaitKind,
+    TurnWaitSummary, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
@@ -76,7 +76,8 @@ pub(crate) struct TurnWaitStart<'a> {
 /// `proj_turn_waits`, so every query interpolating this list must select `FROM proj_turns`
 /// unaliased for `proj_turns.turn_id` to resolve.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
-     steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, usage_json, \
+     steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, origin, \
+     wake_of_turn_id, usage_json, \
      error_code, error_message, created_at, started_at, finished_at, first_token_at, \
      checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, \
      items_json, rolled_back_at, rolled_back_by_checkpoint_id, \
@@ -1731,6 +1732,19 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(turn_id))
             .await?;
         rows.first().map(turn_from_row).transpose()
+    }
+
+    /// Deduplication key of a provider background wake turn, absent on ordinary turns.
+    pub async fn turn_wake_key(&self, turn_id: &str) -> Result<Option<String>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query("SELECT wake_key FROM proj_turns WHERE turn_id = ?").bind(turn_id),
+            )
+            .await?;
+        rows.first()
+            .map(|row| row.try_get::<Option<String>, _>(0).map_err(CoreError::from))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Whether the operator fixed a thread's title against automatic renames.
@@ -4251,6 +4265,10 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
         user_message: serde_json::from_str::<UserMessage>(
             &row.try_get::<String, _>("user_message_json")?,
         )?,
+        origin: Some(decode_wire_enum::<TurnOrigin>(
+            &row.try_get::<String, _>("origin")?,
+        )?),
+        wake_of_turn_id: row.try_get("wake_of_turn_id")?,
         usage,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,

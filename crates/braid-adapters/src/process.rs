@@ -1580,6 +1580,7 @@ mod tests {
             timeouts,
             tx,
             "fake-provider",
+            None,
         );
         let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -1624,6 +1625,7 @@ mod tests {
             timeouts,
             tx,
             "fake-provider",
+            None,
         );
         let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await

@@ -379,6 +379,13 @@ impl Actor {
                 )
                 .await
             }
+            NormalizedAgentEvent::WakeRequested {
+                wake_key,
+                provider_session_id,
+            } => {
+                self.agent_wake_requested(turn, wake_key, provider_session_id, now)
+                    .await
+            }
             NormalizedAgentEvent::WaitEnded { wait_id, outcome } => {
                 self.agent_wait_ended(turn, wait_id, outcome, now).await
             }
@@ -1898,6 +1905,172 @@ impl Actor {
         });
         Ok(())
     }
+    /// Open one new `background_wake` turn for a provider wake execution that started after its
+    /// source turn completed.
+    ///
+    /// The source turn stays immutable. The host validates the wake against the thread's current
+    /// provider session and workspace, deduplicates by wake key, dispatches immediately when no
+    /// turn owns the thread, or queues it ahead of ordinary queued turns so the provider session
+    /// is never prompted while the wake execution is streaming.
+    pub(super) async fn agent_wake_requested(
+        &self,
+        source_turn: Turn,
+        wake_key: String,
+        provider_session_id: String,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let thread_id = source_turn.thread_id.clone();
+        let wake_key = truncate_utf8(&wake_key, 256).to_owned();
+        if wake_key.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(thread) = load_thread(&mut transaction, &thread_id).await? else {
+            return Ok(());
+        };
+        // A repeated provider wake for the same execution is inert, whether its turn is queued,
+        // running or already finished.
+        let duplicate: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
+                .bind(&wake_key)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if duplicate > 0 {
+            return Ok(());
+        }
+        let workspace = load_workspace(&mut transaction, &thread.workspace_id).await?;
+        let session_current = thread.provider == source_turn.provider
+            && thread.provider_session_id.as_deref() == Some(provider_session_id.as_str());
+        let usable = thread.archived_at.is_none()
+            && workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
+            && session_current;
+        if !usable {
+            tracing::info!(
+                %thread_id,
+                source_turn_id = %source_turn.turn_id,
+                %provider_session_id,
+                "background wake ignored for an unavailable thread, workspace or replaced session"
+            );
+            let provider = source_turn.provider.clone();
+            drop(transaction);
+            self.execute(vec![Action::CancelWake { provider, wake_key }])
+                .await;
+            return Ok(());
+        }
+        let turns = list_turns(&mut transaction, &thread_id).await?;
+        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+        let message = UserMessage {
+            text: "Background task completed. Continuing automatically.".to_owned(),
+            attachments: Vec::new(),
+        };
+        if active.is_some() {
+            // Position zero sorts ahead of every ordinary queued turn (their positions start at 1)
+            // so the provider's already-started wake execution is attached before new user work.
+            let mut turn = build_turn(
+                &thread_id,
+                ordinal,
+                TurnStatus::Queued,
+                Some(0),
+                None,
+                source_turn.provider.clone(),
+                source_turn.model.clone(),
+                source_turn.reasoning_effort.clone(),
+                message,
+                now,
+            );
+            turn.origin = Some(TurnOrigin::BackgroundWake);
+            turn.wake_of_turn_id = Some(source_turn.turn_id.clone());
+            insert_turn(&mut transaction, &turn).await?;
+            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+                .bind(&wake_key)
+                .bind(&turn.turn_id)
+                .execute(&mut *transaction)
+                .await?;
+            let thread_after = load_thread(&mut transaction, &thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            let events = vec![
+                ("turn_queued", ServerEvent::TurnQueued { turn }),
+                (
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: thread_after.clone(),
+                    },
+                ),
+                (
+                    "queue_changed",
+                    ServerEvent::QueueChanged {
+                        thread_id: thread_id.clone(),
+                        queue_held: thread_after.queue_held,
+                        queued_turn_ids,
+                    },
+                ),
+            ];
+            self.finalize(transaction, &thread_id, &events, None, now)
+                .await?;
+            return Ok(());
+        }
+        let mut turn = build_turn(
+            &thread_id,
+            ordinal,
+            TurnStatus::Preparing,
+            None,
+            None,
+            source_turn.provider.clone(),
+            source_turn.model.clone(),
+            source_turn.reasoning_effort.clone(),
+            message,
+            now,
+        );
+        turn.origin = Some(TurnOrigin::BackgroundWake);
+        turn.wake_of_turn_id = Some(source_turn.turn_id.clone());
+        insert_turn(&mut transaction, &turn).await?;
+        sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+            .bind(&wake_key)
+            .bind(&turn.turn_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(&thread_id)
+        .execute(&mut *transaction)
+        .await?;
+        let thread_after = load_thread(&mut transaction, &thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let cwd = thread_cwd(&mut transaction, &thread_after).await?;
+        let events = vec![
+            (
+                "turn_started",
+                ServerEvent::TurnStarted { turn: turn.clone() },
+            ),
+            (
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ),
+        ];
+        self.finalize(transaction, &thread_id, &events, None, now)
+            .await?;
+        self.execute(vec![Action::Dispatch {
+            thread: Box::new(thread_after),
+            turn: Box::new(turn),
+            cwd,
+            handoff: None,
+            host_restart_continuation: false,
+        }])
+        .await;
+        Ok(())
+    }
+
     /// Persist a started background wait and publish the refreshed turn projection.
     pub(super) async fn agent_wait_started(
         &self,

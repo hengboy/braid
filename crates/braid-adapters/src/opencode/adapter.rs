@@ -40,7 +40,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 use crate::acp::browser_mcp::{self, BrowserMcpAccess, BrowserMcpBinding};
@@ -128,6 +128,16 @@ const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
 
 /// Default absolute deadline for one live-child background wait.
 const DEFAULT_BACKGROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Bounded wait between a provider wake starting and the host attaching a new turn.
+///
+/// Matches the default background wait budget: a wake queued behind a long active turn stays
+/// buffered until that turn settles, while an ignored wake still expires on its own.
+const WAKE_ATTACH_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Bounded raw-frame buffer kept while a provider wake execution awaits host attachment.
+const MAX_WAKE_BUFFER_FRAMES: usize = 2048;
+const MAX_WAKE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of live child references one wait event carries.
 const MAX_WAIT_REFERENCES: usize = 64;
@@ -736,6 +746,30 @@ impl SubagentTracker {
     }
 }
 
+/// Outcome of the detached post-turn watcher loop.
+enum WatchOutcome {
+    /// No provider wake arrived within the grace window, or the stream closed.
+    Done,
+    /// A wake execution was attached to a new host turn.
+    Attached {
+        buffered: VecDeque<String>,
+        overflowed: bool,
+    },
+}
+
+/// New turn runtime handed to the detached reader when the host attaches a wake turn.
+struct WakeAttachRequest {
+    runtime: Arc<TurnRuntime>,
+    tx: mpsc::Sender<NormalizedAgentEvent>,
+}
+
+/// One provider wake execution waiting for a host turn to attach by wake key.
+struct PendingWakeSlot {
+    session_id: String,
+    source_runtime: Weak<TurnRuntime>,
+    attach_tx: oneshot::Sender<WakeAttachRequest>,
+}
+
 /// Adapter-level tracking of one provider background job, retained beyond turn pruning so a later
 /// cancel still finds its endpoint and owning runtime.
 struct JobTracking {
@@ -806,6 +840,10 @@ struct TurnRuntime {
     wait_timeout: Duration,
     /// Monotonic counter naming each wait this turn starts.
     wait_serial: AtomicU64,
+    /// Adapter-level pending provider wakes keyed by wake key, retained across turn pruning.
+    wake_pending: Arc<Mutex<HashMap<String, PendingWakeSlot>>>,
+    /// Monotonic counter naming provider wakes created by this adapter.
+    wake_serial: Arc<AtomicU64>,
     /// Active live-child wait of this turn, if the parent is idle waiting for its children.
     wait: Mutex<Option<ActiveWait>>,
 }
@@ -1396,6 +1434,10 @@ pub struct OpenCodeAdapter {
     turns: Arc<TurnTable>,
     /// Provider background jobs tracked across turns, keyed by job id.
     jobs: Arc<Mutex<HashMap<String, JobTracking>>>,
+    /// Provider wake executions awaiting a host turn attachment, keyed by wake key.
+    wake_pending: Arc<Mutex<HashMap<String, PendingWakeSlot>>>,
+    /// Monotonic counter naming provider wakes created by this adapter.
+    wake_serial: Arc<AtomicU64>,
     /// Sessions whose previous turn received an interrupt whose asynchronous terminal frame may
     /// still arrive after the next turn subscribes to the shared event stream.
     pending_interrupts: Arc<Mutex<HashSet<String>>>,
@@ -1447,6 +1489,8 @@ impl OpenCodeAdapter {
             watchdog: WatchdogTimeouts::default(),
             turns: Arc::new(TurnTable::default()),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            wake_pending: Arc::new(Mutex::new(HashMap::new())),
+            wake_serial: Arc::new(AtomicU64::new(0)),
             pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
             session_setups: Mutex::new(HashMap::new()),
             session_usages: Arc::new(Mutex::new(HashMap::new())),
@@ -2323,6 +2367,61 @@ impl OpenCodeAdapter {
             }
         }
     }
+
+    fn new_turn_runtime(
+        &self,
+        turn_id: &str,
+        endpoint: Arc<ServerEndpoint>,
+        session_id: String,
+    ) -> TurnRuntime {
+        let usage_baseline = self
+            .session_usages
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        TurnRuntime {
+            turn_id: turn_id.to_owned(),
+            endpoint,
+            session: Some(session_id),
+            monitor: Arc::new(ActivityMonitor::new()),
+            streamed_text: Mutex::new(String::new()),
+            last_usage: Mutex::new(None),
+            usage_baseline: Mutex::new(usage_baseline),
+            session_usages: Arc::clone(&self.session_usages),
+            step_usage: Mutex::new(None),
+            step_clock: Mutex::new(StepClock::default()),
+            form_fields: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(SubagentTracker::default()),
+            jobs: Mutex::new(HashSet::new()),
+            job_registry: Arc::clone(&self.jobs),
+            job_wake: Notify::new(),
+            completed: AtomicBool::new(false),
+            completion_notify: Notify::new(),
+            approval_sessions: Mutex::new(HashMap::new()),
+            abort: Mutex::new(None),
+            client: self.client.clone(),
+            parent_idle: AtomicBool::new(false),
+            wake_generation: AtomicU64::new(0),
+            wake_grace: Mutex::new(None),
+            completion_claimed: AtomicBool::new(false),
+            last_own_frame: Mutex::new(Instant::now()),
+            wait_timeout: self.background_wait_timeout,
+            wait_serial: AtomicU64::new(0),
+            wake_pending: Arc::clone(&self.wake_pending),
+            wake_serial: Arc::clone(&self.wake_serial),
+            wait: Mutex::new(None),
+        }
+    }
+
+    fn has_pending_wakes(&self) -> bool {
+        !self
+            .wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
 }
 
 /// Posts one best-effort session interrupt with a short timeout.
@@ -2543,13 +2642,6 @@ impl ProviderAdapter for OpenCodeAdapter {
             }
         };
         let session_id = prepared_session?;
-        let usage_baseline = self
-            .session_usages
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default();
         let _ = tx
             .send(NormalizedAgentEvent::TurnStarted {
                 provider_session_id: Some(session_id.clone()),
@@ -2566,36 +2658,11 @@ impl ProviderAdapter for OpenCodeAdapter {
             None => TurnGate::Open,
         };
 
-        let runtime = Arc::new(TurnRuntime {
-            turn_id: ctx.turn_id.clone(),
-            endpoint: endpoint.clone(),
-            session: Some(session_id.clone()),
-            monitor: Arc::new(ActivityMonitor::new()),
-            streamed_text: Mutex::new(String::new()),
-            last_usage: Mutex::new(None),
-            usage_baseline: Mutex::new(usage_baseline),
-            session_usages: Arc::clone(&self.session_usages),
-            step_usage: Mutex::new(None),
-            step_clock: Mutex::new(StepClock::default()),
-            form_fields: Mutex::new(HashMap::new()),
-            subagents: Mutex::new(SubagentTracker::default()),
-            jobs: Mutex::new(HashSet::new()),
-            job_registry: Arc::clone(&self.jobs),
-            job_wake: Notify::new(),
-            completed: AtomicBool::new(false),
-            completion_notify: Notify::new(),
-            approval_sessions: Mutex::new(HashMap::new()),
-            abort: Mutex::new(None),
-            client: self.client.clone(),
-            parent_idle: AtomicBool::new(false),
-            wake_generation: AtomicU64::new(0),
-            wake_grace: Mutex::new(None),
-            completion_claimed: AtomicBool::new(false),
-            last_own_frame: Mutex::new(Instant::now()),
-            wait_timeout: self.background_wait_timeout,
-            wait_serial: AtomicU64::new(0),
-            wait: Mutex::new(None),
-        });
+        let runtime = Arc::new(self.new_turn_runtime(
+            &ctx.turn_id,
+            Arc::clone(&endpoint),
+            session_id.clone(),
+        ));
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
 
         let reader = TurnReader {
@@ -2626,6 +2693,110 @@ impl ProviderAdapter for OpenCodeAdapter {
             turn_id: ctx.turn_id,
             provider_session_id: Some(session_id),
         })
+    }
+
+    async fn attach_wake(
+        &self,
+        wake_key: &str,
+        ctx: TurnContext,
+        tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        let slot = self
+            .wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(wake_key)
+            .ok_or_else(|| {
+                AdapterError::Internal(format!("opencode wake `{wake_key}` is no longer pending"))
+            })?;
+        let PendingWakeSlot {
+            session_id,
+            source_runtime,
+            attach_tx,
+            ..
+        } = slot;
+        if let Some(expected) = ctx.provider_session_id.as_deref()
+            && expected != session_id
+        {
+            return Err(AdapterError::Protocol(
+                "wake turn belongs to a replaced provider session".to_owned(),
+            ));
+        }
+        let Some(old_runtime) = source_runtime.upgrade() else {
+            return Err(AdapterError::Internal(
+                "opencode wake source runtime is gone".to_owned(),
+            ));
+        };
+        let runtime = Arc::new(self.new_turn_runtime(
+            &ctx.turn_id,
+            Arc::clone(&old_runtime.endpoint),
+            session_id.clone(),
+        ));
+        if let Some(abort) = old_runtime
+            .abort
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+        {
+            *runtime
+                .abort
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(abort);
+        }
+        self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+        spawn_turn_watchdog(
+            runtime.clone(),
+            self.watchdog,
+            tx.clone(),
+            Arc::clone(&self.pending_interrupts),
+        );
+        let _ = tx
+            .send(NormalizedAgentEvent::TurnStarted {
+                provider_session_id: Some(session_id.clone()),
+            })
+            .await;
+        if attach_tx
+            .send(WakeAttachRequest {
+                runtime: Arc::clone(&runtime),
+                tx: tx.clone(),
+            })
+            .is_err()
+        {
+            runtime.monitor.finish();
+            runtime.mark_completed();
+            self.turns.remove(&ctx.turn_id);
+            let _ = tx
+                .send(NormalizedAgentEvent::TurnFailed {
+                    error_code: "wake_expired".to_owned(),
+                    message: "the OpenCode wake execution is no longer available".to_owned(),
+                })
+                .await;
+        }
+        Ok(TurnHandle {
+            thread_id: ctx.thread_id,
+            turn_id: ctx.turn_id,
+            provider_session_id: Some(session_id),
+        })
+    }
+
+    async fn cancel_wake(&self, wake_key: &str) -> Result<(), AdapterError> {
+        let slot = self
+            .wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(wake_key);
+        if let Some(slot) = slot
+            && let Some(runtime) = slot.source_runtime.upgrade()
+        {
+            let _ = interrupt_session_best_effort(
+                &self.client,
+                &runtime.endpoint,
+                &slot.session_id,
+                "background wake cancel",
+            )
+            .await;
+        }
+        Ok(())
     }
 
     async fn steer_turn(
@@ -2969,6 +3140,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .retain(|_, tracking| tracking.session_id != session_id);
+        self.wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|_, slot| slot.session_id != session_id);
         for runtime in self.turns.take_session(session_id) {
             runtime.monitor.cancel();
             if let Some(abort) = runtime
@@ -3054,9 +3229,10 @@ impl ProviderAdapter for OpenCodeAdapter {
         if self.attached_url.is_some() {
             return;
         }
-        // A live background job may still receive updates on its detached watcher stream even
-        // after its owning turn finished, so its managed server must stay alive until the job ends.
-        if self.has_live_background_jobs() {
+        // A live background job or a provider wake awaiting attachment may still receive updates
+        // on its detached watcher stream after its owning turn finished, so its managed server
+        // must stay alive until the job ends or the wake is attached or discarded.
+        if self.has_live_background_jobs() || self.has_pending_wakes() {
             return;
         }
         if !self.turns.all_idle(self.idle_reap) {
@@ -3074,7 +3250,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         let mut managed = self.managed.lock().await;
         // Re-check under the lock: a turn may have spawned a server and refreshed `last_used` after
         // the unlocked check above but before this acquisition.
-        if self.has_live_background_jobs() {
+        if self.has_live_background_jobs() || self.has_pending_wakes() {
             return;
         }
         let idle_elapsed = self
@@ -3141,8 +3317,74 @@ impl TurnReader {
         S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
     {
-        let mut terminal = false;
+        let mut decoder = std::mem::take(&mut self.decoder);
         let mut queued: VecDeque<String> = std::mem::take(&mut self.pending).into();
+        loop {
+            let terminal = self.read_turn(&mut stream, &mut decoder, &mut queued).await;
+            if self.runtime.monitor.is_cancelled() {
+                return;
+            }
+            if !terminal {
+                reconcile(
+                    &self.client,
+                    &self.endpoint,
+                    &self.runtime,
+                    &self.session_id,
+                    &self.tx,
+                )
+                .await;
+                // The stream is already closed, so no watcher can observe remaining jobs; converge
+                // them instead of leaving live registry entries to block the reaper forever.
+                if self.runtime.has_live_jobs() {
+                    converge_live_jobs(&self.runtime, &self.tx).await;
+                }
+                return;
+            }
+            if !self.runtime.is_completed() || !self.runtime.has_live_jobs() {
+                return;
+            }
+            match self
+                .watch_background_jobs(&mut stream, &mut decoder, queued)
+                .await
+            {
+                WatchOutcome::Done => return,
+                WatchOutcome::Attached {
+                    buffered,
+                    overflowed,
+                } => {
+                    if overflowed {
+                        self.runtime.monitor.finish();
+                        self.runtime.mark_completed();
+                        let _ = self
+                            .tx
+                            .send(NormalizedAgentEvent::TurnFailed {
+                                error_code: "wake_buffer_overflow".to_owned(),
+                                message: "the OpenCode wake run buffered more frames than Braid \
+                                          could attach"
+                                    .to_owned(),
+                            })
+                            .await;
+                        return;
+                    }
+                    queued = buffered;
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Reads one active turn until its terminal event or the event stream closes.
+    async fn read_turn<S, B>(
+        &mut self,
+        stream: &mut S,
+        decoder: &mut protocol::SseDecoder,
+        queued: &mut VecDeque<String>,
+    ) -> bool
+    where
+        S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let mut terminal = false;
         while let Some(payload) = queued.pop_front() {
             if self.runtime.monitor.is_cancelled() || self.runtime.is_completed() {
                 break;
@@ -3160,7 +3402,6 @@ impl TurnReader {
                 break;
             }
         }
-        let mut decoder = std::mem::take(&mut self.decoder);
         while !terminal && !self.runtime.monitor.is_cancelled() && !self.runtime.is_completed() {
             // A buffered text batch must reach its consumer even while the stream stays silent, so
             // the next frame competes with the batch's deadline. A completion published by another
@@ -3223,77 +3464,240 @@ impl TurnReader {
             // Whatever is still buffered belongs before the recovered suffix and the terminal event.
             self.flush_text().await;
         }
-        if terminal || self.runtime.monitor.is_cancelled() {
-            if !self.runtime.monitor.is_cancelled()
-                && self.runtime.is_completed()
-                && self.runtime.has_live_jobs()
-            {
-                self.watch_background_jobs(stream, &mut decoder, queued)
-                    .await;
-            }
-            return;
-        }
-        reconcile(
-            &self.client,
-            &self.endpoint,
-            &self.runtime,
-            &self.session_id,
-            &self.tx,
-        )
-        .await;
-        // The stream is already closed, so no watcher can observe remaining jobs; converge them
-        // instead of leaving live registry entries to block the reaper forever.
-        if self.runtime.has_live_jobs() {
-            converge_live_jobs(&self.runtime, &self.tx).await;
-        }
+        terminal
     }
 
     /// Keeps the turn's SSE stream alive after `TurnCompleted` while this turn still has live
-    /// background jobs, forwarding only their status updates on the same event sender.
+    /// background jobs, forwarding their status updates and watching for the provider wake run.
     ///
-    /// The watcher exits as soon as its tracked live job set becomes empty, the stream closes, or
-    /// the turn is cancelled. Other turns' frames, including newer turns on the same OpenCode
-    /// session, are ignored so no turn inherits or duplicates another turn's job updates.
+    /// The watcher exits once its live jobs are gone without a wake request, the bounded wake grace
+    /// expires, or the stream closes. A `session.execution.started` for the same session after a
+    /// completed/failed job is the provider wake: the adapter announces it to the host and buffers
+    /// the wake execution's frames until the host attaches a new turn.
     async fn watch_background_jobs<S, B>(
         &mut self,
-        mut stream: S,
+        stream: &mut S,
         decoder: &mut protocol::SseDecoder,
         mut queued: VecDeque<String>,
-    ) where
+    ) -> WatchOutcome
+    where
         S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
     {
+        let mut wake_candidate = false;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
         loop {
-            if self.runtime.monitor.is_cancelled() || !self.runtime.has_live_jobs() {
-                return;
+            if self.runtime.monitor.is_cancelled() {
+                return WatchOutcome::Done;
+            }
+            if !self.runtime.has_live_jobs() {
+                if !wake_candidate {
+                    return WatchOutcome::Done;
+                }
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(tokio::time::Instant::now() + TURN_WAKE_GRACE);
+                }
             }
             if let Some(payload) = queued.pop_front() {
                 let Ok(frame) = serde_json::from_str::<Value>(&payload) else {
                     continue;
                 };
-                let Some(job) = protocol::job_update(&frame, &self.session_id) else {
-                    continue;
-                };
-                apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true).await;
+                if protocol::is_new_execution_started(&frame, &self.session_id) {
+                    let mut initial = VecDeque::new();
+                    initial.push_back(payload);
+                    initial.extend(queued.drain(..));
+                    return self.begin_wake_attach(stream, decoder, initial).await;
+                }
+                if let Some(job) = protocol::job_update(&frame, &self.session_id) {
+                    let terminal_wake = matches!(
+                        job.status,
+                        BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                    );
+                    apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true).await;
+                    if terminal_wake {
+                        wake_candidate = true;
+                    }
+                }
                 continue;
             }
             let notified = self.runtime.job_wake.notified();
             tokio::pin!(notified);
-            let next = tokio::select! {
-                biased;
-                _ = &mut notified => continue,
-                next = stream.next() => next,
+            let next = match grace_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => continue,
+                        () = tokio::time::sleep_until(deadline) => return WatchOutcome::Done,
+                        next = stream.next() => next,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => continue,
+                        next = stream.next() => next,
+                    }
+                }
             };
             let Some(next) = next else {
-                converge_live_jobs(&self.runtime, &self.tx).await;
-                return;
+                if self.runtime.has_live_jobs() {
+                    converge_live_jobs(&self.runtime, &self.tx).await;
+                }
+                return WatchOutcome::Done;
             };
             let Ok(chunk) = next else {
-                converge_live_jobs(&self.runtime, &self.tx).await;
-                return;
+                if self.runtime.has_live_jobs() {
+                    converge_live_jobs(&self.runtime, &self.tx).await;
+                }
+                return WatchOutcome::Done;
             };
             queued.extend(decoder.push(&String::from_utf8_lossy(chunk.as_ref())));
         }
+    }
+
+    /// Registers one pending provider wake and announces it on the source turn's event channel.
+    async fn begin_wake_attach<S, B>(
+        &mut self,
+        stream: &mut S,
+        decoder: &mut protocol::SseDecoder,
+        initial: VecDeque<String>,
+    ) -> WatchOutcome
+    where
+        S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let Some(session_id) = self.runtime.session.clone() else {
+            return WatchOutcome::Done;
+        };
+        let serial = self.runtime.wake_serial.fetch_add(1, Ordering::SeqCst) + 1;
+        let wake_key = format!("{}:{}:{}", session_id, self.runtime.turn_id, serial);
+        let (attach_tx, attach_rx) = oneshot::channel();
+        self.runtime
+            .wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                wake_key.clone(),
+                PendingWakeSlot {
+                    session_id: session_id.clone(),
+                    source_runtime: Arc::downgrade(&self.runtime),
+                    attach_tx,
+                },
+            );
+        if self
+            .tx
+            .send(NormalizedAgentEvent::WakeRequested {
+                wake_key: wake_key.clone(),
+                provider_session_id: session_id,
+            })
+            .await
+            .is_err()
+        {
+            self.discard_pending_wake(&wake_key);
+            return WatchOutcome::Done;
+        }
+        self.wait_for_wake_attach(stream, decoder, initial, wake_key, attach_rx)
+            .await
+    }
+
+    /// Buffers the wake execution's own frames until the host attaches a turn or the bounded
+    /// attach window expires.
+    async fn wait_for_wake_attach<S, B>(
+        &mut self,
+        stream: &mut S,
+        decoder: &mut protocol::SseDecoder,
+        initial: VecDeque<String>,
+        wake_key: String,
+        mut attach_rx: oneshot::Receiver<WakeAttachRequest>,
+    ) -> WatchOutcome
+    where
+        S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let mut queue = initial;
+        let mut buffered = VecDeque::new();
+        let mut children = HashSet::new();
+        let mut buffered_bytes = 0usize;
+        let mut overflowed = false;
+        let deadline = tokio::time::Instant::now() + WAKE_ATTACH_TIMEOUT;
+        loop {
+            while let Some(payload) = queue.pop_front() {
+                let Ok(frame) = serde_json::from_str::<Value>(&payload) else {
+                    continue;
+                };
+                if let Some(job) = protocol::job_update(&frame, &self.session_id) {
+                    let old_job = self
+                        .runtime
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .contains(&job.job_id);
+                    if old_job {
+                        apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true)
+                            .await;
+                        continue;
+                    }
+                }
+                if !wake_frame_belongs(&frame, &self.session_id, &mut children) {
+                    continue;
+                }
+                if !overflowed {
+                    buffered_bytes = buffered_bytes.saturating_add(payload.len());
+                    if buffered.len() >= MAX_WAKE_BUFFER_FRAMES
+                        || buffered_bytes > MAX_WAKE_BUFFER_BYTES
+                    {
+                        overflowed = true;
+                        buffered.clear();
+                    } else {
+                        buffered.push_back(payload);
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                attach = &mut attach_rx => {
+                    return match attach {
+                        Ok(WakeAttachRequest { runtime, tx }) => {
+                            self.runtime = runtime;
+                            self.tx = tx;
+                            self.gate = TurnGate::Open;
+                            self.text = TextBuffer::default();
+                            WatchOutcome::Attached {
+                                buffered,
+                                overflowed,
+                            }
+                        }
+                        Err(_) => WatchOutcome::Done,
+                    };
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    self.discard_pending_wake(&wake_key);
+                    return WatchOutcome::Done;
+                }
+                next = stream.next() => {
+                    match next {
+                        Some(Ok(chunk)) => {
+                            queue.extend(decoder.push(&String::from_utf8_lossy(chunk.as_ref())));
+                        }
+                        _ => {
+                            self.discard_pending_wake(&wake_key);
+                            if self.runtime.has_live_jobs() {
+                                converge_live_jobs(&self.runtime, &self.tx).await;
+                            }
+                            return WatchOutcome::Done;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn discard_pending_wake(&self, wake_key: &str) {
+        self.runtime
+            .wake_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(wake_key);
     }
 
     /// Publishes the buffered child text batch, if one is pending.
@@ -3301,6 +3705,27 @@ impl TurnReader {
         if let Some(batch) = self.text.take() {
             publish_subagent_text(&self.tx, batch).await;
         }
+    }
+}
+
+/// Whether a raw frame belongs to the provider wake execution of `session_id`.
+fn wake_frame_belongs(frame: &Value, session_id: &str, children: &mut HashSet<String>) -> bool {
+    if let Some(child) = protocol::child_session(frame, session_id) {
+        children.insert(child.session_id);
+        return true;
+    }
+    if frame.get("type").and_then(Value::as_str) == Some("form.created")
+        && let Some(owner) = frame
+            .get("data")
+            .and_then(|data| data.get("form"))
+            .and_then(|form| form.get("sessionID"))
+            .and_then(Value::as_str)
+    {
+        return owner == session_id || children.contains(owner);
+    }
+    match protocol::frame_session(frame) {
+        Some(owner) => owner == session_id || children.contains(owner),
+        None => false,
     }
 }
 
@@ -4235,6 +4660,8 @@ mod tests {
             last_own_frame: Mutex::new(Instant::now()),
             wait_timeout: DEFAULT_BACKGROUND_WAIT_TIMEOUT,
             wait_serial: AtomicU64::new(0),
+            wake_pending: Arc::new(Mutex::new(HashMap::new())),
+            wake_serial: Arc::new(AtomicU64::new(0)),
             wait: Mutex::new(None),
         })
     }

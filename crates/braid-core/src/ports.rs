@@ -192,6 +192,12 @@ pub enum NormalizedAgentEvent {
         wait_id: String,
         outcome: WaitOutcome,
     },
+    /// A completed turn's provider background job woke the same provider session after the turn
+    /// ended, so the host should open a new turn attached to that wake execution.
+    WakeRequested {
+        wake_key: String,
+        provider_session_id: String,
+    },
     /// The provider's local credentials are missing, expired or rejected.
     AuthRequired { message: String },
     /// The provider compacted its context, reporting token counts when it publishes them.
@@ -467,6 +473,30 @@ pub trait ProviderAdapter: Send + Sync {
         ctx: TurnContext,
         tx: tokio::sync::mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError>;
+
+    /// Attach one new host turn to a provider wake execution that already started.
+    ///
+    /// Adapters that emit [`NormalizedAgentEvent::WakeRequested`] implement this so the new turn
+    /// adopts the buffered provider stream instead of sending another prompt. Adapters without
+    /// provider-initiated wake keep the default refusal.
+    async fn attach_wake(
+        &self,
+        _wake_key: &str,
+        _ctx: TurnContext,
+        _tx: tokio::sync::mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "{} does not support attaching provider background wakes",
+            self.provider_id()
+        )))
+    }
+
+    /// Discard a pending provider wake the host refused or cancelled before attachment.
+    ///
+    /// Adapters without provider-initiated wake keep the default no-op.
+    async fn cancel_wake(&self, _wake_key: &str) -> Result<(), AdapterError> {
+        Ok(())
+    }
 
     /// Inject a message into a running turn.
     async fn steer_turn(
