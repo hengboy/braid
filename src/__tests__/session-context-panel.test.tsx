@@ -1949,6 +1949,92 @@ describe("session context panel", () => {
     );
   });
 
+  it("updates the branch and re-reads Changes when the worktree is renamed", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(
+      client.hostId,
+      makeHostDescriptor({
+        host_id: client.hostId,
+        capabilities: { supports_paginated_diff: true },
+      }),
+    );
+    const original = workspaceFixture({
+      kind: "worktree",
+      status: "active",
+      branch_name: "other/abc123",
+      worktree_path: "/worktrees/braid/other-abc123",
+      base_branch: "main",
+    });
+    client.http.listWorkspaces.mockResolvedValue([original]);
+    client.http.getDiff
+      .mockResolvedValueOnce({
+        files: [{ path: "a.ts", additions: 2, deletions: 1 }],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+        total_files: 1,
+        total_additions: 2,
+        total_deletions: 1,
+      })
+      .mockResolvedValue({
+        files: [
+          { path: "a.ts", additions: 2, deletions: 1 },
+          { path: "b.ts", additions: 5, deletions: 0 },
+        ],
+        patches: [],
+        has_more: false,
+        next_cursor: null,
+        total_files: 2,
+        total_additions: 7,
+        total_deletions: 1,
+      });
+    seedOpenThread(client, { turns: [usageTurn()] });
+    renderApp(client);
+    await openThread("Auth refactor");
+
+    const panel = contextPanel();
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+2"),
+    );
+    expect(
+      within(panel).getByTestId("session-context-branch"),
+    ).toHaveTextContent("other/abc123");
+
+    const before = client.http.getDiff.mock.calls.length;
+    act(() => {
+      client.emit({
+        seq: 100,
+        stream_id: client.hostId,
+        event: {
+          type: "workspace_updated",
+          workspace: {
+            ...original,
+            branch_name: "fix/sidebar-sync",
+            worktree_path: "/worktrees/braid/fix-sidebar-sync",
+            updated_at: 2,
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-branch"),
+      ).toHaveTextContent("fix/sidebar-sync"),
+    );
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(before),
+    );
+    await waitFor(() =>
+      expect(
+        within(panel).getByTestId("session-context-changes-additions"),
+      ).toHaveTextContent("+7"),
+    );
+    expect(within(panel).getByText("2 files")).toBeInTheDocument();
+  });
+
   it("keeps a zeroed Changes row for a cleaned workspace and issues no diff call", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(

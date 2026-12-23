@@ -617,6 +617,35 @@ describe("host-grouped sidebar integration", () => {
     ).toBeInTheDocument();
   });
 
+  it("updates a sidebar branch label from a renamed workspace event", async () => {
+    const fixture = hostA();
+    fixture.workspaces = {
+      "proj-a": [workspace("ws-thread-a", "proj-a")],
+    };
+    const harness = renderHarness([fixture]);
+    const card = await waitForCard("thread-a");
+    await waitFor(() => expect(card).toHaveTextContent("braid/ws-thread-a"));
+
+    act(() => {
+      harness.clients["host-a"].store.applyEvent("host-a", {
+        seq: 2,
+        stream_id: "host:host-a",
+        event: {
+          type: "workspace_updated",
+          workspace: {
+            ...workspace("ws-thread-a", "proj-a"),
+            branch_name: "fix/sidebar-sync",
+            worktree_path: "/worktrees/fix-sidebar-sync",
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(threadCard("thread-a")).toHaveTextContent("fix/sidebar-sync"),
+    );
+  });
+
   it("opens a cached offline host thread read-only with both composers locked", async () => {
     const harness = renderHarness([
       hostA(),

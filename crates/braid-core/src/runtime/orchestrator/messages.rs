@@ -210,6 +210,16 @@ pub(super) async fn plan_drain_idle_queue(
     Ok(Some(outcome))
 }
 
+/// Inputs for generating and applying a first-message branch name off the serial actor loop.
+struct FirstMessageBranchPlan {
+    workspace: Workspace,
+    repository_root: PathBuf,
+    thread_id: String,
+    provider_id: String,
+    model: String,
+    title: String,
+}
+
 impl Actor {
     /// Commit and dispatch the oldest ordinary queued turn of an idle, unheld thread.
     pub(super) async fn drain_idle_thread_queue(&self, thread_id: &str) -> Result<bool, CoreError> {
@@ -294,8 +304,8 @@ impl Actor {
             let _ = reply.send(response);
             return;
         }
-        // Every precondition that would reject the send before its reopen runs first; only a
-        // valid send to a cleaned workspace has external work at all.
+        // Every precondition that would reject the send runs first; only a valid send to a cleaned
+        // workspace or a first message that can name its placeholder worktree has external work.
         if params.message.text.trim().is_empty() {
             self.forward_sync_message_submit(command_id, params, reply)
                 .await;
@@ -332,8 +342,8 @@ impl Actor {
             }
         };
         let workspace = match self.storage.get_workspace(&thread.workspace_id).await {
-            Ok(Some(workspace)) if workspace.status == WorkspaceStatus::Cleaned => workspace,
-            Ok(_) => {
+            Ok(Some(workspace)) => workspace,
+            Ok(None) => {
                 self.forward_sync_message_submit(command_id, params, reply)
                     .await;
                 return;
@@ -343,6 +353,92 @@ impl Actor {
                 return;
             }
         };
+        if workspace.status != WorkspaceStatus::Cleaned {
+            let plan = match self
+                .first_message_branch_plan(&thread, &workspace, &params)
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let Some(plan) = plan else {
+                self.forward_sync_message_submit(command_id, params, reply)
+                    .await;
+                return;
+            };
+            let keys = vec![
+                Self::project_operation_key(&thread.project_id),
+                Self::thread_operation_key(&thread.thread_id),
+            ];
+            if !self.reserve_operation(&command_id, &keys) {
+                let response = self
+                    .reject_command(
+                        &command_id,
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        "a workspace operation is already running for this project".to_owned(),
+                        now,
+                    )
+                    .await;
+                let _ = reply.send(response);
+                return;
+            }
+            let providers = self.providers.clone();
+            let git = self.ports.git.clone();
+            let requests = self.requests.clone();
+            let timeout = self.lightweight_generation_timeout;
+            let task_command_id = command_id.clone();
+            let task_params = params.clone();
+            tokio::spawn(async move {
+                let renamed = match super::effects::generate_branch_name_for_title(
+                    &providers,
+                    &plan.thread_id,
+                    &plan.provider_id,
+                    &plan.model,
+                    &plan.title,
+                    timeout,
+                )
+                .await
+                {
+                    Some(proposed_branch) => match git
+                        .rename_worktree(WorktreeRenameRequest {
+                            project_id: plan.workspace.project_id.clone(),
+                            workspace_id: plan.workspace.workspace_id.clone(),
+                            repository_root: plan.repository_root,
+                            worktree_path: PathBuf::from(&plan.workspace.worktree_path),
+                            branch_name: plan.workspace.branch_name.clone(),
+                            proposed_branch,
+                        })
+                        .await
+                    {
+                        Ok(renamed) => Some(renamed),
+                        Err(error) => {
+                            tracing::warn!(
+                                thread_id = %plan.thread_id,
+                                %error,
+                                "renaming a worktree for the first message failed"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let _ = requests
+                    .send(RuntimeRequest::MessageSubmitBranchReady {
+                        command_id: task_command_id,
+                        params: task_params,
+                        now,
+                        workspace: plan.workspace,
+                        renamed,
+                        reply,
+                    })
+                    .await;
+            });
+            return;
+        }
         let mut transaction = match self.storage.begin_write().await {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -411,6 +507,70 @@ impl Actor {
                 let _ = reply.send(Err(error));
             }
         }
+    }
+
+    /// Describe a first-message branch rename when the idle placeholder worktree can take one now.
+    async fn first_message_branch_plan(
+        &self,
+        thread: &Thread,
+        workspace: &Workspace,
+        params: &MessageSubmitParams,
+    ) -> Result<Option<FirstMessageBranchPlan>, CoreError> {
+        if thread.archived_at.is_some()
+            || thread.status != ThreadStatus::Idle
+            || workspace.kind != WorkspaceKind::Worktree
+            || workspace.status != WorkspaceStatus::Active
+            || !is_placeholder_branch_name(&thread.thread_id, &workspace.branch_name)
+        {
+            return Ok(None);
+        }
+        let title = if thread.title.trim().is_empty() || thread.title == super::NEW_THREAD_TITLE {
+            handoff::derive_title(&params.message.text)
+        } else {
+            thread.title.trim().to_owned()
+        };
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let Some(project) = self.storage.get_project(&thread.project_id).await? else {
+            return Ok(None);
+        };
+        let provider_id = params
+            .provider
+            .clone()
+            .unwrap_or_else(|| thread.provider.clone());
+        let model = resolve_submit_model(params.model.clone(), &thread.model, &provider_id, || {
+            self.providers.summaries()
+        });
+        Ok(Some(FirstMessageBranchPlan {
+            workspace: workspace.clone(),
+            repository_root: PathBuf::from(project.root_path),
+            thread_id: thread.thread_id.clone(),
+            provider_id,
+            model,
+            title,
+        }))
+    }
+
+    /// Complete a first-message branch rename and then commit the message submission normally.
+    pub(super) async fn finish_message_submit_with_branch(
+        &self,
+        command_id: String,
+        params: MessageSubmitParams,
+        now: i64,
+        workspace: Workspace,
+        renamed: Option<crate::ports::WorktreeRenameOutcome>,
+    ) -> Result<CommandResponse, CoreError> {
+        if let Some(renamed) = renamed
+            && let Err(error) = self.persist_renamed_worktree(workspace, renamed, now).await
+        {
+            tracing::warn!(%error, "persisting a generated worktree branch name failed");
+        }
+        self.handle_command(CommandEnvelope {
+            command_id,
+            command: Command::MessageSubmit(params),
+        })
+        .await
     }
 
     async fn forward_sync_message_submit(

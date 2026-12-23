@@ -1360,6 +1360,13 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
             },
             "host:host-1".to_owned(),
         ),
+        (
+            "WorkspaceUpdated",
+            ServerEvent::WorkspaceUpdated {
+                workspace: Workspace::default(),
+            },
+            "workspace:ws-1".to_owned(),
+        ),
     ];
     for (label, event, stream_id) in summaries {
         let envelope = EventEnvelope {
@@ -1400,13 +1407,6 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
                 progress: ToolCallProgress::default(),
             },
             thread_stream_id("t-1"),
-        ),
-        (
-            "WorkspaceUpdated",
-            ServerEvent::WorkspaceUpdated {
-                workspace: Workspace::default(),
-            },
-            "workspace:ws-1".to_owned(),
         ),
         (
             "CheckpointCreated",
@@ -1622,6 +1622,42 @@ async fn global_subscription_receives_project_deleted_summary() {
         .expect("global receiver should not time out")
         .expect("broadcast frame should arrive");
     assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn global_subscription_receives_workspace_updated_summary() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let bus = EventBus::new();
+    let mut global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+    let workspace = Workspace {
+        workspace_id: "ws-renamed".to_owned(),
+        project_id: "p-1".to_owned(),
+        branch_name: "fix/sidebar-sync".to_owned(),
+        worktree_path: "/worktrees/braid/fix-sidebar-sync".to_owned(),
+        ..Default::default()
+    };
+    let event = ServerEvent::WorkspaceUpdated {
+        workspace: workspace.clone(),
+    };
+    let envelope = EventEnvelope {
+        seq: 0,
+        stream_id: thread_stream_id("t-other"),
+        event,
+    };
+    assert!(
+        global.should_deliver(&envelope),
+        "WorkspaceUpdated must be selected as a host-wide summary event"
+    );
+    bus.publish_workspace_event("ws-renamed", &["t-other".to_owned()], envelope.event);
+    let received = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
+        .await
+        .expect("global receiver should not time out")
+        .expect("broadcast frame should arrive");
+    assert_eq!(received.event, ServerEvent::WorkspaceUpdated { workspace });
 }
 
 // AC-004: hot buffer snapshot keeps start order and exposes enriched fields for reconnect.

@@ -2056,6 +2056,14 @@ function withQueueOrder(
 
 function withWorkspace(host: HostState, workspace: Workspace): HostState {
   const projectId = workspace.project_id;
+  const previous = (host.workspacesByProject[projectId] ?? []).find(
+    (item) => item.workspace_id === workspace.workspace_id,
+  );
+  const checkoutChanged =
+    previous === undefined ||
+    previous.branch_name !== workspace.branch_name ||
+    previous.worktree_path !== workspace.worktree_path ||
+    previous.status !== workspace.status;
   return {
     ...host,
     workspacesByProject: {
@@ -2066,6 +2074,16 @@ function withWorkspace(host: HostState, workspace: Workspace): HostState {
         (item) => item.workspace_id,
       ),
     },
+    // A branch or directory change moves the diff's Git checkout, so any
+    // cached live totals or file list must be read again.
+    ...(checkoutChanged
+      ? {
+          fileChangesVersionByWorkspace: bumpVersion(
+            host.fileChangesVersionByWorkspace,
+            workspace.workspace_id,
+          ),
+        }
+      : {}),
   };
 }
 

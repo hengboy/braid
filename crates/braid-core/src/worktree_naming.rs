@@ -40,28 +40,21 @@ pub fn worktree_directory_name(branch_name: &str) -> String {
     branch_name.replace('/', "-")
 }
 
-/// Prompt asking a fast model to name the branch for one task.
-pub fn branch_name_prompt(user_message: &str, assistant_message: Option<&str>) -> String {
+/// Prompt asking a fast model to name the branch for one conversation title.
+pub fn branch_name_prompt(title: &str) -> String {
     let mut prompt = String::from(
-        "Generate a short Git branch name that summarizes the coding task described below.\n\
+        "Generate a short Git branch name that summarizes the conversation title below.\n\
          Use the format `<category>/<slug>` where `<category>` is one of \
          `fix`, `feature`, `refactor`, `docs`, `test`, `chore`, `other`.\n\
          Choose `fix` for bug fixes, `feature` for new behavior or capability, `refactor` for \
          restructuring without behavior change, `docs` for documentation, `test` for tests, \
          `chore` for maintenance, and `other` when none fits.\n\
          Write the slug in English: lowercase ASCII letters, digits and single hyphens only, at \
-         most four words, describing the task. Translate non-English requests into English.\n\
+         most four words, describing the task. Translate non-English titles into English.\n\
          Output ONLY the branch name on a single line, with no quotes, markdown or explanation.\n\n\
-         User request:\n",
+         Conversation title:\n",
     );
-    prompt.push_str(&excerpt(user_message));
-    if let Some(assistant) = assistant_message
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        prompt.push_str("\n\nAgent's initial response:\n");
-        prompt.push_str(&excerpt(assistant));
-    }
+    prompt.push_str(&excerpt(title));
     prompt
 }
 

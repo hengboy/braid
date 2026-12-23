@@ -640,6 +640,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::ThreadRenamed { .. }
             | ServerEvent::ThreadDeleted { .. }
             | ServerEvent::ProjectDeleted { .. }
+            | ServerEvent::WorkspaceUpdated { .. }
             | ServerEvent::PullRequestsUpdated { .. }
             | ServerEvent::BackgroundTaskUpdated { .. }
             | ServerEvent::RemoteHostsUpdated { .. }

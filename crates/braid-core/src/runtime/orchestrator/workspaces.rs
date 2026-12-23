@@ -257,7 +257,21 @@ impl Actor {
                 return Ok(());
             }
         };
-        let now = crate::now_ms();
+        self.persist_renamed_worktree(workspace, renamed, crate::now_ms())
+            .await?;
+        Ok(())
+    }
+
+    /// Persist one completed Git worktree rename and move its watcher to the new directory.
+    ///
+    /// The conditional update leaves a workspace that changed while Git was working untouched and
+    /// still publishes nothing, so the database row and checkout remain the authority.
+    pub(super) async fn persist_renamed_worktree(
+        &self,
+        workspace: Workspace,
+        renamed: crate::ports::WorktreeRenameOutcome,
+        now: i64,
+    ) -> Result<(), CoreError> {
         let mut transaction = self.storage.begin_write().await?;
         let updated = sqlx::query(
             "UPDATE proj_workspaces SET branch_name = ?, worktree_path = ?, updated_at = ? \

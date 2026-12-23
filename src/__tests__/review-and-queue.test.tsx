@@ -2753,6 +2753,47 @@ describe("review workbench, queue and attachments", () => {
     expect(screen.getByText(/the diff was refreshed/i)).toBeInTheDocument();
   });
 
+  it("refreshes the diff list when a workspace rename changes its checkout", async () => {
+    const client = createFakeClient();
+    client.http.getDiff.mockResolvedValueOnce(diffPage()).mockResolvedValue({
+      ...diffPage(),
+      files: [
+        { path: "src/a.ts", additions: 2, deletions: 1 },
+        { path: "src/b.ts", additions: 3, deletions: 0 },
+      ],
+      patches: [
+        { path: "src/a.ts", patch: "@@ -1 +1 @@\n-old-a\n+new-a" },
+        { path: "src/b.ts", patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
+      ],
+      total_files: 2,
+      total_additions: 5,
+      total_deletions: 1,
+    });
+    renderDrawer(client);
+
+    expect(await screen.findByText("new-a")).toBeInTheDocument();
+    const before = client.http.getDiff.mock.calls.length;
+    act(() => {
+      client.emit({
+        seq: 3,
+        stream_id: HOST,
+        event: {
+          type: "workspace_updated",
+          workspace: {
+            ...workspaceFixture(),
+            branch_name: "fix/sidebar-sync",
+            worktree_path: "/worktrees/braid/fix-sidebar-sync",
+            updated_at: 2,
+          },
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(before),
+    );
+    expect(await screen.findByText("new-b")).toBeInTheDocument();
+  });
+
   it("coalesces a burst of workspace file changes into one diff refresh", async () => {
     const client = createFakeClient();
     client.http.getDiff.mockResolvedValue({

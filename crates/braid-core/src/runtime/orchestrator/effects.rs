@@ -297,6 +297,56 @@ impl EffectHandler for SyncPullRequestsHandler {
     }
 }
 
+/// Ask the provider's lightweight text path for one readable branch name from a conversation title.
+///
+/// A provider failure, timeout or unusable answer logs and returns `None`, so branch naming never
+/// fails the message or turn that triggered it.
+pub(super) async fn generate_branch_name_for_title(
+    providers: &Arc<dyn ProviderRegistry>,
+    thread_id: &str,
+    provider_id: &str,
+    model: &str,
+    title: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let provider = providers.get(provider_id)?;
+    let prompt = branch_name_prompt(title);
+    let request = LightweightRequest {
+        kind: LightweightKind::BranchName,
+        prompt,
+        model: Some(model.to_owned()),
+        timeout,
+    };
+    let generated =
+        match tokio::time::timeout(timeout, provider.generate_lightweight(request)).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %thread_id,
+                    %provider_id,
+                    %error,
+                    "generating a branch name failed"
+                );
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(%thread_id, "generating a branch name timed out");
+                return None;
+            }
+        };
+    match normalize_branch_name(&generated) {
+        Some(branch) => Some(branch),
+        None => {
+            tracing::warn!(
+                %thread_id,
+                generated = %generated,
+                "model did not return a usable branch name"
+            );
+            None
+        }
+    }
+}
+
 /// Outbox effect that asks the thread's provider for a readable branch name and hands it to the
 /// actor. The placeholder check runs here again so a turn that completed after an earlier rename
 /// never triggers a second rename.
@@ -315,16 +365,6 @@ impl EffectHandler for GenBranchNameHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| "gen_branch_name payload has no thread_id".to_owned())?
             .to_owned();
-        let user_message = payload
-            .get("user_message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let assistant_message = payload
-            .get("assistant_message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let storage = self.storage.clone();
         let requests = self.requests.clone();
         let providers = self.providers.clone();
@@ -337,6 +377,10 @@ impl EffectHandler for GenBranchNameHandler {
             else {
                 return Ok(());
             };
+            let title = thread.title.trim();
+            if title.is_empty() || title == super::NEW_THREAD_TITLE {
+                return Ok(());
+            }
             let Some(workspace) = storage
                 .get_workspace(&thread.workspace_id)
                 .await
@@ -350,39 +394,16 @@ impl EffectHandler for GenBranchNameHandler {
             {
                 return Ok(());
             }
-            let Some(provider) = providers.get(&thread.provider) else {
-                return Ok(());
-            };
-            let prompt = branch_name_prompt(&user_message, Some(&assistant_message));
-            let request = LightweightRequest {
-                kind: LightweightKind::BranchName,
-                prompt,
-                model: Some(thread.model.clone()),
+            let Some(proposed_branch) = generate_branch_name_for_title(
+                &providers,
+                &thread_id,
+                &thread.provider,
+                &thread.model,
+                title,
                 timeout,
-            };
-            let generated =
-                match tokio::time::timeout(timeout, provider.generate_lightweight(request)).await {
-                    Ok(Ok(text)) => text,
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            %thread_id,
-                            provider = %thread.provider,
-                            %error,
-                            "generating a branch name failed"
-                        );
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        tracing::warn!(%thread_id, "generating a branch name timed out");
-                        return Ok(());
-                    }
-                };
-            let Some(proposed_branch) = normalize_branch_name(&generated) else {
-                tracing::warn!(
-                    %thread_id,
-                    generated = %generated,
-                    "model did not return a usable branch name"
-                );
+            )
+            .await
+            else {
                 return Ok(());
             };
             let (reply, response) = oneshot::channel();

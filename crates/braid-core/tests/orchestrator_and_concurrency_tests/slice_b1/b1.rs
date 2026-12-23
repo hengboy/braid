@@ -3204,10 +3204,10 @@ async fn b1_slow_git_worktree_and_merge_leave_control_and_queries_responsive() {
     rig.handle.shutdown().await;
 }
 
-// Worktree naming: after a turn completes on a placeholder worktree, the provider's lightweight
-// branch-name generation renames the workspace once and later turns do not rename it again.
+// Worktree naming: the first message of an idle placeholder worktree applies one readable branch
+// name from the thread title before the turn runs, and later turns do not rename it again.
 #[tokio::test]
-async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_name() {
+async fn b1_first_message_renames_placeholder_worktree_before_turn_completion() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().join("repo-root");
     std::fs::create_dir_all(root.join("worktree")).expect("usable worktree root");
@@ -3273,6 +3273,10 @@ async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_
         .branch_name;
     assert!(placeholder.starts_with("other/"));
 
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        ..Default::default()
+    });
     let submitted = handle
         .submit(envelope(
             "send-first-message",
@@ -3311,7 +3315,7 @@ async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_
             }
         })
         .await,
-        "the completed turn must rename the placeholder worktree"
+        "the first message must rename the placeholder worktree before the turn completes"
     );
     let workspace = storage
         .get_workspace(&thread.workspace_id)
@@ -3324,6 +3328,16 @@ async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_
         "directory follows the branch: {}",
         workspace.worktree_path
     );
+    let running = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_ne!(
+        running.status,
+        ThreadStatus::Idle,
+        "the rename must land before the held turn completes"
+    );
     let renamed = ports.calls().renamed;
     assert_eq!(renamed.len(), 1);
     assert_eq!(renamed[0].branch_name, placeholder);
@@ -3335,5 +3349,29 @@ async fn b1_completed_turn_renames_placeholder_worktree_from_lightweight_branch_
         braid_core::ports::LightweightKind::BranchName
     );
     assert!(requests[0].prompt.contains("修复登录页面的 401 报错"));
+    provider.release_start();
+    let storage_wait = storage.clone();
+    let thread_wait = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_wait.clone();
+            let thread_id = thread_wait.clone();
+            async move {
+                storage
+                    .get_thread(&thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.status == ThreadStatus::Idle)
+            }
+        })
+        .await,
+        "the released first turn must finish"
+    );
+    assert_eq!(
+        ports.calls().renamed.len(),
+        1,
+        "the completed turn must not rename an already named worktree again"
+    );
     handle.shutdown().await;
 }

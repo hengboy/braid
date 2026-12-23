@@ -45,8 +45,8 @@ use crate::ports::{
     CheckpointSnapshot, GitWorkspacePort, LightweightKind, LightweightRequest,
     NormalizedAgentEvent, PortError, ProviderAdapter, ProviderRegistry, PullRequestPort,
     PullRequestSyncRequest, QuickActionSpawnRequest, SteerInput, WorktreeBootstrapOutcome,
-    WorktreeBootstrapRequest, WorktreeRenameRequest, WorktreeReopenRequest, WorktreeRequest,
-    worktree_lock_reason,
+    WorktreeBootstrapRequest, WorktreeRenameOutcome, WorktreeRenameRequest, WorktreeReopenRequest,
+    WorktreeRequest, worktree_lock_reason,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::background_tasks::{self, TaskCandidate};
@@ -923,6 +923,15 @@ enum RuntimeRequest {
         result: Result<crate::ports::WorktreeReopenOutcome, PortError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
+    /// Complete a first-message branch rename before the message submission commits.
+    MessageSubmitBranchReady {
+        command_id: String,
+        params: MessageSubmitParams,
+        now: i64,
+        workspace: Workspace,
+        renamed: Option<WorktreeRenameOutcome>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
     /// Complete an explicit workspace reopen after its Git call.
     WorkspaceReopenReady {
         command_id: String,
@@ -1656,6 +1665,26 @@ impl Actor {
                 } => {
                     let response = self
                         .finish_message_submit_ready(command_id.clone(), params, now, plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::MessageSubmitBranchReady {
+                    command_id,
+                    params,
+                    now,
+                    workspace,
+                    renamed,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_message_submit_with_branch(
+                            command_id.clone(),
+                            params,
+                            now,
+                            workspace,
+                            renamed,
+                        )
                         .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
@@ -2552,11 +2581,7 @@ impl Actor {
                     transaction,
                     "gen_branch_name",
                     Some(&turn.turn_id),
-                    json!({
-                        "thread_id": turn.thread_id.clone(),
-                        "user_message": turn.user_message.text.clone(),
-                        "assistant_message": turn.assistant_message.clone().unwrap_or_default(),
-                    }),
+                    json!({ "thread_id": turn.thread_id.clone() }),
                     BRANCH_NAME_RETRIES,
                 )
                 .await?;
