@@ -1,6 +1,9 @@
 use super::*;
 use braid_core::error::CoreError;
-use braid_core::ports::{LightweightKind, LightweightRequest};
+use braid_core::ports::{
+    GitWorkspacePort, LightweightKind, LightweightRequest, QuickActionRunnerPort,
+    WorkspaceWatcherPort,
+};
 use braid_core::runtime::handoff::generate_commit_message;
 use braid_protocol::domain::{Activity, ActivityKind};
 use braid_protocol::http::TextGenerationSource;
@@ -362,26 +365,8 @@ async fn provider_title_replaces_the_new_thread_placeholder() {
     rig.handle.shutdown().await;
 }
 
-async fn drive_title(storage: &Storage, handle: &RuntimeHandle, tid: &str, expected: &str) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        let _ = handle.run_outbox_once().await.expect("outbox pass");
-        if storage
-            .get_thread(tid)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|thread| thread.title == expected)
-        {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    false
-}
-
 #[tokio::test]
-async fn local_derivation_fills_the_new_thread_placeholder() {
+async fn code_only_prompt_fallback_titles_the_placeholder() {
     let rig = HandoffRig::new(fast_runtime_config()).await;
     let pid = rig
         .storage
@@ -437,15 +422,232 @@ async fn local_derivation_fills_the_new_thread_placeholder() {
         .await
         .expect("message submit");
     assert_eq!(first.status, CommandStatus::Accepted);
+    let thread = rig
+        .storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "fn main() {}",
+        "a code-only prompt must fall back to a non-empty title immediately"
+    );
+    let turn_id = first.data["turn_id"].as_str().expect("turn id").to_owned();
     assert!(
-        drive_title(&rig.storage, &rig.handle, &tid, "会话标题").await,
-        "the completed reply must fill a placeholder the prompt cannot title"
+        wait_for_turn_completion(&rig.storage, &turn_id).await,
+        "the turn must finish"
+    );
+    let thread = rig
+        .storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        thread.title, "fn main() {}",
+        "the prompt fallback title must stay over a later reply derivation"
     );
     assert!(
         rig.codex.lightweight_requests().is_empty(),
         "local derivation must not call a model"
     );
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_first_prompt_titles_the_placeholder_thread_immediately() {
+    let rig = HandoffRig::new(fast_runtime_config()).await;
+    let pid = rig
+        .storage
+        .list_projects()
+        .await
+        .expect("projects")
+        .into_iter()
+        .next()
+        .expect("project")
+        .project_id;
+    for (index, (prompt, expected)) in [
+        ("hi", "hi"),
+        ("测试", "测试"),
+        ("New Thread", "New Thread prompt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = rig
+            .handle
+            .submit(envelope(
+                &format!("short-title-create-{index}"),
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: pid.clone(),
+                    title: String::new(),
+                    provider: "codex".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: None,
+                    worktree_base_branch: None,
+                }),
+            ))
+            .await
+            .expect("thread create");
+        assert_eq!(created.status, CommandStatus::Accepted);
+        assert_eq!(created.data["title"], "New Thread");
+        let tid = created.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+
+        let submitted = rig
+            .handle
+            .submit(envelope(
+                &format!("short-title-message-{index}"),
+                message(
+                    &tid,
+                    prompt,
+                    DispatchMode::StartImmediately,
+                    DeliveryIntent::Auto,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .expect("message submit");
+        assert_eq!(submitted.status, CommandStatus::Accepted);
+        let thread = rig
+            .storage
+            .get_thread(&tid)
+            .await
+            .expect("thread lookup")
+            .expect("thread exists");
+        assert_eq!(
+            thread.title, expected,
+            "a short first prompt must replace the placeholder on accepted submit"
+        );
+        assert_ne!(thread.title, "New Thread");
+    }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_first_prompt_plans_the_placeholder_worktree_branch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(root.join("worktree")).expect("usable worktree root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_lightweight(Ok("feature/hello\n".to_owned()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider.clone()]));
+    let ports = Arc::new(super::slice_b1::FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig {
+            outbox_poll_interval: Duration::from_millis(5),
+            ..RuntimeConfig::default()
+        },
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let response = handle
+        .submit(envelope(
+            "short-branch-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid.clone(),
+                title: "New Thread".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    let placeholder = storage
+        .get_workspace(&thread.workspace_id)
+        .await
+        .expect("workspace")
+        .expect("persisted workspace")
+        .branch_name;
+    assert!(placeholder.starts_with("other/"));
+
+    let submitted = handle
+        .submit(envelope(
+            "short-branch-message",
+            message(
+                &tid,
+                "hi",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit message");
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+
+    let storage_wait = storage.clone();
+    let workspace_id = thread.workspace_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_wait.clone();
+            let workspace_id = workspace_id.clone();
+            async move {
+                storage
+                    .get_workspace(&workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|workspace| workspace.branch_name == "feature/hello")
+            }
+        })
+        .await,
+        "a short first prompt must still plan the placeholder worktree branch rename"
+    );
+    let renamed = ports.calls().renamed;
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].branch_name, placeholder);
+    assert_eq!(renamed[0].proposed_branch, "feature/hello");
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_eq!(thread.title, "hi");
+    let requests = provider.lightweight_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, LightweightKind::BranchName);
+    assert!(requests[0].prompt.contains("hi"));
+    handle.shutdown().await;
 }
 
 #[tokio::test]

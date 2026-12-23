@@ -2729,6 +2729,39 @@ describe("project groups, sections and row interactions", () => {
     ).toEqual([doneLate, doneEarly]);
   });
 
+  it("keeps an unstarted draft hidden while only a client-local optimistic turn exists", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Draft Only"),
+    ]);
+    seedRows(client, [
+      arranged({ thread_id: "visible", project_id: "proj-a" }),
+      arranged({
+        thread_id: "draft-row",
+        project_id: "proj-b",
+        title: "New Thread",
+      }),
+    ]);
+    renderApp(client);
+    await waitFor(() => expect(card("visible")).not.toBeNull());
+    expect(card("draft-row")).toBeNull();
+
+    act(() => {
+      client.store.beginOptimisticMessage(HOST_ID, "draft-row", {
+        text: "hello",
+        attachments: [],
+      });
+    });
+
+    expect(
+      client.store.getState().hosts[HOST_ID]?.turnsByThread["draft-row"],
+    ).toHaveLength(1);
+    expect(card("draft-row")).toBeNull();
+    expect(within(listScroller()).queryByText("Draft Only")).toBeNull();
+  });
+
   it("clears a host-completed thread's Done mark and remembers the seen timestamp across remounts", async () => {
     const user = userEvent.setup();
     const { client } = createFakeClient();
