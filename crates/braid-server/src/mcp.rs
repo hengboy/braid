@@ -28,8 +28,8 @@ use braid_browser::{
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserReleaseControlRequest,
-    BrowserSubagentMessageRequest, BrowserSubagentRun, LeaseOwnerKind, LeaseStatus,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
+    BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserUploadStageRequest, LeaseOwnerKind,
+    LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
 };
 use serde_json::{Value, json};
 
@@ -673,6 +673,17 @@ fn forbidden(message: impl Into<String>) -> ToolFailure {
     }
 }
 
+fn subagent_actions(
+    arguments: &Value,
+    key: &str,
+) -> Option<Vec<braid_protocol::browser::BrowserSubagentAction>> {
+    let array = arguments.get(key)?.as_array()?.clone();
+    if array.is_empty() {
+        return None;
+    }
+    serde_json::from_value(Value::Array(array)).ok()
+}
+
 fn require_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolFailure> {
     arguments
         .get(key)
@@ -902,6 +913,18 @@ async fn call_tool(
                 key: optional_string(&arguments, "key"),
                 select_values,
                 wait_ms: optional_u64(&arguments, "wait_ms"),
+                button: optional_string(&arguments, "button"),
+                modifiers: arguments
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let response = service
                 .act_as(session_id, &request, &token.actor, "mcp.browser_act")
@@ -910,6 +933,7 @@ async fn call_tool(
             Ok(json!({
                 "action": response.action,
                 "snapshot": response.snapshot,
+                "effects": response.effects,
             }))
         }
         "browser_wait" => {
@@ -977,6 +1001,50 @@ async fn call_tool(
                 "console": response.console,
             }))
         }
+        "browser_upload_stage" => {
+            require_writable(token)?;
+            let session_id = require_string(&arguments, "session_id")?;
+            gateway
+                .authorize_session(token, session_id)
+                .await
+                .map_err(ToolFailure::from)?;
+            let source_path = require_string(&arguments, "source_path")?;
+            let filename = optional_string(&arguments, "filename").unwrap_or_default();
+            let mime = optional_string(&arguments, "mime").unwrap_or_default();
+            let response = service
+                .stage_upload(
+                    session_id,
+                    &BrowserUploadStageRequest {
+                        filename,
+                        mime,
+                        source_path: source_path.to_owned(),
+                    },
+                )
+                .await
+                .map_err(ToolFailure::from)?;
+            let staged = response
+                .files
+                .into_iter()
+                .next()
+                .ok_or_else(|| ToolFailure {
+                    code: "internal".to_owned(),
+                    message: "upload staging returned no staged file".to_owned(),
+                })?;
+            Ok(json!({
+                "upload_id": staged.staged_file_id,
+                "staged_upload": {
+                    "upload_id": staged.staged_file_id,
+                    "staged_file_id": staged.staged_file_id,
+                    "session_id": staged.session_id,
+                    "filename": staged.filename,
+                    "mime": staged.mime,
+                    "size_bytes": staged.size_bytes,
+                    "sandbox_path": staged.sandbox_path,
+                    "sha256": staged.sha256,
+                    "staged_at": staged.staged_at,
+                },
+            }))
+        }
         "browser_upload" => {
             require_writable(token)?;
             let session_id = require_string(&arguments, "session_id")?;
@@ -984,8 +1052,9 @@ async fn call_tool(
                 .authorize_session(token, session_id)
                 .await
                 .map_err(ToolFailure::from)?;
-            let staged_file_ids = arguments
+            let mut staged_file_ids = arguments
                 .get("staged_file_ids")
+                .or_else(|| arguments.get("upload_ids"))
                 .and_then(Value::as_array)
                 .map(|values| {
                     values
@@ -995,6 +1064,11 @@ async fn call_tool(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if staged_file_ids.is_empty()
+                && let Some(upload_id) = optional_string(&arguments, "upload_id")
+            {
+                staged_file_ids.push(upload_id);
+            }
             let fencing_token = arguments
                 .get("fencing_token")
                 .and_then(Value::as_u64)
@@ -1155,6 +1229,8 @@ async fn call_tool(
                 },
             };
             let task = require_string(&arguments, "task")?.to_owned();
+            let steps = subagent_actions(&arguments, "steps");
+            let actions = subagent_actions(&arguments, "actions");
             let run = service
                 .start_agent_subagent(
                     &StartBrowserSubagentRequest {
@@ -1166,6 +1242,8 @@ async fn call_tool(
                         url: optional_string(&arguments, "url"),
                         max_steps: optional_u64(&arguments, "max_steps")
                             .and_then(|value| u32::try_from(value).ok()),
+                        steps,
+                        actions,
                     },
                     &token.actor,
                 )
@@ -1479,8 +1557,22 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "browser_upload_stage",
+            "Validate and stage a local file into the session upload sandbox before calling browser_upload.",
+            json!({
+                "type": "object",
+                "required": ["session_id", "source_path"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "mime": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
             "browser_upload",
-            "Submit already-staged sandbox files to the page after host approval.",
+            "Submit already-staged sandbox files (from browser_upload_stage) to the page after host approval.",
             json!({
                 "type": "object",
                 "required": ["session_id", "staged_file_ids", "fencing_token"],
@@ -1556,7 +1648,28 @@ pub fn tool_definitions() -> Vec<Value> {
                     "parent_turn_id": { "type": "string" },
                     "task": { "type": "string" },
                     "url": { "type": "string" },
-                    "max_steps": { "type": "integer" }
+                    "max_steps": { "type": "integer" },
+                    "steps": {
+                        "type": "array",
+                        "description": "Optional deterministic sequence of click/type/wait/navigate/snapshot/screenshot actions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "ref": { "type": "string" },
+                                "text": { "type": "string" },
+                                "url": { "type": "string" },
+                                "wait_ms": { "type": "integer" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" }
+                            }
+                        }
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "Alias for steps.",
+                        "items": { "type": "object" }
+                    }
                 }
             }),
         ),

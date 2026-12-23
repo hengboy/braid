@@ -14,6 +14,9 @@ use crate::error::BrowserResult;
 /// Placeholder written over credential-bearing headers and query values.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
+/// Maximum UTF-8 byte length retained for one browser console entry's text.
+pub const MAX_CONSOLE_TEXT_BYTES: usize = 2048;
+
 /// Persists authoritative action audit rows and keeps bounded redacted network/console buffers.
 pub struct BrowserAudit {
     storage: Storage,
@@ -100,8 +103,9 @@ impl BrowserAudit {
         entries
     }
 
-    /// Store a console entry in memory.
-    pub fn record_console_entry(&self, entry: BrowserConsoleEntry) {
+    /// Store a redacted, length-bounded console entry in memory.
+    pub fn record_console_entry(&self, mut entry: BrowserConsoleEntry) {
+        redact_console_entry(&mut entry);
         let session = entry.session_id.clone();
         let mut guard = self
             .console
@@ -124,6 +128,269 @@ impl BrowserAudit {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// Clear all captured console entries of a session.
+    pub fn clear_console(&self, session_id: &str) {
+        self.console
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(session_id);
+    }
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting a character.
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Redact credential patterns and URL query/fragment secrets from free-form text or HTML snippets.
+pub fn redact_sensitive_text(raw: &str) -> String {
+    let urls_redacted = redact_embedded_urls(raw);
+    let bearer_redacted = redact_bearer_tokens(&urls_redacted);
+    let sk_redacted = redact_sk_tokens(&bearer_redacted);
+    redact_sensitive_key_values(&sk_redacted)
+}
+
+/// Redact sensitive secrets and enforce the 2048-byte UTF-8 text budget on a console entry.
+pub fn redact_console_entry(entry: &mut BrowserConsoleEntry) {
+    entry.text = truncate_utf8_bytes(&redact_sensitive_text(&entry.text), MAX_CONSOLE_TEXT_BYTES);
+    if let Some(url) = &mut entry.url {
+        *url = redact_url(url);
+    }
+}
+
+fn redact_embedded_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let slice = &input[cursor..];
+        let next_http = slice.find("http://");
+        let next_https = slice.find("https://");
+        let Some(rel) = (match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            out.push_str(slice);
+            break;
+        };
+        out.push_str(&slice[..rel]);
+        let start = cursor + rel;
+        let url_tail = &input[start..];
+        let mut url_len = url_tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .unwrap_or(url_tail.len());
+        while url_len > 0
+            && matches!(
+                url_tail.as_bytes()[url_len - 1],
+                b',' | b';' | b'.' | b'!' | b'?'
+            )
+        {
+            url_len -= 1;
+        }
+        let candidate = &url_tail[..url_len];
+        out.push_str(&redact_url(candidate));
+        cursor = start + url_len;
+    }
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(b"bearer ") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let prefix_end = i + "bearer ".len();
+            let mut token_start = prefix_end;
+            while token_start < bytes.len() && bytes[token_start] == b' ' {
+                token_start += 1;
+            }
+            if input[token_start..].starts_with(REDACTED_PLACEHOLDER) {
+                let end = token_start + REDACTED_PLACEHOLDER.len();
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+            let mut token_end = token_start;
+            while token_end < bytes.len() && !is_value_delimiter(bytes[token_end]) {
+                token_end += 1;
+            }
+            if token_end > token_start {
+                out.push_str(&input[i..token_start]);
+                out.push_str(REDACTED_PLACEHOLDER);
+                i = token_end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_sk_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let mut end = i + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+            {
+                end += 1;
+            }
+            if end - (i + 3) >= 6 {
+                out.push_str(REDACTED_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+const SENSITIVE_TEXT_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "api_token",
+    "client_secret",
+    "csrf_token",
+    "xsrf_token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "password",
+    "passwd",
+    "secret",
+    "csrf",
+    "xsrf",
+];
+
+fn redact_sensitive_key_values(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if let Some((key_end, sep_pos)) = match_sensitive_key_assignment(bytes, lower_bytes, i) {
+            // Preserve the key, optional closing quote, separator and spaces after separator.
+            let mut val_start = sep_pos + 1;
+            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                val_start += 1;
+            }
+            if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+                let quote = bytes[val_start];
+                let mut val_end = val_start + 1;
+                while val_end < bytes.len() {
+                    if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                        val_end += 2;
+                        continue;
+                    }
+                    if bytes[val_end] == quote {
+                        break;
+                    }
+                    val_end += 1;
+                }
+                if val_end < bytes.len() && bytes[val_end] == quote {
+                    out.push_str(&input[i..=val_start]);
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    out.push(quote as char);
+                    i = val_end + 1;
+                    continue;
+                }
+            }
+            if input[val_start..].starts_with(REDACTED_PLACEHOLDER) {
+                let end = val_start + REDACTED_PLACEHOLDER.len();
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+            let mut val_end = val_start;
+            while val_end < bytes.len() && !is_value_delimiter(bytes[val_end]) {
+                val_end += 1;
+            }
+            if val_end > val_start {
+                out.push_str(&input[i..val_start]);
+                out.push_str(REDACTED_PLACEHOLDER);
+                i = val_end;
+                continue;
+            }
+            // Key had no value to redact; emit through the key so we make progress.
+            out.push_str(&input[i..key_end]);
+            i = key_end;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_sensitive_key_assignment(
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    pos: usize,
+) -> Option<(usize, usize)> {
+    // Allow boundary before the key (start of text, non-identifier char, or after a prefix like `data-` / `x-`).
+    if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    for &key in SENSITIVE_TEXT_KEYS {
+        let key_bytes = key.as_bytes();
+        if !lower_bytes[pos..].starts_with(key_bytes) {
+            continue;
+        }
+        let key_end = pos + key_bytes.len();
+        if key_end < bytes.len() && is_ident_byte(bytes[key_end]) {
+            continue;
+        }
+        let mut sep = key_end;
+        if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
+            sep += 1;
+        }
+        while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+            sep += 1;
+        }
+        if sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
+            return Some((key_end, sep));
+        }
+    }
+    None
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'&' | b';' | b',' | b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}'
+        )
 }
 
 /// Remove credential-bearing headers and query parameters from a network entry.

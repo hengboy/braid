@@ -6,7 +6,7 @@
 //! pipe. Sessions map to flattened CDP targets; screencast frames are decoded, framed with the
 //! binary [`ScreencastFrameHeader`] and acknowledged with a bounded in-flight permit pool.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,14 +17,16 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAction, BrowserActionKind,
-    BrowserActionPermission, BrowserActionResult, BrowserCapabilities, BrowserDisplayMode,
-    BrowserDownload, BrowserDownloadStatus, BrowserHostFacts, BrowserNavigateResponse,
-    BrowserNetworkEntry, BrowserPolicy, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
-    BrowserSnapshotNode, BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, SCREENCAST_FRAME_FLAG_KEYFRAME,
-    SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN, SCREENCAST_FRAME_MAGIC,
-    SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
+    BrowserActionPermission, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
+    BrowserConsoleEntry, BrowserConsoleLevel, BrowserCookieInput, BrowserDisplayMode,
+    BrowserDownload, BrowserDownloadStatus, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
+    BrowserGrabPayload, BrowserGrabRequest, BrowserHostFacts, BrowserNavigateResponse,
+    BrowserNavigationError, BrowserNetworkEntry, BrowserPolicy, BrowserPromptRespondRequest,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
+    SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,14 +36,23 @@ use uuid::Uuid;
 
 use crate::cdp::transport::base64_decode;
 use crate::cdp::{CdpClient, CdpTransport, LoopbackWsTransport, PipeTransport};
+use crate::engine::certificate::classify_navigation_error;
 use crate::engine::discovery::BrowserDiscovery;
+use crate::engine::grab::{
+    GrabElementClip, build_grab_element_script, build_grab_hover_script, parse_grab_element_result,
+    parse_grab_hover_result,
+};
+use crate::engine::prompts::prompt_from_dialog_event;
 use crate::engine::{
-    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
-    NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
+    BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, DownloadEvent, EngineEvent,
+    NativeWindowBounds, NavigationOutcome, SCREENCAST_MAX_FRAMES_IN_FLIGHT, ScreencastConfig,
 };
 use crate::error::{BrowserError, BrowserResult};
 use crate::policy::PolicyEngine;
-use crate::sandbox::ensure_private_dir_sync;
+use crate::sandbox::{BrowserSandbox, ensure_private_dir_sync};
+use crate::snapshot::{
+    OopifFrameCapture, SnapshotCdpSource, SnapshotConfig, SnapshotEngine, SnapshotRequest,
+};
 
 /// How long Chrome receives after `SIGTERM` before the process group is killed.
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -150,22 +161,32 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
-/// Build a solid-color masked screenshot response for a sensitive identity or payment page.
-pub fn masked_screenshot_response(
+/// Build a solid-color masked screenshot response together with its PNG bytes.
+pub fn masked_screenshot_capture(
     width: u32,
     height: u32,
     _full_page: bool,
-) -> BrowserScreenshotResponse {
+) -> (BrowserScreenshotResponse, Vec<u8>) {
     let width = width.max(1);
     let height = height.max(1);
     let bytes = solid_color_png(width, height, MASKED_SCREENSHOT_COLOR);
-    BrowserScreenshotResponse {
+    let response = BrowserScreenshotResponse {
         blob_sha256: hex::encode(Sha256::digest(&bytes)),
         mime: "image/png".to_owned(),
         width,
         height,
         action: None,
-    }
+    };
+    (response, bytes)
+}
+
+/// Build a solid-color masked screenshot response for a sensitive identity or payment page.
+pub fn masked_screenshot_response(
+    width: u32,
+    height: u32,
+    full_page: bool,
+) -> BrowserScreenshotResponse {
+    masked_screenshot_capture(width, height, full_page).0
 }
 
 /// Build the wire-aligned header for one screencast frame.
@@ -259,10 +280,26 @@ impl CdpTransport for EngineTransport {
 
 type EngineClient = CdpClient<EngineTransport>;
 
+#[derive(Debug, Clone, Copy)]
+struct StoredRef {
+    /// Center X coordinate in viewport CSS pixels, used for pointer actions.
+    x: f64,
+    /// Center Y coordinate in viewport CSS pixels, used for pointer actions.
+    y: f64,
+    /// Left edge X coordinate in page CSS pixels, used for `Page.captureScreenshot` clips.
+    clip_x: f64,
+    /// Top edge Y coordinate in page CSS pixels, used for `Page.captureScreenshot` clips.
+    clip_y: f64,
+    /// Bounding box width in CSS pixels.
+    width: f64,
+    /// Bounding box height in CSS pixels.
+    height: f64,
+}
+
 #[derive(Debug, Clone)]
 struct StoredSnapshot {
     snapshot_id: String,
-    refs: HashMap<String, (f64, f64)>,
+    refs: HashMap<String, StoredRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,15 +309,23 @@ struct SessionRuntime {
     thread_id: Option<String>,
     target_id: String,
     cdp_session_id: String,
+    main_frame_id: Option<String>,
     url: String,
     title: String,
+    favicon_url: Option<String>,
+    muted: bool,
+    loading: bool,
+    discarded: bool,
     status: BrowserSessionStatus,
     generation: u64,
     snapshot: Option<StoredSnapshot>,
+    last_error: Option<BrowserNavigationError>,
     /// Layout CSS zoom percentage persisted in memory for this session.
     zoom_percent: u32,
     /// CDP identifier of the new-document zoom script currently installed for this session.
     zoom_script_id: Option<String>,
+    /// CDP identifier of the new-document audio mute script currently installed for this session.
+    mute_script_id: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -294,11 +339,16 @@ impl SessionRuntime {
             target_id: Some(self.target_id.clone()),
             url: self.url.clone(),
             title: self.title.clone(),
+            favicon_url: self.favicon_url.clone(),
+            muted: self.muted,
+            loading: self.loading,
+            discarded: self.discarded.then_some(true),
             status: self.status,
             last_snapshot_id: self
                 .snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.snapshot_id.clone()),
+            last_error: self.last_error.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -337,11 +387,124 @@ struct SpaceRuntime {
     restarting: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone)]
+struct ActivePrompt {
+    prompt_id: String,
+    cdp_session_id: String,
+}
+
 #[derive(Default)]
 struct EngineState {
     spaces: HashMap<String, Arc<SpaceRuntime>>,
     sessions: HashMap<String, SessionRuntime>,
     screencasts: HashMap<String, ScreencastState>,
+    download_dirs: HashMap<String, PathBuf>,
+    active_prompts: HashMap<String, ActivePrompt>,
+}
+
+struct TrackedDownload {
+    download_id: String,
+    session_id: String,
+    guid: String,
+    sandbox_path: String,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+fn cdp_byte_count(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(unsigned) = value.as_u64() {
+        return Some(unsigned);
+    }
+    let float = value.as_f64()?;
+    if float.is_finite() && float >= 0.0 {
+        Some(float.round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Map CDP `Runtime.consoleAPICalled` type names onto the wire console level.
+fn console_level_from_runtime(kind: &str) -> BrowserConsoleLevel {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "error" | "assert" => BrowserConsoleLevel::Error,
+        "warning" | "warn" => BrowserConsoleLevel::Warning,
+        "debug" | "verbose" | "trace" => BrowserConsoleLevel::Debug,
+        _ => BrowserConsoleLevel::Info,
+    }
+}
+
+/// Map CDP `Log.entryAdded` level names onto the wire console level.
+fn console_level_from_log(level: &str) -> BrowserConsoleLevel {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "error" | "fatal" => BrowserConsoleLevel::Error,
+        "warning" | "warn" => BrowserConsoleLevel::Warning,
+        "verbose" | "debug" => BrowserConsoleLevel::Debug,
+        _ => BrowserConsoleLevel::Info,
+    }
+}
+
+/// Convert a CDP timestamp (seconds or milliseconds since epoch) into milliseconds.
+fn console_timestamp_ms(value: Option<&Value>) -> i64 {
+    let now = braid_core::now_ms();
+    let Some(raw) = value
+        .and_then(Value::as_f64)
+        .filter(|raw| raw.is_finite() && *raw > 0.0)
+    else {
+        return now;
+    };
+    let millis = if raw < 10_000_000_000.0 {
+        raw * 1000.0
+    } else {
+        raw
+    };
+    if millis.is_finite() && millis >= 0.0 && millis <= i64::MAX as f64 {
+        millis.round() as i64
+    } else {
+        now
+    }
+}
+
+/// Format one CDP `RemoteObject` argument into readable console text.
+fn format_console_remote_object(arg: &Value) -> String {
+    if let Some(value) = arg.get("value") {
+        return match value {
+            Value::String(text) => text.clone(),
+            Value::Null => "null".to_owned(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Number(number) => number.to_string(),
+            other => other.to_string(),
+        };
+    }
+    if let Some(description) = arg
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return description.to_owned();
+    }
+    if let Some(raw) = arg.get("unserializableValue").and_then(Value::as_str) {
+        return raw.to_owned();
+    }
+    if let Some(kind) = arg.get("type").and_then(Value::as_str) {
+        return match kind {
+            "undefined" => "undefined".to_owned(),
+            other => other.to_owned(),
+        };
+    }
+    String::new()
+}
+
+/// Join all `Runtime.consoleAPICalled` arguments into one redacted-later text line.
+fn format_console_arguments(args: Option<&Value>) -> String {
+    let Some(arguments) = args.and_then(Value::as_array) else {
+        return String::new();
+    };
+    arguments
+        .iter()
+        .map(format_console_remote_object)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Managed Chromium engine implementation.
@@ -739,6 +902,8 @@ impl ChromiumEngine {
         let mut events = client.subscribe_events();
         tokio::spawn(async move {
             let mut pending_network: HashMap<String, BrowserNetworkEntry> = HashMap::new();
+            let mut active_downloads: HashMap<String, TrackedDownload> = HashMap::new();
+            let mut denied_downloads: HashSet<String> = HashSet::new();
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -863,18 +1028,22 @@ impl ChromiumEngine {
                                             session_id.clone(),
                                             session.url.clone(),
                                             session.title.clone(),
+                                            session.favicon_url.clone(),
+                                            session.loading,
                                         ));
                                         break;
                                     }
                                 }
                             }
                         }
-                        if let Some((session_id, url, title)) = updated {
+                        if let Some((session_id, url, title, favicon_url, loading)) = updated {
                             let _ = engine_events.send(EngineEvent::SessionUpdated {
                                 session_id,
                                 space_id: space_id.clone(),
                                 url,
                                 title,
+                                favicon_url,
+                                loading: Some(loading),
                             });
                         }
                     }
@@ -890,6 +1059,7 @@ impl ChromiumEngine {
                         let Some(url) = frame.get("url").and_then(Value::as_str) else {
                             continue;
                         };
+                        let frame_id = frame.get("id").and_then(Value::as_str).map(str::to_owned);
                         let cdp_session = event.session_id.clone();
                         let mut updated = None;
                         {
@@ -900,23 +1070,163 @@ impl ChromiumEngine {
                                         == Some(session.cdp_session_id.as_str())
                                     && session.is_live()
                                 {
+                                    if frame_id.is_some() {
+                                        session.main_frame_id = frame_id.clone();
+                                    }
+                                    if session.url != url {
+                                        session.favicon_url = None;
+                                    }
                                     session.url = url.to_owned();
                                     session.updated_at = braid_core::now_ms();
                                     updated = Some((
                                         session_id.clone(),
                                         session.url.clone(),
                                         session.title.clone(),
+                                        session.favicon_url.clone(),
+                                        session.loading,
                                     ));
                                     break;
                                 }
                             }
                         }
-                        if let Some((session_id, url, title)) = updated {
+                        if let Some((session_id, url, title, favicon_url, loading)) = updated {
                             let _ = engine_events.send(EngineEvent::SessionUpdated {
                                 session_id,
                                 space_id: space_id.clone(),
                                 url,
                                 title,
+                                favicon_url,
+                                loading: Some(loading),
+                            });
+                        }
+                    }
+                    "Page.frameStartedLoading" => {
+                        let frame_id = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("frameId"))
+                            .and_then(Value::as_str);
+                        let cdp_session = event.session_id.clone();
+                        let mut updated = None;
+                        {
+                            let mut guard = state.lock().await;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && cdp_session.as_deref()
+                                        == Some(session.cdp_session_id.as_str())
+                                    && session.is_live()
+                                {
+                                    let is_main = match (&session.main_frame_id, frame_id) {
+                                        (Some(main), Some(incoming)) => main == incoming,
+                                        _ => true,
+                                    };
+                                    if is_main && !session.loading {
+                                        session.loading = true;
+                                        session.updated_at = braid_core::now_ms();
+                                        updated = Some((
+                                            session_id.clone(),
+                                            session.url.clone(),
+                                            session.title.clone(),
+                                            session.favicon_url.clone(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((session_id, url, title, favicon_url)) = updated {
+                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                                session_id,
+                                space_id: space_id.clone(),
+                                url,
+                                title,
+                                favicon_url,
+                                loading: Some(true),
+                            });
+                        }
+                    }
+                    "Page.frameStoppedLoading" => {
+                        let frame_id = event
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("frameId"))
+                            .and_then(Value::as_str);
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let matched = {
+                            let mut guard = state.lock().await;
+                            let mut found = None;
+                            for (session_id, session) in guard.sessions.iter_mut() {
+                                if session.space_id == space_id
+                                    && session.cdp_session_id == cdp_session
+                                    && session.is_live()
+                                {
+                                    let is_main = match (&session.main_frame_id, frame_id) {
+                                        (Some(main), Some(incoming)) => main == incoming,
+                                        _ => true,
+                                    };
+                                    if is_main {
+                                        session.loading = false;
+                                        session.updated_at = braid_core::now_ms();
+                                        found = Some((
+                                            session_id.clone(),
+                                            session.url.clone(),
+                                            session.title.clone(),
+                                            session.favicon_url.clone(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        if let Some((session_id, fallback_url, fallback_title, fallback_favicon)) =
+                            matched
+                        {
+                            let meta_client = Arc::clone(&client);
+                            let meta_state = Arc::clone(&state);
+                            let meta_events = engine_events.clone();
+                            let meta_space_id = space_id.clone();
+                            tokio::spawn(async move {
+                                let metadata =
+                                    refresh_session_metadata(&meta_client, &cdp_session).await;
+                                let (url, title, favicon_url) =
+                                    if let Some((url, title, favicon)) = metadata {
+                                        let mut guard = meta_state.lock().await;
+                                        if let Some(session) = guard.sessions.get_mut(&session_id)
+                                            && session.is_live()
+                                        {
+                                            if !url.is_empty() {
+                                                session.url = url.clone();
+                                            }
+                                            if !title.is_empty() {
+                                                session.title = title.clone();
+                                            }
+                                            if favicon.is_some() {
+                                                session.favicon_url = favicon.clone();
+                                            }
+                                            session.loading = false;
+                                            session.updated_at = braid_core::now_ms();
+                                            (
+                                                session.url.clone(),
+                                                session.title.clone(),
+                                                session.favicon_url.clone(),
+                                            )
+                                        } else {
+                                            (url, title, favicon)
+                                        }
+                                    } else {
+                                        (fallback_url, fallback_title, fallback_favicon)
+                                    };
+                                let _ = meta_events.send(EngineEvent::SessionUpdated {
+                                    session_id,
+                                    space_id: meta_space_id,
+                                    url,
+                                    title,
+                                    favicon_url,
+                                    loading: Some(false),
+                                });
                             });
                         }
                     }
@@ -1181,7 +1491,191 @@ impl ChromiumEngine {
                             entry: Box::new(entry),
                         });
                     }
-                    "Page.downloadWillBegin" => {
+                    "Page.javascriptDialogOpening" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let target = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| (session.session_id.clone(), session.url.clone()))
+                        };
+                        let Some((session_id, session_url)) = target else {
+                            continue;
+                        };
+                        let prompt_id = Uuid::now_v7().to_string();
+                        let created_at = braid_core::now_ms();
+                        let Some(prompt) = prompt_from_dialog_event(
+                            prompt_id.clone(),
+                            &session_id,
+                            Some(&session_url),
+                            params,
+                            created_at,
+                        ) else {
+                            continue;
+                        };
+                        {
+                            let mut guard = state.lock().await;
+                            guard.active_prompts.insert(
+                                session_id,
+                                ActivePrompt {
+                                    prompt_id,
+                                    cdp_session_id: cdp_session,
+                                },
+                            );
+                        }
+                        let _ = engine_events.send(EngineEvent::PagePrompt { prompt });
+                    }
+                    "Page.javascriptDialogClosed" => {
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let resolved = {
+                            let mut guard = state.lock().await;
+                            let session_id = guard
+                                .active_prompts
+                                .iter()
+                                .find(|(_, active)| active.cdp_session_id == cdp_session)
+                                .map(|(session_id, _)| session_id.clone());
+                            session_id.and_then(|session_id| {
+                                guard
+                                    .active_prompts
+                                    .remove(&session_id)
+                                    .map(|active| (session_id, active.prompt_id))
+                            })
+                        };
+                        if let Some((session_id, prompt_id)) = resolved {
+                            let _ = engine_events.send(EngineEvent::PagePromptResolved {
+                                session_id,
+                                prompt_id,
+                            });
+                        }
+                    }
+                    "Runtime.consoleAPICalled" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = session_id else {
+                            continue;
+                        };
+                        let level = console_level_from_runtime(
+                            params.get("type").and_then(Value::as_str).unwrap_or("log"),
+                        );
+                        let text = format_console_arguments(params.get("args"));
+                        let frame = params
+                            .get("stackTrace")
+                            .and_then(|trace| trace.get("callFrames"))
+                            .and_then(Value::as_array)
+                            .and_then(|frames| frames.first());
+                        let url = frame
+                            .and_then(|frame| frame.get("url"))
+                            .and_then(Value::as_str)
+                            .filter(|url| !url.is_empty())
+                            .map(str::to_owned);
+                        let line = frame
+                            .and_then(|frame| frame.get("lineNumber"))
+                            .and_then(Value::as_u64)
+                            .and_then(|line| u32::try_from(line).ok());
+                        let column = frame
+                            .and_then(|frame| frame.get("columnNumber"))
+                            .and_then(Value::as_u64)
+                            .and_then(|column| u32::try_from(column).ok());
+                        let entry = BrowserConsoleEntry {
+                            entry_id: Uuid::now_v7().to_string(),
+                            session_id,
+                            level,
+                            text,
+                            url,
+                            line,
+                            column,
+                            timestamp: console_timestamp_ms(params.get("timestamp")),
+                        };
+                        let _ = engine_events.send(EngineEvent::ConsoleEntry(entry));
+                    }
+                    "Log.entryAdded" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(entry) = params.get("entry") else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let session_id = {
+                            let guard = state.lock().await;
+                            guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| session.session_id.clone())
+                        };
+                        let Some(session_id) = session_id else {
+                            continue;
+                        };
+                        let level = console_level_from_log(
+                            entry.get("level").and_then(Value::as_str).unwrap_or("info"),
+                        );
+                        let text = entry
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let url = entry
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .filter(|url| !url.is_empty())
+                            .map(str::to_owned);
+                        let line = entry
+                            .get("lineNumber")
+                            .and_then(Value::as_u64)
+                            .and_then(|line| u32::try_from(line).ok());
+                        let column = entry
+                            .get("columnNumber")
+                            .and_then(Value::as_u64)
+                            .and_then(|column| u32::try_from(column).ok());
+                        let console_entry = BrowserConsoleEntry {
+                            entry_id: Uuid::now_v7().to_string(),
+                            session_id,
+                            level,
+                            text,
+                            url,
+                            line,
+                            column,
+                            timestamp: console_timestamp_ms(entry.get("timestamp")),
+                        };
+                        let _ = engine_events.send(EngineEvent::ConsoleEntry(console_entry));
+                    }
+                    "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
                         let Some(params) = event.params.as_ref() else {
                             continue;
                         };
@@ -1193,24 +1687,16 @@ impl ChromiumEngine {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        if !PolicyEngine::new().is_executable_download(&filename, "") {
-                            continue;
-                        }
-                        let cancel_client = Arc::clone(&client);
-                        let cancel_guid = guid.to_owned();
-                        tokio::spawn(async move {
-                            let _ = cancel_client
-                                .send_command(
-                                    "Browser.cancelDownload",
-                                    json!({ "guid": cancel_guid }),
-                                    None,
-                                )
-                                .await;
-                        });
+                        let url = params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let frame_id = params.get("frameId").and_then(Value::as_str);
                         let cdp_session = event.session_id.clone();
-                        let our_session_id = {
+                        let (our_session_id, download_dir) = {
                             let guard = state.lock().await;
-                            guard
+                            let session_id = guard
                                 .sessions
                                 .values()
                                 .find(|session| {
@@ -1218,32 +1704,185 @@ impl ChromiumEngine {
                                         && cdp_session.as_deref()
                                             == Some(session.cdp_session_id.as_str())
                                 })
-                                .map(|session| session.session_id.clone())
+                                .or_else(|| {
+                                    frame_id.and_then(|fid| {
+                                        guard.sessions.values().find(|session| {
+                                            session.space_id == space_id
+                                                && session.main_frame_id.as_deref() == Some(fid)
+                                                && session.is_live()
+                                        })
+                                    })
+                                })
+                                .or_else(|| {
+                                    guard
+                                        .sessions
+                                        .values()
+                                        .filter(|session| {
+                                            session.space_id == space_id && session.is_live()
+                                        })
+                                        .max_by_key(|session| session.updated_at)
+                                })
+                                .map(|session| session.session_id.clone());
+                            (session_id, guard.download_dirs.get(&space_id).cloned())
                         };
+                        if PolicyEngine::new().is_executable_download(&filename, "") {
+                            if !denied_downloads.insert(guid.to_owned()) {
+                                continue;
+                            }
+                            let cancel_client = Arc::clone(&client);
+                            let cancel_guid = guid.to_owned();
+                            tokio::spawn(async move {
+                                let _ = cancel_client
+                                    .send_command(
+                                        "Browser.cancelDownload",
+                                        json!({ "guid": cancel_guid }),
+                                        None,
+                                    )
+                                    .await;
+                            });
+                            let Some(session_id) = our_session_id else {
+                                continue;
+                            };
+                            let now = braid_core::now_ms();
+                            let _ = engine_events.send(EngineEvent::DownloadDenied {
+                                download: Box::new(BrowserDownload {
+                                    download_id: guid.to_owned(),
+                                    session_id,
+                                    url,
+                                    redirect_origin: None,
+                                    filename,
+                                    mime: String::new(),
+                                    size_bytes: 0,
+                                    total_bytes: None,
+                                    received_bytes: None,
+                                    guid: Some(guid.to_owned()),
+                                    sandbox_path: String::new(),
+                                    status: BrowserDownloadStatus::Denied,
+                                    approval_id: None,
+                                    created_at: now,
+                                    updated_at: now,
+                                }),
+                            });
+                            continue;
+                        }
+                        if denied_downloads.contains(guid) || active_downloads.contains_key(guid) {
+                            continue;
+                        }
                         let Some(session_id) = our_session_id else {
                             continue;
                         };
-                        let now = braid_core::now_ms();
-                        let _ = engine_events.send(EngineEvent::DownloadDenied {
-                            download: Box::new(BrowserDownload {
+                        let safe_name = BrowserSandbox::sanitize_filename(&filename);
+                        let sandbox_path = download_dir
+                            .map(|dir| dir.join(&safe_name).to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        active_downloads.insert(
+                            guid.to_owned(),
+                            TrackedDownload {
+                                download_id: guid.to_owned(),
+                                session_id: session_id.clone(),
+                                guid: guid.to_owned(),
+                                sandbox_path: sandbox_path.clone(),
+                                received_bytes: 0,
+                                total_bytes: None,
+                            },
+                        );
+                        let _ = engine_events.send(EngineEvent::DownloadEvent(
+                            DownloadEvent::DownloadStarted {
                                 download_id: guid.to_owned(),
                                 session_id,
-                                url: params
-                                    .get("url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                redirect_origin: None,
+                                guid: guid.to_owned(),
+                                url,
                                 filename,
                                 mime: String::new(),
-                                size_bytes: 0,
-                                sandbox_path: String::new(),
-                                status: BrowserDownloadStatus::Denied,
-                                approval_id: None,
-                                created_at: now,
-                                updated_at: now,
-                            }),
-                        });
+                                sandbox_path,
+                                total_bytes: None,
+                            },
+                        ));
+                    }
+                    "Browser.downloadProgress" | "Page.downloadProgress" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(guid) = params.get("guid").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let progress_state = params
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("inProgress");
+                        if denied_downloads.contains(guid) {
+                            if matches!(progress_state, "completed" | "canceled") {
+                                denied_downloads.remove(guid);
+                            }
+                            continue;
+                        }
+                        let received = cdp_byte_count(params.get("receivedBytes"));
+                        let total =
+                            cdp_byte_count(params.get("totalBytes")).filter(|bytes| *bytes > 0);
+                        let file_path = params
+                            .get("filePath")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned);
+                        match progress_state {
+                            "completed" => {
+                                let Some(tracked) = active_downloads.remove(guid) else {
+                                    continue;
+                                };
+                                let total_bytes = total.or(tracked.total_bytes);
+                                let byte_size = received
+                                    .filter(|bytes| *bytes > 0)
+                                    .or(total_bytes)
+                                    .unwrap_or(tracked.received_bytes);
+                                let sandbox_path = file_path.or_else(|| {
+                                    (!tracked.sandbox_path.is_empty())
+                                        .then_some(tracked.sandbox_path)
+                                });
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadCompleted {
+                                        download_id: tracked.download_id,
+                                        session_id: tracked.session_id,
+                                        guid: tracked.guid,
+                                        sandbox_path,
+                                        byte_size,
+                                        total_bytes,
+                                    },
+                                ));
+                            }
+                            "canceled" => {
+                                let Some(tracked) = active_downloads.remove(guid) else {
+                                    continue;
+                                };
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadCanceled {
+                                        download_id: tracked.download_id,
+                                        session_id: tracked.session_id,
+                                        guid: tracked.guid,
+                                    },
+                                ));
+                            }
+                            _ => {
+                                let Some(tracked) = active_downloads.get_mut(guid) else {
+                                    continue;
+                                };
+                                if let Some(bytes) = received {
+                                    tracked.received_bytes = bytes;
+                                }
+                                if let Some(bytes) = total {
+                                    tracked.total_bytes = Some(bytes);
+                                }
+                                let _ = engine_events.send(EngineEvent::DownloadEvent(
+                                    DownloadEvent::DownloadProgress {
+                                        download_id: tracked.download_id.clone(),
+                                        session_id: tracked.session_id.clone(),
+                                        guid: tracked.guid.clone(),
+                                        received_bytes: tracked.received_bytes,
+                                        total_bytes: tracked.total_bytes,
+                                    },
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1310,7 +1949,7 @@ impl ChromiumEngine {
             if space.display_mode == BrowserDisplayMode::Headful {
                 return Ok(());
             }
-            let sessions: Vec<(String, String, Option<String>, u32)> = state
+            let sessions: Vec<(String, String, Option<String>, u32, bool)> = state
                 .sessions
                 .values()
                 .filter(|session| session.space_id == space_id && session.is_live())
@@ -1320,6 +1959,7 @@ impl ChromiumEngine {
                         session.url.clone(),
                         session.thread_id.clone(),
                         session.zoom_percent,
+                        session.muted,
                     )
                 })
                 .collect();
@@ -1339,7 +1979,7 @@ impl ChromiumEngine {
             )
             .await?;
         let client = Arc::clone(&runtime.client);
-        for (session_id, url, _, zoom_percent) in saved_sessions {
+        for (session_id, url, _, zoom_percent, muted) in saved_sessions {
             let target_url = if url.is_empty() {
                 "about:blank".to_owned()
             } else {
@@ -1354,13 +1994,24 @@ impl ChromiumEngine {
             } else {
                 None
             };
+            let mute_script_id = if muted {
+                let _ = apply_mute_to_document(&client, &cdp_session_id, true).await;
+                replace_mute_persist_script(&client, &cdp_session_id, None, true)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let mut state = self.state.lock().await;
             if let Some(session) = state.sessions.get_mut(&session_id) {
                 session.target_id = target_id;
                 session.cdp_session_id = cdp_session_id;
+                session.main_frame_id = None;
                 session.url = target_url;
                 session.status = BrowserSessionStatus::Active;
                 session.zoom_script_id = zoom_script_id;
+                session.mute_script_id = mute_script_id;
                 session.updated_at = braid_core::now_ms();
             }
         }
@@ -1387,6 +2038,176 @@ impl ChromiumEngine {
     }
 }
 
+impl ChromiumEngine {
+    async fn capture_snapshot_dom_fallback(
+        &self,
+        space: &SpaceRuntime,
+        session: &SessionRuntime,
+        request: &BrowserSnapshotRequest,
+    ) -> BrowserResult<(BrowserSnapshot, HashMap<String, StoredRef>)> {
+        let max_nodes = request.max_nodes.unwrap_or(200).clamp(1, 1_000);
+        let script = format!(
+            r#"(() => {{
+                const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"],summary';
+                const elements = Array.from(document.querySelectorAll(selector));
+                const nodes = [];
+                let index = 0;
+                for (const element of elements) {{
+                    if (index >= {max_nodes}) break;
+                    const rect = element.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    index += 1;
+                    nodes.push({{
+                        ref: 'e' + index,
+                        role: (element.getAttribute('role') || element.tagName || '').toLowerCase(),
+                        name: (element.getAttribute('aria-label') || element.innerText || element.value || element.placeholder || '').trim().slice(0, 160),
+                        value: typeof element.value === 'string' ? element.value.slice(0, 200) : null,
+                        url: typeof element.href === 'string' ? element.href : null,
+                        x: rect.left + rect.width / 2,
+                        y: rect.top + rect.height / 2,
+                        clip_x: Math.max(0, rect.left + (window.scrollX || 0)),
+                        clip_y: Math.max(0, rect.top + (window.scrollY || 0)),
+                        width: rect.width,
+                        height: rect.height,
+                        disabled: !!element.disabled,
+                    }});
+                }}
+                const text = document.body ? (document.body.innerText || '') : '';
+                return JSON.stringify({{
+                    url: location.href,
+                    title: document.title,
+                    text: text.slice(0, 8192),
+                    text_truncated: text.length > 8192,
+                    nodes,
+                }});
+            }})()"#
+        );
+        let result = space
+            .client
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let raw = result
+            .get("result")
+            .and_then(|value| value.get("value"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BrowserError::Cdp("snapshot script returned no serialized payload".to_owned())
+            })?;
+        let payload: Value = serde_json::from_str(raw)?;
+        let mut nodes = Vec::new();
+        let mut refs = HashMap::new();
+        for item in payload
+            .get("nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let node_ref = item
+                .get("ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let x = item.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = item.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let width = item.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let height = item.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            let clip_x = item
+                .get("clip_x")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| (x - width / 2.0).max(0.0));
+            let clip_y = item
+                .get("clip_y")
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| (y - height / 2.0).max(0.0));
+            refs.insert(
+                node_ref.clone(),
+                StoredRef {
+                    x,
+                    y,
+                    clip_x,
+                    clip_y,
+                    width,
+                    height,
+                },
+            );
+            nodes.push(BrowserSnapshotNode {
+                node_ref,
+                frame_id: session.cdp_session_id.clone(),
+                backend_node_id: None,
+                role: item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                value: item.get("value").and_then(Value::as_str).map(str::to_owned),
+                url: item.get("url").and_then(Value::as_str).map(str::to_owned),
+                x,
+                y,
+                width,
+                height,
+                visible: true,
+                interactive: true,
+                disabled: item
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        let snapshot_id = Uuid::now_v7().to_string();
+        let now = braid_core::now_ms();
+        let url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.url)
+            .to_owned();
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.title)
+            .to_owned();
+        let text_excerpt = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let text_truncated = payload
+            .get("text_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok((
+            BrowserSnapshot {
+                snapshot_id,
+                session_id: session.session_id.clone(),
+                generation: 0,
+                url,
+                title,
+                format: BrowserSnapshotFormat::Combined,
+                node_count: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+                nodes,
+                text_excerpt,
+                text_truncated,
+                screenshot_blob_sha256: None,
+                captured_at: now,
+                diff: None,
+            },
+            refs,
+        ))
+    }
+}
+
 #[async_trait]
 impl BrowserEngine for ChromiumEngine {
     fn name(&self) -> &'static str {
@@ -1403,7 +2224,7 @@ impl BrowserEngine for ChromiumEngine {
             supports_native_browser_window: native_window,
             supports_browser_screencast: true,
             supports_browser_downloads: true,
-            supports_browser_devtools: false,
+            supports_browser_devtools: true,
             supports_cft_download: true,
         }
     }
@@ -1506,13 +2327,20 @@ impl BrowserEngine for ChromiumEngine {
             thread_id: request.thread_id.clone(),
             target_id,
             cdp_session_id,
+            main_frame_id: None,
             url,
             title: String::new(),
+            favicon_url: None,
+            muted: false,
+            loading: false,
+            discarded: false,
             status: BrowserSessionStatus::Active,
             generation: 0,
             snapshot: None,
+            last_error: None,
             zoom_percent: 100,
             zoom_script_id: None,
+            mute_script_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -1585,10 +2413,31 @@ impl BrowserEngine for ChromiumEngine {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            return Err(BrowserError::Cdp(format!(
-                "navigation to `{}` failed: {error_text}",
-                request.url
-            )));
+            let now = braid_core::now_ms();
+            let nav_error = classify_navigation_error(&request.url, error_text, now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.url = request.url.clone();
+                runtime.loading = false;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            return Ok(NavigationOutcome {
+                session: updated_session.clone(),
+                final_url: request.url.clone(),
+                title: updated_session.title,
+                navigation_occurred: false,
+                policy_decision: evaluation.decision,
+                policy_rule_id: evaluation.rule_id,
+                navigation_error: Some(nav_error),
+            });
         }
         let cdp_session_id = session.cdp_session_id.clone();
         let _ = CdpClient::<EngineTransport>::wait_for_event_on(
@@ -1598,9 +2447,10 @@ impl BrowserEngine for ChromiumEngine {
             |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
         )
         .await;
-        let (final_url, title) = refresh_session_metadata(&space.client, &cdp_session_id)
-            .await
-            .unwrap_or_else(|| (request.url.clone(), session.title.clone()));
+        let (final_url, title, favicon_url) =
+            refresh_session_metadata(&space.client, &cdp_session_id)
+                .await
+                .unwrap_or_else(|| (request.url.clone(), session.title.clone(), None));
         let updated_session = {
             let mut state = self.state.lock().await;
             let Some(runtime) = state.sessions.get_mut(session_id) else {
@@ -1613,6 +2463,9 @@ impl BrowserEngine for ChromiumEngine {
             if !title.is_empty() {
                 runtime.title = title.clone();
             }
+            runtime.favicon_url = favicon_url.clone();
+            runtime.loading = false;
+            runtime.last_error = None;
             runtime.status = BrowserSessionStatus::Active;
             runtime.updated_at = braid_core::now_ms();
             runtime.to_browser_session()
@@ -1622,6 +2475,8 @@ impl BrowserEngine for ChromiumEngine {
             space_id: session.space_id.clone(),
             url: final_url.clone(),
             title: updated_session.title.clone(),
+            favicon_url: updated_session.favicon_url.clone(),
+            loading: Some(false),
         });
         Ok(NavigationOutcome {
             session: updated_session,
@@ -1630,6 +2485,7 @@ impl BrowserEngine for ChromiumEngine {
             navigation_occurred: true,
             policy_decision: evaluation.decision,
             policy_rule_id: evaluation.rule_id,
+            navigation_error: None,
         })
     }
 
@@ -1639,126 +2495,32 @@ impl BrowserEngine for ChromiumEngine {
         request: &BrowserSnapshotRequest,
     ) -> BrowserResult<BrowserSnapshot> {
         let (space, session) = self.active_session(session_id).await?;
-        let max_nodes = request.max_nodes.unwrap_or(200).clamp(1, 1_000);
-        let script = format!(
-            r#"(() => {{
-                const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"],summary';
-                const elements = Array.from(document.querySelectorAll(selector));
-                const nodes = [];
-                let index = 0;
-                for (const element of elements) {{
-                    if (index >= {max_nodes}) break;
-                    const rect = element.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0) continue;
-                    index += 1;
-                    nodes.push({{
-                        ref: 'e' + index,
-                        role: (element.getAttribute('role') || element.tagName || '').toLowerCase(),
-                        name: (element.getAttribute('aria-label') || element.innerText || element.value || element.placeholder || '').trim().slice(0, 160),
-                        value: typeof element.value === 'string' ? element.value.slice(0, 200) : null,
-                        url: typeof element.href === 'string' ? element.href : null,
-                        x: rect.left + rect.width / 2,
-                        y: rect.top + rect.height / 2,
-                        width: rect.width,
-                        height: rect.height,
-                        disabled: !!element.disabled,
-                    }});
-                }}
-                const text = document.body ? (document.body.innerText || '') : '';
-                return JSON.stringify({{
-                    url: location.href,
-                    title: document.title,
-                    text: text.slice(0, 8192),
-                    text_truncated: text.length > 8192,
-                    nodes,
-                }});
-            }})()"#
-        );
-        let result = space
-            .client
-            .send_command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": script,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                }),
-                Some(&session.cdp_session_id),
-            )
-            .await?;
-        let raw = result
-            .get("result")
-            .and_then(|value| value.get("value"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                BrowserError::Cdp("snapshot script returned no serialized payload".to_owned())
-            })?;
-        let payload: Value = serde_json::from_str(raw)?;
-        let mut nodes = Vec::new();
-        let mut refs = HashMap::new();
-        for item in payload
-            .get("nodes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let snapshot_request = SnapshotRequest {
+            include_diff: request.include_diff,
+            include_screenshot: false,
+            max_nodes: request.max_nodes,
+        };
+        let mut rich_engine = SnapshotEngine::new(SnapshotConfig::default());
+        let session_browser = session.to_browser_session();
+        let rich = match rich_engine
+            .capture_from_source(self, &session_browser, None, &snapshot_request)
+            .await
         {
-            let node_ref = item
-                .get("ref")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let x = item.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-            let y = item.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-            refs.insert(node_ref.clone(), (x, y));
-            nodes.push(BrowserSnapshotNode {
-                node_ref,
-                frame_id: session.cdp_session_id.clone(),
-                backend_node_id: None,
-                role: item
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                value: item.get("value").and_then(Value::as_str).map(str::to_owned),
-                url: item.get("url").and_then(Value::as_str).map(str::to_owned),
-                x,
-                y,
-                width: item.get("width").and_then(Value::as_f64).unwrap_or(0.0),
-                height: item.get("height").and_then(Value::as_f64).unwrap_or(0.0),
-                visible: true,
-                interactive: true,
-                disabled: item
-                    .get("disabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
-        let snapshot_id = Uuid::now_v7().to_string();
+            Ok(snapshot) if !snapshot.nodes.is_empty() => Some(snapshot),
+            _ => None,
+        };
+        let (mut snapshot, refs) = match rich {
+            Some(mut snapshot) => {
+                let refs = refs_from_snapshot_nodes(&snapshot.nodes);
+                snapshot.generation = 0;
+                (snapshot, refs)
+            }
+            None => {
+                self.capture_snapshot_dom_fallback(&space, &session, request)
+                    .await?
+            }
+        };
         let now = braid_core::now_ms();
-        let url = payload
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(&session.url)
-            .to_owned();
-        let title = payload
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(&session.title)
-            .to_owned();
-        let text_excerpt = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let text_truncated = payload
-            .get("text_truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let generation = {
             let mut state = self.state.lock().await;
             let runtime = state
@@ -1767,29 +2529,29 @@ impl BrowserEngine for ChromiumEngine {
                 .ok_or(BrowserError::SessionClosed)?;
             runtime.generation = runtime.generation.saturating_add(1);
             runtime.snapshot = Some(StoredSnapshot {
-                snapshot_id: snapshot_id.clone(),
-                refs,
+                snapshot_id: snapshot.snapshot_id.clone(),
+                refs: refs.clone(),
             });
-            runtime.url = url.clone();
-            runtime.title = title.clone();
+            if !snapshot.url.is_empty() {
+                runtime.url = snapshot.url.clone();
+            }
+            if !snapshot.title.is_empty() {
+                runtime.title = snapshot.title.clone();
+            }
+            runtime.discarded = false;
             runtime.updated_at = now;
             runtime.generation
         };
-        Ok(BrowserSnapshot {
-            snapshot_id,
-            session_id: session_id.to_owned(),
-            generation,
-            url,
-            title,
-            format: BrowserSnapshotFormat::Combined,
-            node_count: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
-            nodes,
-            text_excerpt,
-            text_truncated,
-            screenshot_blob_sha256: None,
-            captured_at: now,
-            diff: None,
-        })
+        snapshot.generation = generation;
+        snapshot.captured_at = if snapshot.captured_at > 0 {
+            snapshot.captured_at
+        } else {
+            now
+        };
+        if snapshot.session_id.is_empty() {
+            snapshot.session_id = session_id.to_owned();
+        }
+        Ok(snapshot)
     }
 
     async fn act(
@@ -1816,9 +2578,10 @@ impl BrowserEngine for ChromiumEngine {
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.refs.get(&request.node_ref))
-                .copied()
+                .map(|stored| (stored.x, stored.y))
                 .ok_or(BrowserError::StaleSnapshot)
         };
+        let mut action_facts = vec!["executed via CDP".to_owned()];
         let cdp_session = Some(session.cdp_session_id.as_str());
         match request.kind {
             BrowserActionKind::Back => {
@@ -1928,6 +2691,7 @@ impl BrowserEngine for ChromiumEngine {
                         } else {
                             1
                         };
+                        let (button, buttons) = cdp_mouse_button(request.button.as_deref());
                         space
                             .client
                             .send_command(
@@ -1945,7 +2709,8 @@ impl BrowserEngine for ChromiumEngine {
                                         "type": "mousePressed",
                                         "x": x,
                                         "y": y,
-                                        "button": "left",
+                                        "button": button,
+                                        "buttons": buttons,
                                         "clickCount": click_count,
                                     }),
                                     cdp_session,
@@ -1959,7 +2724,8 @@ impl BrowserEngine for ChromiumEngine {
                                         "type": "mouseReleased",
                                         "x": x,
                                         "y": y,
-                                        "button": "left",
+                                        "button": button,
+                                        "buttons": 0,
                                         "clickCount": click_count,
                                     }),
                                     cdp_session,
@@ -1978,6 +2744,12 @@ impl BrowserEngine for ChromiumEngine {
                         let key = request.key.clone().ok_or_else(|| {
                             BrowserError::InvalidRequest("press action requires a key".to_owned())
                         })?;
+                        let modifiers = cdp_key_modifiers(&request.modifiers);
+                        let text = if modifiers & (1 | 2 | 4) == 0 && key.chars().count() == 1 {
+                            key.clone()
+                        } else {
+                            String::new()
+                        };
                         space
                             .client
                             .send_command(
@@ -1985,7 +2757,8 @@ impl BrowserEngine for ChromiumEngine {
                                 json!({
                                     "type": "keyDown",
                                     "key": key,
-                                    "text": if key.chars().count() == 1 { key.clone() } else { String::new() },
+                                    "modifiers": modifiers,
+                                    "text": text,
                                 }),
                                 cdp_session,
                             )
@@ -1994,7 +2767,11 @@ impl BrowserEngine for ChromiumEngine {
                             .client
                             .send_command(
                                 "Input.dispatchKeyEvent",
-                                json!({ "type": "keyUp", "key": key }),
+                                json!({
+                                    "type": "keyUp",
+                                    "key": key,
+                                    "modifiers": modifiers,
+                                }),
                                 cdp_session,
                             )
                             .await?;
@@ -2216,6 +2993,56 @@ impl BrowserEngine for ChromiumEngine {
                     .await;
                 upload_result?;
             }
+            BrowserActionKind::Select => {
+                let (x, y) = resolve_point()?;
+                let script = select_element_script(x, y, &request.select_values);
+                let eval = space
+                    .client
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": script,
+                            "returnByValue": true,
+                            "awaitPromise": false,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                let raw = eval
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        BrowserError::Cdp("select script returned no serialized result".to_owned())
+                    })?;
+                let selected = parse_select_result(raw)?;
+                action_facts.push(format!("selected: {}", selected.join(", ")));
+            }
+            BrowserActionKind::ScriptEvaluate => {
+                let expression = request
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| {
+                        BrowserError::InvalidRequest(
+                            "script_evaluate action requires a script expression in `text`"
+                                .to_owned(),
+                        )
+                    })?;
+                let eval = space
+                    .client
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": expression,
+                            "returnByValue": true,
+                            "awaitPromise": true,
+                        }),
+                        cdp_session,
+                    )
+                    .await?;
+                let summary = format_script_evaluate_result(&eval)?;
+                action_facts.push(format!("script_result: {summary}"));
+            }
             other => {
                 return Err(BrowserError::Unsupported(format!(
                     "action kind {other:?} is not supported by the Chromium act primitive"
@@ -2242,7 +3069,7 @@ impl BrowserEngine for ChromiumEngine {
             input_digest,
             result_status: BrowserActionResult::Ok,
             host_facts: BrowserHostFacts {
-                facts: vec!["executed via CDP".to_owned()],
+                facts: action_facts,
                 final_url: Some(session.url.clone()),
                 origin: (!origin.is_empty()).then_some(origin),
                 navigation_hops: Vec::new(),
@@ -2260,7 +3087,160 @@ impl BrowserEngine for ChromiumEngine {
         Ok(BrowserActResponse {
             action,
             snapshot: None,
+            effects: None,
         })
+    }
+
+    async fn respond_prompt(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        request: &BrowserPromptRespondRequest,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let active = {
+            let state = self.state.lock().await;
+            state.active_prompts.get(session_id).cloned()
+        };
+        if let Some(active) = &active
+            && active.prompt_id != prompt_id
+        {
+            return Err(BrowserError::NotFound(format!(
+                "page prompt `{prompt_id}` is not pending for session `{session_id}`"
+            )));
+        }
+        let mut params = json!({ "accept": request.accept });
+        if let Some(prompt_text) = &request.prompt_text {
+            params["promptText"] = json!(prompt_text);
+        }
+        let cdp_session_id = active
+            .map(|active| active.cdp_session_id)
+            .unwrap_or_else(|| session.cdp_session_id.clone());
+        space
+            .client
+            .send_command("Page.handleJavaScriptDialog", params, Some(&cdp_session_id))
+            .await?;
+        let mut state = self.state.lock().await;
+        if state
+            .active_prompts
+            .get(session_id)
+            .is_some_and(|active| active.prompt_id == prompt_id)
+        {
+            state.active_prompts.remove(session_id);
+        }
+        Ok(())
+    }
+
+    async fn discard_session(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let _ = space
+            .client
+            .send_command(
+                "Page.navigate",
+                json!({ "url": "about:blank" }),
+                Some(&session.cdp_session_id),
+            )
+            .await;
+        let mut state = self.state.lock().await;
+        if let Some(runtime) = state.sessions.get_mut(session_id) {
+            runtime.discarded = true;
+            runtime.snapshot = None;
+            runtime.loading = false;
+            runtime.updated_at = braid_core::now_ms();
+        }
+        state.active_prompts.remove(session_id);
+        Ok(())
+    }
+
+    async fn restore_session(&self, session_id: &str, url: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let target = if url.trim().is_empty() {
+            "about:blank"
+        } else {
+            url
+        };
+        let _ = space
+            .client
+            .send_command(
+                "Page.navigate",
+                json!({ "url": target }),
+                Some(&session.cdp_session_id),
+            )
+            .await;
+        let mut state = self.state.lock().await;
+        if let Some(runtime) = state.sessions.get_mut(session_id) {
+            runtime.discarded = false;
+            runtime.url = target.to_owned();
+            runtime.loading = false;
+            runtime.updated_at = braid_core::now_ms();
+        }
+        Ok(())
+    }
+
+    async fn resolve_ref_point(&self, session_id: &str, node_ref: &str) -> Option<(f64, f64)> {
+        if node_ref.is_empty() {
+            return None;
+        }
+        let state = self.state.lock().await;
+        state
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.refs.get(node_ref))
+            .map(|stored| (stored.x, stored.y))
+    }
+
+    async fn grab_hover(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabHoverRequest,
+    ) -> BrowserResult<BrowserGrabHoverResponse> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab hover coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let raw = evaluate_grab_script(
+            &space.client,
+            &session.cdp_session_id,
+            build_grab_hover_script(request.x, request.y),
+            "grab hover",
+        )
+        .await?;
+        parse_grab_hover_result(&raw)
+    }
+
+    async fn grab_element(
+        &self,
+        session_id: &str,
+        request: &BrowserGrabRequest,
+    ) -> BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab element coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let (space, session) = self.active_session(session_id).await?;
+        let raw = evaluate_grab_script(
+            &space.client,
+            &session.cdp_session_id,
+            build_grab_element_script(request.x, request.y),
+            "grab element",
+        )
+        .await?;
+        let (payload, clip) = parse_grab_element_result(&raw, &session.url, &session.title)?;
+        let png = if request.include_screenshot {
+            match clip {
+                Some(clip) => {
+                    capture_element_clip(&space.client, &session.cdp_session_id, clip).await?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok((payload, png))
     }
 
     async fn screenshot(
@@ -2268,24 +3248,54 @@ impl BrowserEngine for ChromiumEngine {
         session_id: &str,
         request: &BrowserScreenshotRequest,
     ) -> BrowserResult<BrowserScreenshotResponse> {
+        self.screenshot_bytes(session_id, request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn screenshot_bytes(
+        &self,
+        session_id: &str,
+        request: &BrowserScreenshotRequest,
+    ) -> BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
         let (space, session) = self.active_session(session_id).await?;
         if PolicyEngine::new().is_sensitive_host(&session.url) {
             let (width, height) = viewport_dimensions(&space.client, &session.cdp_session_id).await;
-            return Ok(masked_screenshot_response(
+            let (response, bytes) = masked_screenshot_capture(
                 width.unwrap_or(1280),
                 height.unwrap_or(800),
                 request.full_page,
-            ));
+            );
+            return Ok((response, Some(bytes)));
         }
+        let clip = match request
+            .node_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(node_ref) => {
+                let stored = session
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.refs.get(node_ref))
+                    .copied()
+                    .ok_or(BrowserError::StaleSnapshot)?;
+                Some(ScreenshotClip {
+                    x: stored.clip_x.max(0.0),
+                    y: stored.clip_y.max(0.0),
+                    width: stored.width.max(1.0),
+                    height: stored.height.max(1.0),
+                })
+            }
+            None => None,
+        };
+        let params = build_screenshot_params(request.full_page, clip);
         let result = space
             .client
             .send_command(
                 "Page.captureScreenshot",
-                json!({
-                    "format": "png",
-                    "fromSurface": true,
-                    "captureBeyondViewport": request.full_page,
-                }),
+                params,
                 Some(&session.cdp_session_id),
             )
             .await?;
@@ -2294,46 +3304,415 @@ impl BrowserEngine for ChromiumEngine {
         })?;
         let bytes = base64_decode(encoded).map_err(BrowserError::Cdp)?;
         let blob_sha256 = hex::encode(Sha256::digest(&bytes));
-        let mut width = 0u32;
-        let mut height = 0u32;
-        if let Ok(metrics) = space
+        let (width, height) = if let Some(clip) = clip {
+            (
+                clip.width.round().max(1.0) as u32,
+                clip.height.round().max(1.0) as u32,
+            )
+        } else {
+            let mut width = 0u32;
+            let mut height = 0u32;
+            if let Ok(metrics) = space
+                .client
+                .send_command(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await
+            {
+                let viewport = metrics
+                    .get("cssVisualViewport")
+                    .or_else(|| metrics.get("cssLayoutViewport"));
+                if let Some(viewport) = viewport {
+                    width = viewport
+                        .get("clientWidth")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .round() as u32;
+                    height = viewport
+                        .get("clientHeight")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        .round() as u32;
+                }
+            }
+            (width, height)
+        };
+        Ok((
+            BrowserScreenshotResponse {
+                blob_sha256,
+                mime: "image/png".to_owned(),
+                width,
+                height,
+                action: None,
+            },
+            Some(bytes),
+        ))
+    }
+
+    async fn set_viewport(
+        &self,
+        session_id: &str,
+        width: u32,
+        height: u32,
+        dpr_x100: Option<u32>,
+        mobile: bool,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let width = width.clamp(160, 4096);
+        let height = height.clamp(160, 4096);
+        let device_scale_factor = f64::from(dpr_x100.unwrap_or(100).max(1)) / 100.0;
+        space
             .client
             .send_command(
-                "Page.getLayoutMetrics",
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": device_scale_factor,
+                    "mobile": mobile,
+                }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_viewport_override(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.clearDeviceMetricsOverride",
                 json!({}),
                 Some(&session.cdp_session_id),
             )
-            .await
-        {
-            let viewport = metrics
-                .get("cssVisualViewport")
-                .or_else(|| metrics.get("cssLayoutViewport"));
-            if let Some(viewport) = viewport {
-                width = viewport
-                    .get("clientWidth")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .round() as u32;
-                height = viewport
-                    .get("clientHeight")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .round() as u32;
+            .await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": false }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_touch_emulation(&self, session_id: &str, enabled: bool) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": enabled }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_color_scheme(
+        &self,
+        session_id: &str,
+        mode: BrowserAppearanceMode,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let features = match mode {
+            BrowserAppearanceMode::Light => {
+                json!([{ "name": "prefers-color-scheme", "value": "light" }])
             }
+            BrowserAppearanceMode::Dark => {
+                json!([{ "name": "prefers-color-scheme", "value": "dark" }])
+            }
+            BrowserAppearanceMode::System | BrowserAppearanceMode::Unknown => json!([]),
+        };
+        space
+            .client
+            .send_command(
+                "Emulation.setEmulatedMedia",
+                json!({ "features": features }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_user_agent(&self, session_id: &str, user_agent: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": user_agent }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn import_cookies(
+        &self,
+        session_id: &str,
+        cookies: &[BrowserCookieInput],
+    ) -> BrowserResult<()> {
+        if cookies.is_empty() {
+            return Ok(());
         }
-        Ok(BrowserScreenshotResponse {
-            blob_sha256,
-            mime: "image/png".to_owned(),
-            width,
-            height,
-            action: None,
+        let (space, session) = self.active_session(session_id).await?;
+        let payload: Vec<Value> = cookies
+            .iter()
+            .map(crate::cookies::cookie_to_cdp_params)
+            .collect();
+        space
+            .client
+            .send_command(
+                "Network.setCookies",
+                json!({ "cookies": payload }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_cookies(&self, session_id: &str, domain: Option<&str>) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let Some(domain) = domain.map(str::trim).filter(|value| !value.is_empty()) else {
+            space
+                .client
+                .send_command(
+                    "Network.clearBrowserCookies",
+                    json!({}),
+                    Some(&session.cdp_session_id),
+                )
+                .await?;
+            return Ok(());
+        };
+        let result = space
+            .client
+            .send_command(
+                "Network.getCookies",
+                json!({}),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for cookie in cookies {
+            let Some(cookie_domain) = cookie.get("domain").and_then(Value::as_str) else {
+                continue;
+            };
+            if !crate::cookies::cookie_domain_matches(cookie_domain, domain) {
+                continue;
+            }
+            let Some(name) = cookie.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let path = cookie.get("path").and_then(Value::as_str).unwrap_or("/");
+            space
+                .client
+                .send_command(
+                    "Network.deleteCookies",
+                    json!({
+                        "name": name,
+                        "domain": cookie_domain,
+                        "path": path,
+                    }),
+                    Some(&session.cdp_session_id),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn cancel_download(&self, session_id: &str, guid: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let browser_context_id = space
+            .client
+            .send_command(
+                "Target.getTargetInfo",
+                json!({ "targetId": session.target_id }),
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/targetInfo/browserContextId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            });
+        let params = match browser_context_id {
+            Some(browser_context_id) => json!({
+                "guid": guid,
+                "browserContextId": browser_context_id,
+            }),
+            None => json!({ "guid": guid }),
+        };
+        space
+            .client
+            .send_command("Browser.cancelDownload", params, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn stop_loading(&self, session_id: &str) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command("Page.stopLoading", json!({}), Some(&session.cdp_session_id))
+            .await?;
+        let updated = {
+            let mut state = self.state.lock().await;
+            if let Some(runtime) = state.sessions.get_mut(session_id)
+                && runtime.is_live()
+            {
+                runtime.loading = false;
+                runtime.updated_at = braid_core::now_ms();
+                Some((
+                    runtime.url.clone(),
+                    runtime.title.clone(),
+                    runtime.favicon_url.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((url, title, favicon_url)) = updated {
+            let _ = self.events.send(EngineEvent::SessionUpdated {
+                session_id: session_id.to_owned(),
+                space_id: session.space_id,
+                url,
+                title,
+                favicon_url,
+                loading: Some(false),
+            });
+        }
+        Ok(())
+    }
+
+    async fn reload_with_options(
+        &self,
+        session_id: &str,
+        ignore_cache: bool,
+    ) -> BrowserResult<BrowserNavigateResponse> {
+        let (space, session) = self.active_session(session_id).await?;
+        let mut events = space.client.subscribe_events();
+        space
+            .client
+            .send_command(
+                "Page.reload",
+                json!({ "ignoreCache": ignore_cache }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        let cdp_session_id = session.cdp_session_id.clone();
+        let _ = CdpClient::<EngineTransport>::wait_for_event_on(
+            &mut events,
+            "Page.loadEventFired",
+            LOAD_EVENT_TIMEOUT,
+            |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
+        )
+        .await;
+        let (final_url, title, favicon_url) =
+            refresh_session_metadata(&space.client, &cdp_session_id)
+                .await
+                .unwrap_or_else(|| {
+                    (
+                        session.url.clone(),
+                        session.title.clone(),
+                        session.favicon_url.clone(),
+                    )
+                });
+        let updated_session = {
+            let mut state = self.state.lock().await;
+            let Some(runtime) = state.sessions.get_mut(session_id) else {
+                return Err(BrowserError::SessionClosed);
+            };
+            if !runtime.is_live() {
+                return Err(BrowserError::SessionClosed);
+            }
+            if !final_url.is_empty() {
+                runtime.url = final_url.clone();
+            }
+            if !title.is_empty() {
+                runtime.title = title.clone();
+            }
+            if favicon_url.is_some() {
+                runtime.favicon_url = favicon_url.clone();
+            }
+            runtime.loading = false;
+            runtime.last_error = None;
+            runtime.updated_at = braid_core::now_ms();
+            runtime.to_browser_session()
+        };
+        let _ = self.events.send(EngineEvent::SessionUpdated {
+            session_id: session_id.to_owned(),
+            space_id: session.space_id,
+            url: updated_session.url.clone(),
+            title: updated_session.title.clone(),
+            favicon_url: updated_session.favicon_url.clone(),
+            loading: Some(false),
+        });
+        Ok(BrowserNavigateResponse {
+            session: updated_session,
+            snapshot: None,
+            navigation_error: None,
         })
+    }
+
+    async fn set_muted(&self, session_id: &str, muted: bool) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        let _ = apply_mute_to_document(&space.client, &session.cdp_session_id, muted).await;
+        let new_script_id = replace_mute_persist_script(
+            &space.client,
+            &session.cdp_session_id,
+            session.mute_script_id.as_deref(),
+            muted,
+        )
+        .await
+        .ok()
+        .flatten();
+        let mut state = self.state.lock().await;
+        let runtime = state
+            .sessions
+            .get_mut(session_id)
+            .ok_or(BrowserError::SessionClosed)?;
+        runtime.muted = muted;
+        runtime.mute_script_id = new_script_id;
+        runtime.updated_at = braid_core::now_ms();
+        Ok(())
+    }
+
+    async fn set_ignore_certificate_errors(
+        &self,
+        session_id: &str,
+        ignore: bool,
+    ) -> BrowserResult<()> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": ignore }),
+                Some(&session.cdp_session_id),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn set_download_behavior(&self, space_id: &str, directory: &Path) -> BrowserResult<()> {
         ensure_private_dir_sync(directory)?;
         let space = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state
+                .download_dirs
+                .insert(space_id.to_owned(), directory.to_path_buf());
             state.spaces.get(space_id).cloned().ok_or_else(|| {
                 BrowserError::NotFound(format!("running browser space `{space_id}`"))
             })?
@@ -2373,35 +3752,30 @@ impl BrowserEngine for ChromiumEngine {
                 )
                 .await;
         }
-        // An explicit Retina DPR treats max_width/max_height as CSS viewport dimensions: scale
-        // the emulated device metrics and the capture cap so header and JPEG match physical
-        // pixels. The default dpr_x100=100 keeps the existing UI streaming path unchanged.
+        // Always apply device metrics override so the emulated viewport matches the client
+        // panel dimensions regardless of whether DPR is 1x or Retina.
         let dpr_scale = f64::from(config.dpr_x100) / 100.0;
-        let (capture_width, capture_height) = if config.dpr_x100 > 100 {
-            let _ = space
-                .client
-                .send_command(
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": config.max_width,
-                        "height": config.max_height,
-                        "deviceScaleFactor": dpr_scale,
-                        "mobile": false,
-                    }),
-                    Some(&session.cdp_session_id),
-                )
-                .await;
-            (
-                (f64::from(config.max_width) * dpr_scale)
-                    .round()
-                    .clamp(1.0, f64::from(u32::MAX)) as u32,
-                (f64::from(config.max_height) * dpr_scale)
-                    .round()
-                    .clamp(1.0, f64::from(u32::MAX)) as u32,
+        let _ = space
+            .client
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": config.max_width,
+                    "height": config.max_height,
+                    "deviceScaleFactor": dpr_scale,
+                    "mobile": false,
+                }),
+                Some(&session.cdp_session_id),
             )
-        } else {
-            (config.max_width, config.max_height)
-        };
+            .await;
+        let (capture_width, capture_height) = (
+            (f64::from(config.max_width) * dpr_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32,
+            (f64::from(config.max_height) * dpr_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32,
+        );
         let every_nth_frame = (60 / config.max_fps).max(1);
         let result = space
             .client
@@ -2561,17 +3935,36 @@ impl BrowserEngine for ChromiumEngine {
                 json!({}),
                 Some(&session.cdp_session_id),
             )
-            .await?;
-        let index = history
-            .get("currentIndex")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let entry_count = history
-            .get("entries")
-            .and_then(Value::as_array)
-            .map_or(0, |entries| entries.len() as i64);
-        Ok((index > 0, index + 1 < entry_count, session.zoom_percent))
+            .await;
+        navigation_state_from_cdp(history, session.zoom_percent)
     }
+}
+
+/// Derive back/forward availability from a CDP navigation history response.
+///
+/// Chromium's error page (for example `ERR_CONNECTION_REFUSED`) leaves the target detached from
+/// an active page, so `Page.getNavigationHistory` fails with `-32000 Not attached to an active
+/// page`. Treat that state as empty history instead of surfacing an HTTP 500 to the workbench.
+fn navigation_state_from_cdp(
+    history: BrowserResult<Value>,
+    zoom_percent: u32,
+) -> BrowserResult<(bool, bool, u32)> {
+    let history = match history {
+        Ok(history) => history,
+        Err(BrowserError::Cdp(message)) if message.contains("Not attached to an active page") => {
+            return Ok((false, false, zoom_percent));
+        }
+        Err(error) => return Err(error),
+    };
+    let index = history
+        .get("currentIndex")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let entry_count = history
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| entries.len() as i64);
+    Ok((index > 0, index + 1 < entry_count, zoom_percent))
 }
 
 impl ChromiumEngine {
@@ -2650,6 +4043,277 @@ impl ChromiumEngine {
     }
 }
 
+fn refs_from_snapshot_nodes(nodes: &[BrowserSnapshotNode]) -> HashMap<String, StoredRef> {
+    let mut refs = HashMap::new();
+    for node in nodes {
+        let width = node.width.max(0.0);
+        let height = node.height.max(0.0);
+        refs.insert(
+            node.node_ref.clone(),
+            StoredRef {
+                x: node.x + width / 2.0,
+                y: node.y + height / 2.0,
+                clip_x: node.x.max(0.0),
+                clip_y: node.y.max(0.0),
+                width,
+                height,
+            },
+        );
+    }
+    refs
+}
+
+#[async_trait]
+impl SnapshotCdpSource for ChromiumEngine {
+    async fn get_full_ax_tree(&self, session_id: &str) -> BrowserResult<Value> {
+        let (space, session) = self.active_session(session_id).await?;
+        space
+            .client
+            .send_command(
+                "Accessibility.getFullAXTree",
+                json!({ "depth": -1 }),
+                Some(&session.cdp_session_id),
+            )
+            .await
+    }
+
+    async fn capture_dom_snapshot(&self, session_id: &str) -> BrowserResult<Value> {
+        let (space, session) = self.active_session(session_id).await?;
+        capture_dom_snapshot_cdp(&space.client, &session.cdp_session_id).await
+    }
+
+    async fn collect_oopif_frames(
+        &self,
+        session_id: &str,
+    ) -> BrowserResult<Vec<OopifFrameCapture>> {
+        let (space, session) = self.active_session(session_id).await?;
+        let targets = space
+            .client
+            .send_command("Target.getTargets", json!({}), None)
+            .await
+            .unwrap_or(Value::Null);
+        let mut frames = Vec::new();
+        for info in targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if frames.len() >= 8 {
+                break;
+            }
+            let target_type = info.get("type").and_then(Value::as_str).unwrap_or_default();
+            if target_type != "iframe" {
+                continue;
+            }
+            let url = info.get("url").and_then(Value::as_str).unwrap_or_default();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(attach) = space
+                .client
+                .send_command(
+                    "Target.attachToTarget",
+                    json!({ "targetId": target_id, "flatten": true }),
+                    None,
+                )
+                .await
+            else {
+                continue;
+            };
+            let Some(cdp_session_id) = attach.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let ax_tree = space
+                .client
+                .send_command(
+                    "Accessibility.getFullAXTree",
+                    json!({ "depth": -1 }),
+                    Some(cdp_session_id),
+                )
+                .await
+                .unwrap_or(Value::Null);
+            let dom_snapshot = capture_dom_snapshot_cdp(&space.client, cdp_session_id)
+                .await
+                .ok();
+            let _ = space
+                .client
+                .send_command(
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": cdp_session_id }),
+                    None,
+                )
+                .await;
+            let origin = url::Url::parse(url)
+                .ok()
+                .and_then(|parsed| {
+                    let host = parsed.host_str()?;
+                    Some(match parsed.port() {
+                        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+                        None => format!("{}://{}", parsed.scheme(), host),
+                    })
+                })
+                .unwrap_or_default();
+            let _ = &session;
+            frames.push(OopifFrameCapture {
+                frame_id: target_id.to_owned(),
+                origin,
+                url: Some(url.to_owned()),
+                ax_tree,
+                dom_snapshot,
+            });
+        }
+        Ok(frames)
+    }
+}
+
+fn flatten_dom_nodes(node: &Value, nodes: &mut Vec<Value>, element_refs: &mut Vec<(usize, i64)>) {
+    if node.is_null() {
+        return;
+    }
+    let mut inserted_index = None;
+    let backend = node
+        .get("backendNodeId")
+        .and_then(Value::as_i64)
+        .or_else(|| node.get("backendDOMNodeId").and_then(Value::as_i64));
+    if let Some(backend) = backend {
+        let node_name = node
+            .get("nodeName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let node_value = node
+            .get("nodeValue")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let attributes = node.get("attributes").cloned().unwrap_or_else(|| json!([]));
+        let index = nodes.len();
+        nodes.push(json!({
+            "nodeName": node_name,
+            "nodeValue": node_value,
+            "backendNodeId": backend,
+            "attributes": attributes,
+        }));
+        inserted_index = Some(index);
+        let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
+        if node_type == 1 || node_type == 0 {
+            element_refs.push((index, backend));
+        }
+    }
+    let _ = inserted_index;
+    for key in ["children", "shadowRoots"] {
+        if let Some(children) = node.get(key).and_then(Value::as_array) {
+            for child in children {
+                flatten_dom_nodes(child, nodes, element_refs);
+            }
+        }
+    }
+    if let Some(document_node) = node.get("contentDocument").filter(|value| !value.is_null()) {
+        flatten_dom_nodes(document_node, nodes, element_refs);
+    }
+    if let Some(template) = node.get("templateContent").filter(|value| !value.is_null()) {
+        flatten_dom_nodes(template, nodes, element_refs);
+    }
+}
+
+async fn capture_dom_snapshot_cdp(
+    client: &EngineClient,
+    cdp_session_id: &str,
+) -> BrowserResult<Value> {
+    let document = client
+        .send_command(
+            "DOM.getDocument",
+            json!({ "depth": -1, "pierce": true }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    let root = document.get("root").cloned().unwrap_or(Value::Null);
+    let mut nodes = Vec::new();
+    let mut element_refs = Vec::new();
+    flatten_dom_nodes(&root, &mut nodes, &mut element_refs);
+    let mut node_indices = Vec::new();
+    let mut bounds = Vec::new();
+    let mut texts = Vec::new();
+    for (node_index, backend_node_id) in element_refs.into_iter().take(400) {
+        let Ok(box_model) = client
+            .send_command(
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": backend_node_id }),
+                Some(cdp_session_id),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(quad) = box_model
+            .get("model")
+            .and_then(|model| model.get("content"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let coordinates: Vec<f64> = quad.iter().filter_map(Value::as_f64).collect();
+        if coordinates.len() < 8 {
+            continue;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pair in coordinates.chunks_exact(2) {
+            min_x = min_x.min(pair[0]);
+            min_y = min_y.min(pair[1]);
+            max_x = max_x.max(pair[0]);
+            max_y = max_y.max(pair[1]);
+        }
+        let width = (max_x - min_x).max(0.0);
+        let height = (max_y - min_y).max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        node_indices.push(node_index);
+        bounds.push(json!([min_x, min_y, width, height]));
+        texts.push(json!(""));
+    }
+    let document_url = root
+        .get("documentURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let title = client
+        .send_command(
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+            Some(cdp_session_id),
+        )
+        .await
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "strings": [],
+        "documents": [{
+            "documentURL": document_url,
+            "title": title,
+            "nodes": nodes,
+            "layout": {
+                "nodeIndex": node_indices,
+                "bounds": bounds,
+                "text": texts,
+            },
+        }],
+    }))
+}
+
 /// Keep the unused import visible in the public contract for Wave 1 navigation results.
 pub type ChromiumNavigateResponse = BrowserNavigateResponse;
 
@@ -2672,8 +4336,10 @@ async fn enable_session_domains(client: &EngineClient, cdp_session_id: &str) {
     for domain in [
         "Page.enable",
         "Runtime.enable",
+        "Log.enable",
         "Network.enable",
         "DOM.enable",
+        "Accessibility.enable",
     ] {
         let _ = client
             .send_command(domain, json!({}), Some(cdp_session_id))
@@ -2901,15 +4567,155 @@ async fn viewport_dimensions(
     (width, height)
 }
 
+/// Maximum byte length accepted for a session favicon URL.
+const MAX_FAVICON_URL_BYTES: usize = 2048;
+
+/// Validate and bound a page favicon URL discovered in DOM `<link rel*="icon">`.
+///
+/// Accepts only `http(s):` URLs or small safe `data:image/` payloads up to 2048 bytes.
+fn sanitize_favicon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_FAVICON_URL_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return matches!(parsed.scheme(), "http" | "https").then(|| trimmed.to_owned());
+    }
+    if let Some(rest) = lowered.strip_prefix("data:image/") {
+        let (meta, _) = rest.split_once(',')?;
+        let mime_subtype = meta.split(';').next()?.trim();
+        let safe_raster = matches!(
+            mime_subtype,
+            "png"
+                | "x-icon"
+                | "vnd.microsoft.icon"
+                | "jpeg"
+                | "jpg"
+                | "webp"
+                | "gif"
+                | "avif"
+                | "bmp"
+        );
+        if safe_raster {
+            return Some(trimmed.to_owned());
+        }
+        if mime_subtype == "svg+xml"
+            && !lowered.contains("<script")
+            && !lowered.contains("javascript:")
+            && !lowered.contains("foreignobject")
+            && !lowered.contains("onload=")
+            && !lowered.contains("onerror=")
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Build the JS that mutes or unmutes all `<audio>` and `<video>` elements in the document.
+fn apply_mute_script(muted: bool) -> String {
+    let flag = if muted { "true" } else { "false" };
+    format!(
+        "(() => {{ \
+            const muted = {flag}; \
+            window.__braidMuted = muted; \
+            for (const el of document.querySelectorAll('audio, video')) {{ \
+                try {{ el.muted = muted; }} catch (_) {{}} \
+            }} \
+        }})()"
+    )
+}
+
+/// Build the new-document script that keeps `<audio>`/`<video>` elements muted across navigation.
+fn mute_persist_script() -> String {
+    "(() => { \
+        window.__braidMuted = true; \
+        const muteAll = (root) => { \
+            if (!root || typeof root.querySelectorAll !== 'function') return; \
+            for (const el of root.querySelectorAll('audio, video')) { \
+                try { el.muted = true; } catch (_) {} \
+            } \
+        }; \
+        const start = () => { \
+            muteAll(document); \
+            if (typeof MutationObserver === 'function' && document.documentElement) { \
+                new MutationObserver(() => { if (window.__braidMuted) muteAll(document); }) \
+                    .observe(document.documentElement, { childList: true, subtree: true }); \
+            } \
+        }; \
+        if (document.readyState === 'loading') { \
+            document.addEventListener('DOMContentLoaded', start, { once: true }); \
+        } else { \
+            start(); \
+        } \
+    })();"
+        .to_owned()
+}
+
+async fn apply_mute_to_document(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    muted: bool,
+) -> BrowserResult<()> {
+    client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": apply_mute_script(muted),
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn replace_mute_persist_script(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    previous_script_id: Option<&str>,
+    muted: bool,
+) -> BrowserResult<Option<String>> {
+    if let Some(identifier) = previous_script_id {
+        let _ = client
+            .send_command(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+                Some(cdp_session_id),
+            )
+            .await;
+    }
+    if !muted {
+        return Ok(None);
+    }
+    let result = client
+        .send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": mute_persist_script() }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    Ok(result
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 async fn refresh_session_metadata(
     client: &EngineClient,
     cdp_session_id: &str,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<String>)> {
     let result = client
         .send_command(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify({url: location.href, title: document.title})",
+                "expression": "(() => { const icon = document.querySelector('link[rel~=\"icon\"], link[rel*=\"icon\"]'); const href = icon && typeof icon.href === 'string' ? icon.href : ''; return JSON.stringify({ url: location.href, title: document.title, favicon_url: href || null }); })()",
                 "returnByValue": true,
             }),
             Some(cdp_session_id),
@@ -2924,7 +4730,11 @@ async fn refresh_session_metadata(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Some((url, title))
+    let favicon_url = parsed
+        .get("favicon_url")
+        .and_then(Value::as_str)
+        .and_then(sanitize_favicon_url);
+    Some((url, title, favicon_url))
 }
 
 fn restrict_file_permissions(path: &Path) {
@@ -3344,6 +5154,41 @@ mod pipe_fd_tests {
 }
 
 #[cfg(test)]
+mod navigation_state_tests {
+    use super::*;
+
+    #[test]
+    fn navigation_state_from_cdp_tolerates_detached_error_page() {
+        assert_eq!(
+            navigation_state_from_cdp(
+                Err(BrowserError::Cdp(
+                    "Page.getNavigationHistory failed (-32000): Not attached to an active page"
+                        .to_owned(),
+                )),
+                125,
+            )
+            .expect("detached error page yields empty history"),
+            (false, false, 125)
+        );
+        assert_eq!(
+            navigation_state_from_cdp(
+                Ok(json!({
+                    "currentIndex": 1,
+                    "entries": [{ "id": 1 }, { "id": 2 }, { "id": 3 }],
+                })),
+                150,
+            )
+            .expect("history derived"),
+            (true, true, 150)
+        );
+        assert!(matches!(
+            navigation_state_from_cdp(Err(BrowserError::Cdp("other".to_owned())), 100),
+            Err(BrowserError::Cdp(_))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod find_and_zoom_script_tests {
     use super::*;
 
@@ -3383,5 +5228,382 @@ mod find_and_zoom_script_tests {
         assert!(persist.contains("setProperty('zoom', '1.25')"));
         assert!(persist.contains("DOMContentLoaded"));
         assert!(persist.contains("apply();"));
+    }
+
+    #[test]
+    fn sanitize_favicon_url_allows_http_and_safe_small_data_images_only() {
+        assert_eq!(
+            sanitize_favicon_url("https://example.com/favicon.ico").as_deref(),
+            Some("https://example.com/favicon.ico")
+        );
+        assert_eq!(
+            sanitize_favicon_url("http://127.0.0.1:3000/icon.png").as_deref(),
+            Some("http://127.0.0.1:3000/icon.png")
+        );
+        assert_eq!(
+            sanitize_favicon_url("data:image/png;base64,iVBORw0KGgo=").as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(sanitize_favicon_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_favicon_url("file:///etc/passwd"), None);
+        assert_eq!(
+            sanitize_favicon_url("data:text/html,<script>1</script>"),
+            None
+        );
+        assert_eq!(
+            sanitize_favicon_url("data:image/svg+xml,<svg onload=alert(1)><script></script></svg>"),
+            None
+        );
+        let oversized = format!("https://example.com/{}", "a".repeat(2100));
+        assert_eq!(sanitize_favicon_url(&oversized), None);
+    }
+
+    #[test]
+    fn mute_scripts_toggle_audio_and_video_elements() {
+        assert!(apply_mute_script(true).contains("const muted = true;"));
+        assert!(apply_mute_script(false).contains("const muted = false;"));
+        assert!(apply_mute_script(true).contains("audio, video"));
+        assert!(mute_persist_script().contains("MutationObserver"));
+    }
+}
+
+/// Maximum serialized byte length retained for one `ScriptEvaluate` result.
+const MAX_SCRIPT_RESULT_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenshotClip {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Map a wire mouse button name to CDP `(button, buttons)` values.
+pub(crate) fn cdp_mouse_button(button: Option<&str>) -> (&'static str, u32) {
+    match button
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("right") => ("right", 2),
+        Some("middle") => ("middle", 4),
+        _ => ("left", 1),
+    }
+}
+
+/// Map wire keyboard modifier names into the CDP `Input.dispatchKeyEvent.modifiers` bitmask.
+pub(crate) fn cdp_key_modifiers(modifiers: &[String]) -> u32 {
+    let mut mask = 0u32;
+    for modifier in modifiers {
+        match modifier.trim().to_ascii_lowercase().as_str() {
+            "alt" | "option" => mask |= 1,
+            "ctrl" | "control" => mask |= 2,
+            "meta" | "cmd" | "command" => mask |= 4,
+            "shift" => mask |= 8,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Evaluate one read-only grab script in the page and return its serialized JSON string.
+async fn evaluate_grab_script(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    script: String,
+    label: &str,
+) -> BrowserResult<String> {
+    let result = client
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": script,
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Some(cdp_session_id),
+        )
+        .await?;
+    result
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| BrowserError::Cdp(format!("{label} script returned no serialized result")))
+}
+
+/// Capture a PNG clipped to the grabbed element's page-space rectangle.
+async fn capture_element_clip(
+    client: &EngineClient,
+    cdp_session_id: &str,
+    clip: GrabElementClip,
+) -> BrowserResult<Option<Vec<u8>>> {
+    let params = build_screenshot_params(
+        true,
+        Some(ScreenshotClip {
+            x: clip.x,
+            y: clip.y,
+            width: clip.width,
+            height: clip.height,
+        }),
+    );
+    let result = client
+        .send_command("Page.captureScreenshot", params, Some(cdp_session_id))
+        .await?;
+    let encoded = result
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Cdp("Page.captureScreenshot returned no data".to_owned()))?;
+    Ok(Some(base64_decode(encoded).map_err(BrowserError::Cdp)?))
+}
+
+/// Build the parameter object for `Page.captureScreenshot`.
+fn build_screenshot_params(full_page: bool, clip: Option<ScreenshotClip>) -> Value {
+    let mut params = json!({
+        "format": "png",
+        "fromSurface": true,
+        "captureBeyondViewport": full_page,
+    });
+    if let Some(clip) = clip
+        && let Some(object) = params.as_object_mut()
+    {
+        object.insert(
+            "clip".to_owned(),
+            json!({
+                "x": clip.x,
+                "y": clip.y,
+                "width": clip.width,
+                "height": clip.height,
+                "scale": 1,
+            }),
+        );
+    }
+    params
+}
+
+/// Build the JS evaluated to select matching options on a `<select>` element at `(x, y)`.
+fn select_element_script(x: f64, y: f64, values: &[String]) -> String {
+    let values_json = serde_json::to_string(values).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        r#"(() => {{
+            const x = {x};
+            const y = {y};
+            const values = {values_json};
+            const target = document.elementFromPoint(x, y);
+            const select = target && (target.tagName === 'SELECT' ? target : target.closest('select'));
+            if (!select) {{
+                return JSON.stringify({{ ok: false, error: 'no <select> element at target point' }});
+            }}
+            const wanted = new Set(values);
+            let matched = 0;
+            for (const option of Array.from(select.options)) {{
+                const hit = wanted.has(option.value) || wanted.has(option.text);
+                if (select.multiple) {{
+                    option.selected = hit;
+                    if (hit) matched += 1;
+                }} else if (hit && matched === 0) {{
+                    option.selected = true;
+                    matched += 1;
+                }} else {{
+                    option.selected = false;
+                }}
+            }}
+            if (matched === 0 && values.length > 0) {{
+                return JSON.stringify({{ ok: false, error: 'no matching <option> found' }});
+            }}
+            select.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            const selected = Array.from(select.selectedOptions).map(o => o.value);
+            return JSON.stringify({{ ok: true, selected }});
+        }})()"#
+    )
+}
+
+fn parse_select_result(raw: &str) -> BrowserResult<Vec<String>> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|error| {
+        BrowserError::Cdp(format!("select script returned invalid JSON: {error}"))
+    })?;
+    if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let message = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("select action failed");
+        return Err(BrowserError::InvalidRequest(message.to_owned()));
+    }
+    let selected = parsed
+        .get("selected")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(selected)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Format a CDP `Runtime.evaluate` payload into a bounded string, surfacing JS exceptions as errors.
+fn format_script_evaluate_result(eval: &Value) -> BrowserResult<String> {
+    if let Some(exception) = eval.get("exceptionDetails") {
+        let detail = exception
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| exception.get("text").and_then(Value::as_str))
+            .unwrap_or("uncaught script exception");
+        return Err(BrowserError::Cdp(format!(
+            "script evaluation failed: {}",
+            truncate_utf8_bytes(detail, 1024)
+        )));
+    }
+    let serialized = if let Some(value) = eval.pointer("/result/value") {
+        serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
+    } else if let Some(description) = eval.pointer("/result/description").and_then(Value::as_str) {
+        description.to_owned()
+    } else if let Some(kind) = eval.pointer("/result/type").and_then(Value::as_str) {
+        kind.to_owned()
+    } else {
+        "undefined".to_owned()
+    };
+    Ok(truncate_utf8_bytes(&serialized, MAX_SCRIPT_RESULT_BYTES))
+}
+
+#[cfg(test)]
+mod input_and_action_helper_tests {
+    use super::*;
+
+    #[test]
+    fn mouse_button_mapping_covers_left_right_middle_and_defaults() {
+        let cases = [
+            (None, ("left", 1)),
+            (Some(""), ("left", 1)),
+            (Some("left"), ("left", 1)),
+            (Some("LEFT"), ("left", 1)),
+            (Some("right"), ("right", 2)),
+            (Some(" Right "), ("right", 2)),
+            (Some("middle"), ("middle", 4)),
+            (Some("MIDDLE"), ("middle", 4)),
+            (Some("unknown"), ("left", 1)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(cdp_mouse_button(input), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn key_modifiers_bitmask_covers_single_combined_and_aliases() {
+        let cases: &[(&[&str], u32)] = &[
+            (&[], 0),
+            (&["alt"], 1),
+            (&["Option"], 1),
+            (&["ctrl"], 2),
+            (&["Control"], 2),
+            (&["meta"], 4),
+            (&["cmd"], 4),
+            (&["Command"], 4),
+            (&["shift"], 8),
+            (&["ctrl", "shift"], 2 | 8),
+            (&["Meta", "Alt", "Shift", "Control"], 1 | 2 | 4 | 8),
+            (&["CMD", "cmd", "unknown", " Shift "], 4 | 8),
+        ];
+        for (input, expected) in cases {
+            let owned: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(cdp_key_modifiers(&owned), *expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn screenshot_params_include_clip_when_element_bounds_supplied() {
+        let viewport = build_screenshot_params(false, None);
+        assert_eq!(viewport["format"], json!("png"));
+        assert_eq!(viewport["captureBeyondViewport"], json!(false));
+        assert!(viewport.get("clip").is_none());
+
+        let clipped = build_screenshot_params(
+            true,
+            Some(ScreenshotClip {
+                x: 12.0,
+                y: 24.0,
+                width: 120.0,
+                height: 40.0,
+            }),
+        );
+        assert_eq!(clipped["captureBeyondViewport"], json!(true));
+        assert_eq!(
+            clipped["clip"],
+            json!({
+                "x": 12.0,
+                "y": 24.0,
+                "width": 120.0,
+                "height": 40.0,
+                "scale": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn select_script_and_result_parser_handle_success_and_errors() {
+        let script = select_element_script(50.0, 80.0, &["us".to_owned(), "cn".to_owned()]);
+        assert!(script.contains(r#"const values = ["us","cn"];"#));
+        assert!(script.contains("new Event('input'"));
+        assert!(script.contains("new Event('change'"));
+
+        assert_eq!(
+            parse_select_result(r#"{"ok":true,"selected":["us"]}"#).unwrap(),
+            vec!["us".to_owned()]
+        );
+        assert!(matches!(
+            parse_select_result(r#"{"ok":false,"error":"no <select> element at target point"}"#),
+            Err(BrowserError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            parse_select_result("not-json"),
+            Err(BrowserError::Cdp(_))
+        ));
+    }
+
+    #[test]
+    fn script_evaluate_formatter_serializes_truncates_and_surfaces_exceptions() {
+        assert_eq!(
+            format_script_evaluate_result(&json!({
+                "result": { "type": "object", "value": { "sum": 42 } }
+            }))
+            .unwrap(),
+            r#"{"sum":42}"#
+        );
+        assert_eq!(
+            format_script_evaluate_result(&json!({ "result": { "type": "undefined" } })).unwrap(),
+            "undefined"
+        );
+        let err = format_script_evaluate_result(&json!({
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": { "description": "ReferenceError: boom is not defined" }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(err, BrowserError::Cdp(ref msg) if msg.contains("ReferenceError")),
+            "unexpected error: {err:?}"
+        );
+
+        // Multi-byte UTF-8 truncation must never panic or exceed 8192 bytes.
+        let huge = "你".repeat(4000);
+        let truncated = format_script_evaluate_result(&json!({
+            "result": { "type": "string", "value": huge }
+        }))
+        .unwrap();
+        assert!(truncated.len() <= MAX_SCRIPT_RESULT_BYTES);
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 }

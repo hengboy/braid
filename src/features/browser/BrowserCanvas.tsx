@@ -1,10 +1,12 @@
 import type {
+  BrowserAgentCursorState,
   BrowserSessionStream,
   BrowserStreamStatus,
   ScreencastFrame,
 } from "@braid/client-runtime";
 import type {
   BrowserDownloadProgress,
+  BrowserGrabHoverResponse,
   BrowserRuntimeStatusResponse,
   BrowserSession,
 } from "@braid/protocol-ts";
@@ -33,8 +35,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import type { BrowserControlMode } from "./BrowserToolbar";
+import type { BrowserAnnotation } from "./annotate/annotations/annotation-model";
+import { BrowserAnnotateOverlay } from "./annotate/annotations/BrowserAnnotateOverlay";
+import { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
+import type { BrowserAiMode, BrowserControlMode } from "./BrowserToolbar";
+import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
 export type BrowserCanvasProps = {
   stream: BrowserSessionStream | null;
@@ -49,9 +56,39 @@ export type BrowserCanvasProps = {
   nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
   onReturnControl: () => void;
-  agentActivity?: string;
+  onImplicitTakeover?: () => void;
+  agentCursor?: BrowserAgentCursorState | null;
+  fitWidth?: boolean;
+  emulatedViewport?: { width: number; height: number } | null;
+  onContextMenu?: (
+    position: { x: number; y: number },
+    pagePoint?: { x: number; y: number },
+  ) => void;
+  visible?: boolean;
   error?: string | null;
+  interactMode?: BrowserAiMode | null;
+  grabHover?: BrowserGrabHoverResponse | null;
+  onGrabHover?: (x: number, y: number) => void;
+  onGrabPick?: (x: number, y: number) => void;
+  onViewportSizeChange?: (width: number, height: number) => void;
+  annotations?: readonly BrowserAnnotation[];
+  selectedAnnotationId?: string | null;
+  threadId?: string | null;
+  onSelectAnnotation?: (id: string | null) => void;
+  onUpdateAnnotation?: (
+    id: string,
+    patch: Partial<Pick<BrowserAnnotation, "intent" | "comment">>,
+  ) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  onAnnotationsSent?: (ids: string[]) => void;
+  onExitInteractMode?: () => void;
+  onAttachDrawToThread?: (blob: Blob) => Promise<void>;
+  canAttachDrawToThread?: boolean;
 };
+
+const GRAB_HOVER_DEBOUNCE_MS = 60;
+const EMPTY_ANNOTATIONS: readonly BrowserAnnotation[] = [];
+const noop = () => {};
 
 type CanvasViewport = {
   cssW: number;
@@ -67,6 +104,8 @@ type FitRect = {
 };
 
 const EMPTY_FIT: FitRect = { offsetX: 0, offsetY: 0, width: 0, height: 0 };
+const AGENT_CURSOR_TTL_MS = 4000;
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 
 function scheduleAnimationFrame(callback: () => void): number {
   if (
@@ -87,22 +126,6 @@ function cancelAnimationFrameHandle(handle: number): void {
     return;
   }
   window.clearTimeout(handle);
-}
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value < 0) {
-    return "0 B";
-  }
-  if (value >= 1024 * 1024 * 1024) {
-    return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-  if (value >= 1024 * 1024) {
-    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (value >= 1024) {
-    return `${(value / 1024).toFixed(0)} KB`;
-  }
-  return `${Math.round(value)} B`;
 }
 
 function runtimeStageLabel(
@@ -175,9 +198,30 @@ export function BrowserCanvas({
   nativeWindowSupported = true,
   onOpenNativeWindow,
   onReturnControl,
-  agentActivity = "Agent 正在操作…",
+  onImplicitTakeover,
+  agentCursor = null,
+  fitWidth = false,
+  emulatedViewport = null,
+  onContextMenu,
+  visible = true,
   error = null,
+  interactMode = null,
+  grabHover = null,
+  onGrabHover,
+  onGrabPick,
+  onViewportSizeChange,
+  annotations = EMPTY_ANNOTATIONS,
+  selectedAnnotationId = null,
+  threadId = null,
+  onSelectAnnotation,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onAnnotationsSent,
+  onExitInteractMode,
+  onAttachDrawToThread,
+  canAttachDrawToThread = true,
 }: BrowserCanvasProps) {
+  const t = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<BrowserSessionStream | null>(stream);
@@ -193,6 +237,8 @@ export function BrowserCanvas({
   const frameViewportRef = useRef({ width: 0, height: 0 });
   const lastSentSizeRef = useRef("");
   const lastSentStreamRef = useRef<BrowserSessionStream | null>(null);
+  const syncSizeRef = useRef<((force?: boolean) => void) | null>(null);
+  const prevVisibleRef = useRef(visible);
 
   const moveRafRef = useRef<number | null>(null);
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
@@ -207,11 +253,80 @@ export function BrowserCanvas({
 
   const [imeBannerVisible, setImeBannerVisible] = useState(false);
   const [waitingCardDismissed, setWaitingCardDismissed] = useState(false);
+  const [cursorExpired, setCursorExpired] = useState(true);
+  const [drawBackgroundUrl, setDrawBackgroundUrl] = useState<string | null>(
+    null,
+  );
+  const [, setFitVersion] = useState(0);
+
+  const controlModeRef = useRef(controlMode);
+  controlModeRef.current = controlMode;
+  const fitWidthRef = useRef(fitWidth);
+  fitWidthRef.current = fitWidth;
+  const emulatedViewportRef = useRef(emulatedViewport);
+  emulatedViewportRef.current = emulatedViewport;
+  const prevEmulatedViewportRef = useRef(emulatedViewport);
+  const onImplicitTakeoverRef = useRef(onImplicitTakeover);
+  onImplicitTakeoverRef.current = onImplicitTakeover;
+  const implicitTakeoverFiredRef = useRef(false);
+  const interactModeRef = useRef(interactMode);
+  interactModeRef.current = interactMode;
+  const onGrabHoverRef = useRef(onGrabHover);
+  onGrabHoverRef.current = onGrabHover;
+  const onGrabPickRef = useRef(onGrabPick);
+  onGrabPickRef.current = onGrabPick;
+  const onViewportSizeChangeRef = useRef(onViewportSizeChange);
+  onViewportSizeChangeRef.current = onViewportSizeChange;
+  const grabHoverTimerRef = useRef<number | null>(null);
+  const aiPickPointerDownRef = useRef(false);
+  const hasPaintedFrameRef = useRef(false);
 
   const interactive =
-    controlMode === "human" || sessionStatus === "waiting_human";
+    controlMode !== "agent" || sessionStatus === "waiting_human";
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
+
+  useEffect(() => {
+    if (controlMode !== "agent") {
+      implicitTakeoverFiredRef.current = false;
+    }
+  }, [controlMode]);
+
+  useEffect(() => {
+    if (
+      controlMode !== "agent" ||
+      sessionStatus === "waiting_human" ||
+      !agentCursor
+    ) {
+      setCursorExpired(true);
+      return;
+    }
+    const ageMs = Math.max(0, Date.now() - agentCursor.timestamp_ms);
+    const remainingMs = AGENT_CURSOR_TTL_MS - ageMs;
+    if (remainingMs <= 0) {
+      setCursorExpired(true);
+      return;
+    }
+    setCursorExpired(false);
+    const timer = window.setTimeout(() => {
+      setCursorExpired(true);
+    }, remainingMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [agentCursor, controlMode, sessionStatus]);
+
+  const triggerImplicitTakeover = useCallback(() => {
+    if (controlModeRef.current !== "agent") {
+      return false;
+    }
+    interactiveRef.current = true;
+    if (!implicitTakeoverFiredRef.current) {
+      implicitTakeoverFiredRef.current = true;
+      onImplicitTakeoverRef.current?.();
+    }
+    return true;
+  }, []);
 
   const drawBitmap = useCallback((bitmap: ImageBitmap) => {
     const canvas = canvasRef.current;
@@ -229,18 +344,29 @@ export function BrowserCanvas({
     const aspect = bitmap.width / bitmap.height;
     let drawW = cssW;
     let drawH = cssW / aspect;
-    if (drawH > cssH) {
+    if (!fitWidthRef.current && drawH > cssH) {
       drawH = cssH;
       drawW = cssH * aspect;
     }
-    const offsetX = (cssW - drawW) / 2;
-    const offsetY = (cssH - drawH) / 2;
+    const offsetX = fitWidthRef.current ? 0 : (cssW - drawW) / 2;
+    const offsetY =
+      fitWidthRef.current && drawH > cssH ? 0 : (cssH - drawH) / 2;
+    const previousFit = fitRef.current;
     fitRef.current = { offsetX, offsetY, width: drawW, height: drawH };
+    if (
+      previousFit.offsetX !== offsetX ||
+      previousFit.offsetY !== offsetY ||
+      previousFit.width !== drawW ||
+      previousFit.height !== drawH
+    ) {
+      setFitVersion((version) => version + 1);
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(bitmap, offsetX, offsetY, drawW, drawH);
+    hasPaintedFrameRef.current = true;
   }, []);
 
   const pumpDecode = useCallback(() => {
@@ -302,10 +428,10 @@ export function BrowserCanvas({
 
   const handleFrame = useCallback(
     (frame: ScreencastFrame) => {
-      frameViewportRef.current = {
-        width: frame.width / frame.dpr,
-        height: frame.height / frame.dpr,
-      };
+      const width = frame.width / frame.dpr;
+      const height = frame.height / frame.dpr;
+      frameViewportRef.current = { width, height };
+      onViewportSizeChangeRef.current?.(width, height);
       // Keep only the newest pending frame; older undecoded frames are dropped.
       pendingFrameRef.current = frame;
       pumpDecode();
@@ -349,7 +475,7 @@ export function BrowserCanvas({
     }
     let debounceTimer: number | null = null;
 
-    const notifyHost = () => {
+    const notifyHost = (force = false) => {
       const currentStream = streamRef.current;
       const { cssW, cssH, dpr } = viewportRef.current;
       if (!currentStream || cssW <= 0 || cssH <= 0) {
@@ -357,6 +483,7 @@ export function BrowserCanvas({
       }
       const key = `${currentStream.sessionId}:${cssW}x${cssH}@${dpr}`;
       if (
+        !force &&
         key === lastSentSizeRef.current &&
         lastSentStreamRef.current === currentStream
       ) {
@@ -369,10 +496,12 @@ export function BrowserCanvas({
         maxHeight: Math.round(cssH * dpr),
         maxFps: 30,
       });
-      currentStream.resize(cssW, cssH);
+      if (!emulatedViewportRef.current) {
+        currentStream.resize(cssW, cssH);
+      }
     };
 
-    const syncSize = () => {
+    const syncSize = (force = false) => {
       const rect = container.getBoundingClientRect();
       const cssW = Math.floor(rect.width);
       const cssH = Math.floor(rect.height);
@@ -394,9 +523,10 @@ export function BrowserCanvas({
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
       }
-      notifyHost();
+      notifyHost(force);
     };
 
+    syncSizeRef.current = syncSize;
     syncSize();
     const observer =
       typeof ResizeObserver !== "undefined"
@@ -422,6 +552,9 @@ export function BrowserCanvas({
     };
     window.addEventListener("resize", onWindowResize);
     return () => {
+      if (syncSizeRef.current === syncSize) {
+        syncSizeRef.current = null;
+      }
       observer?.disconnect();
       window.removeEventListener("resize", onWindowResize);
       if (debounceTimer !== null) {
@@ -429,6 +562,51 @@ export function BrowserCanvas({
       }
     };
   }, [live, stream]);
+
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (!wasVisible && visible) {
+      syncSizeRef.current?.(true);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    const previous = prevEmulatedViewportRef.current;
+    prevEmulatedViewportRef.current = emulatedViewport;
+    if (previous !== null && emulatedViewport === null) {
+      syncSizeRef.current?.(true);
+    }
+  }, [emulatedViewport]);
+
+  useEffect(() => {
+    if (emulatedViewport) {
+      onViewportSizeChangeRef.current?.(
+        emulatedViewport.width,
+        emulatedViewport.height,
+      );
+    }
+  }, [emulatedViewport]);
+
+  useEffect(() => {
+    if (interactMode !== "draw") {
+      setDrawBackgroundUrl(null);
+      return;
+    }
+    let nextUrl: string | null = null;
+    const canvas = canvasRef.current;
+    if (hasPaintedFrameRef.current && canvas) {
+      try {
+        const captured = canvas.toDataURL("image/png");
+        if (captured && captured !== "data:,") {
+          nextUrl = captured;
+        }
+      } catch {
+        nextUrl = null;
+      }
+    }
+    setDrawBackgroundUrl(nextUrl);
+  }, [interactMode]);
 
   useEffect(() => {
     setWaitingCardDismissed(false);
@@ -442,6 +620,10 @@ export function BrowserCanvas({
       }
       if (scrollRafRef.current !== null) {
         cancelAnimationFrameHandle(scrollRafRef.current);
+      }
+      if (grabHoverTimerRef.current !== null) {
+        window.clearTimeout(grabHoverTimerRef.current);
+        grabHoverTimerRef.current = null;
       }
     };
   }, []);
@@ -472,8 +654,67 @@ export function BrowserCanvas({
     [],
   );
 
+  const toGrabPoint = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number } => {
+      const mapped = toPagePoint(clientX, clientY);
+      if (mapped) {
+        return mapped;
+      }
+      const canvas = canvasRef.current;
+      const rect = canvas?.getBoundingClientRect();
+      const frameViewport = frameViewportRef.current;
+      const fallbackWidth =
+        frameViewport.width > 0
+          ? frameViewport.width
+          : (emulatedViewportRef.current?.width ?? 1280);
+      const fallbackHeight =
+        frameViewport.height > 0
+          ? frameViewport.height
+          : (emulatedViewportRef.current?.height ?? 720);
+      const hasMeasuredRect = Boolean(
+        rect && rect.width > 0 && rect.height > 0,
+      );
+      const width = hasMeasuredRect && rect ? rect.width : fallbackWidth;
+      const height = hasMeasuredRect && rect ? rect.height : fallbackHeight;
+      const localX = hasMeasuredRect && rect ? clientX - rect.left : clientX;
+      const localY = hasMeasuredRect && rect ? clientY - rect.top : clientY;
+      return {
+        x: Math.max(
+          0,
+          Math.min(
+            fallbackWidth,
+            (localX / Math.max(1, width)) * fallbackWidth,
+          ),
+        ),
+        y: Math.max(
+          0,
+          Math.min(
+            fallbackHeight,
+            (localY / Math.max(1, height)) * fallbackHeight,
+          ),
+        ),
+      };
+    },
+    [toPagePoint],
+  );
+
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.focus();
+    if (event.button === 2 && onContextMenu) {
+      return;
+    }
+    if (interactModeRef.current) {
+      if (event.button === 0) {
+        event.preventDefault();
+        aiPickPointerDownRef.current = true;
+        const grabPoint = toGrabPoint(event.clientX, event.clientY);
+        onGrabPickRef.current?.(grabPoint.x, grabPoint.y);
+      }
+      return;
+    }
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -491,7 +732,28 @@ export function BrowserCanvas({
     });
   };
 
+  const handleMouseDown = () => {
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
+  };
+
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const mode = interactModeRef.current;
+    if (mode === "grab" || mode === "annotate") {
+      const grabPoint = toGrabPoint(event.clientX, event.clientY);
+      if (grabHoverTimerRef.current !== null) {
+        window.clearTimeout(grabHoverTimerRef.current);
+      }
+      grabHoverTimerRef.current = window.setTimeout(() => {
+        grabHoverTimerRef.current = null;
+        const currentMode = interactModeRef.current;
+        if (currentMode === "grab" || currentMode === "annotate") {
+          onGrabHoverRef.current?.(grabPoint.x, grabPoint.y);
+        }
+      }, GRAB_HOVER_DEBOUNCE_MS);
+      return;
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -518,6 +780,12 @@ export function BrowserCanvas({
   };
 
   const handleWheel = (event: ReactWheelEvent<HTMLCanvasElement>) => {
+    if (interactModeRef.current) {
+      return;
+    }
+    if (controlModeRef.current === "agent") {
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -554,6 +822,30 @@ export function BrowserCanvas({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      event.shiftKey &&
+      event.key.toLowerCase() === "c"
+    ) {
+      return;
+    }
+    if (controlModeRef.current === "agent") {
+      const lower = event.key.toLowerCase();
+      const isToolbarShortcut =
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        (lower === "f" ||
+          lower === "l" ||
+          event.key === "=" ||
+          event.key === "+" ||
+          event.key === "-" ||
+          event.key === "_" ||
+          event.key === "0");
+      if (MODIFIER_KEYS.has(event.key) || isToolbarShortcut) {
+        return;
+      }
+      triggerImplicitTakeover();
+    }
     if (!interactiveRef.current) {
       return;
     }
@@ -625,23 +917,112 @@ export function BrowserCanvas({
   const supportsCftDownload =
     runtime?.capabilities.supports_cft_download ?? false;
 
+  const showAgentCursor =
+    controlMode === "agent" &&
+    sessionStatus !== "waiting_human" &&
+    agentCursor !== null &&
+    !cursorExpired;
+
+  const agentCursorPos = (() => {
+    if (!showAgentCursor || !agentCursor) {
+      return null;
+    }
+    const fit = fitRef.current;
+    const viewport = frameViewportRef.current;
+    if (fit.width > 0 && fit.height > 0) {
+      const vpW = viewport.width > 0 ? viewport.width : fit.width;
+      const vpH = viewport.height > 0 ? viewport.height : fit.height;
+      const clampedX = Math.max(0, Math.min(vpW, agentCursor.x));
+      const clampedY = Math.max(0, Math.min(vpH, agentCursor.y));
+      return {
+        x: fit.offsetX + (clampedX / vpW) * fit.width,
+        y: fit.offsetY + (clampedY / vpH) * fit.height,
+      };
+    }
+    return {
+      x: Math.max(0, agentCursor.x),
+      y: Math.max(0, agentCursor.y),
+    };
+  })();
+
+  const grabHighlight =
+    (interactMode === "grab" || interactMode === "annotate") &&
+    grabHover?.found &&
+    grabHover.rect
+      ? (() => {
+          const rect = grabHover.rect;
+          const fit = fitRef.current;
+          const frame = frameViewportRef.current;
+          const vpW =
+            frame.width > 0 ? frame.width : (emulatedViewport?.width ?? 1280);
+          const vpH =
+            frame.height > 0 ? frame.height : (emulatedViewport?.height ?? 720);
+          const container = viewportRef.current;
+          if (
+            fit.width > 0 &&
+            fit.height > 0 &&
+            container.cssW > 0 &&
+            container.cssH > 0
+          ) {
+            return {
+              left: `${((fit.offsetX + (rect.x / vpW) * fit.width) / container.cssW) * 100}%`,
+              top: `${((fit.offsetY + (rect.y / vpH) * fit.height) / container.cssH) * 100}%`,
+              width: `${(((rect.width / vpW) * fit.width) / container.cssW) * 100}%`,
+              height: `${(((rect.height / vpH) * fit.height) / container.cssH) * 100}%`,
+            };
+          }
+          return {
+            left: `${Math.max(0, Math.min(100, (rect.x / vpW) * 100))}%`,
+            top: `${Math.max(0, Math.min(100, (rect.y / vpH) * 100))}%`,
+            width: `${Math.max(0, Math.min(100, (rect.width / vpW) * 100))}%`,
+            height: `${Math.max(0, Math.min(100, (rect.height / vpH) * 100))}%`,
+          };
+        })()
+      : null;
+  const grabHoverLabel =
+    grabHover?.found && grabHover.rect
+      ? `${grabHover.tag_name ? `<${grabHover.tag_name}>` : t("element")}${grabHover.component_name ? ` ${grabHover.component_name}` : ""} · ${Math.round(grabHover.rect.width)}×${Math.round(grabHover.rect.height)}`
+      : "";
+
   return (
     <div
       ref={containerRef}
       className="relative flex min-h-0 flex-1 overflow-hidden bg-background"
       data-browser-canvas-root=""
+      data-fit-width={fitWidth ? "true" : "false"}
     >
       <canvas
         ref={canvasRef}
         aria-label="Browser viewport"
         tabIndex={0}
         className={cn(
-          "block h-full w-full bg-black/95 outline-none select-none",
-          interactive ? "cursor-default" : "cursor-not-allowed",
+          "block h-full w-full cursor-default bg-black/95 outline-none select-none",
         )}
         onPointerDown={handlePointerDown}
+        onMouseDown={handleMouseDown}
         onPointerMove={handlePointerMove}
+        onPointerLeave={() => {
+          if (grabHoverTimerRef.current !== null) {
+            window.clearTimeout(grabHoverTimerRef.current);
+            grabHoverTimerRef.current = null;
+          }
+        }}
+        onClick={(event) => {
+          const mode = interactModeRef.current;
+          if (mode !== "grab" && mode !== "annotate") {
+            return;
+          }
+          if (aiPickPointerDownRef.current) {
+            aiPickPointerDownRef.current = false;
+            return;
+          }
+          const point = toGrabPoint(event.clientX, event.clientY);
+          onGrabPickRef.current?.(point.x, point.y);
+        }}
         onDoubleClick={(event) => {
+          if (interactModeRef.current) {
+            return;
+          }
           if (!interactiveRef.current) {
             return;
           }
@@ -654,7 +1035,13 @@ export function BrowserCanvas({
             });
           }
         }}
-        onContextMenu={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          const pagePoint =
+            toPagePoint(event.clientX, event.clientY) ??
+            toGrabPoint(event.clientX, event.clientY);
+          onContextMenu?.({ x: event.clientX, y: event.clientY }, pagePoint);
+        }}
         onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
@@ -670,13 +1057,53 @@ export function BrowserCanvas({
         }}
       />
 
+      {grabHighlight ? (
+        <div
+          data-testid="browser-grab-hover-highlight"
+          aria-hidden="true"
+          className="pointer-events-none absolute z-20 rounded-sm border-2 border-blue-500 bg-blue-500/10 shadow-[0_0_0_1px_rgba(255,255,255,0.6)]"
+          style={grabHighlight}
+        >
+          <span
+            data-testid="browser-grab-hover-label"
+            className="absolute bottom-full left-0 mb-1 inline-flex max-w-64 items-center truncate rounded-sm bg-blue-600 px-1.5 py-0.5 font-mono text-[10px] leading-tight text-white shadow-md"
+          >
+            {grabHoverLabel}
+          </span>
+        </div>
+      ) : null}
+
+      {interactMode === "grab" || interactMode === "annotate" ? (
+        <BrowserAnnotateOverlay
+          mode={interactMode}
+          annotations={annotations}
+          selectedAnnotationId={selectedAnnotationId}
+          threadId={threadId}
+          onSelectAnnotation={onSelectAnnotation}
+          onUpdateAnnotation={onUpdateAnnotation}
+          onDeleteAnnotation={onDeleteAnnotation}
+          onAnnotationsSent={onAnnotationsSent}
+          onExit={onExitInteractMode ?? noop}
+        />
+      ) : null}
+
+      {interactMode === "draw" ? (
+        <BrowserDrawOverlay
+          open
+          backgroundUrl={drawBackgroundUrl}
+          onClose={onExitInteractMode ?? noop}
+          onAttachToThread={onAttachDrawToThread}
+          canAttachToThread={canAttachDrawToThread}
+        />
+      ) : null}
+
       {!showRuntimeOnboarding && live && streamStatus !== "open" ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="flex items-center gap-2 rounded-full border border-border/70 bg-surface-raised/85 px-3 py-1.5 text-xs text-muted-foreground shadow-lg backdrop-blur">
             <Spinner size="md" className="text-accent" />
             {streamStatus === "error"
-              ? "画面连接出错，正在重试…"
-              : "正在连接浏览器画面…"}
+              ? t("Stream connection error, retrying…")
+              : t("Connecting to browser view…")}
           </div>
         </div>
       ) : null}
@@ -725,16 +1152,25 @@ export function BrowserCanvas({
         </div>
       ) : null}
 
-      {controlMode === "agent" && sessionStatus !== "waiting_human" ? (
-        <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex items-center gap-2 rounded-full border border-accent/35 bg-surface-raised/80 py-1 pr-3 pl-1.5 text-xs text-foreground shadow-lg backdrop-blur">
-          <span className="relative flex size-5 items-center justify-center rounded-full bg-accent/20 text-accent">
-            <span
-              aria-hidden="true"
-              className="absolute inset-0 animate-ping rounded-full bg-accent/30"
-            />
-            <MousePointer2 aria-hidden="true" className="relative size-3" />
+      {agentCursorPos && agentCursor ? (
+        <div
+          data-testid="browser-agent-cursor"
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-0 z-10 transition-[transform,opacity] duration-150 ease-out"
+          style={{
+            transform: `translate3d(${agentCursorPos.x}px, ${agentCursorPos.y}px, 0)`,
+          }}
+        >
+          <span className="relative flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center">
+            <span className="absolute inset-0 animate-ping rounded-full bg-accent/45" />
+            <span className="relative size-2.5 rounded-full border-2 border-white bg-accent shadow-md" />
           </span>
-          <span className="font-medium">{agentActivity}</span>
+          {agentCursor.label ? (
+            <span className="ml-2 inline-flex max-w-44 -translate-y-1/2 items-center gap-1 truncate rounded-full border border-accent/40 bg-surface-raised/95 px-2 py-0.5 text-[11px] font-medium text-foreground shadow-lg backdrop-blur">
+              <MousePointer2 className="size-3 shrink-0 text-accent" />
+              <span className="truncate">{agentCursor.label}</span>
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -850,10 +1286,10 @@ export function BrowserCanvas({
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span>
-                      {formatBytes(progress.bytes_downloaded)}
+                      {formatByteSize(progress.bytes_downloaded)}
                       {typeof progress.total_bytes === "number" &&
                       progress.total_bytes > 0
-                        ? ` / ${formatBytes(progress.total_bytes)}`
+                        ? ` / ${formatByteSize(progress.total_bytes)}`
                         : ""}
                     </span>
                     <span className="truncate">

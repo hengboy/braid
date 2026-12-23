@@ -1,24 +1,47 @@
 import type {
+  AllowLocalServerRequest,
   BrowserAction,
+  BrowserActionKind,
   BrowserActRequest,
   BrowserActResponse,
+  BrowserAppearanceMode,
+  BrowserAppearanceRequest,
   BrowserApproval,
   BrowserApprovalRespondRequest,
   BrowserApprovalResponse,
   BrowserApprovalsResponse,
   BrowserAuditResponse,
   BrowserCapabilitiesResponse,
+  BrowserClearCookiesRequest,
+  BrowserCookieImportRequest,
+  BrowserCookieImportResponse,
+  BrowserCookieInput,
   BrowserDownload,
   BrowserDownloadResponse,
   BrowserDownloadsResponse,
+  BrowserExtensionEntry,
+  BrowserExtensionsResponse,
   BrowserFindRequest,
   BrowserFindResponse,
+  BrowserGrabHoverRequest,
+  BrowserGrabHoverResponse,
+  BrowserGrabRequest,
+  BrowserGrabResponse,
   BrowserHistoryResponse,
+  BrowserIdentityRequest,
   BrowserInputEvent,
   BrowserLeaseResponse,
+  BrowserLocalServerEntry,
+  BrowserLocalServersResponse,
+  BrowserMuteRequest,
   BrowserNavigateResponse,
   BrowserNetworkResponse,
+  BrowserPagePrompt,
+  BrowserPasswordSummary,
+  BrowserPasswordsResponse,
   BrowserPrepareRuntimeRequest,
+  BrowserPromptRespondRequest,
+  BrowserPromptsResponse,
   BrowserReleaseControlRequest,
   BrowserRuntimeStatusResponse,
   BrowserScreenshotRequest,
@@ -43,17 +66,28 @@ import type {
   BrowserUploadSubmitRequest,
   BrowserUploadSubmitResponse,
   BrowserUploadsResponse,
+  BrowserViewportRequest,
+  BrowserVisitEntry,
+  BrowserVisitsResponse,
   BrowserZoomRequest,
   BrowserZoomResponse,
+  ClearBrowserVisitsRequest,
   ClientToHost,
   ControlLease,
   CreateBrowserSpaceRequest,
   ErrorBody,
   ErrorCode,
   HostToClient,
+  LoadBrowserExtensionRequest,
   NavigateBrowserRequest,
   OpenBrowserSessionRequest,
+  ReloadBrowserRequest,
+  RestoreBrowserVisitsRequest,
+  RevealBrowserPasswordResponse,
+  SaveBrowserPasswordRequest,
   StartBrowserSubagentRequest,
+  ToggleBrowserExtensionRequest,
+  TrustLocalCertificateRequest,
   UpdateBrowserPolicyRequest,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
@@ -403,6 +437,26 @@ export function parseBrowserHostMessage(raw: string): HostToClient | null {
         max_height:
           typeof parsed.max_height === "number" ? parsed.max_height : null,
       };
+    case "page_prompt":
+      if (!isRecord(parsed.prompt)) {
+        return null;
+      }
+      return {
+        type: "page_prompt",
+        prompt: parsed.prompt as BrowserPagePrompt,
+      };
+    case "page_prompt_resolved":
+      if (
+        typeof parsed.session_id !== "string" ||
+        typeof parsed.prompt_id !== "string"
+      ) {
+        return null;
+      }
+      return {
+        type: "page_prompt_resolved",
+        session_id: parsed.session_id,
+        prompt_id: parsed.prompt_id,
+      };
     case "error":
       if (
         typeof parsed.code !== "string" ||
@@ -430,6 +484,30 @@ export function parseBrowserHostMessage(raw: string): HostToClient | null {
         type: "subagent_step_recorded",
         run_id: parsed.run_id,
         step: parsed.step,
+      };
+    case "agent_cursor":
+      if (
+        typeof parsed.session_id !== "string" ||
+        typeof parsed.x !== "number" ||
+        !Number.isFinite(parsed.x) ||
+        typeof parsed.y !== "number" ||
+        !Number.isFinite(parsed.y) ||
+        typeof parsed.timestamp_ms !== "number" ||
+        !Number.isFinite(parsed.timestamp_ms)
+      ) {
+        return null;
+      }
+      return {
+        type: "agent_cursor",
+        session_id: parsed.session_id,
+        x: parsed.x,
+        y: parsed.y,
+        action_kind:
+          typeof parsed.action_kind === "string"
+            ? (parsed.action_kind as BrowserActionKind)
+            : null,
+        label: typeof parsed.label === "string" ? parsed.label : null,
+        timestamp_ms: parsed.timestamp_ms,
       };
     default:
       return { type: "unknown" };
@@ -838,6 +916,139 @@ export class BrowserClient {
     );
   }
 
+  async listLocalServers(spaceId: string): Promise<BrowserLocalServerEntry[]> {
+    const response = await this.send<BrowserLocalServersResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/local-servers`,
+    );
+    return response.servers;
+  }
+
+  async allowLocalServer(
+    spaceId: string,
+    request: AllowLocalServerRequest,
+  ): Promise<BrowserSpace> {
+    const response = await this.send<BrowserSpaceResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/local-servers/allow`,
+      request,
+    );
+    return response.space;
+  }
+
+  async updateSpaceIdentity(
+    spaceId: string,
+    request: BrowserIdentityRequest,
+  ): Promise<BrowserSpace> {
+    const response = await this.send<BrowserSpaceResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/identity`,
+      request,
+    );
+    return response.space;
+  }
+
+  importCookies(
+    spaceId: string,
+    request: BrowserCookieImportRequest | BrowserCookieInput[],
+  ): Promise<BrowserCookieImportResponse> {
+    const body: BrowserCookieImportRequest = Array.isArray(request)
+      ? { cookies: request }
+      : request;
+    return this.send<BrowserCookieImportResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/cookies/import`,
+      body,
+    );
+  }
+
+  async clearCookies(spaceId: string, domain?: string | null): Promise<void> {
+    const body: BrowserClearCookiesRequest = domain ? { domain } : {};
+    await this.send<void>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/cookies/clear`,
+      body,
+    );
+  }
+
+  async listExtensions(spaceId: string): Promise<BrowserExtensionEntry[]> {
+    const response = await this.send<BrowserExtensionsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions`,
+    );
+    return response.extensions;
+  }
+
+  loadExtension(
+    spaceId: string,
+    request: LoadBrowserExtensionRequest | string,
+  ): Promise<BrowserExtensionEntry> {
+    const body: LoadBrowserExtensionRequest =
+      typeof request === "string" ? { path: request } : request;
+    return this.send<BrowserExtensionEntry>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions`,
+      body,
+    );
+  }
+
+  toggleExtension(
+    spaceId: string,
+    extensionId: string,
+    request: ToggleBrowserExtensionRequest | boolean,
+  ): Promise<BrowserExtensionEntry> {
+    const body: ToggleBrowserExtensionRequest =
+      typeof request === "boolean" ? { enabled: request } : request;
+    return this.send<BrowserExtensionEntry>(
+      "PATCH",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions/${encodeURIComponent(extensionId)}`,
+      body,
+    );
+  }
+
+  async removeExtension(spaceId: string, extensionId: string): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/extensions/${encodeURIComponent(extensionId)}`,
+    );
+  }
+
+  async listPasswords(spaceId: string): Promise<BrowserPasswordSummary[]> {
+    const response = await this.send<BrowserPasswordsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords`,
+    );
+    return response.entries;
+  }
+
+  savePassword(
+    spaceId: string,
+    request: SaveBrowserPasswordRequest,
+  ): Promise<BrowserPasswordSummary> {
+    return this.send<BrowserPasswordSummary>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords`,
+      request,
+    );
+  }
+
+  revealPassword(
+    spaceId: string,
+    entryId: string,
+  ): Promise<RevealBrowserPasswordResponse> {
+    return this.send<RevealBrowserPasswordResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords/${encodeURIComponent(entryId)}/reveal`,
+    );
+  }
+
+  async deletePassword(spaceId: string, entryId: string): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/passwords/${encodeURIComponent(entryId)}`,
+    );
+  }
+
   async listSessions(spaceId?: string | null): Promise<BrowserSession[]> {
     const response = await this.send<BrowserSessionsResponse>(
       "GET",
@@ -879,6 +1090,18 @@ export class BrowserClient {
     );
   }
 
+  trustLocalCertificate(
+    sessionId: string,
+    challengeId: string,
+  ): Promise<BrowserNavigateResponse> {
+    const body: TrustLocalCertificateRequest = { challenge_id: challengeId };
+    return this.send<BrowserNavigateResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/trust-certificate`,
+      body,
+    );
+  }
+
   back(sessionId: string): Promise<BrowserNavigateResponse> {
     return this.send<BrowserNavigateResponse>(
       "POST",
@@ -893,11 +1116,77 @@ export class BrowserClient {
     );
   }
 
-  reload(sessionId: string): Promise<BrowserNavigateResponse> {
+  reload(
+    sessionId: string,
+    options?: { ignoreCache?: boolean },
+  ): Promise<BrowserNavigateResponse> {
+    const body: ReloadBrowserRequest | undefined =
+      options?.ignoreCache !== undefined
+        ? { ignore_cache: Boolean(options.ignoreCache) }
+        : undefined;
     return this.send<BrowserNavigateResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/reload`,
+      body,
     );
+  }
+
+  async setMuted(sessionId: string, muted: boolean): Promise<BrowserSession> {
+    const body: BrowserMuteRequest = { muted: Boolean(muted) };
+    const response = await this.send<BrowserSessionResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/mute`,
+      body,
+    );
+    return response.session;
+  }
+
+  async listVisits(
+    spaceId: string,
+    options?: { query?: string; limit?: number },
+  ): Promise<BrowserVisitEntry[]> {
+    const response = await this.send<BrowserVisitsResponse>(
+      "GET",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits${browserQuery({
+        q: options?.query,
+        limit: options?.limit,
+      })}`,
+    );
+    return response.visits;
+  }
+
+  deleteVisit(spaceId: string, visitId: string): Promise<BrowserVisitEntry> {
+    return this.send<BrowserVisitEntry>(
+      "DELETE",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/${encodeURIComponent(visitId)}`,
+    );
+  }
+
+  async clearVisits(
+    spaceId: string,
+    sinceMs?: number | null,
+  ): Promise<BrowserVisitEntry[]> {
+    const body: ClearBrowserVisitsRequest =
+      sinceMs !== undefined ? { since_ms: sinceMs } : {};
+    const response = await this.send<BrowserVisitsResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/clear`,
+      body,
+    );
+    return response.visits;
+  }
+
+  async restoreVisits(
+    spaceId: string,
+    visits: BrowserVisitEntry[],
+  ): Promise<BrowserVisitEntry[]> {
+    const body: RestoreBrowserVisitsRequest = { visits };
+    const response = await this.send<BrowserVisitsResponse>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits/restore`,
+      body,
+    );
+    return response.visits;
   }
 
   async stop(sessionId: string): Promise<void> {
@@ -924,6 +1213,29 @@ export class BrowserClient {
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/zoom`,
       request,
+    );
+  }
+
+  async setViewport(
+    sessionId: string,
+    request: BrowserViewportRequest,
+  ): Promise<void> {
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/viewport`,
+      request,
+    );
+  }
+
+  async setAppearance(
+    sessionId: string,
+    mode: BrowserAppearanceMode,
+  ): Promise<void> {
+    const body: BrowserAppearanceRequest = { mode };
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/appearance`,
+      body,
     );
   }
 
@@ -967,11 +1279,59 @@ export class BrowserClient {
     );
   }
 
+  grabHover(
+    sessionId: string,
+    request: BrowserGrabHoverRequest,
+  ): Promise<BrowserGrabHoverResponse> {
+    return this.send<BrowserGrabHoverResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/grab/hover`,
+      request,
+    );
+  }
+
+  grabElement(
+    sessionId: string,
+    request: BrowserGrabRequest,
+  ): Promise<BrowserGrabResponse> {
+    return this.send<BrowserGrabResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/grab`,
+      request,
+    );
+  }
+
   network(sessionId: string): Promise<BrowserNetworkResponse> {
     return this.send<BrowserNetworkResponse>(
       "GET",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/network`,
     );
+  }
+
+  async clearConsole(sessionId: string): Promise<void> {
+    await this.send<void>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/console/clear`,
+    );
+  }
+
+  async fetchScreenshotBlob(sha256: string): Promise<Blob> {
+    const headers: Record<string, string> = { accept: "image/png" };
+    if (this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+    }
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/api/browser/screenshots/${encodeURIComponent(sha256)}`,
+      {
+        method: "GET",
+        headers,
+        credentials: this.credentials(),
+      },
+    );
+    if (!response.ok) {
+      throw new HttpError(response.status, await readBrowserFailure(response));
+    }
+    return await response.blob();
   }
 
   lease(sessionId: string): Promise<BrowserLeaseResponse> {
@@ -1023,14 +1383,57 @@ export class BrowserClient {
     return response.approval;
   }
 
+  async listPrompts(sessionId: string): Promise<BrowserPagePrompt[]> {
+    const response = await this.send<BrowserPromptsResponse>(
+      "GET",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/prompts`,
+    );
+    return response.prompts;
+  }
+
+  async respondPrompt(
+    sessionId: string,
+    promptId: string,
+    request: BrowserPromptRespondRequest,
+  ): Promise<void> {
+    await this.send<unknown>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/prompts/${encodeURIComponent(promptId)}/respond`,
+      request,
+    );
+  }
+
+  async sweepMemorySaver(spaceId: string): Promise<string[]> {
+    const response = await this.send<{
+      discarded_session_ids?: string[];
+      discarded?: string[];
+    }>(
+      "POST",
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/memory-saver/sweep`,
+    );
+    return response.discarded_session_ids ?? response.discarded ?? [];
+  }
+
+  async restoreSession(sessionId: string): Promise<BrowserSession> {
+    const response = await this.send<BrowserSessionResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/restore`,
+    );
+    return response.session;
+  }
+
   async stageUpload(
     sessionId: string,
-    request: BrowserUploadStageRequest,
+    request: BrowserUploadStageRequest | string,
   ): Promise<BrowserUploadsResponse> {
+    const body: BrowserUploadStageRequest =
+      typeof request === "string"
+        ? { filename: "", mime: "", source_path: request }
+        : request;
     return this.send<BrowserUploadsResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/uploads/stage`,
-      request,
+      body,
     );
   }
 
@@ -1069,6 +1472,17 @@ export class BrowserClient {
     const response = await this.send<BrowserDownloadResponse>(
       "GET",
       `/api/browser/downloads/${encodeURIComponent(downloadId)}`,
+    );
+    return response.download;
+  }
+
+  async cancelDownload(
+    sessionId: string,
+    downloadId: string,
+  ): Promise<BrowserDownload> {
+    const response = await this.send<BrowserDownloadResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}/cancel`,
     );
     return response.download;
   }

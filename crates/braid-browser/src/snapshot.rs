@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use async_trait::async_trait;
 use braid_protocol::browser::{
-    BrowserPolicy, BrowserSession, BrowserSnapshot, BrowserSnapshotDiff, BrowserSnapshotFormat,
-    BrowserSnapshotNode, BrowserSnapshotRequest,
+    BrowserAuthNotice, BrowserAuthNoticeKind, BrowserPolicy, BrowserSession, BrowserSnapshot,
+    BrowserSnapshotDiff, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -549,6 +549,70 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (text[..end].to_owned(), true)
+}
+
+/// Detect HTTP authentication errors, sign-in page redirects and 404 login prompts.
+///
+/// The result is host-observed evidence attached to [`braid_protocol::browser::BrowserActionEffects`]
+/// so an agent immediately notices that its action landed on a login wall or an expired session.
+pub fn detect_auth_notice(
+    url: &str,
+    http_status: impl Into<Option<u16>>,
+    snapshot_text_or_title: &str,
+) -> Option<BrowserAuthNotice> {
+    let status = http_status.into();
+    if let Some(status) = status
+        && matches!(status, 401 | 403)
+    {
+        let message = if status == 401 {
+            "HTTP 401 authentication required"
+        } else {
+            "HTTP 403 forbidden"
+        };
+        return Some(BrowserAuthNotice {
+            kind: BrowserAuthNoticeKind::HttpAuthError,
+            url: url.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+    let lower_url = url.to_ascii_lowercase();
+    let path = url::Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_else(|| lower_url.clone());
+    if path.contains("/login")
+        || path.contains("/signin")
+        || path.contains("/sign-in")
+        || path.contains("/auth")
+        || path.contains("/oauth")
+    {
+        return Some(BrowserAuthNotice {
+            kind: BrowserAuthNoticeKind::SignInPage,
+            url: url.to_owned(),
+            message: "Page is a sign-in or authentication entry".to_owned(),
+        });
+    }
+    let lower_text = snapshot_text_or_title.to_ascii_lowercase();
+    let login_prompt = [
+        "sign in", "signin", "sign-in", "log in", "login", "password", "登录",
+    ]
+    .iter()
+    .any(|needle| lower_text.contains(needle));
+    if status == Some(404) && login_prompt {
+        return Some(BrowserAuthNotice {
+            kind: BrowserAuthNoticeKind::NotFoundSignInPrompt,
+            url: url.to_owned(),
+            message: "Not-found page prompted for sign-in".to_owned(),
+        });
+    }
+    if login_prompt {
+        return Some(BrowserAuthNotice {
+            kind: BrowserAuthNoticeKind::SignInPage,
+            url: url.to_owned(),
+            message: "Page text or title indicates a sign-in screen".to_owned(),
+        });
+    }
+    None
 }
 
 /// Fast deterministic subtree content hash of one snapshot node (FNV-1a 64-bit).

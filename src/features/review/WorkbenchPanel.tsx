@@ -643,192 +643,247 @@ export function WorkbenchPanel({
         ) : null}
       </div>
 
-      {activeTab.kind === "diff" ? (
-        threadId && workspace ? (
-          <>
-            <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
-              {onGenerateCommitMessage ? (
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={commitState.status === "pending"}
-                    onClick={() => void generateCommitMessage()}
-                  >
-                    {commitState.status === "pending"
-                      ? t("Generating commit message…")
-                      : t("Generate commit message")}
-                  </Button>
-                  {commitState.status === "ready" ? (
-                    <Badge
-                      tone={
-                        commitState.source === "local_fallback"
-                          ? "warning"
-                          : "info"
-                      }
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {activeTab.kind === "diff" ? (
+          threadId && workspace ? (
+            <>
+              <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
+                {onGenerateCommitMessage ? (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={commitState.status === "pending"}
+                      onClick={() => void generateCommitMessage()}
                     >
-                      {commitState.source}
-                    </Badge>
-                  ) : null}
-                </div>
-              ) : null}
-              {commitState.status === "ready" ? (
-                <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
-                  {commitState.message}
-                </p>
-              ) : null}
-              {commitState.status === "empty" ? (
-                <p className="text-xs text-muted-foreground">
-                  {t("No uncommitted changes to summarize.")}
-                </p>
-              ) : null}
-              {commitState.status === "error" ? (
-                <p role="alert" className="text-xs text-danger">
-                  {commitState.message}
-                </p>
-              ) : null}
-            </div>
-            <DiffViewer
-              client={client}
-              projectId={projectId ?? ""}
-              threadId={threadId}
-              workspace={workspace}
-              checkpointId={activeTab.checkpointId ?? checkpointId}
-              view={view}
-              onViewChange={changeView}
-              onCommand={onCommand}
-              checkpoints={checkpoints}
-              workspaceExclusive={workspaceExclusive}
-              focusPath={activeTab.focusPath ?? null}
-              focusNonce={activeTab.focusNonce}
-              onError={reportError}
-            />
-          </>
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            {t("Diff needs an active thread workspace.")}
-          </p>
-        )
-      ) : null}
-
-      {activeTab.kind === "files" ? (
-        files ? (
-          <FilesPanel files={files} onOpenFile={onOpenFile} />
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            {t("Files need a project or workspace.")}
-          </p>
-        )
-      ) : null}
-
-      {activeTab.kind === "file" ? (
-        files ? (
-          <FileViewerPane
-            key={activeTab.id}
-            name={activeTab.title}
-            subtitle={activeTab.path}
-            readBlob={() => files.read(activeTab.path)}
-            onPreviewWeb={previewActiveFile}
-          />
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            {t("File preview is unavailable without a project or workspace.")}
-          </p>
-        )
-      ) : null}
-
-      {activeTab.kind === "subagent" ? (
-        renderSubagent ? (
-          renderSubagent(activeTab)
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            {t("Subagent view is unavailable here.")}
-          </p>
-        )
-      ) : null}
-
-      {activeTab.kind === "background_task" ? (
-        <BackgroundTaskPane
-          key={activeTab.id}
-          task={resolveBackgroundTask?.(activeTab.taskId) ?? null}
-          getBlob={getBlob}
-          onOpenBlob={onOpenBlob}
-        />
-      ) : null}
-
-      {activeTab.kind === "tool" ? (
-        <ToolCallPane
-          key={activeTab.id}
-          tool={resolveTool?.(activeTab.toolCallId) ?? activeTab.tool ?? null}
-          getBlob={getBlob}
-          onOpenDiff={onOpenDiff ? (path) => onOpenDiff(path) : undefined}
-          onOpenFile={onOpenFile}
-          onOpenBlob={onOpenBlob}
-          workspaceFileFetcher={files?.read}
-          workspaceRoot={files?.root ?? null}
-        />
-      ) : null}
-
-      {activeTab.kind === "blob" ? (
-        <BlobViewerPane
-          key={activeTab.id}
-          sha256={activeTab.sha256}
-          title={activeTab.title}
-          getBlob={getBlob}
-        />
-      ) : null}
-
-      {activeTab.kind === "attachment" ? (
-        getAttachmentBlob ? (
-          (() => {
-            const attachment =
-              resolveAttachment?.(activeTab.attachmentId) ??
-              activeTab.attachment;
-            const name = attachment?.name ?? activeTab.title;
-            return (
-              <FileViewerPane
-                key={activeTab.id}
-                name={name}
-                subtitle={attachment?.mime_type || name}
-                mimeTypeHint={attachment?.mime_type}
-                blockActiveExtensions={false}
-                readBlob={() => getAttachmentBlob(activeTab.attachmentId)}
+                      {commitState.status === "pending"
+                        ? t("Generating commit message…")
+                        : t("Generate commit message")}
+                    </Button>
+                    {commitState.status === "ready" ? (
+                      <Badge
+                        tone={
+                          commitState.source === "local_fallback"
+                            ? "warning"
+                            : "info"
+                        }
+                      >
+                        {commitState.source}
+                      </Badge>
+                    ) : null}
+                  </div>
+                ) : null}
+                {commitState.status === "ready" ? (
+                  <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
+                    {commitState.message}
+                  </p>
+                ) : null}
+                {commitState.status === "empty" ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("No uncommitted changes to summarize.")}
+                  </p>
+                ) : null}
+                {commitState.status === "error" ? (
+                  <p role="alert" className="text-xs text-danger">
+                    {commitState.message}
+                  </p>
+                ) : null}
+              </div>
+              <DiffViewer
+                client={client}
+                projectId={projectId ?? ""}
+                threadId={threadId}
+                workspace={workspace}
+                checkpointId={activeTab.checkpointId ?? checkpointId}
+                view={view}
+                onViewChange={changeView}
+                onCommand={onCommand}
+                checkpoints={checkpoints}
+                workspaceExclusive={workspaceExclusive}
+                focusPath={activeTab.focusPath ?? null}
+                focusNonce={activeTab.focusNonce}
+                onError={reportError}
               />
-            );
-          })()
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            {t("Attachment preview is unavailable here.")}
-          </p>
-        )
-      ) : null}
+            </>
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("Diff needs an active thread workspace.")}
+            </p>
+          )
+        ) : null}
 
-      {activeTab.kind === "browser" ? (
-        client.hostId && client.store ? (
-          <BrowserPanel
+        {activeTab.kind === "files" ? (
+          files ? (
+            <FilesPanel files={files} onOpenFile={onOpenFile} />
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("Files need a project or workspace.")}
+            </p>
+          )
+        ) : null}
+
+        {activeTab.kind === "file" ? (
+          files ? (
+            <FileViewerPane
+              key={activeTab.id}
+              name={activeTab.title}
+              subtitle={activeTab.path}
+              readBlob={() => files.read(activeTab.path)}
+              onPreviewWeb={previewActiveFile}
+            />
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("File preview is unavailable without a project or workspace.")}
+            </p>
+          )
+        ) : null}
+
+        {activeTab.kind === "subagent" ? (
+          renderSubagent ? (
+            renderSubagent(activeTab)
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("Subagent view is unavailable here.")}
+            </p>
+          )
+        ) : null}
+
+        {activeTab.kind === "background_task" ? (
+          <BackgroundTaskPane
             key={activeTab.id}
-            client={{
-              hostId: client.hostId,
-              store: client.store,
-              baseUrl: client.baseUrl,
-              wsUrl: client.wsUrl,
-            }}
-            browserClient={browserClient}
-            projectId={activeTab.projectId ?? projectId ?? null}
-            projectName={browserProjectName}
-            threadId={activeTab.threadId ?? threadId ?? null}
-            focusSessionId={focusBrowserSessionId}
-            openUrlRequest={openUrlRequest}
-            onOpenUrlHandled={onOpenUrlHandled}
-            onTitleChange={onBrowserTitleChange}
-            onActiveSessionChange={onBrowserActiveSessionChange}
+            task={resolveBackgroundTask?.(activeTab.taskId) ?? null}
+            getBlob={getBlob}
+            onOpenBlob={onOpenBlob}
           />
-        ) : (
-          <p className="px-3 pt-2 text-xs text-muted-foreground">
-            Browser panel needs a connected host.
-          </p>
-        )
-      ) : null}
+        ) : null}
+
+        {activeTab.kind === "tool" ? (
+          <ToolCallPane
+            key={activeTab.id}
+            tool={resolveTool?.(activeTab.toolCallId) ?? activeTab.tool ?? null}
+            getBlob={getBlob}
+            onOpenDiff={onOpenDiff ? (path) => onOpenDiff(path) : undefined}
+            onOpenFile={onOpenFile}
+            onOpenBlob={onOpenBlob}
+            workspaceFileFetcher={files?.read}
+            workspaceRoot={files?.root ?? null}
+          />
+        ) : null}
+
+        {activeTab.kind === "blob" ? (
+          <BlobViewerPane
+            key={activeTab.id}
+            sha256={activeTab.sha256}
+            title={activeTab.title}
+            getBlob={getBlob}
+          />
+        ) : null}
+
+        {activeTab.kind === "attachment" ? (
+          getAttachmentBlob ? (
+            (() => {
+              const attachment =
+                resolveAttachment?.(activeTab.attachmentId) ??
+                activeTab.attachment;
+              const name = attachment?.name ?? activeTab.title;
+              return (
+                <FileViewerPane
+                  key={activeTab.id}
+                  name={name}
+                  subtitle={attachment?.mime_type || name}
+                  mimeTypeHint={attachment?.mime_type}
+                  blockActiveExtensions={false}
+                  readBlob={() => getAttachmentBlob(activeTab.attachmentId)}
+                />
+              );
+            })()
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("Attachment preview is unavailable here.")}
+            </p>
+          )
+        ) : null}
+
+        {tabs
+          .filter((tab) => tab.kind === "browser")
+          .map((browserTab) => {
+            const isActive = activeTab.id === browserTab.id;
+            const hostId = client.hostId;
+            const store = client.store;
+            const attachmentHttp = client.http as {
+              uploadAttachment?: (
+                threadId: string,
+                file: File,
+              ) => Promise<AttachmentInfo>;
+            };
+            const uploadAttachment = attachmentHttp.uploadAttachment
+              ? async (targetThreadId: string, file: File) => {
+                  const uploaded = await attachmentHttp.uploadAttachment?.(
+                    targetThreadId,
+                    file,
+                  );
+                  if (!uploaded) {
+                    throw new Error(t("attachment upload is unavailable"));
+                  }
+                  if (store && hostId) {
+                    store.addAttachment(hostId, targetThreadId, uploaded);
+                  }
+                  return uploaded;
+                }
+              : undefined;
+            return (
+              <div
+                key={browserTab.id}
+                data-browser-tab-slot={browserTab.id}
+                data-browser-tab-active={isActive ? "true" : "false"}
+                aria-hidden={!isActive || undefined}
+                className={
+                  isActive
+                    ? "relative flex min-h-0 flex-1 flex-col"
+                    : "pointer-events-none invisible absolute inset-0 flex min-h-0 flex-col"
+                }
+                style={
+                  isActive
+                    ? undefined
+                    : {
+                        visibility: "hidden",
+                        pointerEvents: "none",
+                        position: "absolute",
+                        inset: 0,
+                      }
+                }
+              >
+                {hostId && store ? (
+                  <BrowserPanel
+                    client={{
+                      hostId,
+                      store,
+                      baseUrl: client.baseUrl,
+                      wsUrl: client.wsUrl,
+                    }}
+                    browserClient={browserClient}
+                    projectId={browserTab.projectId ?? projectId ?? null}
+                    projectName={browserProjectName}
+                    threadId={browserTab.threadId ?? threadId ?? null}
+                    focusSessionId={focusBrowserSessionId}
+                    openUrlRequest={openUrlRequest}
+                    onOpenUrlHandled={onOpenUrlHandled}
+                    onTitleChange={isActive ? onBrowserTitleChange : undefined}
+                    onActiveSessionChange={
+                      isActive ? onBrowserActiveSessionChange : undefined
+                    }
+                    visible={isActive}
+                    onUploadAttachment={uploadAttachment}
+                  />
+                ) : (
+                  <p className="px-3 pt-2 text-xs text-muted-foreground">
+                    Browser panel needs a connected host.
+                  </p>
+                )}
+              </div>
+            );
+          })}
+      </div>
 
       <ContextMenu
         open={tabMenu !== null}

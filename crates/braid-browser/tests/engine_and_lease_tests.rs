@@ -131,6 +131,7 @@ impl BrowserEngine for MockEngine {
             last_snapshot_id: None,
             created_at: now,
             updated_at: now,
+            ..Default::default()
         })
     }
 
@@ -160,6 +161,7 @@ impl BrowserEngine for MockEngine {
             navigation_occurred: true,
             policy_decision: PolicyDecision::Allow,
             policy_rule_id: None,
+            navigation_error: None,
         })
     }
 
@@ -1096,7 +1098,7 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
     assert!(capabilities.supports_browser_screencast);
     assert!(capabilities.supports_browser_downloads);
     assert!(capabilities.supports_cft_download);
-    assert!(!capabilities.supports_browser_devtools);
+    assert!(capabilities.supports_browser_devtools);
 
     assert!(matches!(
         engine.open_native_window("missing-session").await,

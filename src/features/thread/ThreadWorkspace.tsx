@@ -41,7 +41,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
-import { subscribeComposerInsert } from "@/lib/composer-insert";
+import {
+  mergeComposerAttachments,
+  subscribeComposerInsert,
+} from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
@@ -998,11 +1001,20 @@ export function ThreadWorkspace({
         latestComposerInputRef.current ??
         composerInputsRef.current.get(threadId) ??
         initialComposerInput;
+      const hasIncomingText = request.text.trim().length > 0;
       const current = base?.text?.trimEnd() ?? "";
-      const nextText = current ? `${current}\n\n${request.text}` : request.text;
+      const nextText = hasIncomingText
+        ? current
+          ? `${current}\n\n${request.text}`
+          : request.text
+        : (base?.text ?? "");
+      const baseAttachments = base?.attachments ?? [];
+      const nextAttachments = request.attachments?.length
+        ? mergeComposerAttachments(baseAttachments, request.attachments)
+        : baseAttachments;
       const next: ComposerInputState = {
         text: nextText,
-        attachments: base?.attachments ?? [],
+        attachments: nextAttachments,
         selectedExtensions: base?.selectedExtensions ?? [],
         providerId: base?.providerId ?? resolvedDefaults.providerId,
         modelId: base?.modelId ?? resolvedDefaults.modelId,

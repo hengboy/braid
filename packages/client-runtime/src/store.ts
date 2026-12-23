@@ -6,10 +6,12 @@ import type {
   AttachmentInfo,
   BackgroundTaskSummary,
   BrowserAction,
+  BrowserActionKind,
   BrowserApproval,
   BrowserDownload,
   BrowserDownloadProgress,
   BrowserNetworkResponse,
+  BrowserPagePrompt,
   BrowserRuntimeStatusResponse,
   BrowserSession,
   BrowserSpace,
@@ -19,6 +21,7 @@ import type {
   ControlLease,
   EventEnvelope,
   HostDescriptor,
+  HostToClient,
   PermissionMode,
   Project,
   PullRequestRecord,
@@ -258,6 +261,15 @@ export type PendingBrowserAgentOpen = {
   projectId: string | null;
 };
 
+/** Last reported viewport cursor position of an agent browser action. */
+export type BrowserAgentCursorState = {
+  x: number;
+  y: number;
+  action_kind: BrowserActionKind | null;
+  label: string | null;
+  timestamp_ms: number;
+};
+
 /**
  * Browser control-plane projection of one host: isolated spaces, live
  * sessions, fencing-token leases, pending approvals, isolated downloads,
@@ -269,6 +281,8 @@ export type BrowserState = {
   /** Agent-opened sessions in arrival order until the workbench consumes them. */
   pendingAgentOpens: PendingBrowserAgentOpen[];
   leasesBySessionId: Record<string, ControlLease | null>;
+  agentCursorBySessionId: Record<string, BrowserAgentCursorState | null>;
+  promptsBySessionId: Record<string, BrowserPagePrompt[]>;
   approvalsById: Record<string, BrowserApproval>;
   downloadsBySessionId: Record<string, BrowserDownload[]>;
   auditBySessionId: Record<string, BrowserAction[]>;
@@ -285,6 +299,8 @@ function emptyBrowserState(): BrowserState {
     sessions: [],
     pendingAgentOpens: [],
     leasesBySessionId: {},
+    agentCursorBySessionId: {},
+    promptsBySessionId: {},
     approvalsById: {},
     downloadsBySessionId: {},
     auditBySessionId: {},
@@ -463,8 +479,32 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     sessionId: string,
     lease: ControlLease | null,
   ): void;
+  /** Records the latest agent cursor position of one session, or clears it. */
+  setBrowserAgentCursor(
+    hostId: HostId,
+    sessionId: string,
+    cursor: BrowserAgentCursorState | null,
+  ): void;
   /** Drops the named sessions from the pending agent-open queue. */
   consumeBrowserAgentOpens(hostId: HostId, sessionIds: readonly string[]): void;
+  /** Replaces the pending page-level prompts of one session. */
+  setBrowserPrompts(
+    hostId: HostId,
+    sessionId: string,
+    prompts: BrowserPagePrompt[],
+  ): void;
+  /** Inserts or replaces one pending page-level prompt. */
+  upsertBrowserPrompt(hostId: HostId, prompt: BrowserPagePrompt): void;
+  /** Removes one resolved page-level prompt from its session queue. */
+  resolveBrowserPrompt(
+    hostId: HostId,
+    sessionId: string,
+    promptId: string,
+  ): void;
+  /** Applies one `/ws/browser` host frame, including page prompt frames. */
+  applyBrowserHostMessage(hostId: HostId, message: HostToClient): void;
+  /** Alias for applying one `/ws/browser` host frame. */
+  handleBrowserHostMessage(hostId: HostId, message: HostToClient): void;
   /** Inserts or replaces one browser approval request. */
   setBrowserApproval(hostId: HostId, approval: BrowserApproval): void;
   /** Replaces the isolated download list of one session. */
@@ -2577,15 +2617,106 @@ function upsertBrowserSession(
   };
 }
 
+function shouldClearAgentCursorForLease(lease: ControlLease | null): boolean {
+  return (
+    lease === null || lease.owner_kind === "human" || lease.status !== "active"
+  );
+}
+
+function withBrowserAgentCursor(
+  state: BrowserState,
+  sessionId: string,
+  cursor: BrowserAgentCursorState | null,
+): BrowserState {
+  return {
+    ...state,
+    agentCursorBySessionId: {
+      ...state.agentCursorBySessionId,
+      [sessionId]: cursor,
+    },
+  };
+}
+
 function withBrowserLease(
   state: BrowserState,
   sessionId: string,
   lease: ControlLease | null,
 ): BrowserState {
+  const clearCursor =
+    shouldClearAgentCursorForLease(lease) &&
+    state.agentCursorBySessionId[sessionId] != null;
   return {
     ...state,
     leasesBySessionId: { ...state.leasesBySessionId, [sessionId]: lease },
+    agentCursorBySessionId: clearCursor
+      ? { ...state.agentCursorBySessionId, [sessionId]: null }
+      : state.agentCursorBySessionId,
   };
+}
+
+function upsertBrowserPrompt(
+  state: BrowserState,
+  prompt: BrowserPagePrompt,
+): BrowserState {
+  const existing = state.promptsBySessionId[prompt.session_id] ?? [];
+  const index = existing.findIndex(
+    (item) => item.prompt_id === prompt.prompt_id,
+  );
+  const next =
+    index === -1
+      ? [...existing, prompt]
+      : existing.map((item) =>
+          item.prompt_id === prompt.prompt_id ? prompt : item,
+        );
+  return {
+    ...state,
+    promptsBySessionId: {
+      ...state.promptsBySessionId,
+      [prompt.session_id]: next,
+    },
+  };
+}
+
+function resolveBrowserPrompt(
+  state: BrowserState,
+  sessionId: string,
+  promptId: string,
+): BrowserState {
+  const existing = state.promptsBySessionId[sessionId] ?? [];
+  const next = existing.filter((item) => item.prompt_id !== promptId);
+  if (next.length === existing.length) {
+    return state;
+  }
+  const promptsBySessionId = { ...state.promptsBySessionId };
+  if (next.length === 0) {
+    delete promptsBySessionId[sessionId];
+  } else {
+    promptsBySessionId[sessionId] = next;
+  }
+  return { ...state, promptsBySessionId };
+}
+
+function applyBrowserHostMessageToState(
+  state: BrowserState,
+  message: HostToClient,
+): BrowserState {
+  switch (message.type) {
+    case "page_prompt":
+      return upsertBrowserPrompt(state, message.prompt);
+    case "page_prompt_resolved":
+      return resolveBrowserPrompt(state, message.session_id, message.prompt_id);
+    case "session_updated":
+      return upsertBrowserSession(state, message.session);
+    case "lease_changed":
+      return withBrowserLease(state, message.session_id, message.lease ?? null);
+    case "approval_requested":
+    case "approval_resolved":
+      return upsertBrowserApproval(state, message.approval);
+    case "download_updated":
+      return upsertBrowserDownload(state, message.download);
+    default:
+      return state;
+  }
 }
 
 function upsertBrowserApproval(
@@ -2701,6 +2832,36 @@ function reduceEvent(
   envelope: EventEnvelope,
 ): HostState | null {
   const { event, seq, stream_id: streamId } = envelope;
+  const rawBrowserFrame = event as unknown as {
+    type?: string;
+    prompt?: BrowserPagePrompt;
+    session_id?: string;
+    prompt_id?: string;
+  };
+  if (
+    rawBrowserFrame.type === "page_prompt" &&
+    isRecord(rawBrowserFrame.prompt) &&
+    typeof rawBrowserFrame.prompt.session_id === "string"
+  ) {
+    return {
+      ...host,
+      browser: upsertBrowserPrompt(host.browser, rawBrowserFrame.prompt),
+    };
+  }
+  if (
+    rawBrowserFrame.type === "page_prompt_resolved" &&
+    typeof rawBrowserFrame.session_id === "string" &&
+    typeof rawBrowserFrame.prompt_id === "string"
+  ) {
+    return {
+      ...host,
+      browser: resolveBrowserPrompt(
+        host.browser,
+        rawBrowserFrame.session_id,
+        rawBrowserFrame.prompt_id,
+      ),
+    };
+  }
 
   // A catalog push travels on the host stream, so it replaces the descriptor's
   // provider list without touching any thread slice or committed watermark.
@@ -3028,6 +3189,17 @@ function reduceEvent(
           event.run_id,
           event.step,
         ),
+      };
+    case "browser_agent_cursor":
+      return {
+        ...applied,
+        browser: withBrowserAgentCursor(applied.browser, event.session_id, {
+          x: event.x,
+          y: event.y,
+          action_kind: event.action_kind ?? null,
+          label: event.label ?? null,
+          timestamp_ms: event.timestamp_ms,
+        }),
       };
     default:
       return applied;
@@ -3790,6 +3962,12 @@ export function createBraidStore(): BraidStoreApi {
         }
         const leasesBySessionId = { ...host.browser.leasesBySessionId };
         delete leasesBySessionId[sessionId];
+        const agentCursorBySessionId = {
+          ...host.browser.agentCursorBySessionId,
+        };
+        delete agentCursorBySessionId[sessionId];
+        const promptsBySessionId = { ...host.browser.promptsBySessionId };
+        delete promptsBySessionId[sessionId];
         return {
           ...host,
           browser: {
@@ -3798,6 +3976,8 @@ export function createBraidStore(): BraidStoreApi {
               (item) => item.session_id !== sessionId,
             ),
             leasesBySessionId,
+            agentCursorBySessionId,
+            promptsBySessionId,
           },
         };
       });
@@ -3806,6 +3986,12 @@ export function createBraidStore(): BraidStoreApi {
       updateHost(hostId, (host) => ({
         ...host,
         browser: withBrowserLease(host.browser, sessionId, lease),
+      }));
+    },
+    setBrowserAgentCursor(hostId, sessionId, cursor) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: withBrowserAgentCursor(host.browser, sessionId, cursor),
       }));
     },
     consumeBrowserAgentOpens(hostId, sessionIds) {
@@ -3823,6 +4009,44 @@ export function createBraidStore(): BraidStoreApi {
           ...host,
           browser: { ...host.browser, pendingAgentOpens: next },
         };
+      });
+    },
+    setBrowserPrompts(hostId, sessionId, prompts) {
+      updateHost(hostId, (host) => {
+        const promptsBySessionId = { ...host.browser.promptsBySessionId };
+        if (prompts.length === 0) {
+          delete promptsBySessionId[sessionId];
+        } else {
+          promptsBySessionId[sessionId] = prompts;
+        }
+        return {
+          ...host,
+          browser: { ...host.browser, promptsBySessionId },
+        };
+      });
+    },
+    upsertBrowserPrompt(hostId, prompt) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        browser: upsertBrowserPrompt(host.browser, prompt),
+      }));
+    },
+    resolveBrowserPrompt(hostId, sessionId, promptId) {
+      updateHost(hostId, (host) => {
+        const browser = resolveBrowserPrompt(host.browser, sessionId, promptId);
+        return browser === host.browser ? null : { ...host, browser };
+      });
+    },
+    applyBrowserHostMessage(hostId, message) {
+      updateHost(hostId, (host) => {
+        const browser = applyBrowserHostMessageToState(host.browser, message);
+        return browser === host.browser ? null : { ...host, browser };
+      });
+    },
+    handleBrowserHostMessage(hostId, message) {
+      updateHost(hostId, (host) => {
+        const browser = applyBrowserHostMessageToState(host.browser, message);
+        return browser === host.browser ? null : { ...host, browser };
       });
     },
     setBrowserApproval(hostId, approval) {

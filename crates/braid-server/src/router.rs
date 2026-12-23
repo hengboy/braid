@@ -293,6 +293,62 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             patch(api_browser::update_policy),
         )
         .route(
+            "/browser/spaces/{space_id}/identity",
+            post(api_browser::update_identity),
+        )
+        .route(
+            "/browser/spaces/{space_id}/cookies/import",
+            post(api_browser::import_cookies),
+        )
+        .route(
+            "/browser/spaces/{space_id}/cookies/clear",
+            post(api_browser::clear_cookies),
+        )
+        .route(
+            "/browser/spaces/{space_id}/extensions",
+            get(api_browser::list_extensions).post(api_browser::load_extension),
+        )
+        .route(
+            "/browser/spaces/{space_id}/extensions/{extension_id}",
+            patch(api_browser::toggle_extension).delete(api_browser::remove_extension),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords",
+            get(api_browser::list_passwords).post(api_browser::save_password),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords/{entry_id}",
+            delete(api_browser::delete_password),
+        )
+        .route(
+            "/browser/spaces/{space_id}/passwords/{entry_id}/reveal",
+            post(api_browser::reveal_password),
+        )
+        .route(
+            "/browser/spaces/{space_id}/local-servers",
+            get(api_browser::list_local_servers),
+        )
+        .route(
+            "/browser/spaces/{space_id}/local-servers/allow",
+            post(api_browser::allow_local_server),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits",
+            get(api_browser::list_visits),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/{visit_id}",
+            delete(api_browser::delete_visit),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/clear",
+            post(api_browser::clear_visits),
+        )
+        .route(
+            "/browser/spaces/{space_id}/visits/restore",
+            post(api_browser::restore_visits),
+        )
+        .route(
             "/browser/sessions",
             get(api_browser::list_sessions).post(api_browser::open_session),
         )
@@ -303,6 +359,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/navigate",
             post(api_browser::navigate),
+        )
+        .route(
+            "/browser/sessions/{session_id}/trust-certificate",
+            post(api_browser::trust_local_certificate),
         )
         .route(
             "/browser/sessions/{session_id}/back",
@@ -317,6 +377,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::reload),
         )
         .route(
+            "/browser/sessions/{session_id}/mute",
+            post(api_browser::mute),
+        )
+        .route(
             "/browser/sessions/{session_id}/stop",
             post(api_browser::stop),
         )
@@ -329,8 +393,32 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::set_zoom),
         )
         .route(
+            "/browser/sessions/{session_id}/viewport",
+            post(api_browser::set_viewport),
+        )
+        .route(
+            "/browser/sessions/{session_id}/appearance",
+            post(api_browser::set_appearance),
+        )
+        .route(
             "/browser/sessions/{session_id}/history",
             get(api_browser::history_state),
+        )
+        .route(
+            "/browser/sessions/{session_id}/prompts",
+            get(api_browser::list_prompts),
+        )
+        .route(
+            "/browser/sessions/{session_id}/prompts/{prompt_id}/respond",
+            post(api_browser::respond_prompt),
+        )
+        .route(
+            "/browser/sessions/{session_id}/restore",
+            post(api_browser::restore_session),
+        )
+        .route(
+            "/browser/spaces/{space_id}/memory-saver/sweep",
+            post(api_browser::sweep_memory_saver),
         )
         .route(
             "/browser/sessions/{session_id}/snapshot",
@@ -340,6 +428,22 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/screenshot",
             post(api_browser::screenshot),
+        )
+        .route(
+            "/browser/sessions/{session_id}/grab/hover",
+            post(api_browser::grab_hover),
+        )
+        .route(
+            "/browser/sessions/{session_id}/grab",
+            post(api_browser::grab_element),
+        )
+        .route(
+            "/browser/sessions/{session_id}/console/clear",
+            post(api_browser::clear_console),
+        )
+        .route(
+            "/browser/screenshots/{sha256}",
+            get(api_browser::screenshot_blob),
         )
         .route(
             "/browser/sessions/{session_id}/network",
@@ -380,6 +484,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/browser/sessions/{session_id}/downloads",
             get(api_browser::downloads),
+        )
+        .route(
+            "/browser/sessions/{session_id}/downloads/{download_id}/cancel",
+            post(api_browser::cancel_download),
         )
         .route(
             "/browser/downloads/{download_id}",

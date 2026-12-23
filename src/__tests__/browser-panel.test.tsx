@@ -5,11 +5,18 @@ import {
   createBraidStore,
 } from "@braid/client-runtime";
 import type {
+  AttachmentInfo,
   BrowserAction,
   BrowserApproval,
   BrowserDownload,
+  BrowserExtensionEntry,
+  BrowserGrabHoverResponse,
+  BrowserGrabPayload,
   BrowserHostFacts,
+  BrowserLocalServerEntry,
+  BrowserNavigationError,
   BrowserNetworkResponse,
+  BrowserPasswordSummary,
   BrowserPolicy,
   BrowserRuntimeStatusResponse,
   BrowserSession,
@@ -17,7 +24,11 @@ import type {
   BrowserSubagentHostFacts,
   BrowserSubagentRun,
   BrowserSubagentStep,
+  BrowserUploadStagedFile,
+  BrowserVisitEntry,
   ControlLease,
+  ProjectIssues,
+  ProjectPullRequests,
   SubagentSummary,
 } from "@braid/protocol-ts";
 import {
@@ -34,6 +45,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const platformMock = vi.hoisted(() => ({
   openExternalUrl: vi.fn(async (_url: string) => {}),
+  revealInFileManager: vi.fn(async (_path: string) => {}),
+  pickExternalPath: vi.fn(async (_kind: "file" | "directory") => null),
 }));
 
 vi.mock("@/platform", () => ({
@@ -41,6 +54,8 @@ vi.mock("@/platform", () => ({
   getPlatform: async () => ({
     mode: "web",
     openExternalUrl: platformMock.openExternalUrl,
+    revealInFileManager: platformMock.revealInFileManager,
+    pickExternalPath: platformMock.pickExternalPath,
   }),
 }));
 
@@ -48,11 +63,16 @@ import {
   BrowserApprovalCard,
   type BrowserOpenUrlRequest,
   BrowserPanel,
+  browserAnnotationsStorageKey,
+  formatUnfocusedUrl,
   normalizeBrowserAddress,
   pickHumanBrowserSession,
+  SITE_DISPLAY_STORAGE_KEY,
   splitBrowserUrl,
 } from "../features/browser";
+import { WorkbenchPanel, type WorkbenchTab } from "../features/review";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
+import { subscribeComposerInsert } from "../lib/composer-insert";
 
 const HOST_ID = "host-browser";
 
@@ -63,6 +83,42 @@ function jsonResponse(body: unknown, status = 200): Response {
     json: async () => body,
     text: async () => JSON.stringify(body),
   } as unknown as Response;
+}
+
+function blobResponse(blob: Blob, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    blob: async () => blob,
+  } as unknown as Response;
+}
+
+function grabPayloadFixture(
+  overrides: Partial<BrowserGrabPayload> = {},
+): BrowserGrabPayload {
+  return {
+    url: "https://example.com",
+    title: "Example",
+    tag_name: "button",
+    selector: "#save",
+    element_path: "body > form > button",
+    role: "button",
+    accessible_name: "Save",
+    text_snippet: "Save",
+    html_snippet: '<button id="save">Save</button>',
+    css_classes: ["btn", "primary"],
+    react_components: ["App", "SaveButton"],
+    source_file: "src/SaveButton.tsx",
+    computed_styles: {
+      "background-color": "#2f6feb",
+      "font-size": "14px",
+    },
+    nearby_text: "Save changes",
+    rect: { x: 40, y: 30, width: 200, height: 48 },
+    screenshot_blob_sha256: "a".repeat(64),
+    captured_at: 1,
+    ...overrides,
+  };
 }
 
 class FakeSocket implements BrowserSocket {
@@ -155,6 +211,9 @@ function sessionFixture(
     target_id: "target-1",
     url: "https://example.com",
     title: "Example",
+    favicon_url: null,
+    muted: false,
+    loading: false,
     status: "active",
     last_snapshot_id: null,
     created_at: 1,
@@ -311,10 +370,22 @@ type HostFixture = {
   leases?: Record<string, ControlLease | null>;
   approvals: BrowserApproval[];
   downloads: BrowserDownload[];
+  uploads?: BrowserUploadStagedFile[];
   audit: BrowserAction[];
   network: BrowserNetworkResponse;
   subagents: BrowserSubagentRun[];
   subagentStepsByRun: Record<string, BrowserSubagentStep[]>;
+  visits?: BrowserVisitEntry[];
+  localServers?: BrowserLocalServerEntry[];
+  extensions?: BrowserExtensionEntry[];
+  extensionLoadError?: string;
+  passwordRecords?: Array<BrowserPasswordSummary & { password: string }>;
+  pullRequests?: ProjectPullRequests;
+  issues?: ProjectIssues;
+  navigateError?:
+    | BrowserNavigationError
+    | null
+    | ((url: string) => BrowserNavigationError | null);
   prepareResponse?: BrowserRuntimeStatusResponse;
   takeoverLease?: ControlLease | null;
   releaseLease?: ControlLease | null;
@@ -327,6 +398,9 @@ type HostFixture = {
     sessionId: string,
     request: { text: string; forward: boolean; find_next: boolean },
   ) => { matches_count: number; active_match_ordinal: number };
+  grabHover?: BrowserGrabHoverResponse | null;
+  grabPayload?: BrowserGrabPayload;
+  screenshotBlob?: Blob;
 };
 
 type RecordedCall = {
@@ -346,6 +420,7 @@ function createHostFixture(overrides: Partial<HostFixture> = {}): HostFixture {
     network: { entries: [], console: [] },
     subagents: [],
     subagentStepsByRun: {},
+    visits: [],
     takeoverLease: leaseFixture({ owner_kind: "human", fencing_token: 6 }),
     releaseLease: null,
     ...overrides,
@@ -446,16 +521,389 @@ function installFetch(host: HostFixture): {
         typeof (body as { url?: string })?.url === "string"
           ? ((body as { url: string }).url ?? current.url)
           : (host.navigateUrl ?? current.url);
-      const updated = {
+      const navError =
+        action === "navigate"
+          ? typeof host.navigateError === "function"
+            ? host.navigateError(nextUrl)
+            : (host.navigateError ?? null)
+          : null;
+      const updated: BrowserSession = {
         ...current,
         url: nextUrl,
         title: action === "navigate" ? "Navigated" : current.title,
+        last_error: navError,
         updated_at: current.updated_at + 1,
       };
       host.sessions = host.sessions.map((session) =>
         session.session_id === sessionId ? updated : session,
       );
-      return jsonResponse({ session: updated, snapshot: null });
+      return jsonResponse({
+        session: updated,
+        snapshot: null,
+        navigation_error: navError,
+      });
+    }
+    const trustCertMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/trust-certificate$/.exec(path);
+    if (method === "POST" && trustCertMatch) {
+      const sessionId = decodeURIComponent(trustCertMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const updated: BrowserSession = {
+        ...current,
+        title: "Trusted Local HTTPS",
+        last_error: null,
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? updated : session,
+      );
+      return jsonResponse({
+        session: updated,
+        snapshot: null,
+        navigation_error: null,
+      });
+    }
+    const localServersMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/local-servers$/.exec(path);
+    if (method === "GET" && localServersMatch) {
+      return jsonResponse({ servers: host.localServers ?? [] });
+    }
+    const allowLocalServerMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/local-servers\/allow$/.exec(path);
+    if (method === "POST" && allowLocalServerMatch) {
+      const spaceId = decodeURIComponent(allowLocalServerMatch[1] ?? "");
+      const request = (body ?? {}) as { port?: number; origin?: string | null };
+      if (typeof request.port === "number") {
+        host.localServers = (host.localServers ?? []).map((server) =>
+          server.port === request.port ? { ...server, allowed: true } : server,
+        );
+      }
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updatedSpace: BrowserSpace = {
+        ...existing,
+        policy: {
+          ...existing.policy,
+          allowed_localhost_ports:
+            typeof request.port === "number" &&
+            !existing.policy.allowed_localhost_ports.includes(request.port)
+              ? [...existing.policy.allowed_localhost_ports, request.port]
+              : existing.policy.allowed_localhost_ports,
+        },
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.map((space) =>
+        space.space_id === spaceId ? updatedSpace : space,
+      );
+      return jsonResponse({ space: updatedSpace });
+    }
+    const identityMatch = /^\/api\/browser\/spaces\/([^/]+)\/identity$/.exec(
+      path,
+    );
+    if (method === "POST" && identityMatch) {
+      const spaceId = decodeURIComponent(identityMatch[1] ?? "");
+      const request = (body ?? {}) as {
+        profile_scope?: BrowserSpace["profile_scope"];
+        user_agent_mode?: BrowserSpace["user_agent_mode"];
+      };
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updated: BrowserSpace = {
+        ...existing,
+        profile_scope: request.profile_scope ?? existing.profile_scope ?? null,
+        user_agent_mode:
+          request.user_agent_mode ?? existing.user_agent_mode ?? null,
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.some((space) => space.space_id === spaceId)
+        ? host.spaces.map((space) =>
+            space.space_id === spaceId ? updated : space,
+          )
+        : [...host.spaces, updated];
+      return jsonResponse({ space: updated });
+    }
+    const cookiesImportMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/cookies\/import$/.exec(path);
+    if (method === "POST" && cookiesImportMatch) {
+      const request = (body ?? {}) as {
+        cookies?: Array<{
+          name?: unknown;
+          value?: unknown;
+          domain?: unknown;
+        }>;
+      };
+      const cookies = Array.isArray(request.cookies) ? request.cookies : [];
+      const valid = cookies.filter(
+        (cookie) =>
+          typeof cookie.name === "string" &&
+          cookie.name.length > 0 &&
+          typeof cookie.value === "string" &&
+          typeof cookie.domain === "string" &&
+          cookie.domain.length > 0,
+      );
+      return jsonResponse({
+        imported_count: valid.length,
+        skipped_count: cookies.length - valid.length,
+        warnings:
+          cookies.length > valid.length ? ["Skipped invalid cookies"] : [],
+      });
+    }
+    const cookiesClearMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/cookies\/clear$/.exec(path);
+    if (method === "POST" && cookiesClearMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const extensionsMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/extensions$/.exec(path);
+    if (extensionsMatch) {
+      if (method === "GET") {
+        return jsonResponse({ extensions: host.extensions ?? [] });
+      }
+      if (method === "POST") {
+        const request = (body ?? {}) as { path?: string };
+        if (host.extensionLoadError) {
+          return jsonResponse(
+            { code: "invalid_request", message: host.extensionLoadError },
+            400,
+          );
+        }
+        const extensionPath = request.path ?? "";
+        const current = host.extensions ?? [];
+        const name =
+          extensionPath.split("/").filter(Boolean).pop() ?? "Extension";
+        const loaded: BrowserExtensionEntry = {
+          extension_id: `ext-${current.length + 1}`,
+          name,
+          version: "1.0.0",
+          path: extensionPath,
+          enabled: true,
+        };
+        host.extensions = [...current, loaded];
+        return jsonResponse(loaded);
+      }
+    }
+    const extensionItemMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/extensions\/([^/]+)$/.exec(path);
+    if (extensionItemMatch) {
+      const extensionId = decodeURIComponent(extensionItemMatch[2] ?? "");
+      if (method === "PATCH") {
+        const request = (body ?? {}) as { enabled?: boolean };
+        const existing = (host.extensions ?? []).find(
+          (entry) => entry.extension_id === extensionId,
+        );
+        if (!existing) {
+          return jsonResponse({ code: "not_found", message: extensionId }, 404);
+        }
+        const updated: BrowserExtensionEntry = {
+          ...existing,
+          enabled: Boolean(request.enabled),
+        };
+        host.extensions = (host.extensions ?? []).map((entry) =>
+          entry.extension_id === extensionId ? updated : entry,
+        );
+        return jsonResponse(updated);
+      }
+      if (method === "DELETE") {
+        host.extensions = (host.extensions ?? []).filter(
+          (entry) => entry.extension_id !== extensionId,
+        );
+        return jsonResponse(undefined, 204);
+      }
+    }
+    const passwordRecordSummary = (
+      record: BrowserPasswordSummary & { password: string },
+    ): BrowserPasswordSummary => {
+      const { password: _password, ...summary } = record;
+      return summary;
+    };
+    const passwordsMatch = /^\/api\/browser\/spaces\/([^/]+)\/passwords$/.exec(
+      path,
+    );
+    if (passwordsMatch) {
+      if (method === "GET") {
+        return jsonResponse({
+          entries: (host.passwordRecords ?? []).map(passwordRecordSummary),
+        });
+      }
+      if (method === "POST") {
+        const request = (body ?? {}) as {
+          origin?: string;
+          username?: string;
+          password?: string;
+          note?: string | null;
+        };
+        const records = host.passwordRecords ?? [];
+        const origin = request.origin ?? "";
+        const username = request.username ?? "";
+        const existing = records.find(
+          (record) => record.origin === origin && record.username === username,
+        );
+        const record = existing
+          ? {
+              ...existing,
+              password: request.password ?? "",
+              note: request.note ?? null,
+              updated_at: existing.updated_at + 1,
+            }
+          : {
+              entry_id: `pw-${records.length + 1}`,
+              origin,
+              username,
+              password: request.password ?? "",
+              note: request.note ?? null,
+              updated_at: 1,
+            };
+        host.passwordRecords = existing
+          ? records.map((item) =>
+              item.entry_id === existing.entry_id ? record : item,
+            )
+          : [...records, record];
+        return jsonResponse(passwordRecordSummary(record));
+      }
+    }
+    const passwordRevealMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/passwords\/([^/]+)\/reveal$/.exec(
+        path,
+      );
+    if (method === "POST" && passwordRevealMatch) {
+      const entryId = decodeURIComponent(passwordRevealMatch[2] ?? "");
+      const record = (host.passwordRecords ?? []).find(
+        (item) => item.entry_id === entryId,
+      );
+      if (!record) {
+        return jsonResponse({ code: "not_found", message: entryId }, 404);
+      }
+      return jsonResponse({
+        entry_id: record.entry_id,
+        origin: record.origin,
+        username: record.username,
+        password: record.password,
+      });
+    }
+    const passwordItemMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/passwords\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && passwordItemMatch) {
+      const entryId = decodeURIComponent(passwordItemMatch[2] ?? "");
+      host.passwordRecords = (host.passwordRecords ?? []).filter(
+        (record) => record.entry_id !== entryId,
+      );
+      return jsonResponse(undefined, 204);
+    }
+    const projectPrMatch = /^\/api\/projects\/([^/]+)\/pull-requests$/.exec(
+      path,
+    );
+    if (method === "GET" && projectPrMatch) {
+      const projectId = decodeURIComponent(projectPrMatch[1] ?? "");
+      return jsonResponse(
+        host.pullRequests ?? {
+          project_id: projectId,
+          pull_requests: [],
+          unavailable: false,
+        },
+      );
+    }
+    const projectIssuesMatch = /^\/api\/projects\/([^/]+)\/issues$/.exec(path);
+    if (method === "GET" && projectIssuesMatch) {
+      const projectId = decodeURIComponent(projectIssuesMatch[1] ?? "");
+      return jsonResponse(
+        host.issues ?? {
+          project_id: projectId,
+          issues: [],
+          unavailable: false,
+        },
+      );
+    }
+    const muteMatch = /^\/api\/browser\/sessions\/([^/]+)\/mute$/.exec(path);
+    if (method === "POST" && muteMatch) {
+      const sessionId = decodeURIComponent(muteMatch[1] ?? "");
+      const request = body as { muted?: boolean };
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const updated: BrowserSession = {
+        ...current,
+        muted: Boolean(request?.muted),
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? updated : session,
+      );
+      return jsonResponse({ session: updated });
+    }
+    const visitsListMatch = /^\/api\/browser\/spaces\/([^/]+)\/visits$/.exec(
+      path,
+    );
+    if (method === "GET" && visitsListMatch) {
+      const spaceId = decodeURIComponent(visitsListMatch[1] ?? "");
+      const q = (parsed.searchParams.get("q") ?? "").trim().toLowerCase();
+      const limitRaw = parsed.searchParams.get("limit");
+      const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+      let rows = (host.visits ?? []).filter(
+        (visit) => visit.space_id === spaceId,
+      );
+      if (q.length > 0) {
+        rows = rows.filter(
+          (visit) =>
+            visit.title.toLowerCase().includes(q) ||
+            visit.url.toLowerCase().includes(q),
+        );
+      }
+      rows = [...rows]
+        .sort((left, right) => right.last_visited_at - left.last_visited_at)
+        .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 50);
+      return jsonResponse({ visits: rows });
+    }
+    const visitDeleteMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && visitDeleteMatch) {
+      const spaceId = decodeURIComponent(visitDeleteMatch[1] ?? "");
+      const visitId = decodeURIComponent(visitDeleteMatch[2] ?? "");
+      const existing = (host.visits ?? []).find(
+        (visit) => visit.space_id === spaceId && visit.visit_id === visitId,
+      );
+      if (!existing) {
+        return jsonResponse({ code: "not_found", message: visitId }, 404);
+      }
+      host.visits = (host.visits ?? []).filter(
+        (visit) => !(visit.space_id === spaceId && visit.visit_id === visitId),
+      );
+      return jsonResponse(existing);
+    }
+    const visitsClearMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/clear$/.exec(path);
+    if (method === "POST" && visitsClearMatch) {
+      const spaceId = decodeURIComponent(visitsClearMatch[1] ?? "");
+      const request = (body ?? {}) as { since_ms?: number | null };
+      const sinceMs =
+        typeof request.since_ms === "number" ? request.since_ms : null;
+      const all = host.visits ?? [];
+      const removed = all.filter(
+        (visit) =>
+          visit.space_id === spaceId &&
+          (sinceMs === null || visit.last_visited_at >= sinceMs),
+      );
+      const removedIds = new Set(removed.map((visit) => visit.visit_id));
+      host.visits = all.filter((visit) => !removedIds.has(visit.visit_id));
+      return jsonResponse({ visits: removed });
+    }
+    const visitsRestoreMatch =
+      /^\/api\/browser\/spaces\/([^/]+)\/visits\/restore$/.exec(path);
+    if (method === "POST" && visitsRestoreMatch) {
+      const request = (body ?? {}) as { visits?: BrowserVisitEntry[] };
+      const toRestore = Array.isArray(request.visits) ? request.visits : [];
+      const existingIds = new Set(
+        (host.visits ?? []).map((visit) => visit.visit_id),
+      );
+      const merged = [
+        ...(host.visits ?? []),
+        ...toRestore.filter((visit) => !existingIds.has(visit.visit_id)),
+      ];
+      host.visits = merged;
+      return jsonResponse({ visits: toRestore });
     }
     const leaseReadMatch = /^\/api\/browser\/sessions\/([^/]+)\/lease$/.exec(
       path,
@@ -496,6 +944,17 @@ function installFetch(host: HostFixture): {
         zoom_percent: percent,
       };
       return jsonResponse({ percent });
+    }
+    const viewportMatch = /^\/api\/browser\/sessions\/([^/]+)\/viewport$/.exec(
+      path,
+    );
+    if (method === "POST" && viewportMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const appearanceMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/appearance$/.exec(path);
+    if (method === "POST" && appearanceMatch) {
+      return jsonResponse(undefined, 204);
     }
     const findMatch = /^\/api\/browser\/sessions\/([^/]+)\/find$/.exec(path);
     if (method === "POST" && findMatch) {
@@ -563,6 +1022,109 @@ function installFetch(host: HostFixture): {
       /^\/api\/browser\/sessions\/([^/]+)\/downloads$/.exec(path);
     if (method === "GET" && downloadsMatch) {
       return jsonResponse({ downloads: host.downloads });
+    }
+    const cancelDownloadMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/downloads\/([^/]+)\/cancel$/.exec(
+        path,
+      );
+    if (method === "POST" && cancelDownloadMatch) {
+      const sessionId = decodeURIComponent(cancelDownloadMatch[1] ?? "");
+      const downloadId = decodeURIComponent(cancelDownloadMatch[2] ?? "");
+      const existing = host.downloads.find(
+        (download) => download.download_id === downloadId,
+      );
+      const updated: BrowserDownload = existing
+        ? {
+            ...existing,
+            status: "cancelled",
+            updated_at: existing.updated_at + 1,
+          }
+        : {
+            download_id: downloadId,
+            session_id: sessionId,
+            url: "https://example.com/file.bin",
+            redirect_origin: null,
+            filename: "file.bin",
+            mime: "application/octet-stream",
+            size_bytes: 0,
+            total_bytes: null,
+            received_bytes: null,
+            guid: null,
+            sandbox_path: "",
+            status: "cancelled",
+            approval_id: null,
+            created_at: 1,
+            updated_at: 2,
+          };
+      host.downloads = existing
+        ? host.downloads.map((download) =>
+            download.download_id === downloadId ? updated : download,
+          )
+        : [...host.downloads, updated];
+      return jsonResponse({ download: updated });
+    }
+    const uploadsListMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/uploads$/.exec(path);
+    if (method === "GET" && uploadsListMatch) {
+      const sessionId = decodeURIComponent(uploadsListMatch[1] ?? "");
+      return jsonResponse({
+        files: (host.uploads ?? []).filter(
+          (file) => file.session_id === sessionId,
+        ),
+      });
+    }
+    const uploadsStageMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/uploads\/stage$/.exec(path);
+    if (method === "POST" && uploadsStageMatch) {
+      const sessionId = decodeURIComponent(uploadsStageMatch[1] ?? "");
+      const request = (body ?? {}) as {
+        filename?: string;
+        mime?: string;
+        source_path?: string;
+      };
+      const sourcePath = request.source_path ?? "";
+      const derivedName =
+        request.filename && request.filename.length > 0
+          ? request.filename
+          : (sourcePath.split(/[/\\]/).pop() ?? "upload.bin");
+      const nextIndex = (host.uploads ?? []).length + 1;
+      const staged: BrowserUploadStagedFile = {
+        staged_file_id: `staged-${nextIndex}`,
+        session_id: sessionId,
+        filename: derivedName,
+        mime: request.mime || "application/octet-stream",
+        size_bytes: 4096,
+        sandbox_path: `/sandbox/${sessionId}/uploads/${derivedName}`,
+        sha256: "deadbeef",
+        staged_at: 100 + nextIndex,
+      };
+      host.uploads = [...(host.uploads ?? []), staged];
+      return jsonResponse({
+        files: host.uploads.filter((file) => file.session_id === sessionId),
+      });
+    }
+    const grabHoverMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/grab\/hover$/.exec(path);
+    if (method === "POST" && grabHoverMatch) {
+      return jsonResponse(host.grabHover ?? { found: false });
+    }
+    const grabMatch = /^\/api\/browser\/sessions\/([^/]+)\/grab$/.exec(path);
+    if (method === "POST" && grabMatch) {
+      const sessionId = decodeURIComponent(grabMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      return jsonResponse({
+        payload:
+          host.grabPayload ??
+          grabPayloadFixture({ url: current.url, title: current.title }),
+      });
+    }
+    const screenshotMatch = /^\/api\/browser\/screenshots\/([^/]+)$/.exec(path);
+    if (method === "GET" && screenshotMatch) {
+      return blobResponse(
+        host.screenshotBlob ?? new Blob(["png"], { type: "image/png" }),
+      );
     }
     const auditMatch = /^\/api\/browser\/sessions\/([^/]+)\/audit$/.exec(path);
     if (method === "GET" && auditMatch) {
@@ -685,6 +1247,61 @@ function installFetch(host: HostFixture): {
       );
       return jsonResponse({ run: updated });
     }
+    const clearConsoleMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/console\/clear$/.exec(path);
+    if (method === "POST" && clearConsoleMatch) {
+      host.network = { ...host.network, console: [] };
+      return jsonResponse(undefined, 204);
+    }
+    const promptRespondMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/prompts\/([^/]+)\/respond$/.exec(
+        path,
+      );
+    if (method === "POST" && promptRespondMatch) {
+      return jsonResponse(undefined, 204);
+    }
+    const restoreMatch = /^\/api\/browser\/sessions\/([^/]+)\/restore$/.exec(
+      path,
+    );
+    if (method === "POST" && restoreMatch) {
+      const sessionId = decodeURIComponent(restoreMatch[1] ?? "");
+      const current =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      const restored: BrowserSession = {
+        ...current,
+        discarded: false,
+        status: "active",
+        updated_at: current.updated_at + 1,
+      };
+      host.sessions = host.sessions.map((session) =>
+        session.session_id === sessionId ? restored : session,
+      );
+      return jsonResponse({ session: restored });
+    }
+    const policyMatch = /^\/api\/browser\/spaces\/([^/]+)\/policy$/.exec(path);
+    if (method === "PATCH" && policyMatch) {
+      const spaceId = decodeURIComponent(policyMatch[1] ?? "");
+      const request = body as { policy?: BrowserPolicy };
+      const existing =
+        host.spaces.find((space) => space.space_id === spaceId) ??
+        spaceFixture({ space_id: spaceId });
+      const updated: BrowserSpace = {
+        ...existing,
+        policy: request?.policy ?? existing.policy,
+        updated_at: existing.updated_at + 1,
+      };
+      host.spaces = host.spaces.map((space) =>
+        space.space_id === spaceId ? updated : space,
+      );
+      return jsonResponse({ space: updated });
+    }
+    const spaceDeleteMatch = /^\/api\/browser\/spaces\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && spaceDeleteMatch) {
+      const spaceId = decodeURIComponent(spaceDeleteMatch[1] ?? "");
+      host.spaces = host.spaces.filter((space) => space.space_id !== spaceId);
+      return jsonResponse(undefined, 204);
+    }
     return jsonResponse({ code: "not_found", message: path }, 404);
   };
   return { fetchImpl, calls };
@@ -708,15 +1325,31 @@ function renderPanel(
     onOpenUrlHandled?: (requestId: number) => void;
     onTitleChange?: (title: string) => void;
     onActiveSessionChange?: (sessionId: string | null) => void;
+    onUploadAttachment?: (
+      threadId: string,
+      file: File,
+    ) => Promise<AttachmentInfo>;
   } = {},
 ) {
   const store = options.store ?? createBraidStore();
   const { fetchImpl, calls } = installFetch(host);
+  const effectiveFetch = options.wrapFetch
+    ? options.wrapFetch(fetchImpl)
+    : fetchImpl;
+  vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return effectiveFetch(rawUrl, init);
+  });
   const sockets: FakeSocket[] = [];
   const client = new BrowserClient({
     baseUrl: "http://127.0.0.1:9000",
     token: "session-token",
-    fetchImpl: options.wrapFetch ? options.wrapFetch(fetchImpl) : fetchImpl,
+    fetchImpl: effectiveFetch,
     makeSocket: (url, protocols) => {
       const socket = new FakeSocket(url, protocols);
       sockets.push(socket);
@@ -725,7 +1358,12 @@ function renderPanel(
   });
   const view = render(
     <BrowserPanel
-      client={{ hostId: HOST_ID, store }}
+      client={{
+        hostId: HOST_ID,
+        store,
+        baseUrl: "http://127.0.0.1:9000",
+        token: "session-token",
+      }}
       browserClient={client}
       projectId="project-1"
       projectName="Braid"
@@ -736,6 +1374,7 @@ function renderPanel(
       onOpenUrlHandled={options.onOpenUrlHandled}
       onTitleChange={options.onTitleChange}
       onActiveSessionChange={options.onActiveSessionChange}
+      onUploadAttachment={options.onUploadAttachment}
     />,
   );
   return { ...view, store, client, sockets, calls, host };
@@ -757,6 +1396,10 @@ function renderPanelWithFocus(
     onOpenUrlHandled?: (requestId: number) => void;
     onTitleChange?: (title: string) => void;
     onActiveSessionChange?: (sessionId: string | null) => void;
+    onUploadAttachment?: (
+      threadId: string,
+      file: File,
+    ) => Promise<AttachmentInfo>;
   } = {},
 ) {
   const store = options.store ?? createBraidStore();
@@ -824,6 +1467,47 @@ describe("BrowserToolbar helpers", () => {
       origin: "http://localhost:3000",
       rest: "/",
       secure: false,
+      scheme: "http",
+    });
+
+    expect(formatUnfocusedUrl("https://example.com/docs?q=1")).toEqual({
+      origin: "example.com",
+      rest: "/docs?q=1",
+      secure: true,
+      insecure: false,
+      loopback: false,
+      scheme: "https",
+    });
+    expect(formatUnfocusedUrl("http://localhost:3000/app")).toEqual({
+      origin: "localhost:3000",
+      rest: "/app",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://127.0.0.1:8080/")).toEqual({
+      origin: "127.0.0.1:8080",
+      rest: "",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://[::1]:5173/test")).toEqual({
+      origin: "[::1]:5173",
+      rest: "/test",
+      secure: false,
+      insecure: false,
+      loopback: true,
+      scheme: "http",
+    });
+    expect(formatUnfocusedUrl("http://insecure.example.com/login")).toEqual({
+      origin: "http://insecure.example.com",
+      rest: "/login",
+      secure: false,
+      insecure: true,
+      loopback: false,
       scheme: "http",
     });
   });
@@ -939,6 +1623,10 @@ describe("pickHumanBrowserSession", () => {
 describe("BrowserPanel", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.removeItem(SITE_DISPLAY_STORAGE_KEY);
+    window.localStorage.removeItem(
+      browserAnnotationsStorageKey("https://example.com"),
+    );
   });
 
   it("boots the project space, shows the origin-highlighted address bar and navigates on Enter", async () => {
@@ -1020,7 +1708,7 @@ describe("BrowserPanel", () => {
     );
   });
 
-  it("resets a persisted headful project space to headless before opening a session", async () => {
+  it("preserves an existing headful project space instead of resetting it to headless on boot", async () => {
     const host = createHostFixture({
       spaces: [spaceFixture({ display_mode: "headful" })],
       sessions: [],
@@ -1031,36 +1719,124 @@ describe("BrowserPanel", () => {
       expect(
         view.calls.some(
           (call) =>
-            call.method === "POST" &&
-            call.path === "/api/browser/spaces/ensure",
-        ),
-      ).toBe(true),
-    );
-    const ensureIndex = view.calls.findIndex(
-      (call) =>
-        call.method === "POST" && call.path === "/api/browser/spaces/ensure",
-    );
-    const ensureCall = view.calls[ensureIndex];
-    expect(ensureCall?.body).toMatchObject({
-      project_id: "project-1",
-      display_mode: "headless",
-    });
-    await waitFor(() =>
-      expect(
-        view.calls.some(
-          (call) =>
             call.method === "POST" && call.path === "/api/browser/sessions",
         ),
       ).toBe(true),
     );
-    const sessionIndex = view.calls.findIndex(
-      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
-    );
-    expect(ensureIndex).toBeLessThan(sessionIndex);
-    expect(host.spaces[0]?.display_mode).toBe("headless");
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          (call.path === "/api/browser/spaces/ensure" ||
+            call.path === "/api/browser/spaces"),
+      ),
+    ).toBe(false);
+    expect(host.spaces[0]?.display_mode).toBe("headful");
   });
 
-  it("removes the agent overlay instantly on Take Control and returns control through the lease API", async () => {
+  it("keeps the toolbar free of control pills and hides banners while idle or human-controlled", async () => {
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    expect(screen.queryByText("Idle")).not.toBeInTheDocument();
+    expect(screen.queryByText("Human in control")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Stop and take over" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Return control" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      view.store.setBrowserLease(
+        HOST_ID,
+        "session-1",
+        leaseFixture({ owner_kind: "human" }),
+      );
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "human"),
+    );
+    expect(screen.queryByText("Human in control")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Return control" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears optimistic human control when the lease is released out of band", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await screen.findByTestId("browser-agent-banner");
+    fireEvent.click(
+      within(screen.getByTestId("browser-agent-banner")).getByRole("button", {
+        name: "Pause agent",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "human"),
+    );
+
+    const socket = view.sockets[0];
+    expect(socket).toBeDefined();
+    act(() => {
+      socket?.pushJson({
+        type: "lease_changed",
+        session_id: "session-1",
+        lease: leaseFixture({
+          owner_kind: "human",
+          owner_id: "human",
+          status: "released",
+          fencing_token: 8,
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-control-mode", "idle"),
+    );
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-waiting-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the agent activity banner and live cursor overlay, and pauses instantly via the Pause button", async () => {
     const host = createHostFixture();
     const store = createBraidStore();
     store.setBrowserLease(
@@ -1096,51 +1872,52 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    expect(screen.getByText("Agent in control")).toBeInTheDocument();
-    expect(screen.getByText("Navigating…")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Stop and take over" }),
-    ).toBeInTheDocument();
+    const agentBanner = await screen.findByTestId("browser-agent-banner");
+    expect(agentBanner).toHaveTextContent(
+      "Agent is driving this page · click or scroll anywhere to take over",
+    );
+    const pauseButton = within(agentBanner).getByRole("button", {
+      name: "Pause agent",
+    });
 
     const socket = view.sockets[0];
     expect(socket).toBeDefined();
-    socket?.open();
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 240,
+        y: 160,
+        action_kind: "click",
+        label: "Clicking Sign in",
+        timestamp_ms: Date.now(),
+      });
+    });
 
-    fireEvent.click(screen.getByRole("button", { name: "Stop and take over" }));
-    // The overlay disappears before the lease round trip resolves.
-    expect(screen.queryByText("Navigating…")).not.toBeInTheDocument();
+    const cursor = await screen.findByTestId("browser-agent-cursor");
+    expect(cursor).toHaveTextContent("Clicking Sign in");
+
+    fireEvent.click(pauseButton);
+    // The banner and cursor disappear immediately before the lease round trip resolves.
     expect(
-      screen.getByRole("button", { name: "Return control" }),
-    ).toBeInTheDocument();
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
 
     releaseTakeover();
-    await waitFor(() =>
-      expect(screen.getByText("Human in control")).toBeInTheDocument(),
-    );
-    expect(
-      view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
-        "session-1"
-      ]?.owner_kind,
-    ).toBe("human");
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Return control" }));
     await waitFor(() =>
       expect(
         view.store.getState().hosts[HOST_ID]?.browser.leasesBySessionId[
           "session-1"
-        ],
-      ).toBeNull(),
+        ]?.owner_kind,
+      ).toBe("human"),
     );
-    await waitFor(() => expect(screen.getByText("Idle")).toBeInTheDocument());
     expect(
-      view.calls.some(
-        (call) =>
-          call.method === "POST" &&
-          call.path === "/api/browser/sessions/session-1/release-control",
-      ),
-    ).toBe(true);
+      view.container.querySelector("[data-browser-panel]"),
+    ).toHaveAttribute("data-browser-control-mode", "human");
 
     fireEvent.click(
       screen.getByRole("button", { name: "More browser actions" }),
@@ -1156,6 +1933,191 @@ describe("BrowserPanel", () => {
         main_window_bounds: { x: 120, y: 80, width: 1100, height: 800 },
       });
     });
+  });
+
+  it("implicitly takes over on canvas mousedown or wheel while ignoring plain mousemove", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const socket = view.sockets[0];
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 120,
+        y: 90,
+        action_kind: "click",
+        label: "Submitting form",
+        timestamp_ms: Date.now(),
+      });
+    });
+
+    await screen.findByTestId("browser-agent-banner");
+    await screen.findByTestId("browser-agent-cursor");
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.mouseMove(canvas, { clientX: 80, clientY: 80 });
+    fireEvent.pointerMove(canvas, { clientX: 90, clientY: 90 });
+
+    // Plain mouse movement must never interrupt the agent.
+    expect(screen.getByTestId("browser-agent-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("browser-agent-cursor")).toBeInTheDocument();
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/takeover",
+      ),
+    ).toBe(false);
+
+    // Clicking on the canvas immediately hides banner/cursor and claims takeover.
+    fireEvent.mouseDown(canvas, { clientX: 100, clientY: 100 });
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/takeover",
+        ),
+      ).toHaveLength(1),
+    );
+
+    // Return lease to agent and verify wheel also triggers implicit takeover.
+    act(() => {
+      socket?.pushJson({
+        type: "lease_changed",
+        session_id: "session-1",
+        lease: leaseFixture({ owner_kind: "agent", fencing_token: 9 }),
+      });
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 200,
+        y: 180,
+        action_kind: "scroll",
+        label: "Scrolling results",
+        timestamp_ms: Date.now(),
+      });
+    });
+    await screen.findByTestId("browser-agent-banner");
+    await screen.findByTestId("browser-agent-cursor");
+
+    fireEvent.wheel(canvas, { clientX: 120, clientY: 140, deltaY: 120 });
+    expect(
+      screen.queryByTestId("browser-agent-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-agent-cursor"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/takeover",
+        ),
+      ).toHaveLength(2),
+    );
+  });
+
+  it("hides stale agent cursor frames older than 4 seconds", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    store.setBrowserLease(
+      HOST_ID,
+      "session-1",
+      leaseFixture({ owner_kind: "agent" }),
+    );
+    const view = renderPanel(host, { store });
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const socket = view.sockets[0];
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 100,
+        y: 120,
+        action_kind: "click",
+        label: "Fresh cursor",
+        timestamp_ms: Date.now(),
+      });
+    });
+    expect(await screen.findByTestId("browser-agent-cursor")).toHaveTextContent(
+      "Fresh cursor",
+    );
+
+    act(() => {
+      socket?.pushJson({
+        type: "agent_cursor",
+        session_id: "session-1",
+        x: 100,
+        y: 120,
+        action_kind: "click",
+        label: "Expired cursor",
+        timestamp_ms: Date.now() - 5000,
+      });
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-agent-cursor"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows the waiting-human banner with Done, resume Agent button and releases control on click", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [sessionFixture({ status: "waiting_human" })],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const waitingBanner = await screen.findByTestId("browser-waiting-banner");
+    expect(waitingBanner).toHaveTextContent(
+      "Agent is waiting for you to sign in or confirm",
+    );
+    const resumeButton = within(waitingBanner).getByRole("button", {
+      name: "Done, resume Agent",
+    });
+
+    await user.click(resumeButton);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/release-control",
+        ),
+      ).toBe(true),
+    );
   });
 
   it("hydrates pending browser approvals and responds through the approval API", async () => {
@@ -3275,7 +4237,7 @@ describe("BrowserPanel", () => {
     ).toBe(false);
   });
 
-  it("folds the state pill text and primary CTA label at narrow container widths while keeping the tab strip scrollable", async () => {
+  it("keeps the toolbar minimal at narrow container widths with a scrollable tab strip", async () => {
     const host = createHostFixture();
     const view = renderPanel(host);
     await waitFor(() =>
@@ -3287,12 +4249,2103 @@ describe("BrowserPanel", () => {
       "[data-browser-panel]",
     ) as HTMLElement;
     expect(panel.className).toContain("@container");
-    const cta = screen.getByRole("button", { name: "Stop and take over" });
-    expect(cta.querySelector("span")).toHaveClass("hidden");
-    expect(screen.getByText("Idle")).toHaveClass("hidden");
+    expect(
+      screen.queryByRole("button", { name: "Stop and take over" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Idle")).not.toBeInTheDocument();
     expect(screen.getByRole("tablist", { name: "Browser tabs" })).toHaveClass(
       "overflow-x-auto",
     );
+  });
+
+  it("shows history visits and Switch to tab suggestions in Omnibox and switches without opening duplicates", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Home",
+          url: "https://home.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "API Reference",
+          url: "https://docs.example.com/api",
+        }),
+      ],
+      visits: [
+        {
+          visit_id: "visit-1",
+          space_id: "space-1",
+          url: "https://docs.example.com/guide",
+          title: "Developer Guide",
+          favicon_url: null,
+          visit_count: 3,
+          last_visited_at: now - 10_000,
+          created_at: now - 20_000,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+    const address = await screen.findByRole("textbox", {
+      name: "Address bar",
+    });
+    await waitFor(() =>
+      expect(address).toHaveValue("https://home.example.com"),
+    );
+
+    await user.click(address);
+    await user.clear(address);
+    await user.type(address, "docs.example.com");
+
+    const listbox = await screen.findByRole("listbox", {
+      name: "Address suggestions",
+    });
+    expect(
+      await within(listbox).findByText("Developer Guide"),
+    ).toBeInTheDocument();
+    expect(within(listbox).getByText("API Reference")).toBeInTheDocument();
+    expect(within(listbox).getByText("Switch to tab")).toBeInTheDocument();
+
+    await user.click(
+      within(listbox).getByRole("button", { name: /Remove from history/ }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/visits/visit-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(listbox).queryByText("Developer Guide"),
+      ).not.toBeInTheDocument(),
+    );
+
+    const openCallsBefore = view.calls.filter(
+      (call) => call.method === "POST" && call.path === "/api/browser/sessions",
+    ).length;
+    await user.click(within(listbox).getByText("API Reference"));
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+    expect(
+      view.calls.filter(
+        (call) =>
+          call.method === "POST" && call.path === "/api/browser/sessions",
+      ),
+    ).toHaveLength(openCallsBefore);
+  });
+
+  it("opens the history dialog via Cmd+Y, clears by range and restores via Undo", async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const host = createHostFixture({
+      visits: [
+        {
+          visit_id: "visit-recent",
+          space_id: "space-1",
+          url: "https://recent.example.com/page",
+          title: "Recent Page",
+          favicon_url: null,
+          visit_count: 1,
+          last_visited_at: now - 5 * 60 * 1000,
+          created_at: now - 5 * 60 * 1000,
+        },
+        {
+          visit_id: "visit-old",
+          space_id: "space-1",
+          url: "https://archive.example.com/old",
+          title: "Older Archive",
+          favicon_url: null,
+          visit_count: 2,
+          last_visited_at: now - 48 * 60 * 60 * 1000,
+          created_at: now - 48 * 60 * 60 * 1000,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "y", metaKey: true });
+
+    const dialog = await screen.findByTestId("browser-history-dialog");
+    expect(await within(dialog).findByText("Recent Page")).toBeInTheDocument();
+    expect(within(dialog).getByText("Older Archive")).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Last hour" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/clear" &&
+            typeof (call.body as { since_ms?: unknown } | undefined)
+              ?.since_ms === "number",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(within(dialog).queryByText("Recent Page")).not.toBeInTheDocument(),
+    );
+    expect(within(dialog).getByText("Older Archive")).toBeInTheDocument();
+
+    const undoBar = await within(dialog).findByTestId("browser-history-undo");
+    expect(undoBar).toHaveTextContent("Cleared 1 history items");
+    await user.click(within(undoBar).getByRole("button", { name: "Undo" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/restore",
+        ),
+      ).toBe(true),
+    );
+    expect(await within(dialog).findByText("Recent Page")).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-history-dialog"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("renders tab favicons, toggles mute via /mute, closes on middle click and reopens via Cmd+Shift+T", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Primary Tab",
+          url: "https://primary.example.com",
+          favicon_url: "https://primary.example.com/favicon.ico",
+          muted: false,
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Docs Tab",
+          url: "https://docs.example.com/start",
+          favicon_url: "https://docs.example.com/favicon.ico",
+          muted: false,
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+    const primaryTab = await screen.findByRole("tab", { name: "Primary Tab" });
+    const favicon = within(primaryTab).getByTestId("browser-tab-favicon");
+    expect(favicon).toHaveAttribute(
+      "src",
+      "https://primary.example.com/favicon.ico",
+    );
+
+    const muteBtn = screen.getByRole("button", {
+      name: "Mute tab Primary Tab",
+    });
+    await user.click(muteBtn);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/mute" &&
+            JSON.stringify(call.body) === JSON.stringify({ muted: true }),
+        ),
+      ).toBe(true),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Unmute tab Primary Tab" }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // Middle-click closes non-sole tab ("Docs Tab")
+    const docsTab = screen.getByRole("tab", { name: "Docs Tab" });
+    fireEvent.mouseDown(docsTab, { button: 1 });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/sessions/session-2",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("tab", { name: "Docs Tab" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Middle-click on sole remaining tab must NOT close it
+    fireEvent.mouseDown(primaryTab, { button: 1 });
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "DELETE" &&
+          call.path === "/api/browser/sessions/session-1",
+      ),
+    ).toBe(false);
+
+    // Cmd+Shift+T reopens the closed tab and navigates to its original URL
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "t", metaKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            /^\/api\/browser\/sessions\/[^/]+\/navigate$/.test(call.path) &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ url: "https://docs.example.com/start" }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("triggers Hard Reload with ignore_cache=true from context menu and Cmd+Shift+R", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const reloadButton = screen.getByRole("button", { name: "Reload" });
+    fireEvent.contextMenu(reloadButton);
+    const reloadMenu = await screen.findByRole("menu", {
+      name: "Reload options",
+    });
+    await user.click(
+      within(reloadMenu).getByRole("menuitem", { name: "Hard reload" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toHaveLength(1),
+    );
+
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "r", metaKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toHaveLength(2),
+    );
+  });
+
+  it("shows running local dev servers on the new tab page and allows unauthorized ports before navigating", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          url: "about:blank",
+          title: "New Tab",
+        }),
+      ],
+      localServers: [
+        {
+          port: 5173,
+          url: "http://localhost:5173/",
+          origin: "http://localhost:5173",
+          title: "Vite Dev Server",
+          process_name: "vite",
+          allowed: false,
+        },
+        {
+          port: 3000,
+          url: "http://localhost:3000/",
+          origin: "http://localhost:3000",
+          title: "API Docs",
+          process_name: "node",
+          allowed: true,
+        },
+      ],
+    });
+    const view = renderPanel(host);
+
+    const startPage = await screen.findByTestId("browser-start-page");
+    const serversSection = await within(startPage).findByTestId(
+      "browser-new-tab-local-servers",
+    );
+    expect(
+      await within(serversSection).findByText("Vite Dev Server"),
+    ).toBeInTheDocument();
+    expect(
+      within(serversSection).getByText("Allow & open"),
+    ).toBeInTheDocument();
+    expect(within(serversSection).getByText("API Docs")).toBeInTheDocument();
+    expect(within(serversSection).getByText("Allowed")).toBeInTheDocument();
+
+    await user.click(
+      within(serversSection).getByRole("button", {
+        name: /Refresh local servers/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.filter(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/local-servers",
+        ).length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    await user.click(
+      within(serversSection).getByRole("button", { name: /Vite Dev Server/i }),
+    );
+
+    await waitFor(() => {
+      const allowIndex = view.calls.findIndex(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/spaces/space-1/local-servers/allow" &&
+          JSON.stringify(call.body) ===
+            JSON.stringify({ port: 5173, origin: "http://localhost:5173" }),
+      );
+      const navIndex = view.calls.findIndex(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/navigate" &&
+          JSON.stringify(call.body) ===
+            JSON.stringify({ url: "http://localhost:5173/" }),
+      );
+      expect(allowIndex).toBeGreaterThanOrEqual(0);
+      expect(navIndex).toBeGreaterThan(allowIndex);
+    });
+  });
+
+  it("shows suggested top sites excluding loopback, lists workspace PRs/Issues, and supports site removal with Undo", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          url: "about:blank",
+          title: "New Tab",
+        }),
+      ],
+      visits: [
+        {
+          visit_id: "v-local",
+          space_id: "space-1",
+          url: "http://localhost:5173/app",
+          title: "Local App",
+          favicon_url: null,
+          visit_count: 99,
+          last_visited_at: 5000,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-loopback-v4",
+          space_id: "space-1",
+          url: "http://127.0.0.1:8080/",
+          title: "Loopback V4",
+          favicon_url: null,
+          visit_count: 88,
+          last_visited_at: 4500,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-loopback-v6",
+          space_id: "space-1",
+          url: "http://[::1]:4000/",
+          title: "Loopback V6",
+          favicon_url: null,
+          visit_count: 77,
+          last_visited_at: 4200,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-docs",
+          space_id: "space-1",
+          url: "https://docs.rs/tokio",
+          title: "Tokio Docs",
+          favicon_url: null,
+          visit_count: 15,
+          last_visited_at: 4000,
+          created_at: 1000,
+        },
+        {
+          visit_id: "v-mdn",
+          space_id: "space-1",
+          url: "https://developer.mozilla.org/en-US/",
+          title: "MDN Web Docs",
+          favicon_url: null,
+          visit_count: 8,
+          last_visited_at: 3000,
+          created_at: 1000,
+        },
+      ],
+      pullRequests: {
+        project_id: "project-1",
+        unavailable: false,
+        pull_requests: [
+          {
+            number: 42,
+            title: "Add context-aware browser new tab",
+            state: "open",
+            head_branch: "feat/new-tab",
+            base_branch: "main",
+            url: "https://github.com/braid/braid/pull/42",
+          },
+          {
+            number: 18,
+            title: "Merged old PR",
+            state: "merged",
+            head_branch: "old",
+            base_branch: "main",
+            url: "https://github.com/braid/braid/pull/18",
+          },
+        ],
+      },
+      issues: {
+        project_id: "project-1",
+        unavailable: false,
+        issues: [
+          {
+            number: 109,
+            title: "Improve local HTTPS error flow",
+            labels: ["browser"],
+            url: "https://github.com/braid/braid/issues/109",
+          },
+        ],
+      },
+    });
+    const view = renderPanel(host);
+
+    const startPage = await screen.findByTestId("browser-start-page");
+
+    // Suggested Top Sites excludes localhost / 127.0.0.1 / [::1]
+    const topSites = await within(startPage).findByTestId(
+      "browser-new-tab-top-sites",
+    );
+    expect(await within(topSites).findByText("Tokio Docs")).toBeInTheDocument();
+    expect(within(topSites).getByText("MDN Web Docs")).toBeInTheDocument();
+    expect(within(topSites).queryByText("Local App")).not.toBeInTheDocument();
+    expect(within(topSites).queryByText("Loopback V4")).not.toBeInTheDocument();
+    expect(within(topSites).queryByText("Loopback V6")).not.toBeInTheDocument();
+
+    // Remove a top site and restore it with Undo
+    await user.click(
+      within(topSites).getByRole("button", { name: "Remove Tokio Docs" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/visits/v-docs",
+        ),
+      ).toBe(true),
+    );
+    expect(within(topSites).queryByText("Tokio Docs")).not.toBeInTheDocument();
+
+    const undoBar = await within(topSites).findByTestId(
+      "browser-new-tab-undo-bar",
+    );
+    await user.click(within(undoBar).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/visits/restore",
+        ),
+      ).toBe(true),
+    );
+    expect(await within(topSites).findByText("Tokio Docs")).toBeInTheDocument();
+
+    // Workspace PRs & Issues renders open PRs + issues and navigates on click
+    const workspaceSection = await within(startPage).findByTestId(
+      "browser-new-tab-workspace-items",
+    );
+    expect(
+      within(workspaceSection).getByText("Add context-aware browser new tab"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspaceSection).getByText("Improve local HTTPS error flow"),
+    ).toBeInTheDocument();
+    expect(
+      within(workspaceSection).queryByText("Merged old PR"),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      within(workspaceSection).getByRole("button", {
+        name: /Add context-aware browser new tab/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/navigate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                url: "https://github.com/braid/braid/pull/42",
+              }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("renders classified certificate error overlay, allows local self-signed bypass, and blocks unsafe bypass on public origins", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      navigateError: (url) => {
+        if (url === "https://localhost:8443/") {
+          return {
+            kind: "cert_invalid",
+            url,
+            error_code: "ERR_CERT_AUTHORITY_INVALID",
+            message: "Self-signed local dev certificate",
+            can_proceed_unsafe: true,
+            auto_retry_eligible: false,
+            challenge_id: "cert-challenge-local-1",
+            occurred_at: 1001,
+          };
+        }
+        if (url === "https://expired.badssl.com/") {
+          return {
+            kind: "cert_invalid",
+            url,
+            error_code: "ERR_CERT_DATE_INVALID",
+            message: "Public certificate expired",
+            can_proceed_unsafe: false,
+            auto_retry_eligible: false,
+            challenge_id: null,
+            occurred_at: 1002,
+          };
+        }
+        if (url === "http://localhost:4321/") {
+          return {
+            kind: "connection_refused",
+            url,
+            error_code: "ERR_CONNECTION_REFUSED",
+            message: "Connection refused",
+            can_proceed_unsafe: false,
+            auto_retry_eligible: true,
+            challenge_id: null,
+            occurred_at: 1003,
+          };
+        }
+        return null;
+      },
+    });
+    const view = renderPanel(host);
+
+    const address = await screen.findByRole("textbox", { name: "Address bar" });
+    await waitFor(() => expect(address).toHaveValue("https://example.com"));
+
+    // 1) Local self-signed HTTPS error -> shows Proceed Anyway (Unsafe) and calls /trust-certificate
+    await user.clear(address);
+    await user.type(address, "https://localhost:8443/{Enter}");
+
+    const localOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(localOverlay).toHaveAttribute("data-error-kind", "cert_invalid");
+    expect(
+      within(localOverlay).getByText("Local HTTPS certificate is not trusted"),
+    ).toBeInTheDocument();
+    expect(
+      within(localOverlay).getByTestId("browser-error-code"),
+    ).toHaveTextContent("ERR_CERT_AUTHORITY_INVALID");
+
+    const proceedButton = within(localOverlay).getByTestId(
+      "browser-error-proceed-unsafe",
+    );
+    expect(proceedButton).toHaveTextContent("Proceed Anyway (Unsafe)");
+    await user.click(proceedButton);
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/trust-certificate" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ challenge_id: "cert-challenge-local-1" }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-error-overlay"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // 2) Public cert_invalid (can_proceed_unsafe: false) -> never renders unsafe bypass button
+    await user.clear(address);
+    await user.type(address, "https://expired.badssl.com/{Enter}");
+
+    const publicOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(publicOverlay).toHaveAttribute("data-error-kind", "cert_invalid");
+    expect(
+      within(publicOverlay).getByText("HTTPS certificate is not trusted"),
+    ).toBeInTheDocument();
+    expect(
+      within(publicOverlay).getByTestId("browser-error-code"),
+    ).toHaveTextContent("ERR_CERT_DATE_INVALID");
+    expect(
+      within(publicOverlay).queryByTestId("browser-error-proceed-unsafe"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(publicOverlay).queryByRole("button", {
+        name: /Proceed Anyway \(Unsafe\)/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // 3) connection_refused with auto_retry_eligible -> shows message + auto-retry toggle
+    await user.clear(address);
+    await user.type(address, "http://localhost:4321/{Enter}");
+
+    const refusedOverlay = await screen.findByTestId("browser-error-overlay");
+    expect(refusedOverlay).toHaveAttribute(
+      "data-error-kind",
+      "connection_refused",
+    );
+    expect(
+      within(refusedOverlay).getByText(
+        "Nothing is running at this address yet",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(refusedOverlay).getByTestId("browser-error-auto-retry"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(refusedOverlay).getByRole("button", { name: "Pause auto-retry" }),
+    );
+    expect(
+      within(refusedOverlay).getByText("Auto-retry paused"),
+    ).toBeInTheDocument();
+  });
+
+  it("applies Mobile M viewport preset, shows reset chip and feedback badge, resets with reset=true, and supports zoom shortcuts", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByTestId("browser-viewport-preset-mobile-m"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/viewport" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                width: 375,
+                height: 667,
+                dpr_x100: 200,
+                mobile: true,
+                touch: true,
+                reset: false,
+              }),
+        ),
+      ).toBe(true),
+    );
+
+    const viewportChip = await screen.findByTestId("browser-viewport-chip");
+    expect(viewportChip).toHaveTextContent("375×667");
+    const badge = await screen.findByTestId("browser-feedback-badge");
+    expect(badge).toHaveTextContent("Mobile M · 375×667");
+
+    // Toggle Fit to Width -> shows Fit chip and marks canvas data-fit-width
+    await user.click(screen.getByTestId("browser-fit-width-toggle"));
+    const fitChip = await screen.findByTestId("browser-fit-width-chip");
+    expect(fitChip).toHaveTextContent("Fit");
+    expect(
+      view.container.querySelector("[data-browser-canvas-root]"),
+    ).toHaveAttribute("data-fit-width", "true");
+
+    // Click viewport chip -> resets viewport with reset: true
+    await user.click(viewportChip);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/viewport" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                width: 0,
+                height: 0,
+                dpr_x100: null,
+                mobile: false,
+                touch: false,
+                reset: true,
+              }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-viewport-chip"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Click Fit chip -> disables fit-to-width
+    await user.click(fitChip);
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-fit-width-chip"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Zoom keyboard shortcuts: Cmd/Ctrl+= zooms in, Cmd/Ctrl+- zooms out, Cmd/Ctrl+0 resets
+    const panel = view.container.querySelector(
+      "[data-browser-panel]",
+    ) as HTMLElement;
+    fireEvent.keyDown(panel, { key: "=", metaKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/zoom" &&
+            JSON.stringify(call.body) === JSON.stringify({ percent: 110 }),
+        ),
+      ).toBe(true),
+    );
+    fireEvent.keyDown(panel, { key: "0", metaKey: true });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/zoom" &&
+            JSON.stringify(call.body) === JSON.stringify({ percent: 100 }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("changes site appearance via /appearance, persists display memory in localStorage, and restores it on revisit", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "More browser actions" }),
+    );
+    await user.click(screen.getByTestId("browser-appearance-dark"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/appearance" &&
+            JSON.stringify(call.body) === JSON.stringify({ mode: "dark" }),
+        ),
+      ).toBe(true),
+    );
+
+    const stored = JSON.parse(
+      window.localStorage.getItem(SITE_DISPLAY_STORAGE_KEY) ?? "{}",
+    ) as Record<string, { appearance?: string }>;
+    expect(stored["example.com"]?.appearance).toBe("dark");
+    expect(
+      await screen.findByTestId("browser-feedback-badge"),
+    ).toHaveTextContent("Appearance: Dark");
+
+    // Unmount and remount on the same hostname -> automatically restores dark appearance
+    view.unmount();
+    const remounted = renderPanel(createHostFixture());
+    await waitFor(() =>
+      expect(
+        remounted.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/appearance" &&
+            JSON.stringify(call.body) === JSON.stringify({ mode: "dark" }),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("opens a custom context menu on canvas right-click and supports Hard reload, Copy page URL, and Escape dismissal", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.contextMenu(canvas, { clientX: 200, clientY: 160 });
+
+    const menu = await screen.findByTestId("browser-context-menu");
+    expect(within(menu).getByRole("menuitem", { name: "Back" })).toBeDisabled();
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Hard reload" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/reload" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({ ignore_cache: true }),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-context-menu"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Reopen and click Copy page URL
+    fireEvent.contextMenu(canvas, { clientX: 220, clientY: 180 });
+    const copyMenu = await screen.findByTestId("browser-context-menu");
+    await user.click(
+      within(copyMenu).getByRole("menuitem", { name: "Copy page URL" }),
+    );
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("https://example.com"),
+    );
+    expect(
+      await screen.findByTestId("browser-feedback-badge"),
+    ).toHaveTextContent("URL copied");
+
+    // Reopen and close via Escape (shared escape-layer)
+    fireEvent.contextMenu(canvas, { clientX: 240, clientY: 180 });
+    await screen.findByTestId("browser-context-menu");
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-context-menu"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows Download Shelf on download_updated, cancels active downloads, reveals completed ones, and stages uploads", async () => {
+    const user = userEvent.setup();
+    platformMock.revealInFileManager.mockReset();
+    platformMock.revealInFileManager.mockResolvedValue(undefined);
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const socket = view.sockets[0];
+    expect(socket).toBeDefined();
+    act(() => {
+      socket?.open();
+      socket?.pushJson({
+        type: "download_updated",
+        download: {
+          download_id: "dl-live-1",
+          session_id: "session-1",
+          url: "https://example.com/archive.tar.gz",
+          redirect_origin: null,
+          filename: "archive.tar.gz",
+          mime: "application/gzip",
+          size_bytes: 1024 * 1024,
+          total_bytes: 1024 * 1024,
+          received_bytes: 512 * 1024,
+          guid: "guid-1",
+          sandbox_path: "",
+          status: "downloading",
+          approval_id: null,
+          created_at: 10,
+          updated_at: 11,
+        },
+      });
+    });
+
+    const shelf = await screen.findByTestId("browser-download-shelf");
+    const activeItem = within(shelf).getByTestId(
+      "browser-download-item-dl-live-1",
+    );
+    expect(activeItem).toHaveTextContent("archive.tar.gz");
+    expect(activeItem).toHaveTextContent("50%");
+
+    // Clicking Cancel calls POST /downloads/:id/cancel
+    await user.click(
+      within(activeItem).getByTestId("browser-download-cancel-dl-live-1"),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path ===
+              "/api/browser/sessions/session-1/downloads/dl-live-1/cancel",
+        ),
+      ).toBe(true),
+    );
+
+    // A second download transitions downloading -> completed -> shows Show in folder
+    act(() => {
+      socket?.pushJson({
+        type: "download_updated",
+        download: {
+          download_id: "dl-live-2",
+          session_id: "session-1",
+          url: "https://example.com/summary.pdf",
+          redirect_origin: null,
+          filename: "summary.pdf",
+          mime: "application/pdf",
+          size_bytes: 4096,
+          total_bytes: 4096,
+          received_bytes: 4096,
+          guid: "guid-2",
+          sandbox_path: "/sandbox/session-1/downloads/summary.pdf",
+          status: "completed",
+          approval_id: null,
+          created_at: 20,
+          updated_at: 21,
+        },
+      });
+    });
+
+    const completedItem = await within(shelf).findByTestId(
+      "browser-download-item-dl-live-2",
+    );
+    expect(completedItem).toHaveTextContent("summary.pdf");
+    expect(completedItem).toHaveTextContent("Completed");
+    await user.click(
+      within(completedItem).getByRole("button", { name: "Show in folder" }),
+    );
+    await waitFor(() =>
+      expect(platformMock.revealInFileManager).toHaveBeenCalledWith(
+        "/sandbox/session-1/downloads/summary.pdf",
+      ),
+    );
+
+    // Stage upload from the Download Shelf quick entry -> calls POST /uploads/stage
+    await user.click(
+      within(shelf).getByTestId("browser-shelf-stage-upload-btn"),
+    );
+    const uploadInput = await within(shelf).findByTestId(
+      "browser-shelf-upload-input",
+    );
+    await user.type(uploadInput, "/tmp/demo-upload.csv");
+    await user.click(within(shelf).getByTestId("browser-shelf-upload-submit"));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/uploads/stage" &&
+            JSON.stringify(call.body) ===
+              JSON.stringify({
+                filename: "",
+                mime: "",
+                source_path: "/tmp/demo-upload.csv",
+              }),
+        ),
+      ).toBe(true),
+    );
+    expect(
+      await within(shelf).findByTestId("browser-staged-upload-staged-1"),
+    ).toHaveTextContent("demo-upload.csv");
+  });
+  it("grabs an element from the toolbar, shows the hover highlight and confirmation sheet, and attaches context to the composer", async () => {
+    const host = createHostFixture({
+      grabHover: {
+        found: true,
+        rect: { x: 40, y: 30, width: 200, height: 48 },
+        tag_name: "button",
+        role: "button",
+        label: "Save",
+        component_name: "SaveButton",
+        source_file: "src/SaveButton.tsx",
+      },
+      grabPayload: grabPayloadFixture(),
+    });
+    const view = renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Grab" }));
+      expect(screen.getByRole("button", { name: "Grab" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.pointerMove(canvas, { clientX: 120, clientY: 90 });
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/grab/hover",
+          ),
+        ).toBe(true),
+      );
+      const highlight = await screen.findByTestId(
+        "browser-grab-hover-highlight",
+      );
+      expect(
+        within(highlight).getByTestId("browser-grab-hover-label"),
+      ).toHaveTextContent("<button> SaveButton · 200×48");
+
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      const sheet = await screen.findByTestId("browser-grab-sheet");
+      expect(sheet).toHaveTextContent("<button>");
+      expect(sheet).toHaveTextContent("SaveButton");
+      expect(sheet).toHaveTextContent("src/SaveButton.tsx");
+      expect(sheet).toHaveTextContent("#save");
+      expect(sheet).toHaveTextContent("200 × 48 px");
+      expect(sheet).toHaveTextContent("#2f6feb");
+      expect(sheet).toHaveTextContent('<button id="save">Save</button>');
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "GET" &&
+              call.path.startsWith("/api/browser/screenshots/"),
+          ),
+        ).toBe(true),
+      );
+
+      fireEvent.click(
+        within(sheet).getByRole("button", { name: "Attach to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+        attachments?: unknown[];
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("## Element context");
+      expect(detail.text).toContain("#save");
+      expect(detail.text).toContain("SaveButton");
+      expect(detail.attachments).toBeUndefined();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("uploads the grabbed element screenshot as an attachment when an uploader is available", async () => {
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture(),
+      screenshotBlob: new Blob(["png"], { type: "image/png" }),
+    });
+    const attachment: AttachmentInfo = {
+      attachment_id: "att-grab",
+      thread_id: "thread-1",
+      name: "button-screenshot.png",
+      mime_type: "image/png",
+      size_bytes: 3,
+      sha256: "b".repeat(64),
+      created_at: 1,
+    };
+    const uploadAttachment = vi.fn(
+      async (_threadId: string, _file: File) => attachment,
+    );
+    renderPanel(host, {
+      onUploadAttachment: uploadAttachment,
+    });
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Grab" }));
+      fireEvent.click(screen.getByLabelText("Browser viewport"), {
+        clientX: 120,
+        clientY: 90,
+      });
+      const sheet = await screen.findByTestId("browser-grab-sheet");
+      fireEvent.click(
+        within(sheet).getByRole("button", { name: "Attach to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      expect(uploadAttachment).toHaveBeenCalledTimes(1);
+      const [threadId, file] = uploadAttachment.mock.calls[0] ?? [];
+      expect(threadId).toBe("thread-1");
+      expect(file).toBeInstanceOf(File);
+      expect(file?.type).toBe("image/png");
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+        attachments?: AttachmentInfo[];
+      };
+      expect(detail.attachments).toEqual([attachment]);
+      expect(detail.text).toContain("#save");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("annotates elements with numbered markers, edits the comment and sends Markdown to the thread", async () => {
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture({
+        selector: "#save",
+        react_components: ["App", "SaveButton"],
+      }),
+    });
+    renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Annotate" }));
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+
+      const marker = await screen.findByTestId("browser-annotation-marker");
+      expect(marker).toHaveTextContent("1");
+      expect(screen.getByTestId("browser-annotate-mode")).toHaveTextContent(
+        "Annotate",
+      );
+      const editor = await screen.findByTestId("browser-annotation-editor");
+      fireEvent.click(
+        within(editor).getByRole("button", { name: "Close editor" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-annotation-editor"),
+        ).not.toBeInTheDocument(),
+      );
+
+      fireEvent.click(marker);
+      const reopened = await screen.findByTestId("browser-annotation-editor");
+      fireEvent.change(
+        within(reopened).getByRole("textbox", { name: "Comment" }),
+        { target: { value: "Make this button blue" } },
+      );
+      fireEvent.click(
+        within(reopened).getByRole("button", { name: "Question" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send annotations to thread" }),
+      );
+
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("Browser annotations");
+      expect(detail.text).toContain("Question");
+      expect(detail.text).toContain("#save");
+      expect(detail.text).toContain("Make this button blue");
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-annotation-marker"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("opens the draw overlay from the toolbar and closes it with Escape", async () => {
+    const host = createHostFixture();
+    const view = renderPanel(host);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Draw" }));
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-draw-overlay]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "Draw" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-draw-overlay]"),
+      ).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "Draw" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("opens the DevTools dock, switches dock position, filters and clears console logs, and sends errors to the thread", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      network: {
+        entries: [
+          {
+            request_id: "req-console",
+            session_id: "session-1",
+            url: "https://example.com/api/data?redacted=***",
+            method: "GET",
+            resource_type: "fetch",
+            status: 200,
+            status_text: "OK",
+            mime_type: "application/json",
+            started_at: 1_700_000_000_000,
+            duration_ms: 42,
+            failed: false,
+            failure_reason: null,
+            redacted_headers: { authorization: "[redacted]" },
+          },
+        ],
+        console: [
+          {
+            entry_id: "console-error-1",
+            session_id: "session-1",
+            level: "error",
+            text: "TypeError: boom",
+            url: "https://example.com/app.js",
+            line: 42,
+            column: 7,
+            timestamp: 1_700_000_000_000,
+          },
+          {
+            entry_id: "console-info-1",
+            session_id: "session-1",
+            level: "info",
+            text: "hello from page",
+            url: "https://example.com/app.js",
+            line: 9,
+            column: 1,
+            timestamp: 1_700_000_001_000,
+          },
+        ],
+      },
+    });
+    const view = renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "More browser actions" }),
+      );
+      await user.click(screen.getByRole("menuitem", { name: "DevTools" }));
+      const dock = await screen.findByTestId("browser-devtools-dock");
+      expect(dock).toHaveAttribute("data-dock-position", "bottom");
+      expect(dock).toHaveAttribute("data-active-tab", "console");
+      expect(dock).toHaveStyle({ height: "40%" });
+
+      await user.click(within(dock).getByRole("button", { name: "Right" }));
+      expect(dock).toHaveAttribute("data-dock-position", "right");
+      expect(dock).toHaveStyle({ width: "45%" });
+      await user.click(within(dock).getByRole("button", { name: "Bottom" }));
+      expect(dock).toHaveAttribute("data-dock-position", "bottom");
+      expect(dock).toHaveStyle({ height: "40%" });
+
+      await user.click(within(dock).getByRole("tab", { name: /Console/ }));
+      expect(
+        await within(dock).findByText("TypeError: boom"),
+      ).toBeInTheDocument();
+      expect(
+        within(dock).getByText(/https:\/\/example\.com\/app\.js:42/),
+      ).toBeInTheDocument();
+      expect(within(dock).getByText("hello from page")).toBeInTheDocument();
+
+      await user.click(within(dock).getByRole("button", { name: "Error" }));
+      expect(
+        within(dock).queryByText("hello from page"),
+      ).not.toBeInTheDocument();
+      await user.click(within(dock).getByRole("button", { name: "All" }));
+      expect(within(dock).getByText("hello from page")).toBeInTheDocument();
+
+      await user.click(
+        within(dock).getByRole("button", { name: "Send errors to thread" }),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toContain("TypeError: boom");
+      expect(detail.text).toContain("https://example.com/app.js:42");
+
+      await user.click(within(dock).getByRole("button", { name: "Clear" }));
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/console/clear",
+          ),
+        ).toBe(true),
+      );
+      await waitFor(() =>
+        expect(
+          within(dock).queryByText("TypeError: boom"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("opens DevTools Elements from the canvas context menu Inspect action and grabs the element", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({ grabPayload: grabPayloadFixture() });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    const canvas = screen.getByLabelText("Browser viewport");
+    fireEvent.contextMenu(canvas, { clientX: 200, clientY: 160 });
+    const menu = await screen.findByTestId("browser-context-menu");
+    await user.click(within(menu).getByRole("menuitem", { name: "Inspect" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/grab" &&
+            (call.body as { include_screenshot?: boolean })
+              ?.include_screenshot === false,
+        ),
+      ).toBe(true),
+    );
+    const dock = await screen.findByTestId("browser-devtools-dock");
+    await waitFor(() =>
+      expect(dock).toHaveAttribute("data-active-tab", "elements"),
+    );
+    const element = await within(dock).findByTestId(
+      "browser-devtools-inspected-element",
+    );
+    expect(element).toHaveTextContent("#save");
+    expect(element).toHaveTextContent("src/SaveButton.tsx");
+    expect(element).toHaveTextContent("App > SaveButton");
+    expect(element).toHaveTextContent("background-color:");
+    expect(element).toHaveTextContent("#2f6feb");
+    expect(element).toHaveTextContent('<button id="save">Save</button>');
+  });
+
+  it("opens the Space policy drawer from the Space chip, edits policy and saves it", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    expect(drawer).toHaveTextContent("Braid Project Space");
+
+    fireEvent.change(
+      within(drawer).getByTestId("browser-policy-default_execute"),
+      { target: { value: "allow" } },
+    );
+    await user.click(
+      within(drawer).getByRole("checkbox", {
+        name: "Allow script evaluation",
+      }),
+    );
+    await user.type(
+      within(drawer).getByLabelText("Add allowed origin"),
+      "https://trusted.example",
+    );
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: "Add Allowed origins",
+      }),
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "Save policy" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "PATCH" &&
+            call.path === "/api/browser/spaces/space-1/policy",
+        ),
+      ).toBe(true),
+    );
+    const patchCall = view.calls.find(
+      (call) =>
+        call.method === "PATCH" &&
+        call.path === "/api/browser/spaces/space-1/policy",
+    );
+    expect(
+      (patchCall?.body as { policy?: BrowserPolicy })?.policy,
+    ).toMatchObject({
+      default_execute: "allow",
+      allow_script_evaluation: true,
+      allowed_origins: ["https://trusted.example"],
+    });
+    await waitFor(() =>
+      expect(
+        view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
+          .default_execute,
+      ).toBe("allow"),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
+        .allow_script_evaluation,
+    ).toBe(true);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-policy-drawer"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("configures identity and imports and clears cookies from the drawer", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(
+      within(drawer).getByRole("tab", { name: "Identity & Cookies" }),
+    );
+    const panel = await within(drawer).findByTestId("browser-identity-panel");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-identity-profile-scope"),
+      { target: { value: "per_project" } },
+    );
+    fireEvent.change(
+      within(panel).getByTestId("browser-identity-user-agent-mode"),
+      { target: { value: "clean" } },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Save identity" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/identity",
+        ),
+      ).toBe(true),
+    );
+    const identityCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/identity",
+    );
+    expect(identityCall?.body).toMatchObject({
+      profile_scope: "per_project",
+      user_agent_mode: "clean",
+    });
+    await waitFor(() =>
+      expect(
+        view.store.getState().hosts[HOST_ID]?.browser.spaces[0]
+          ?.user_agent_mode,
+      ).toBe("clean"),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.profile_scope,
+    ).toBe("per_project");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-cookies-import-input"),
+      {
+        target: {
+          value: JSON.stringify([
+            { name: "sid", value: "cookie-secret", domain: "example.com" },
+          ]),
+        },
+      },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Import cookies" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/cookies/import",
+        ),
+      ).toBe(true),
+    );
+    const importCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/cookies/import",
+    );
+    expect(
+      (importCall?.body as { cookies?: unknown[] } | undefined)?.cookies,
+    ).toEqual([{ name: "sid", value: "cookie-secret", domain: "example.com" }]);
+    const importResult = await within(panel).findByTestId(
+      "browser-cookies-import-result",
+    );
+    expect(importResult).toHaveTextContent("Imported 1");
+    expect(importResult).toHaveTextContent("Skipped 0");
+
+    fireEvent.change(
+      within(panel).getByTestId("browser-cookies-clear-domain"),
+      { target: { value: "example.com" } },
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Clear cookies" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/cookies/clear" &&
+            (call.body as { domain?: string } | undefined)?.domain ===
+              "example.com",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("loads, toggles and removes unpacked MV3 extensions from the drawer", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(within(drawer).getByRole("tab", { name: "Extensions" }));
+    const panel = await within(drawer).findByTestId("browser-extensions-panel");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/extensions",
+        ),
+      ).toBe(true),
+    );
+
+    await user.type(
+      within(panel).getByLabelText("Extension path"),
+      "/tmp/mv3-extension",
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Load unpacked" }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/extensions",
+        ),
+      ).toBe(true),
+    );
+    const loadCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/extensions",
+    );
+    expect(loadCall?.body).toMatchObject({ path: "/tmp/mv3-extension" });
+
+    const row = await within(panel).findByTestId("browser-extension-ext-1");
+    expect(row).toHaveTextContent("mv3-extension");
+    expect(row).toHaveTextContent("/tmp/mv3-extension");
+    const toggle = within(row).getByRole("switch", {
+      name: "Toggle extension mv3-extension",
+    });
+    expect(toggle).toBeChecked();
+
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "PATCH" &&
+            call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+        ),
+      ).toBe(true),
+    );
+    const toggleCall = view.calls.find(
+      (call) =>
+        call.method === "PATCH" &&
+        call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+    );
+    expect(toggleCall?.body).toMatchObject({ enabled: false });
+    await waitFor(() => expect(toggle).not.toBeChecked());
+
+    await user.click(
+      within(row).getByRole("button", {
+        name: "Remove extension mv3-extension",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/extensions/ext-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(panel).queryByTestId("browser-extension-ext-1"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("saves, reveals and deletes sealed passwords without exposing plaintext by default", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+
+    await user.click(screen.getByText("Braid Project Space"));
+    const drawer = await screen.findByTestId("browser-policy-drawer");
+    await user.click(within(drawer).getByRole("tab", { name: "Passwords" }));
+    const panel = await within(drawer).findByTestId("browser-passwords-panel");
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "GET" &&
+            call.path === "/api/browser/spaces/space-1/passwords",
+        ),
+      ).toBe(true),
+    );
+
+    await user.type(
+      within(panel).getByTestId("browser-password-origin"),
+      "https://example.com",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-username"),
+      "alice",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-secret"),
+      "hunter2-secret",
+    );
+    await user.type(
+      within(panel).getByTestId("browser-password-note"),
+      "Saving account",
+    );
+    await user.click(
+      within(panel).getByRole("button", { name: "Save password" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/passwords",
+        ),
+      ).toBe(true),
+    );
+    const saveCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path === "/api/browser/spaces/space-1/passwords",
+    );
+    expect(saveCall?.body).toMatchObject({
+      origin: "https://example.com",
+      username: "alice",
+      password: "hunter2-secret",
+      note: "Saving account",
+    });
+
+    const row = await within(panel).findByTestId("browser-password-pw-1");
+    expect(row).toHaveTextContent("https://example.com");
+    expect(row).toHaveTextContent("alice");
+    expect(row).toHaveTextContent("Saving account");
+    expect(row).not.toHaveTextContent("hunter2-secret");
+    expect(
+      within(panel).queryByTestId("browser-password-plaintext-pw-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      view.calls.filter(
+        (call) =>
+          call.method === "GET" &&
+          call.path === "/api/browser/spaces/space-1/passwords",
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    await user.click(within(row).getByRole("button", { name: "Reveal" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/spaces/space-1/passwords/pw-1/reveal",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(row).getByTestId("browser-password-plaintext-pw-1"),
+      ).toHaveTextContent("hunter2-secret"),
+    );
+
+    await user.click(within(row).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/spaces/space-1/passwords/pw-1",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        within(panel).queryByTestId("browser-password-pw-1"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("opens a page prompt dialog from a WS page_prompt frame and responds with input text", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture();
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    await waitFor(() => expect(view.sockets.length).toBeGreaterThan(0));
+    const socket = view.sockets[view.sockets.length - 1];
+    if (!socket) {
+      throw new Error("browser socket unavailable");
+    }
+    act(() => {
+      socket.open();
+      socket.pushJson({
+        type: "page_prompt",
+        prompt: {
+          prompt_id: "prompt-1",
+          session_id: "session-1",
+          kind: "prompt",
+          message: "What is your name?",
+          default_value: "",
+          origin: "https://example.com",
+          permission: null,
+          created_at: 1,
+        },
+      });
+    });
+
+    const dialog = await screen.findByTestId("browser-page-prompt");
+    expect(dialog).toHaveTextContent("What is your name?");
+    await user.type(
+      within(dialog).getByTestId("browser-prompt-input"),
+      "Ada Lovelace",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path ===
+              "/api/browser/sessions/session-1/prompts/prompt-1/respond",
+        ),
+      ).toBe(true),
+    );
+    const responseCall = view.calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.path ===
+          "/api/browser/sessions/session-1/prompts/prompt-1/respond",
+    );
+    expect(responseCall?.body).toMatchObject({
+      accept: true,
+      prompt_text: "Ada Lovelace",
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-page-prompt"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows a Memory Saver card for discarded sessions and restores the tab on Wake tab", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [sessionFixture({ discarded: true, status: "idle" })],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-memory-saver-card");
+    expect(card).toHaveTextContent("Memory Saver");
+    await user.click(within(card).getByRole("button", { name: "Wake tab" }));
+
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/restore",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-memory-saver-card"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      view.store.getState().hosts[HOST_ID]?.browser.sessions[0]?.discarded,
+    ).toBe(false);
+  });
+});
+
+describe("WorkbenchPanel persistent browser viewport", () => {
+  it("keeps browser tabs persistently mounted across tab switches and unmounts only on close", async () => {
+    const host = createHostFixture();
+    const store = createBraidStore();
+    const { fetchImpl, calls } = installFetch(host);
+    const sockets: FakeSocket[] = [];
+    const browserClient = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      token: "session-token",
+      fetchImpl,
+      makeSocket: (url, protocols) => {
+        const socket = new FakeSocket(url, protocols);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const browserTab: WorkbenchTab = {
+      id: "browser:thread:local:thread-1",
+      kind: "browser",
+      projectId: "project-1",
+      threadId: "thread-1",
+      title: "Browser",
+    };
+    const filesTab: WorkbenchTab = {
+      id: "files:workspace:ws-1",
+      kind: "files",
+      scope: "workspace",
+      scopeId: "ws-1",
+      title: "Files",
+    };
+    const reviewClient = {
+      hostId: HOST_ID,
+      store,
+      http: {
+        getDiff: vi.fn(),
+        listFs: vi.fn(),
+        getWorkspaceFile: vi.fn(),
+        searchWorkspaceFiles: vi.fn(),
+      },
+    } as unknown as Parameters<typeof WorkbenchPanel>[0]["client"];
+
+    const { container, rerender } = render(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={browserTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const initialListSpacesCount = calls.filter(
+      (call) => call.method === "GET" && call.path === "/api/browser/spaces",
+    ).length;
+    const slot = container.querySelector(
+      `[data-browser-tab-slot="${browserTab.id}"]`,
+    ) as HTMLElement;
+    expect(slot).not.toBeNull();
+    expect(slot).toHaveAttribute("data-browser-tab-active", "true");
+    expect(sockets).toHaveLength(1);
+
+    // Switch to Files tab: browser slot stays mounted, hidden via visibility:hidden (not display:none).
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={filesTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    const hiddenSlot = container.querySelector(
+      `[data-browser-tab-slot="${browserTab.id}"]`,
+    ) as HTMLElement;
+    expect(hiddenSlot).not.toBeNull();
+    expect(hiddenSlot).toHaveAttribute("data-browser-tab-active", "false");
+    expect(hiddenSlot.style.visibility).toBe("hidden");
+    expect(hiddenSlot.style.pointerEvents).toBe("none");
+    expect(hiddenSlot.style.position).toBe("absolute");
+    expect(hiddenSlot.style.display).not.toBe("none");
+    expect(hiddenSlot.querySelector("[data-browser-panel]")).not.toBeNull();
+    expect(sockets).toHaveLength(1);
+
+    // Switch back to Browser tab: reuses the exact mounted instance without re-booting.
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[browserTab, filesTab]}
+        activeTabId={browserTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    expect(
+      container.querySelector(`[data-browser-tab-slot="${browserTab.id}"]`),
+    ).toHaveAttribute("data-browser-tab-active", "true");
+    expect(
+      calls.filter(
+        (call) => call.method === "GET" && call.path === "/api/browser/spaces",
+      ),
+    ).toHaveLength(initialListSpacesCount);
+
+    // Closing the browser tab unmounts it cleanly.
+    rerender(
+      <WorkbenchPanel
+        open
+        tabs={[filesTab]}
+        activeTabId={filesTab.id}
+        client={reviewClient}
+        projectId="project-1"
+        threadId="thread-1"
+        browserClient={browserClient}
+        browserProjectName="Braid"
+      />,
+    );
+    expect(
+      container.querySelector(`[data-browser-tab-slot="${browserTab.id}"]`),
+    ).toBeNull();
+    expect(container.querySelector("[data-browser-panel]")).toBeNull();
   });
 });
 

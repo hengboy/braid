@@ -218,6 +218,167 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Kind of one page-level prompt awaiting a human or agent decision.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserPromptKind {
+        Alert => "alert",
+        Confirm => "confirm",
+        Prompt => "prompt",
+        HttpAuth => "http_auth",
+        Permission => "permission",
+    }
+}
+
+wire_enum! {
+    /// Structured authentication or sign-in page notice detected after an action.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserAuthNoticeKind {
+        HttpAuthError => "http_auth_error",
+        SignInPage => "sign_in_page",
+        NotFoundSignInPrompt => "not_found_sign_in_prompt",
+    }
+}
+
+/// One pending page-level prompt such as a JavaScript dialog or site permission request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPagePrompt {
+    pub prompt_id: String,
+    pub session_id: String,
+    pub kind: BrowserPromptKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub permission: Option<String>,
+    pub created_at: i64,
+}
+
+/// Pending page-level prompts of one browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPromptsResponse {
+    pub prompts: Vec<BrowserPagePrompt>,
+}
+
+/// Response to one pending page-level prompt.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPromptRespondRequest {
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub remember_site: Option<bool>,
+}
+
+/// Idle memory-saver configuration for browser sessions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserMemorySaverConfig {
+    pub enabled: bool,
+    pub idle_timeout_ms: i64,
+}
+
+impl Default for BrowserMemorySaverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_ms: 4 * 60 * 60 * 1000,
+        }
+    }
+}
+
+/// Structured authentication or sign-in notice detected on a page.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAuthNotice {
+    pub kind: BrowserAuthNoticeKind,
+    pub url: String,
+    pub message: String,
+}
+
+/// Observable page effects summarized after one browser action settles.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserActionEffects {
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub auth_notice: Option<BrowserAuthNotice>,
+    pub console_errors: Vec<String>,
+    pub new_downloads: Vec<String>,
+    pub settled: bool,
+}
+
+wire_enum! {
+    /// Structured classification of a browser navigation failure.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserNavigationErrorKind {
+        ConnectionRefused => "connection_refused",
+        DnsFailed => "dns_failed",
+        TimedOut => "timed_out",
+        CertInvalid => "cert_invalid",
+        Offline => "offline",
+        ConnectionReset => "connection_reset",
+        Blocked => "blocked",
+        Other => "other",
+    }
+}
+
+wire_enum! {
+    /// Preferred color scheme emulated for a browser session.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserAppearanceMode {
+        System => "system",
+        Light => "light",
+        Dark => "dark",
+    }
+}
+
+/// Structured navigation failure captured when a browser page cannot load.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserNavigationError {
+    pub kind: BrowserNavigationErrorKind,
+    pub url: String,
+    pub error_code: String,
+    pub message: String,
+    #[serde(default)]
+    pub can_proceed_unsafe: bool,
+    #[serde(default)]
+    pub auto_retry_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub challenge_id: Option<String>,
+    pub occurred_at: i64,
+}
+
 /// URL policy applied to operations inside one browser space.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(default)]
@@ -282,6 +443,14 @@ pub struct BrowserSpace {
     pub display_mode: BrowserDisplayMode,
     pub policy: BrowserPolicy,
     pub status: BrowserSpaceStatus,
+    /// Profile sharing scope persisted in profile metadata; None for legacy spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub profile_scope: Option<BrowserProfileScope>,
+    /// User-agent identity mode persisted in profile metadata; None for legacy spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub user_agent_mode: Option<BrowserUserAgentMode>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub browser_version: Option<String>,
@@ -307,10 +476,23 @@ pub struct BrowserSession {
     pub target_id: Option<String>,
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub favicon_url: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub loading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub discarded: Option<bool>,
     pub status: BrowserSessionStatus,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub last_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_error: Option<BrowserNavigationError>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -462,6 +644,15 @@ pub struct BrowserDownload {
     pub filename: String,
     pub mime: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub received_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub guid: Option<String>,
     pub sandbox_path: String,
     pub status: BrowserDownloadStatus,
     #[serde(default)]
@@ -544,7 +735,7 @@ pub struct BrowserNetworkEntry {
 }
 
 /// One console message captured from a browser session.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
 pub struct BrowserConsoleEntry {
@@ -856,6 +1047,13 @@ pub enum HostToClient {
         #[ts(optional = nullable)]
         max_height: Option<u32>,
     },
+    PagePrompt {
+        prompt: BrowserPagePrompt,
+    },
+    PagePromptResolved {
+        session_id: String,
+        prompt_id: String,
+    },
     Error {
         code: String,
         message: String,
@@ -866,6 +1064,18 @@ pub enum HostToClient {
     SubagentStepRecorded {
         run_id: String,
         step: BrowserSubagentStep,
+    },
+    AgentCursor {
+        session_id: String,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        action_kind: Option<BrowserActionKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        label: Option<String>,
+        timestamp_ms: i64,
     },
     /// Forward-compatibility fallback for frames introduced by a newer host.
     #[default]
@@ -962,7 +1172,7 @@ pub struct NavigateBrowserRequest {
     pub url: String,
 }
 
-/// Navigation result carrying the updated session and optional snapshot.
+/// Navigation result carrying the updated session, optional snapshot, and optional load error.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
@@ -971,6 +1181,52 @@ pub struct BrowserNavigateResponse {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub snapshot: Option<BrowserSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub navigation_error: Option<BrowserNavigationError>,
+}
+
+/// One local loopback development server discovered on the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserLocalServerEntry {
+    pub port: u16,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub process_name: Option<String>,
+    #[serde(default)]
+    pub allowed: bool,
+}
+
+/// Listing of discovered local loopback development servers for one browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserLocalServersResponse {
+    pub servers: Vec<BrowserLocalServerEntry>,
+}
+
+/// Request body for allowing a local loopback development server in a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct AllowLocalServerRequest {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub origin: Option<String>,
+}
+
+/// Request body for temporarily approving a local loopback self-signed certificate challenge.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct TrustLocalCertificateRequest {
+    pub challenge_id: String,
 }
 
 /// Request body for capturing a browser snapshot.
@@ -1027,6 +1283,11 @@ pub struct BrowserActRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
 }
 
 /// Browser action result carrying the audited action and optional follow-up snapshot.
@@ -1038,6 +1299,9 @@ pub struct BrowserActResponse {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub snapshot: Option<BrowserSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub effects: Option<BrowserActionEffects>,
 }
 
 /// Request body for waiting on a browser page condition.
@@ -1321,6 +1585,93 @@ impl Default for BrowserHistoryResponse {
     }
 }
 
+/// Optional request body for reloading a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ReloadBrowserRequest {
+    #[serde(default)]
+    pub ignore_cache: bool,
+}
+
+/// Request body for toggling tab audio mute on a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserMuteRequest {
+    #[serde(default)]
+    pub muted: bool,
+}
+
+/// Request body for overriding or resetting the emulated viewport of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserViewportRequest {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub dpr_x100: Option<u32>,
+    #[serde(default)]
+    pub mobile: bool,
+    #[serde(default)]
+    pub touch: bool,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+/// Request body for setting the emulated site appearance mode of a browser session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserAppearanceRequest {
+    pub mode: BrowserAppearanceMode,
+}
+
+/// One persisted page visit in a browser space's sanitized visit history.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserVisitEntry {
+    pub visit_id: String,
+    pub space_id: String,
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub favicon_url: Option<String>,
+    pub visit_count: i64,
+    pub last_visited_at: i64,
+    pub created_at: i64,
+}
+
+/// Listing or deleted snapshot of browser space visit history entries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserVisitsResponse {
+    pub visits: Vec<BrowserVisitEntry>,
+}
+
+/// Request body for clearing browser space visit history.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ClearBrowserVisitsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub since_ms: Option<i64>,
+}
+
+/// Request body for restoring previously cleared browser space visit history entries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct RestoreBrowserVisitsRequest {
+    pub visits: Vec<BrowserVisitEntry>,
+}
+
 wire_enum! {
     /// Lifecycle of one isolated browser subagent run.
     #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
@@ -1361,6 +1712,9 @@ pub struct BrowserSubagentStep {
     pub origin: String,
     pub status: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub console_errors: Option<Vec<String>>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub screenshot_blob_sha256: Option<String>,
@@ -1410,6 +1764,46 @@ pub struct BrowserSubagentRun {
     pub finished_at: Option<i64>,
 }
 
+/// One deterministic action in a scripted browser subagent run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserSubagentAction {
+    #[serde(alias = "action", alias = "tool", alias = "type")]
+    pub kind: BrowserActionKind,
+    #[serde(
+        default,
+        rename = "ref",
+        alias = "node_ref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable)]
+    pub node_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub select_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub key: Option<String>,
+}
+
 /// Request body for starting one browser subagent run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -1434,7 +1828,16 @@ pub struct StartBrowserSubagentRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub steps: Option<Vec<BrowserSubagentAction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub actions: Option<Vec<BrowserSubagentAction>>,
 }
+
+/// Alias keeping the newer descriptive name usable without breaking existing callers.
+pub type BrowserSubagentStartRequest = StartBrowserSubagentRequest;
 
 /// Request body for sending a follow-up message to a browser subagent run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
@@ -1473,6 +1876,274 @@ pub struct BrowserSubagentRunsResponse {
 pub struct BrowserSubagentDetailResponse {
     pub run: BrowserSubagentRun,
     pub steps: Vec<BrowserSubagentStep>,
+}
+
+/// Viewport bounding rectangle of one inspected or grabbed DOM element.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Request body for probing the element under viewport coordinates `(x, y)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabHoverRequest {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Lightweight metadata of the hovered element for visual overlay highlighting.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabHoverResponse {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub rect: Option<BrowserGrabRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub tag_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub component_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub source_file: Option<String>,
+}
+
+/// Request body for grabbing structured context of the element at `(x, y)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabRequest {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub include_screenshot: bool,
+}
+
+/// Host-clamped and redacted structured DOM, style and framework context of one grabbed element.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabPayload {
+    pub url: String,
+    pub title: String,
+    pub tag_name: String,
+    pub selector: String,
+    pub element_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub accessible_name: Option<String>,
+    #[serde(default)]
+    pub text_snippet: String,
+    #[serde(default)]
+    pub html_snippet: String,
+    #[serde(default)]
+    pub css_classes: Vec<String>,
+    #[serde(default)]
+    pub react_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub source_file: Option<String>,
+    #[serde(default)]
+    pub computed_styles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub nearby_text: String,
+    pub rect: BrowserGrabRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub screenshot_blob_sha256: Option<String>,
+    pub captured_at: i64,
+}
+
+/// Response wrapper returning one grabbed element payload.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserGrabResponse {
+    pub payload: BrowserGrabPayload,
+}
+
+wire_enum! {
+    /// How many threads share one isolated browser profile.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserProfileScope {
+        Shared => "shared",
+        PerProject => "per_project",
+        PerThread => "per_thread",
+    }
+}
+
+wire_enum! {
+    /// Which user-agent identity a space presents to pages.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserUserAgentMode {
+        Native => "native",
+        Clean => "clean",
+    }
+}
+
+/// Request body for updating a browser space identity and user-agent mode.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserIdentityRequest {
+    pub user_agent_mode: BrowserUserAgentMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub profile_scope: Option<BrowserProfileScope>,
+}
+
+/// One imported cookie entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieInput {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub secure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub http_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub same_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub expires: Option<i64>,
+}
+
+/// Request body for importing cookies into a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieImportRequest {
+    pub cookies: Vec<BrowserCookieInput>,
+}
+
+/// Result of importing cookies into a browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserCookieImportResponse {
+    pub imported_count: u32,
+    pub skipped_count: u32,
+    pub warnings: Vec<String>,
+}
+
+/// Request body for clearing browser space cookies, optionally filtered by domain.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserClearCookiesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub domain: Option<String>,
+}
+
+/// One unpacked browser extension managed for a space profile.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserExtensionEntry {
+    pub extension_id: String,
+    pub name: String,
+    pub version: String,
+    pub path: String,
+    pub enabled: bool,
+}
+
+/// Listing of extensions configured for a browser space profile.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserExtensionsResponse {
+    pub extensions: Vec<BrowserExtensionEntry>,
+}
+
+/// Request body for loading an unpacked MV3 extension directory.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct LoadBrowserExtensionRequest {
+    pub path: String,
+}
+
+/// Request body for toggling one extension.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct ToggleBrowserExtensionRequest {
+    pub enabled: bool,
+}
+
+/// Redacted saved-password entry returned by list and save operations.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPasswordSummary {
+    pub entry_id: String,
+    pub origin: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Listing of saved-password summaries for one browser space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserPasswordsResponse {
+    pub entries: Vec<BrowserPasswordSummary>,
+}
+
+/// Request body for saving or updating one browser password entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct SaveBrowserPasswordRequest {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
+/// Plaintext password returned only by an explicit human reveal request.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct RevealBrowserPasswordResponse {
+    pub entry_id: String,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
 }
 
 #[cfg(test)]
@@ -1687,6 +2358,25 @@ mod tests {
             serde_json::from_value(json!({ "ref": "n-1", "kind": "click" })).unwrap();
         assert_eq!(act.node_ref, "n-1");
         assert_eq!(act.kind, BrowserActionKind::Click);
+        assert_eq!(act.button, None);
+        assert!(act.modifiers.is_empty());
+
+        let act_json = serde_json::to_value(&act).unwrap();
+        assert!(act_json.get("button").is_none());
+        assert!(act_json.get("modifiers").is_none());
+
+        let act_with_inputs = BrowserActRequest {
+            kind: BrowserActionKind::Press,
+            key: Some("c".to_owned()),
+            button: Some("right".to_owned()),
+            modifiers: vec!["Meta".to_owned(), "Shift".to_owned()],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&act_with_inputs).unwrap();
+        assert_eq!(encoded["button"], json!("right"));
+        assert_eq!(encoded["modifiers"], json!(["Meta", "Shift"]));
+        let decoded: BrowserActRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, act_with_inputs);
     }
 
     #[test]
@@ -1907,6 +2597,59 @@ mod tests {
     }
 
     #[test]
+    fn browser_agent_cursor_frames_and_server_events_round_trip() {
+        let minimal_frame: HostToClient = serde_json::from_value(json!({
+            "type": "agent_cursor",
+            "session_id": "s-1",
+            "x": 120.5,
+            "y": 240.25,
+            "timestamp_ms": 1700000000000i64
+        }))
+        .unwrap();
+        assert_eq!(
+            minimal_frame,
+            HostToClient::AgentCursor {
+                session_id: "s-1".to_owned(),
+                x: 120.5,
+                y: 240.25,
+                action_kind: None,
+                label: None,
+                timestamp_ms: 1_700_000_000_000,
+            }
+        );
+        let minimal_json = serde_json::to_value(&minimal_frame).unwrap();
+        assert_eq!(minimal_json["type"], json!("agent_cursor"));
+        assert!(minimal_json.get("action_kind").is_none());
+        assert!(minimal_json.get("label").is_none());
+
+        let full_event: ServerEvent = serde_json::from_value(json!({
+            "type": "browser_agent_cursor",
+            "session_id": "s-1",
+            "x": 320.0,
+            "y": 180.0,
+            "action_kind": "click",
+            "label": "Click e1",
+            "timestamp_ms": 1700000000123i64
+        }))
+        .unwrap();
+        assert_eq!(
+            full_event,
+            ServerEvent::BrowserAgentCursor {
+                session_id: "s-1".to_owned(),
+                x: 320.0,
+                y: 180.0,
+                action_kind: Some(BrowserActionKind::Click),
+                label: Some("Click e1".to_owned()),
+                timestamp_ms: 1_700_000_000_123,
+            }
+        );
+        let full_json = serde_json::to_value(&full_event).unwrap();
+        assert_eq!(full_json["type"], json!("browser_agent_cursor"));
+        assert_eq!(full_json["action_kind"], json!("click"));
+        assert_eq!(full_json["label"], json!("Click e1"));
+    }
+
+    #[test]
     fn browser_find_zoom_history_dtos_default_and_round_trip() {
         let find: BrowserFindRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
@@ -1973,6 +2716,424 @@ mod tests {
             )
             .unwrap(),
             history
+        );
+    }
+
+    #[test]
+    fn browser_session_additive_ux_fields_and_visit_dtos_round_trip() {
+        let legacy: BrowserSession = serde_json::from_value(json!({
+            "session_id": "s-legacy",
+            "space_id": "sp-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(legacy.favicon_url, None);
+        assert!(!legacy.muted);
+        assert!(!legacy.loading);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("favicon_url").is_none());
+        assert_eq!(legacy_json["muted"], json!(false));
+        assert_eq!(legacy_json["loading"], json!(false));
+
+        let rich = BrowserSession {
+            session_id: "s-rich".to_owned(),
+            space_id: "sp-1".to_owned(),
+            url: "https://example.com".to_owned(),
+            title: "Example".to_owned(),
+            favicon_url: Some("https://example.com/favicon.ico".to_owned()),
+            muted: true,
+            loading: true,
+            status: BrowserSessionStatus::Active,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&rich).unwrap();
+        assert_eq!(
+            encoded["favicon_url"],
+            json!("https://example.com/favicon.ico")
+        );
+        assert_eq!(encoded["muted"], json!(true));
+        assert_eq!(encoded["loading"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<BrowserSession>(encoded).unwrap(),
+            rich
+        );
+
+        let reload_default: ReloadBrowserRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(!reload_default.ignore_cache);
+        let reload_hard = ReloadBrowserRequest { ignore_cache: true };
+        assert_eq!(
+            serde_json::from_value::<ReloadBrowserRequest>(
+                serde_json::to_value(&reload_hard).unwrap()
+            )
+            .unwrap(),
+            reload_hard
+        );
+
+        let mute_req: BrowserMuteRequest =
+            serde_json::from_value(json!({ "muted": true })).unwrap();
+        assert!(mute_req.muted);
+
+        let visit = BrowserVisitEntry {
+            visit_id: "v-1".to_owned(),
+            space_id: "sp-1".to_owned(),
+            url: "https://example.com/docs".to_owned(),
+            title: "Docs".to_owned(),
+            favicon_url: Some("https://example.com/favicon.ico".to_owned()),
+            visit_count: 3,
+            last_visited_at: 2_000,
+            created_at: 1_000,
+        };
+        let visits_resp = BrowserVisitsResponse {
+            visits: vec![visit.clone()],
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserVisitsResponse>(
+                serde_json::to_value(&visits_resp).unwrap()
+            )
+            .unwrap(),
+            visits_resp
+        );
+
+        let clear_all: ClearBrowserVisitsRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(clear_all.since_ms, None);
+        assert!(
+            serde_json::to_value(&clear_all)
+                .unwrap()
+                .get("since_ms")
+                .is_none()
+        );
+
+        let clear_since = ClearBrowserVisitsRequest {
+            since_ms: Some(1_500),
+        };
+        assert_eq!(
+            serde_json::from_value::<ClearBrowserVisitsRequest>(
+                serde_json::to_value(&clear_since).unwrap()
+            )
+            .unwrap(),
+            clear_since
+        );
+
+        let restore = RestoreBrowserVisitsRequest {
+            visits: vec![visit],
+        };
+        assert_eq!(
+            serde_json::from_value::<RestoreBrowserVisitsRequest>(
+                serde_json::to_value(&restore).unwrap()
+            )
+            .unwrap(),
+            restore
+        );
+    }
+
+    #[test]
+    fn navigation_error_local_servers_and_trust_cert_dtos_round_trip() {
+        let unknown_kind: BrowserNavigationErrorKind =
+            serde_json::from_value(json!("quantum_flux")).unwrap();
+        assert_eq!(unknown_kind, BrowserNavigationErrorKind::Unknown);
+        assert_eq!(
+            serde_json::to_value(BrowserNavigationErrorKind::CertInvalid).unwrap(),
+            json!("cert_invalid")
+        );
+
+        let nav_error = BrowserNavigationError {
+            kind: BrowserNavigationErrorKind::CertInvalid,
+            url: "https://localhost:8443/".to_owned(),
+            error_code: "ERR_CERT_AUTHORITY_INVALID".to_owned(),
+            message: "Local certificate is untrusted".to_owned(),
+            can_proceed_unsafe: true,
+            auto_retry_eligible: false,
+            challenge_id: Some("chal-1".to_owned()),
+            occurred_at: 1_700_000_000_000,
+        };
+        let encoded = serde_json::to_value(&nav_error).unwrap();
+        assert_eq!(
+            serde_json::from_value::<BrowserNavigationError>(encoded).unwrap(),
+            nav_error
+        );
+
+        let legacy_session: BrowserSession = serde_json::from_value(json!({
+            "session_id": "s-1",
+            "space_id": "sp-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(legacy_session.last_error, None);
+        assert!(
+            serde_json::to_value(&legacy_session)
+                .unwrap()
+                .get("last_error")
+                .is_none()
+        );
+
+        let nav_resp = BrowserNavigateResponse {
+            session: BrowserSession {
+                session_id: "s-1".to_owned(),
+                last_error: Some(nav_error.clone()),
+                ..Default::default()
+            },
+            snapshot: None,
+            navigation_error: Some(nav_error),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserNavigateResponse>(
+                serde_json::to_value(&nav_resp).unwrap()
+            )
+            .unwrap(),
+            nav_resp
+        );
+
+        let servers = BrowserLocalServersResponse {
+            servers: vec![BrowserLocalServerEntry {
+                port: 5173,
+                url: "http://localhost:5173".to_owned(),
+                origin: "http://localhost:5173".to_owned(),
+                title: "Vite App".to_owned(),
+                process_name: None,
+                allowed: true,
+            }],
+        };
+        let servers_json = serde_json::to_value(&servers).unwrap();
+        assert!(servers_json["servers"][0].get("process_name").is_none());
+        assert_eq!(
+            serde_json::from_value::<BrowserLocalServersResponse>(servers_json).unwrap(),
+            servers
+        );
+
+        let allow_req: AllowLocalServerRequest =
+            serde_json::from_value(json!({ "port": 3000 })).unwrap();
+        assert_eq!(allow_req.port, 3000);
+        assert_eq!(allow_req.origin, None);
+
+        let trust_req: TrustLocalCertificateRequest =
+            serde_json::from_value(json!({ "challenge_id": "chal-1" })).unwrap();
+        assert_eq!(trust_req.challenge_id, "chal-1");
+    }
+
+    #[test]
+    fn viewport_appearance_and_additive_download_fields_round_trip() {
+        let unknown_mode: BrowserAppearanceMode =
+            serde_json::from_value(json!("high_contrast")).unwrap();
+        assert_eq!(unknown_mode, BrowserAppearanceMode::Unknown);
+        for (variant, wire) in [
+            (BrowserAppearanceMode::System, "system"),
+            (BrowserAppearanceMode::Light, "light"),
+            (BrowserAppearanceMode::Dark, "dark"),
+        ] {
+            assert_eq!(serde_json::to_value(variant).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<BrowserAppearanceMode>(json!(wire)).unwrap(),
+                variant
+            );
+        }
+
+        let viewport: BrowserViewportRequest = serde_json::from_value(
+            json!({ "width": 390, "height": 844, "mobile": true, "touch": true }),
+        )
+        .unwrap();
+        assert_eq!(viewport.width, 390);
+        assert_eq!(viewport.height, 844);
+        assert_eq!(viewport.dpr_x100, None);
+        assert!(viewport.mobile);
+        assert!(viewport.touch);
+        assert!(!viewport.reset);
+        let encoded_viewport = serde_json::to_value(&viewport).unwrap();
+        assert!(encoded_viewport.get("dpr_x100").is_none());
+
+        let reset_viewport: BrowserViewportRequest =
+            serde_json::from_value(json!({ "reset": true })).unwrap();
+        assert!(reset_viewport.reset);
+        assert_eq!(reset_viewport.width, 0);
+
+        let appearance = BrowserAppearanceRequest {
+            mode: BrowserAppearanceMode::Dark,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserAppearanceRequest>(
+                serde_json::to_value(&appearance).unwrap()
+            )
+            .unwrap(),
+            appearance
+        );
+
+        let legacy_download: BrowserDownload = serde_json::from_value(json!({
+            "download_id": "dl-1",
+            "session_id": "s-1",
+            "url": "https://example.com/a.pdf",
+            "filename": "a.pdf",
+            "mime": "application/pdf",
+            "size_bytes": 128,
+            "sandbox_path": "/sandbox/a.pdf",
+            "status": "completed"
+        }))
+        .unwrap();
+        assert_eq!(legacy_download.total_bytes, None);
+        assert_eq!(legacy_download.received_bytes, None);
+        assert_eq!(legacy_download.guid, None);
+        let legacy_json = serde_json::to_value(&legacy_download).unwrap();
+        assert!(legacy_json.get("total_bytes").is_none());
+        assert!(legacy_json.get("received_bytes").is_none());
+        assert!(legacy_json.get("guid").is_none());
+
+        let rich_download = BrowserDownload {
+            total_bytes: Some(1024),
+            received_bytes: Some(512),
+            guid: Some("guid-1".to_owned()),
+            ..legacy_download
+        };
+        let rich_json = serde_json::to_value(&rich_download).unwrap();
+        assert_eq!(rich_json["total_bytes"], json!(1024));
+        assert_eq!(rich_json["received_bytes"], json!(512));
+        assert_eq!(rich_json["guid"], json!("guid-1"));
+        assert_eq!(
+            serde_json::from_value::<BrowserDownload>(rich_json).unwrap(),
+            rich_download
+        );
+    }
+
+    #[test]
+    fn browser_grab_dtos_default_and_round_trip() {
+        let hover_req: BrowserGrabHoverRequest =
+            serde_json::from_value(json!({ "x": 12.5, "y": 34.0 })).unwrap();
+        assert_eq!(hover_req.x, 12.5);
+        assert_eq!(hover_req.y, 34.0);
+
+        let empty_hover: BrowserGrabHoverResponse = serde_json::from_value(json!({})).unwrap();
+        assert!(!empty_hover.found);
+        assert_eq!(empty_hover.rect, None);
+        let empty_hover_json = serde_json::to_value(&empty_hover).unwrap();
+        assert!(empty_hover_json.get("rect").is_none());
+        assert!(empty_hover_json.get("tag_name").is_none());
+        assert!(empty_hover_json.get("component_name").is_none());
+
+        let rich_hover = BrowserGrabHoverResponse {
+            found: true,
+            rect: Some(BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 40.0,
+            }),
+            tag_name: Some("button".to_owned()),
+            role: Some("button".to_owned()),
+            label: Some("Submit".to_owned()),
+            component_name: Some("SubmitButton".to_owned()),
+            source_file: Some("src/App.tsx:42".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserGrabHoverResponse>(
+                serde_json::to_value(&rich_hover).unwrap()
+            )
+            .unwrap(),
+            rich_hover
+        );
+
+        let grab_req: BrowserGrabRequest =
+            serde_json::from_value(json!({ "x": 100.0, "y": 200.0 })).unwrap();
+        assert!(!grab_req.include_screenshot);
+
+        let mut styles = BTreeMap::new();
+        styles.insert("display".to_owned(), "flex".to_owned());
+        let payload = BrowserGrabPayload {
+            url: "https://example.com".to_owned(),
+            title: "Example".to_owned(),
+            tag_name: "button".to_owned(),
+            selector: "#save".to_owned(),
+            element_path: "main > button#save".to_owned(),
+            role: Some("button".to_owned()),
+            accessible_name: Some("Save".to_owned()),
+            text_snippet: "Save".to_owned(),
+            html_snippet: "<button id=\"save\">Save</button>".to_owned(),
+            css_classes: vec!["btn".to_owned()],
+            react_components: vec!["SaveButton".to_owned()],
+            source_file: Some("src/SaveButton.tsx:12".to_owned()),
+            computed_styles: styles,
+            nearby_text: "Cancel Save".to_owned(),
+            rect: BrowserGrabRect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 32.0,
+            },
+            screenshot_blob_sha256: Some("abc123".to_owned()),
+            captured_at: 1_700_000_000_000,
+        };
+        let resp = BrowserGrabResponse { payload };
+        assert_eq!(
+            serde_json::from_value::<BrowserGrabResponse>(serde_json::to_value(&resp).unwrap())
+                .unwrap(),
+            resp
+        );
+    }
+
+    #[test]
+    fn browser_identity_cookie_extension_and_password_dtos_are_additive() {
+        let legacy_space: BrowserSpace = serde_json::from_value(json!({
+            "space_id": "space-legacy",
+            "name": "Legacy",
+            "profile_dir_name": "project-legacy",
+            "display_mode": "headless",
+            "status": "idle",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy_space.profile_scope, None);
+        assert_eq!(legacy_space.user_agent_mode, None);
+        let legacy_json = serde_json::to_value(&legacy_space).unwrap();
+        assert!(legacy_json.get("profile_scope").is_none());
+        assert!(legacy_json.get("user_agent_mode").is_none());
+
+        let identity = BrowserIdentityRequest {
+            user_agent_mode: BrowserUserAgentMode::Clean,
+            profile_scope: Some(BrowserProfileScope::PerThread),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserIdentityRequest>(
+                serde_json::to_value(&identity).unwrap()
+            )
+            .unwrap(),
+            identity
+        );
+
+        let cookie: BrowserCookieInput = serde_json::from_value(json!({
+            "name": "SID",
+            "value": "value",
+            "domain": ".example.com"
+        }))
+        .unwrap();
+        assert_eq!(cookie.secure, None);
+        assert_eq!(cookie.http_only, None);
+        assert_eq!(cookie.path, None);
+
+        let summary = BrowserPasswordSummary {
+            entry_id: "entry-1".to_owned(),
+            origin: "https://example.com".to_owned(),
+            username: "alice".to_owned(),
+            note: None,
+            updated_at: 2,
+        };
+        let summary_json = serde_json::to_value(&summary).unwrap();
+        assert!(summary_json.get("password").is_none());
+        assert!(summary_json.get("note").is_none());
+
+        let extension = BrowserExtensionEntry {
+            extension_id: "ext-1".to_owned(),
+            name: "Demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            path: "/tmp/demo".to_owned(),
+            enabled: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserExtensionEntry>(
+                serde_json::to_value(&extension).unwrap()
+            )
+            .unwrap(),
+            extension
         );
     }
 }

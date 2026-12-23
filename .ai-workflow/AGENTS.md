@@ -11,8 +11,8 @@
 - **Planned**: new capability, cross-module, interface/format, or migration; default single-file `.ai-workflow/plans/<YYYYMMDD-slug>/plan.md` (opt-in strict bilingual six-file for `.gitmodules` workspaces, interface/format changes, or migrations).
 - **Mechanical**: typo, copy, formatting, or test-only cleanup.
 
-## Playbooks & checks
-Load one `/worker` playbook on demand (`plan`, `split`, `feature`, `workspace`, `review`, `finish`). Enforce rules with `ai-workflow` CLI checks.
+## Routines & checks
+Load one `/worker` routine on demand (`plan`, `split`, `feature`, `workspace`, `review`, `finish`). Enforce rules with `ai-workflow` CLI checks.
 
 ## Report
-Return one Markdown report with four level-2 headings: `## Status`, `## Summary`, `## Evidence`, `## Open items`.
+Return four fields: `Status`, `Summary`, `Evidence`, `Open items`.

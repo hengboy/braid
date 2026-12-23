@@ -49,7 +49,7 @@ export const WORKBENCH_TABS_STORAGE_KEY = "braid.workbench-tabs";
 export const MAX_WORKBENCH_TAB_SCOPES = 24;
 export const MAX_WORKBENCH_TABS_PER_SCOPE = 20;
 export const MAX_WORKBENCH_TABS_STORAGE_BYTES = 128 * 1024;
-const MAX_BROWSER_TAB_TITLE_LENGTH = 120;
+export const MAX_BROWSER_TAB_TITLE_LENGTH = 120;
 
 const MAX_SCOPE_KEY_LENGTH = 512;
 
@@ -204,6 +204,27 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
         return null;
       }
       return { id, kind: "attachment", threadId, attachmentId, title };
+    }
+    case "browser": {
+      const normalizedTitle = title
+        .trim()
+        .slice(0, MAX_BROWSER_TAB_TITLE_LENGTH);
+      if (!normalizedTitle) {
+        return null;
+      }
+      return {
+        id,
+        kind: "browser",
+        title: normalizedTitle,
+        projectId:
+          typeof value.projectId === "string" || value.projectId === null
+            ? value.projectId
+            : undefined,
+        threadId:
+          typeof value.threadId === "string" || value.threadId === null
+            ? value.threadId
+            : undefined,
+      };
     }
     default:
       return null;

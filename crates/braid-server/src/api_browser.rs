@@ -12,22 +12,33 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use braid_browser::{BrowserError, SnapshotRequest};
 use braid_core::error::CoreError;
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserApprovalRespondRequest, BrowserApprovalResponse,
-    BrowserApprovalsResponse, BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse,
-    BrowserDownloadResponse, BrowserDownloadsResponse, BrowserFindRequest, BrowserFindResponse,
-    BrowserHistoryResponse, BrowserNavigateResponse, BrowserNetworkResponse,
-    BrowserPrepareRuntimeRequest, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
-    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
-    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
+    AllowLocalServerRequest, BrowserActRequest, BrowserAppearanceRequest,
+    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalsResponse,
+    BrowserAuditResponse as AuditResponse, BrowserCapabilitiesResponse, BrowserClearCookiesRequest,
+    BrowserCookieImportRequest, BrowserCookieImportResponse, BrowserDownloadResponse,
+    BrowserDownloadsResponse, BrowserExtensionEntry, BrowserExtensionsResponse, BrowserFindRequest,
+    BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabRequest,
+    BrowserGrabResponse, BrowserHistoryResponse, BrowserIdentityRequest,
+    BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
+    BrowserNetworkResponse, BrowserPasswordSummary, BrowserPasswordsResponse,
+    BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest, BrowserPromptsResponse,
+    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSessionResponse, BrowserSessionsResponse, BrowserSnapshotRequest,
+    BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
     BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
     BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
     BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
-    BrowserZoomRequest, BrowserZoomResponse, CreateBrowserSpaceRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, StartBrowserSubagentRequest, UpdateBrowserPolicyRequest,
+    BrowserViewportRequest, BrowserVisitEntry, BrowserVisitsResponse, BrowserZoomRequest,
+    BrowserZoomResponse, ClearBrowserVisitsRequest, CreateBrowserSpaceRequest,
+    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest,
+    ReloadBrowserRequest, RestoreBrowserVisitsRequest, RevealBrowserPasswordResponse,
+    SaveBrowserPasswordRequest, StartBrowserSubagentRequest, ToggleBrowserExtensionRequest,
+    TrustLocalCertificateRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::error::ErrorCode;
 use serde::Deserialize;
@@ -220,6 +231,158 @@ pub(crate) async fn delete_space(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) async fn update_identity(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<BrowserIdentityRequest>, JsonRejection>,
+) -> Result<Json<BrowserSpaceResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .update_space_identity(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn import_cookies(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<BrowserCookieImportRequest>, JsonRejection>,
+) -> Result<Json<BrowserCookieImportResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .import_cookies(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn clear_cookies(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let request: BrowserClearCookiesRequest = if body.is_empty() {
+        BrowserClearCookiesRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request(ErrorCode::ValidationFailed, "invalid clear cookies body")
+        })?
+    };
+    gateway.service().clear_cookies(&space_id, &request).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_extensions(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserExtensionsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_extensions(&space_id).await?))
+}
+
+pub(crate) async fn load_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<LoadBrowserExtensionRequest>, JsonRejection>,
+) -> Result<Json<BrowserExtensionEntry>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .load_extension(&space_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn toggle_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, extension_id)): Path<(String, String)>,
+    body: Result<Json<ToggleBrowserExtensionRequest>, JsonRejection>,
+) -> Result<Json<BrowserExtensionEntry>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .toggle_extension(&space_id, &extension_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn remove_extension(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, extension_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    gateway
+        .service()
+        .remove_extension(&space_id, &extension_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_passwords(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserPasswordsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_passwords(&space_id).await?))
+}
+
+pub(crate) async fn save_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<SaveBrowserPasswordRequest>, JsonRejection>,
+) -> Result<Json<BrowserPasswordSummary>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway.service().save_password(&space_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn reveal_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, entry_id)): Path<(String, String)>,
+) -> Result<Json<RevealBrowserPasswordResponse>, ApiError> {
+    Ok(Json(
+        gateway
+            .service()
+            .reveal_password(&space_id, &entry_id)
+            .await?,
+    ))
+}
+
+pub(crate) async fn delete_password(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, entry_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    gateway
+        .service()
+        .delete_password(&space_id, &entry_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_local_servers(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<BrowserLocalServersResponse>, ApiError> {
+    Ok(Json(gateway.service().list_local_servers(&space_id).await?))
+}
+
+pub(crate) async fn allow_local_server(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<AllowLocalServerRequest>, JsonRejection>,
+) -> Result<Json<BrowserSpaceResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .allow_local_server(&space_id, &request)
+            .await?,
+    ))
+}
+
 pub(crate) async fn list_sessions(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     Query(params): Query<HashMap<String, String>>,
@@ -230,6 +393,53 @@ pub(crate) async fn list_sessions(
         .filter(|value| !value.is_empty());
     let sessions = gateway.service().list_sessions(space_id).await?;
     Ok(Json(BrowserSessionsResponse { sessions }))
+}
+
+pub(crate) async fn list_prompts(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserPromptsResponse>, ApiError> {
+    Ok(Json(gateway.service().list_prompts(&session_id).await?))
+}
+
+pub(crate) async fn respond_prompt(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((session_id, prompt_id)): Path<(String, String)>,
+    body: Result<Json<BrowserPromptRespondRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .respond_prompt(&session_id, &prompt_id, &request)
+        .await?;
+    Ok(Json(json!({
+        "prompt_id": prompt_id,
+        "session_id": session_id,
+        "resolved": true,
+    })))
+}
+
+pub(crate) async fn restore_session(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserSessionResponse>, ApiError> {
+    let session = gateway.service().restore_session(&session_id).await?;
+    Ok(Json(BrowserSessionResponse { session }))
+}
+
+pub(crate) async fn sweep_memory_saver(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    gateway.service().get_space(&space_id).await?;
+    let discarded = gateway
+        .service()
+        .discard_idle_sessions_in_space(Some(&space_id), braid_core::now_ms())
+        .await?;
+    Ok(Json(json!({
+        "discarded_session_ids": discarded,
+        "discarded": discarded,
+    })))
 }
 
 pub(crate) async fn open_session(
@@ -260,6 +470,20 @@ pub(crate) async fn navigate(
     ))
 }
 
+pub(crate) async fn trust_local_certificate(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<TrustLocalCertificateRequest>, JsonRejection>,
+) -> Result<Json<BrowserNavigateResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .trust_local_certificate(&session_id, &request.challenge_id)
+            .await?,
+    ))
+}
+
 pub(crate) async fn back(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     Path(session_id): Path<String>,
@@ -277,8 +501,95 @@ pub(crate) async fn forward(
 pub(crate) async fn reload(
     Extension(gateway): Extension<Arc<BrowserGateway>>,
     Path(session_id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<BrowserNavigateResponse>, ApiError> {
-    Ok(Json(gateway.service().reload(&session_id).await?))
+    let request: ReloadBrowserRequest = if body.is_empty() {
+        ReloadBrowserRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request(ErrorCode::ValidationFailed, "invalid reload body")
+        })?
+    };
+    Ok(Json(
+        gateway
+            .service()
+            .reload_with_options(&session_id, request.ignore_cache)
+            .await?,
+    ))
+}
+
+pub(crate) async fn mute(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserMuteRequest>, JsonRejection>,
+) -> Result<Json<BrowserSessionResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    let session = gateway
+        .service()
+        .set_muted(&session_id, request.muted)
+        .await?;
+    Ok(Json(BrowserSessionResponse { session }))
+}
+
+pub(crate) async fn list_visits(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<BrowserVisitsResponse>, ApiError> {
+    let query = params
+        .get("q")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty());
+    let limit = default_limit(&params)?;
+    Ok(Json(
+        gateway
+            .service()
+            .list_visits(&space_id, query, limit)
+            .await?,
+    ))
+}
+
+pub(crate) async fn delete_visit(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((space_id, visit_id)): Path<(String, String)>,
+) -> Result<Json<BrowserVisitEntry>, ApiError> {
+    Ok(Json(
+        gateway.service().delete_visit(&space_id, &visit_id).await?,
+    ))
+}
+
+pub(crate) async fn clear_visits(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<BrowserVisitsResponse>, ApiError> {
+    let request: ClearBrowserVisitsRequest = if body.is_empty() {
+        ClearBrowserVisitsRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request(ErrorCode::ValidationFailed, "invalid clear visits body")
+        })?
+    };
+    Ok(Json(
+        gateway
+            .service()
+            .clear_visits(&space_id, request.since_ms)
+            .await?,
+    ))
+}
+
+pub(crate) async fn restore_visits(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(space_id): Path<String>,
+    body: Result<Json<RestoreBrowserVisitsRequest>, JsonRejection>,
+) -> Result<Json<BrowserVisitsResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .restore_visits(&space_id, &request.visits)
+            .await?,
+    ))
 }
 
 pub(crate) async fn stop(
@@ -312,6 +623,32 @@ pub(crate) async fn set_zoom(
     Ok(Json(
         gateway.service().set_zoom(&session_id, &request).await?,
     ))
+}
+
+pub(crate) async fn set_viewport(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserViewportRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .set_viewport(&session_id, &request)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn set_appearance(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserAppearanceRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    gateway
+        .service()
+        .set_appearance(&session_id, request.mode)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn history_state(
@@ -365,6 +702,67 @@ pub(crate) async fn screenshot(
     Ok(Json(
         gateway.service().screenshot(&session_id, &request).await?,
     ))
+}
+
+pub(crate) async fn grab_hover(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserGrabHoverRequest>, JsonRejection>,
+) -> Result<Json<BrowserGrabHoverResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway.service().grab_hover(&session_id, &request).await?,
+    ))
+}
+
+pub(crate) async fn grab_element(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserGrabRequest>, JsonRejection>,
+) -> Result<Json<BrowserGrabResponse>, ApiError> {
+    let Json(request) = body.map_err(reject)?;
+    Ok(Json(
+        gateway
+            .service()
+            .grab_element(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn clear_console(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    gateway.service().clear_console(&session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn screenshot_blob(
+    State(state): State<Arc<ServerState>>,
+    Path(sha256): Path<String>,
+) -> Response {
+    match state.blobs.get(&sha256).await {
+        Ok(bytes) => {
+            let mut response = (StatusCode::OK, bytes).into_response();
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(CoreError::InvalidHash) => {
+            ApiError::bad_request(ErrorCode::BlobInvalidHash, "invalid screenshot hash")
+                .into_response()
+        }
+        Err(CoreError::NotFound) => ApiError::not_found("screenshot not found").into_response(),
+        Err(error) => ApiError::from(error).into_response(),
+    }
 }
 
 pub(crate) async fn network(
@@ -569,6 +967,18 @@ pub(crate) async fn download(
     Path(download_id): Path<String>,
 ) -> Result<Json<BrowserDownloadResponse>, ApiError> {
     Ok(Json(gateway.service().get_download(&download_id).await?))
+}
+
+pub(crate) async fn cancel_download(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path((session_id, download_id)): Path<(String, String)>,
+) -> Result<Json<BrowserDownloadResponse>, ApiError> {
+    Ok(Json(
+        gateway
+            .service()
+            .cancel_download(&session_id, &download_id)
+            .await?,
+    ))
 }
 
 pub(crate) async fn audit(

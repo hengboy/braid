@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -336,6 +337,88 @@ function writeCodexSessionFixture(
   }
   mkdirSync(path.dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${lines.join("\n")}\n`);
+}
+
+/**
+ * Terminates Chromium process groups recorded inside one sandbox. The browser
+ * engine runs Chromium in its own session (`setsid`), so force-killing the host
+ * process group leaves those children alive unless their pid records are
+ * reaped before the sandbox directory is removed.
+ */
+function terminateSandboxBrowsers(root) {
+  const profilesRoot = path.join(root, "home", ".braid", "browser-profiles");
+  const pgids = new Set();
+  const stack = [profilesRoot];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (entry.name !== ".braid-chrome.pid") continue;
+      try {
+        const record = JSON.parse(readFileSync(full, "utf8"));
+        const pgid = Number(record.pgid ?? record.pid);
+        if (Number.isInteger(pgid) && pgid > 1) pgids.add(pgid);
+      } catch {
+        // Ignore raced or malformed pid records from already-stopped browsers.
+      }
+    }
+  }
+  if (pgids.size === 0) return;
+  const signal = (name) => {
+    for (const pgid of pgids) {
+      try {
+        process.kill(-pgid, name);
+      } catch {
+        try {
+          process.kill(pgid, name);
+        } catch {
+          // Process already exited.
+        }
+      }
+    }
+  };
+  signal("SIGTERM");
+  const deadline = Date.now() + 500;
+  while (Date.now() < deadline) {
+    let alive = false;
+    for (const pgid of pgids) {
+      try {
+        process.kill(-pgid, 0);
+        alive = true;
+        break;
+      } catch {
+        // Group is gone.
+      }
+    }
+    if (!alive) break;
+    spawnSync("sleep", ["0.05"]);
+  }
+  signal("SIGKILL");
+  const killDeadline = Date.now() + 500;
+  while (Date.now() < killDeadline) {
+    let alive = false;
+    for (const pgid of pgids) {
+      try {
+        process.kill(-pgid, 0);
+        alive = true;
+        break;
+      } catch {
+        // Group is gone.
+      }
+    }
+    if (!alive) break;
+    spawnSync("sleep", ["0.02"]);
+  }
 }
 
 function installSignalHandlers() {
@@ -736,6 +819,7 @@ export async function createSandbox({
       cleaned = true;
       const keep = keepEnv || (keepOnFail && sandbox.failed);
       if (!keep) {
+        terminateSandboxBrowsers(root);
         rmSync(root, { recursive: true, force: true });
       }
       activeSandboxes.delete(sandbox);

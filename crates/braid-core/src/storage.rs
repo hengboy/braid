@@ -1192,6 +1192,49 @@ impl Storage {
         for row in &subagent_items {
             referenced.insert(row.try_get::<String, _>("blob_sha256")?);
         }
+        let browser_snapshots = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT screenshot_blob_sha256 FROM browser_snapshots \
+                 WHERE screenshot_blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &browser_snapshots {
+            referenced.insert(row.try_get::<String, _>("screenshot_blob_sha256")?);
+        }
+        let browser_actions = self
+            .fetch_all_read(sqlx::query(
+                "SELECT host_facts_json FROM browser_actions \
+                 WHERE host_facts_json LIKE '%screenshot_blob_sha256%'",
+            ))
+            .await?;
+        for row in &browser_actions {
+            let raw: String = row.try_get("host_facts_json")?;
+            collect_browser_screenshot_sha256s_from_json(&raw, &mut referenced);
+        }
+        let browser_subagent_steps = self
+            .fetch_all_read(sqlx::query(
+                "SELECT DISTINCT screenshot_blob_sha256 FROM browser_subagent_steps \
+                 WHERE screenshot_blob_sha256 IS NOT NULL",
+            ))
+            .await?;
+        for row in &browser_subagent_steps {
+            referenced.insert(row.try_get::<String, _>("screenshot_blob_sha256")?);
+        }
+        let browser_subagent_runs = self
+            .fetch_all_read(sqlx::query(
+                "SELECT screenshot_blobs_json, host_facts_json FROM browser_subagent_runs \
+                 WHERE screenshot_blobs_json != '[]' \
+                 OR host_facts_json LIKE '%screenshot_blob_sha256%'",
+            ))
+            .await?;
+        for row in &browser_subagent_runs {
+            let blobs_json: String = row.try_get("screenshot_blobs_json")?;
+            if let Ok(digests) = serde_json::from_str::<Vec<String>>(&blobs_json) {
+                referenced.extend(digests);
+            }
+            let facts_json: String = row.try_get("host_facts_json")?;
+            collect_browser_screenshot_sha256s_from_json(&facts_json, &mut referenced);
+        }
 
         let mut deleted = 0u64;
         for digest in digests {
@@ -3851,6 +3894,31 @@ fn collect_blob_sha256_values(value: &serde_json::Value, referenced: &mut HashSe
     }
 }
 
+/// Collect `screenshot_blob_sha256` and `screenshot_blob_sha256s` digests stored inside browser
+/// JSON columns so maintenance never collects live browser screenshot blobs.
+fn collect_browser_screenshot_sha256s_from_json(raw: &str, referenced: &mut HashSet<String>) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    if let Some(digest) = parsed
+        .get("screenshot_blob_sha256")
+        .and_then(serde_json::Value::as_str)
+        && !digest.is_empty()
+    {
+        referenced.insert(digest.to_owned());
+    }
+    if let Some(digests) = parsed
+        .get("screenshot_blob_sha256s")
+        .and_then(serde_json::Value::as_array)
+    {
+        for digest in digests.iter().filter_map(serde_json::Value::as_str) {
+            if !digest.is_empty() {
+                referenced.insert(digest.to_owned());
+            }
+        }
+    }
+}
+
 /// Whether a blob file was written inside the grace window.
 fn blob_modified_within(path: &Path, window_ms: i64) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
@@ -4149,4 +4217,174 @@ fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
     }
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod browser_blob_purge_tests {
+    use std::time::{Duration, SystemTime};
+
+    use braid_protocol::browser::{
+        BrowserAction, BrowserActionKind, BrowserActionResult, BrowserDisplayMode,
+        BrowserHostFacts, BrowserPolicy, BrowserSession, BrowserSessionStatus, BrowserSnapshot,
+        BrowserSnapshotFormat, BrowserSpace, BrowserSpaceStatus, BrowserSubagentHostFacts,
+        BrowserSubagentRun, BrowserSubagentStatus,
+    };
+
+    use super::*;
+
+    fn age_blob_past_grace(store: &BlobStore, digest: &str) {
+        let path = store.path_for(digest).expect("valid digest path");
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open blob for mtime update");
+        file.set_modified(past).expect("set old mtime");
+    }
+
+    #[tokio::test]
+    async fn purge_unreferenced_blobs_retains_browser_screenshots_and_prunes_orphans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(StorageConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..StorageConfig::default()
+        })
+        .await
+        .expect("storage opens");
+        let now = crate::now_ms();
+
+        let space = BrowserSpace {
+            space_id: "space-gc".to_owned(),
+            project_id: None,
+            name: "GC Test".to_owned(),
+            profile_dir_name: "gc-profile".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: BrowserPolicy::default(),
+            status: BrowserSpaceStatus::Active,
+            browser_version: None,
+            pid: None,
+            profile_scope: None,
+            user_agent_mode: None,
+            created_at: now,
+            updated_at: now,
+        };
+        storage
+            .upsert_browser_space(&space)
+            .await
+            .expect("space saved");
+        let session = BrowserSession {
+            session_id: "session-gc".to_owned(),
+            space_id: space.space_id.clone(),
+            thread_id: None,
+            target_id: None,
+            url: "https://example.com".to_owned(),
+            title: "GC".to_owned(),
+            status: BrowserSessionStatus::Active,
+            last_snapshot_id: None,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        storage
+            .upsert_browser_session(&session)
+            .await
+            .expect("session saved");
+
+        let blobs = storage.blob_store();
+        let action_sha = blobs.put(b"action-screenshot-png").await.expect("put 1");
+        let snapshot_sha = blobs.put(b"snapshot-screenshot-png").await.expect("put 2");
+        let subagent_sha = blobs.put(b"subagent-screenshot-png").await.expect("put 3");
+        let orphan_sha = blobs.put(b"orphan-screenshot-png").await.expect("put 4");
+
+        for sha in [&action_sha, &snapshot_sha, &subagent_sha, &orphan_sha] {
+            age_blob_past_grace(&blobs, sha);
+        }
+
+        storage
+            .insert_browser_action(&BrowserAction {
+                action_id: "act-gc".to_owned(),
+                session_id: session.session_id.clone(),
+                turn_id: None,
+                actor: "human".to_owned(),
+                tool: "browser.screenshot".to_owned(),
+                origin: "https://example.com".to_owned(),
+                action_kind: BrowserActionKind::Screenshot,
+                input_digest: "sha256:0".to_owned(),
+                result_status: BrowserActionResult::Ok,
+                host_facts: BrowserHostFacts {
+                    screenshot_blob_sha256: Some(action_sha.clone()),
+                    ..Default::default()
+                },
+                approval_id: None,
+                trace_id: "trace-gc".to_owned(),
+                started_at: now,
+                finished_at: Some(now),
+            })
+            .await
+            .expect("action saved");
+
+        storage
+            .insert_browser_snapshot(&BrowserSnapshot {
+                snapshot_id: "snap-gc".to_owned(),
+                session_id: session.session_id.clone(),
+                generation: 1,
+                url: "https://example.com".to_owned(),
+                title: "GC".to_owned(),
+                format: BrowserSnapshotFormat::Combined,
+                nodes: Vec::new(),
+                node_count: 0,
+                text_excerpt: String::new(),
+                text_truncated: false,
+                screenshot_blob_sha256: Some(snapshot_sha.clone()),
+                captured_at: now,
+                diff: None,
+            })
+            .await
+            .expect("snapshot saved");
+
+        storage
+            .insert_browser_subagent_run(&BrowserSubagentRun {
+                run_id: "run-gc".to_owned(),
+                space_id: space.space_id.clone(),
+                session_id: session.session_id.clone(),
+                project_id: None,
+                thread_id: None,
+                parent_turn_id: None,
+                actor: "agent".to_owned(),
+                task: "inspect".to_owned(),
+                status: BrowserSubagentStatus::Completed,
+                fencing_token: None,
+                isolated_tools_only: true,
+                step_count: 1,
+                final_url: "https://example.com".to_owned(),
+                untrusted_summary: None,
+                host_facts: BrowserSubagentHostFacts {
+                    screenshot_blob_sha256s: vec![subagent_sha.clone()],
+                    ..Default::default()
+                },
+                screenshot_blob_sha256s: vec![subagent_sha.clone()],
+                error: None,
+                created_at: now,
+                updated_at: now,
+                finished_at: Some(now),
+            })
+            .await
+            .expect("subagent run saved");
+
+        let purged = storage
+            .purge_unreferenced_blobs()
+            .await
+            .expect("purge succeeds");
+        assert_eq!(
+            purged, 1,
+            "only the unreferenced orphan blob must be purged"
+        );
+        assert!(blobs.get(&action_sha).await.is_ok());
+        assert!(blobs.get(&snapshot_sha).await.is_ok());
+        assert!(blobs.get(&subagent_sha).await.is_ok());
+        assert!(matches!(
+            blobs.get(&orphan_sha).await,
+            Err(CoreError::NotFound)
+        ));
+    }
 }

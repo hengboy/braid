@@ -654,6 +654,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::BrowserRuntimeDownloadProgress { .. }
             | ServerEvent::BrowserSubagentUpdated { .. }
             | ServerEvent::BrowserSubagentStepRecorded { .. }
+            | ServerEvent::BrowserAgentCursor { .. }
     )
 }
 
