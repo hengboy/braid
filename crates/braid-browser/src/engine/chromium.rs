@@ -555,6 +555,25 @@ fn is_network_override_arg(arg: &str) -> bool {
     )
 }
 
+fn send_session_updated(
+    events: &broadcast::Sender<EngineEvent>,
+    space_id: &str,
+    session_id: String,
+    url: String,
+    title: String,
+    favicon_url: Option<String>,
+    loading: bool,
+) {
+    let _ = events.send(EngineEvent::SessionUpdated {
+        session_id,
+        space_id: space_id.to_owned(),
+        url,
+        title,
+        favicon_url,
+        loading: Some(loading),
+    });
+}
+
 impl ChromiumEngine {
     /// Create an engine with the supplied configuration.
     pub fn new(config: ChromiumEngineConfig) -> Self {
@@ -891,6 +910,27 @@ impl ChromiumEngine {
         Ok(runtime)
     }
 
+    async fn close_live_target_session(
+        state: &Mutex<EngineState>,
+        space_id: &str,
+        target_id: &str,
+    ) -> Option<String> {
+        let mut guard = state.lock().await;
+        let mut closed = None;
+        for (session_id, session) in guard.sessions.iter_mut() {
+            if session.space_id == space_id && session.target_id == target_id && session.is_live() {
+                session.status = BrowserSessionStatus::Closed;
+                session.updated_at = braid_core::now_ms();
+                closed = Some(session_id.clone());
+                break;
+            }
+        }
+        if let Some(session_id) = &closed {
+            guard.screencasts.remove(session_id);
+        }
+        closed
+    }
+
     fn spawn_event_listener(
         &self,
         space_id: String,
@@ -925,24 +965,8 @@ impl ChromiumEngine {
                         else {
                             continue;
                         };
-                        let mut closed = None;
-                        {
-                            let mut guard = state.lock().await;
-                            for (session_id, session) in guard.sessions.iter_mut() {
-                                if session.space_id == space_id
-                                    && session.target_id == target_id
-                                    && session.is_live()
-                                {
-                                    session.status = BrowserSessionStatus::Closed;
-                                    session.updated_at = braid_core::now_ms();
-                                    closed = Some(session_id.clone());
-                                    break;
-                                }
-                            }
-                            if let Some(session_id) = &closed {
-                                guard.screencasts.remove(session_id);
-                            }
-                        }
+                        let closed =
+                            Self::close_live_target_session(&state, &space_id, &target_id).await;
                         let _ = engine_events.send(EngineEvent::TargetDestroyed {
                             space_id: space_id.clone(),
                             session_id: closed.clone(),
@@ -966,24 +990,8 @@ impl ChromiumEngine {
                         else {
                             continue;
                         };
-                        let mut closed = None;
-                        {
-                            let mut guard = state.lock().await;
-                            for (session_id, session) in guard.sessions.iter_mut() {
-                                if session.space_id == space_id
-                                    && session.target_id == target_id
-                                    && session.is_live()
-                                {
-                                    session.status = BrowserSessionStatus::Closed;
-                                    session.updated_at = braid_core::now_ms();
-                                    closed = Some(session_id.clone());
-                                    break;
-                                }
-                            }
-                            if let Some(session_id) = &closed {
-                                guard.screencasts.remove(session_id);
-                            }
-                        }
+                        let closed =
+                            Self::close_live_target_session(&state, &space_id, &target_id).await;
                         if let Some(session_id) = closed {
                             let _ = engine_events.send(EngineEvent::SessionClosed {
                                 session_id,
@@ -1038,14 +1046,15 @@ impl ChromiumEngine {
                             }
                         }
                         if let Some((session_id, url, title, favicon_url, loading)) = updated {
-                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                            send_session_updated(
+                                &engine_events,
+                                &space_id,
                                 session_id,
-                                space_id: space_id.clone(),
                                 url,
                                 title,
                                 favicon_url,
-                                loading: Some(loading),
-                            });
+                                loading,
+                            );
                         }
                     }
                     "Page.frameNavigated" => {
@@ -1091,14 +1100,15 @@ impl ChromiumEngine {
                             }
                         }
                         if let Some((session_id, url, title, favicon_url, loading)) = updated {
-                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                            send_session_updated(
+                                &engine_events,
+                                &space_id,
                                 session_id,
-                                space_id: space_id.clone(),
                                 url,
                                 title,
                                 favicon_url,
-                                loading: Some(loading),
-                            });
+                                loading,
+                            );
                         }
                     }
                     "Page.frameStartedLoading" => {
@@ -1136,14 +1146,15 @@ impl ChromiumEngine {
                             }
                         }
                         if let Some((session_id, url, title, favicon_url)) = updated {
-                            let _ = engine_events.send(EngineEvent::SessionUpdated {
+                            send_session_updated(
+                                &engine_events,
+                                &space_id,
                                 session_id,
-                                space_id: space_id.clone(),
                                 url,
                                 title,
                                 favicon_url,
-                                loading: Some(true),
-                            });
+                                true,
+                            );
                         }
                     }
                     "Page.frameStoppedLoading" => {
@@ -1220,14 +1231,15 @@ impl ChromiumEngine {
                                     } else {
                                         (fallback_url, fallback_title, fallback_favicon)
                                     };
-                                let _ = meta_events.send(EngineEvent::SessionUpdated {
+                                send_session_updated(
+                                    &meta_events,
+                                    &meta_space_id,
                                     session_id,
-                                    space_id: meta_space_id,
                                     url,
                                     title,
                                     favicon_url,
-                                    loading: Some(false),
-                                });
+                                    false,
+                                );
                             });
                         }
                     }

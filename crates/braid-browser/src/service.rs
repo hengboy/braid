@@ -164,6 +164,21 @@ fn publish_event_slot(slot: &std::sync::RwLock<Option<EventBus>>, event: ServerE
     }
 }
 
+async fn update_and_publish_download(
+    storage: &Storage,
+    download_meta: &std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>,
+    event_bus: &std::sync::RwLock<Option<EventBus>>,
+    download: BrowserDownload,
+) {
+    if let Ok(saved) = storage.update_browser_download(&download).await {
+        let enriched = apply_download_meta(saved, download_meta);
+        publish_event_slot(
+            event_bus,
+            ServerEvent::BrowserDownloadUpdated { download: enriched },
+        );
+    }
+}
+
 /// Facade coordinating spaces, sessions, leases, snapshots, policy, sandbox and audit.
 pub struct BrowserService {
     storage: Storage,
@@ -3678,13 +3693,7 @@ async fn handle_download_event(
                 download.status = BrowserDownloadStatus::Downloading;
                 download.size_bytes = received_bytes;
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
         DownloadEvent::DownloadCompleted {
@@ -3722,13 +3731,7 @@ async fn handle_download_event(
                     download.sandbox_path = path;
                 }
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
         DownloadEvent::DownloadCanceled {
@@ -3746,13 +3749,7 @@ async fn handle_download_event(
             {
                 download.status = BrowserDownloadStatus::Cancelled;
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
     }

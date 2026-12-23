@@ -92,6 +92,7 @@ import type {
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
 import { type FetchLike, HttpError } from "./http-client";
+import { queryString, readErrorBody } from "./http-common";
 import { isRecord } from "./record";
 
 /** Fixed byte length of the binary screencast frame header. */
@@ -775,42 +776,6 @@ function resolveWebSocketRoot(baseUrl: string, wsUrl?: string): string {
   return source.replace(/\/ws\/rpc$/i, "").replace(/\/+$/, "");
 }
 
-function browserQuery(
-  params: Record<string, string | number | boolean | undefined>,
-): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) {
-      search.append(key, String(value));
-    }
-  }
-  const serialized = search.toString();
-  return serialized.length > 0 ? `?${serialized}` : "";
-}
-
-async function readBrowserFailure(
-  response: Response,
-): Promise<ErrorBody | undefined> {
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(payload)) {
-    return undefined;
-  }
-  if (typeof payload.code !== "string" || typeof payload.message !== "string") {
-    return undefined;
-  }
-  const detail = typeof payload.detail === "string" ? payload.detail : null;
-  return {
-    code: payload.code as ErrorCode,
-    message: payload.message,
-    detail,
-  };
-}
-
 /**
  * REST and WebSocket client for the browser automation surface of one host.
  *
@@ -861,7 +826,7 @@ export class BrowserClient {
   async listSpaces(projectId?: string | null): Promise<BrowserSpace[]> {
     const response = await this.send<BrowserSpacesResponse>(
       "GET",
-      `/api/browser/spaces${browserQuery({
+      `/api/browser/spaces${queryString({
         project_id: projectId ?? undefined,
       })}`,
     );
@@ -1052,7 +1017,7 @@ export class BrowserClient {
   async listSessions(spaceId?: string | null): Promise<BrowserSession[]> {
     const response = await this.send<BrowserSessionsResponse>(
       "GET",
-      `/api/browser/sessions${browserQuery({
+      `/api/browser/sessions${queryString({
         space_id: spaceId ?? undefined,
       })}`,
     );
@@ -1147,7 +1112,7 @@ export class BrowserClient {
   ): Promise<BrowserVisitEntry[]> {
     const response = await this.send<BrowserVisitsResponse>(
       "GET",
-      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits${browserQuery({
+      `/api/browser/spaces/${encodeURIComponent(spaceId)}/visits${queryString({
         q: options?.query,
         limit: options?.limit,
       })}`,
@@ -1329,7 +1294,7 @@ export class BrowserClient {
       },
     );
     if (!response.ok) {
-      throw new HttpError(response.status, await readBrowserFailure(response));
+      throw new HttpError(response.status, await readErrorBody(response));
     }
     return await response.blob();
   }
@@ -1461,7 +1426,7 @@ export class BrowserClient {
   ): Promise<BrowserDownload[]> {
     const response = await this.send<BrowserDownloadsResponse>(
       "GET",
-      `/api/browser/sessions/${encodeURIComponent(sessionId)}/downloads${browserQuery(
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/downloads${queryString(
         { limit },
       )}`,
     );
@@ -1490,7 +1455,7 @@ export class BrowserClient {
   async listAudit(sessionId: string, limit?: number): Promise<BrowserAction[]> {
     const response = await this.send<BrowserAuditResponse>(
       "GET",
-      `/api/browser/sessions/${encodeURIComponent(sessionId)}/audit${browserQuery(
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/audit${queryString(
         { limit },
       )}`,
     );
@@ -1506,7 +1471,7 @@ export class BrowserClient {
   ): Promise<BrowserSubagentRun[]> {
     const response = await this.send<BrowserSubagentRunsResponse>(
       "GET",
-      `/api/browser/subagents${browserQuery({
+      `/api/browser/subagents${queryString({
         project_id: filters.projectId ?? undefined,
         session_id: filters.sessionId ?? undefined,
         thread_id: filters.threadId ?? undefined,
@@ -1606,7 +1571,7 @@ export class BrowserClient {
     }
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, init);
     if (!response.ok) {
-      throw new HttpError(response.status, await readBrowserFailure(response));
+      throw new HttpError(response.status, await readErrorBody(response));
     }
     if (response.status === 204) {
       return undefined as T;

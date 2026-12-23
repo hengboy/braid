@@ -4,7 +4,7 @@ import type {
   PullRequestSummary,
 } from "@braid/protocol-ts";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, ExternalLink, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, Copy, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useSessionLinkOpener } from "@/components/agentic/session-link-context";
 import { Button } from "@/components/ui/button";
@@ -59,6 +59,7 @@ import {
   AnalysisUnavailableBanner,
   CrossLinkChip,
   ToolBadge,
+  ToolDetailLink,
   ToolStageFilters,
   ToolTimelineCard,
 } from "./toolWorkflowParts";
@@ -569,39 +570,11 @@ export function PullRequestsPanel({
               {project.name}
             </span>
             {isHttpUrl(pullRequest.url) ? (
-              <a
-                href={pullRequest.url}
-                target={opener ? undefined : "_blank"}
-                rel="noopener noreferrer"
-                onClick={(event) => {
-                  if (
-                    opener &&
-                    isHttpUrl(pullRequest.url) &&
-                    opener(pullRequest.url)
-                  ) {
-                    event.preventDefault();
-                  }
-                }}
-                onAuxClick={(event) => {
-                  if (
-                    event.button === 1 &&
-                    opener &&
-                    isHttpUrl(pullRequest.url) &&
-                    opener(pullRequest.url)
-                  ) {
-                    event.preventDefault();
-                  }
-                }}
-                className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
-              >
+              <ToolDetailLink url={pullRequest.url} opener={opener}>
                 <span className="min-w-0 truncate">
                   #{pullRequest.number} {pullRequest.title}
                 </span>
-                <ExternalLink
-                  aria-hidden="true"
-                  className="size-3 shrink-0 text-muted-foreground"
-                />
-              </a>
+              </ToolDetailLink>
             ) : (
               <span className="min-w-0 truncate text-sm font-medium">
                 #{pullRequest.number} {pullRequest.title}
@@ -754,39 +727,11 @@ export function PullRequestsPanel({
             {projectLabel(projectId, projects)}
           </span>
           {pullRequest && isHttpUrl(pullRequest.url) ? (
-            <a
-              href={pullRequest.url}
-              target={opener ? undefined : "_blank"}
-              rel="noopener noreferrer"
-              onClick={(event) => {
-                if (
-                  opener &&
-                  isHttpUrl(pullRequest.url) &&
-                  opener(pullRequest.url)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              onAuxClick={(event) => {
-                if (
-                  event.button === 1 &&
-                  opener &&
-                  isHttpUrl(pullRequest.url) &&
-                  opener(pullRequest.url)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
-            >
+            <ToolDetailLink url={pullRequest.url} opener={opener}>
               <span className="min-w-0 truncate">
                 #{pullRequest.number} {pullRequest.title}
               </span>
-              <ExternalLink
-                aria-hidden="true"
-                className="size-3 shrink-0 text-muted-foreground"
-              />
-            </a>
+            </ToolDetailLink>
           ) : pullRequest ? (
             <span className="min-w-0 truncate text-sm font-medium">
               #{pullRequest.number} {pullRequest.title}
@@ -957,39 +902,11 @@ export function PullRequestsPanel({
             {projectLabel(projectId, projects)}
           </span>
           {pullRequest && isHttpUrl(pullRequest.url) ? (
-            <a
-              href={pullRequest.url}
-              target={opener ? undefined : "_blank"}
-              rel="noopener noreferrer"
-              onClick={(event) => {
-                if (
-                  opener &&
-                  isHttpUrl(pullRequest.url) &&
-                  opener(pullRequest.url)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              onAuxClick={(event) => {
-                if (
-                  event.button === 1 &&
-                  opener &&
-                  isHttpUrl(pullRequest.url) &&
-                  opener(pullRequest.url)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
-            >
+            <ToolDetailLink url={pullRequest.url} opener={opener}>
               <span className="min-w-0 truncate">
                 #{pullRequest.number} {pullRequest.title}
               </span>
-              <ExternalLink
-                aria-hidden="true"
-                className="size-3 shrink-0 text-muted-foreground"
-              />
-            </a>
+            </ToolDetailLink>
           ) : pullRequest ? (
             <span className="min-w-0 truncate text-sm font-medium">
               #{pullRequest.number} {pullRequest.title}

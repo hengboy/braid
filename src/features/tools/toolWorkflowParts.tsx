@@ -1,6 +1,8 @@
-import type { ReactNode } from "react";
+import { ExternalLink } from "lucide-react";
+import type { MouseEvent, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
+import { isHttpUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import {
   MILESTONE_EVENT_KINDS,
@@ -49,6 +51,44 @@ export function ToolStageFilters<T extends string>({
         );
       })}
     </fieldset>
+  );
+}
+
+/** External issue/PR link that routes through the workbench session opener when available. */
+export function ToolDetailLink({
+  url,
+  opener,
+  children,
+}: {
+  url: string;
+  opener?: ((url: string) => boolean) | null;
+  children: ReactNode;
+}) {
+  const intercept = (event: MouseEvent<HTMLAnchorElement>, middle: boolean) => {
+    if (
+      (!middle || event.button === 1) &&
+      opener &&
+      isHttpUrl(url) &&
+      opener(url)
+    ) {
+      event.preventDefault();
+    }
+  };
+  return (
+    <a
+      href={url}
+      target={opener ? undefined : "_blank"}
+      rel="noopener noreferrer"
+      onClick={(event) => intercept(event, false)}
+      onAuxClick={(event) => intercept(event, true)}
+      className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
+    >
+      {children}
+      <ExternalLink
+        aria-hidden="true"
+        className="size-3 shrink-0 text-muted-foreground"
+      />
+    </a>
   );
 }
 

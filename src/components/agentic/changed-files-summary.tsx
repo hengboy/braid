@@ -48,6 +48,72 @@ export function UnifiedDiffView({ diff }: { diff: string }) {
   );
 }
 
+type FileRowEntry = Pick<
+  FileDiffEntry,
+  "path" | "isNew" | "editCount" | "additions" | "deletions"
+>;
+
+function FileRowButton({
+  entry,
+  open,
+  onToggle,
+  badges,
+  badgeGap = "gap-1.5",
+}: {
+  entry: FileRowEntry;
+  open: boolean;
+  onToggle: () => void;
+  badges?: ReactNode;
+  badgeGap?: "gap-1.5" | "gap-2";
+}) {
+  const t = useT();
+  const { dir, base } = splitFilePath(entry.path);
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={onToggle}
+      className="group/file-row flex min-h-7 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-muted/65"
+    >
+      <FilePenLine
+        aria-hidden="true"
+        className="size-3.5 shrink-0 text-warning/90"
+      />
+      <span
+        title={entry.path}
+        className="min-w-0 flex-1 truncate font-mono text-xs"
+      >
+        {dir ? <span className="text-muted-foreground">{dir}</span> : null}
+        <span className="font-medium text-foreground">{base}</span>
+      </span>
+      <span className={cn("inline-flex shrink-0 items-center", badgeGap)}>
+        {badges}
+        {entry.isNew ? (
+          <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
+            {t("NEW")}
+          </span>
+        ) : null}
+        {entry.editCount > 1 ? (
+          <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-muted-foreground">
+            {t("{count} edits", { count: entry.editCount })}
+          </span>
+        ) : null}
+        <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
+          <span className="text-success">+{entry.additions}</span>
+          <span className="text-danger">-{entry.deletions}</span>
+        </span>
+        <ChevronRight
+          aria-hidden="true"
+          className={cn(
+            "size-3 text-muted-foreground/60 transition-transform",
+            open && "rotate-90 text-muted-foreground",
+          )}
+        />
+      </span>
+    </button>
+  );
+}
+
 export function ExpandableFileDiffRow({
   entry,
   onOpenFile,
@@ -59,53 +125,17 @@ export function ExpandableFileDiffRow({
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const { dir, base } = splitFilePath(entry.path);
   return (
     <div className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => {
+      <FileRowButton
+        entry={entry}
+        open={open}
+        badgeGap="gap-2"
+        onToggle={() => {
           onOpenFile?.(entry.path);
           setOpen((current) => !current);
         }}
-        className="group/file-row flex min-h-7 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-muted/65"
-      >
-        <FilePenLine
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-warning/90"
-        />
-        <span
-          title={entry.path}
-          className="min-w-0 flex-1 truncate font-mono text-xs"
-        >
-          {dir ? <span className="text-muted-foreground">{dir}</span> : null}
-          <span className="font-medium text-foreground">{base}</span>
-        </span>
-        <span className="inline-flex shrink-0 items-center gap-2">
-          {entry.isNew ? (
-            <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
-              {t("NEW")}
-            </span>
-          ) : null}
-          {entry.editCount > 1 ? (
-            <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-muted-foreground">
-              {t("{count} edits", { count: entry.editCount })}
-            </span>
-          ) : null}
-          <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
-            <span className="text-success">+{entry.additions}</span>
-            <span className="text-danger">-{entry.deletions}</span>
-          </span>
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              "size-3 text-muted-foreground/60 transition-transform",
-              open && "rotate-90 text-muted-foreground",
-            )}
-          />
-        </span>
-      </button>
+      />
       {open ? (
         <div className="mt-1 mb-1.5 ml-5 overflow-hidden rounded-lg border border-border/70 bg-surface">
           <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-surface-muted/55 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
@@ -184,7 +214,6 @@ function AttributedFileRow({
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const { dir, base } = splitFilePath(entry.path);
   const subagentLabelText = contributorLabel(entry.contributors, t);
   const hasMain = entry.contributors.some(
     (contributor) => contributor.kind === "main",
@@ -193,68 +222,38 @@ function AttributedFileRow({
     entry.contributors.filter((contributor) => contributor.diff.trim()).length >
     1;
 
+  const badges = (
+    <>
+      {hasMain ? (
+        <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-foreground">
+          {t("Main")}
+        </span>
+      ) : null}
+      {subagentLabelText ? (
+        <span
+          title={entry.contributors
+            .filter((contributor) => contributor.kind === "subagent")
+            .map((contributor) => contributor.label)
+            .join(" + ")}
+          className="max-w-[11rem] truncate rounded border border-accent/35 bg-accent/10 px-1 font-mono text-3xs text-accent"
+        >
+          {subagentLabelText}
+        </span>
+      ) : null}
+    </>
+  );
+
   return (
     <div className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => {
+      <FileRowButton
+        entry={entry}
+        open={open}
+        badges={badges}
+        onToggle={() => {
           onOpenFile?.(entry.path);
           setOpen((current) => !current);
         }}
-        className="group/file-row flex min-h-7 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-muted/65"
-      >
-        <FilePenLine
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-warning/90"
-        />
-        <span
-          title={entry.path}
-          className="min-w-0 flex-1 truncate font-mono text-xs"
-        >
-          {dir ? <span className="text-muted-foreground">{dir}</span> : null}
-          <span className="font-medium text-foreground">{base}</span>
-        </span>
-        <span className="inline-flex shrink-0 items-center gap-1.5">
-          {hasMain ? (
-            <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-foreground">
-              {t("Main")}
-            </span>
-          ) : null}
-          {subagentLabelText ? (
-            <span
-              title={entry.contributors
-                .filter((contributor) => contributor.kind === "subagent")
-                .map((contributor) => contributor.label)
-                .join(" + ")}
-              className="max-w-[11rem] truncate rounded border border-accent/35 bg-accent/10 px-1 font-mono text-3xs text-accent"
-            >
-              {subagentLabelText}
-            </span>
-          ) : null}
-          {entry.isNew ? (
-            <span className="rounded border border-success/35 bg-success-surface px-1 font-mono text-3xs text-success">
-              {t("NEW")}
-            </span>
-          ) : null}
-          {entry.editCount > 1 ? (
-            <span className="rounded border border-border bg-surface-muted px-1 font-mono text-3xs text-muted-foreground">
-              {t("{count} edits", { count: entry.editCount })}
-            </span>
-          ) : null}
-          <span className="inline-flex items-center gap-1 font-mono text-2xs tabular-nums">
-            <span className="text-success">+{entry.additions}</span>
-            <span className="text-danger">-{entry.deletions}</span>
-          </span>
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              "size-3 text-muted-foreground/60 transition-transform",
-              open && "rotate-90 text-muted-foreground",
-            )}
-          />
-        </span>
-      </button>
+      />
       {open ? (
         <div className="mt-1 mb-1.5 ml-5 overflow-hidden rounded-lg border border-border/70 bg-surface">
           <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 bg-surface-muted/55 px-2.5 py-1.5 text-2xs">

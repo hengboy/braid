@@ -2395,26 +2395,9 @@ impl Storage {
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
             .await?;
-        let mut cancelled = Vec::with_capacity(rows.len());
-        for row in &rows {
-            cancelled.push(row.try_get::<String, _>("approval_id")?);
-        }
-        if cancelled.is_empty() {
-            return Ok(cancelled);
-        }
-
-        let mut transaction = self.begin_write().await?;
-        for approval_id in &cancelled {
-            sqlx::query(
-                "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
-                 WHERE approval_id = ? AND status = 'pending'",
-            )
-            .bind(resolved_at)
-            .bind(approval_id)
-            .execute(&mut *transaction)
+        let cancelled = action_approval_ids(&rows)?;
+        self.cancel_action_approvals(&cancelled, resolved_at)
             .await?;
-        }
-        transaction.commit().await?;
         Ok(cancelled)
     }
 
@@ -2429,16 +2412,22 @@ impl Storage {
              WHERE status = 'pending' ORDER BY created_at, approval_id"
         );
         let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
-        let mut cancelled = Vec::with_capacity(rows.len());
-        for row in &rows {
-            cancelled.push(row.try_get::<String, _>("approval_id")?);
-        }
-        if cancelled.is_empty() {
-            return Ok(cancelled);
-        }
+        let cancelled = action_approval_ids(&rows)?;
+        self.cancel_action_approvals(&cancelled, resolved_at)
+            .await?;
+        Ok(cancelled)
+    }
 
+    async fn cancel_action_approvals(
+        &self,
+        cancelled: &[String],
+        resolved_at: i64,
+    ) -> Result<(), CoreError> {
+        if cancelled.is_empty() {
+            return Ok(());
+        }
         let mut transaction = self.begin_write().await?;
-        for approval_id in &cancelled {
+        for approval_id in cancelled {
             sqlx::query(
                 "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
                  WHERE approval_id = ? AND status = 'pending'",
@@ -2449,7 +2438,7 @@ impl Storage {
             .await?;
         }
         transaction.commit().await?;
-        Ok(cancelled)
+        Ok(())
     }
 
     /// Insert one subagent run inside a command transaction.
@@ -4125,6 +4114,15 @@ pub(crate) fn attachment_from_row(row: &SqliteRow) -> Result<AttachmentRecord, C
 }
 
 /// Decode a Quick Action approval row selected with [`ACTION_APPROVAL_COLUMNS`].
+fn action_approval_ids(rows: &[SqliteRow]) -> Result<Vec<String>, CoreError> {
+    rows.iter()
+        .map(|row| {
+            row.try_get::<String, _>("approval_id")
+                .map_err(CoreError::from)
+        })
+        .collect()
+}
+
 pub(crate) fn action_approval_from_row(row: &SqliteRow) -> Result<ActionApprovalRecord, CoreError> {
     let outcome = match row.try_get::<Option<String>, _>("outcome")? {
         Some(raw) => Some(decode_wire_enum::<ActionApprovalOutcome>(&raw)?),

@@ -67,6 +67,7 @@ import type {
   WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { bindInstanceMethods } from "./bind-methods";
+import { queryString, readErrorBody } from "./http-common";
 import { isRecord } from "./record";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -114,42 +115,6 @@ export class HttpError extends Error {
     this.status = status;
     this.code = body?.code;
     this.body = body;
-  }
-}
-
-/** Serializes only the supplied parameters, keeping absent ones out of the URL. */
-function queryString(
-  params: Record<string, string | number | boolean | undefined>,
-): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) {
-      search.set(key, String(value));
-    }
-  }
-  const serialized = search.toString();
-  return serialized ? `?${serialized}` : "";
-}
-
-async function readErrorBody(
-  response: Response,
-): Promise<ErrorBody | undefined> {
-  try {
-    const parsed: unknown = await response.json();
-    if (!isRecord(parsed)) {
-      return undefined;
-    }
-    const { code, message, detail } = parsed;
-    if (typeof code !== "string" || typeof message !== "string") {
-      return undefined;
-    }
-    return {
-      code: code as ErrorCode,
-      message,
-      detail: typeof detail === "string" ? detail : null,
-    };
-  } catch {
-    return undefined;
   }
 }
 
