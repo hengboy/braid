@@ -11,6 +11,7 @@
 //! The popover never joins all Spaces: it belongs to the current Space, so another application's
 //! full-screen window is never covered.
 
+use braid_core::sync::MutexRecovery;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -88,50 +89,32 @@ pub struct PopoverState {
 impl PopoverState {
     /// Entries the mounted popover renders.
     pub fn snapshot(&self) -> Vec<PopoverEntry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.entries.lock_or_recover().clone()
     }
 
     /// Replace the entries a newly mounted popover should read.
     fn store(&self, entries: Vec<PopoverEntry>) {
-        *self
-            .entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = entries;
+        *self.entries.lock_or_recover() = entries;
     }
 
     /// Label of the popover currently on screen.
     fn window(&self) -> Option<String> {
-        self.window
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.window.lock_or_recover().clone()
     }
 
     /// Remember the window a show just created, or forget a window that is being torn down.
     fn set_window(&self, label: Option<String>) {
-        *self
-            .window
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = label;
+        *self.window.lock_or_recover() = label;
     }
 
     /// Top-left corner the current popover was anchored at, in logical pixels.
     fn origin(&self) -> Option<(f64, f64)> {
-        *self
-            .origin
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.origin.lock_or_recover()
     }
 
     /// Remember the anchor so a content-sized resize keeps the top edge in place.
     fn set_origin(&self, origin: Option<(f64, f64)>) {
-        *self
-            .origin
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = origin;
+        *self.origin.lock_or_recover() = origin;
     }
 }
 

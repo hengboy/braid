@@ -6,6 +6,7 @@
 //! control messages. Output replay and live streaming use the adapter's bounded coalescer, so one
 //! stalled terminal client never applies backpressure to the child or to another connection.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -92,7 +93,7 @@ impl AttachThrottle {
 
 /// Lock a mutex while treating a poisoned lock as still usable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// Drop failures older than the sliding window.

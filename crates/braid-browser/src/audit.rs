@@ -1,5 +1,6 @@
 //! Action audit trail, redacted network/console buffers, host facts and network log sanitization.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -76,10 +77,7 @@ impl BrowserAudit {
     pub fn record_network_entry(&self, mut entry: BrowserNetworkEntry) {
         redact_network_entry(&mut entry);
         let session = entry.session_id.clone();
-        let mut guard = self
-            .network
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut guard = self.network.lock_or_recover();
         let entries = guard.entry(session).or_default();
         entries.push(entry);
         if entries.len() > self.max_entries_per_session {
@@ -92,8 +90,7 @@ impl BrowserAudit {
     pub fn list_network(&self, session_id: &str) -> Vec<BrowserNetworkEntry> {
         let mut entries = self
             .network
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default();
@@ -107,10 +104,7 @@ impl BrowserAudit {
     pub fn record_console_entry(&self, mut entry: BrowserConsoleEntry) {
         redact_console_entry(&mut entry);
         let session = entry.session_id.clone();
-        let mut guard = self
-            .console
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut guard = self.console.lock_or_recover();
         let entries = guard.entry(session).or_default();
         entries.push(entry);
         if entries.len() > self.max_entries_per_session {
@@ -122,8 +116,7 @@ impl BrowserAudit {
     /// List captured console entries of a session.
     pub fn list_console(&self, session_id: &str) -> Vec<BrowserConsoleEntry> {
         self.console
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default()
@@ -131,10 +124,7 @@ impl BrowserAudit {
 
     /// Clear all captured console entries of a session.
     pub fn clear_console(&self, session_id: &str) {
-        self.console
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(session_id);
+        self.console.lock_or_recover().remove(session_id);
     }
 }
 

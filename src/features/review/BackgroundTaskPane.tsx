@@ -5,7 +5,7 @@ import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-s
 import { BlobOutput } from "@/components/agentic/blob-output";
 import { CopyButton } from "@/components/agentic/copy-button";
 import { MarkdownText } from "@/components/agentic/markdown-text";
-import { formatElapsed } from "@/components/agentic/subagent-row";
+import { backgroundTaskDuration } from "@/components/agentic/subagent-row";
 import { Badge } from "@/components/ui/badge";
 import {
   backgroundTaskCategoryLabel,
@@ -14,7 +14,7 @@ import {
   backgroundTaskStatusSummary,
   backgroundTaskWakePolicyLabel,
 } from "@/lib/background-tasks";
-import { type Translate, useT } from "@/lib/i18n";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type BackgroundTaskPaneProps = {
@@ -27,14 +27,6 @@ export type BackgroundTaskPaneProps = {
 };
 
 type OutputView = "raw" | "rendered";
-
-function taskDuration(task: BackgroundTaskSummary, t: Translate): string {
-  const end =
-    task.status === "running"
-      ? task.finished_at
-      : (task.finished_at ?? task.updated_at);
-  return formatElapsed(task.started_at, end, undefined, t);
-}
 
 /**
  * Right-hand workbench pane for one background task: its header, returned
@@ -130,7 +122,7 @@ export function BackgroundTaskPane({
                 data-testid="background-task-elapsed"
                 className="text-[0.7rem] text-muted-foreground tabular-nums"
               >
-                {taskDuration(task, t)}
+                {backgroundTaskDuration(task, t)}
               </span>
               <span
                 data-testid="background-task-source"

@@ -9,9 +9,6 @@
 // host's own SQLite schema by `seedFailedThread`, which fails loudly when the
 // `sqlite3` client is not installed.
 
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
@@ -22,10 +19,14 @@ import {
   helloCount,
   openReview,
   projectIdByName,
+  projectThreads,
   rawRpc,
+  runSeedSql,
   selectCodexModel,
   selectProject,
+  sqlText,
   submitViaForm,
+  waitForNewThread,
   waitForThreadIdle,
   waitHello,
   workspacesOf,
@@ -36,30 +37,6 @@ import {
   defineSuite,
   LONG_TIMEOUT,
 } from "../suite-context.js";
-
-/** Thread rows of one project through the authenticated HTTP projection. */
-async function projectThreads(page, projectId) {
-  const response = await apiJson(page, `/api/projects/${projectId}/threads`);
-  return Array.isArray(response) ? response : response.threads;
-}
-
-/** Waits for the thread row this case just created. */
-async function waitForNewThread(
-  page,
-  projectId,
-  known,
-  timeout = LONG_TIMEOUT,
-) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const fresh = (await projectThreads(page, projectId)).filter(
-      (row) => !known.has(row.thread_id),
-    );
-    if (fresh.length > 0) return fresh[0];
-    await delay(200);
-  }
-  throw new Error(`No new thread appeared in project ${projectId}`);
-}
 
 /**
  * Pending approvals of one thread, read from a fresh `thread_subscribe`
@@ -87,39 +64,6 @@ async function openCodexDraft(page, projectId) {
 }
 
 /** True when the `sqlite3` client is on PATH; the seed helpers need it. */
-function sqliteAvailable() {
-  return spawnSync("sqlite3", ["-version"], { encoding: "utf8" }).status === 0;
-}
-
-/**
- * Runs one SQL script against the host's database. The idle host keeps its
- * writer connection open, so a bounded busy retry replaces a fatal lock error.
- */
-function runSeedSql(home, sql) {
-  if (!sqliteAvailable()) {
-    throw new Error(
-      "Seeding host rows needs the `sqlite3` CLI on PATH; install it or run these cases on a machine that has it.",
-    );
-  }
-  const db = path.join(home, ".braid", "braid.db");
-  if (!existsSync(db)) {
-    throw new Error(`Host database missing: ${db}`);
-  }
-  let lastError = "";
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const result = spawnSync("sqlite3", [db], { input: sql, encoding: "utf8" });
-    if (result.status === 0) return;
-    lastError = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
-    spawnSync("sleep", ["0.25"]);
-  }
-  throw new Error(`SQL seed failed: ${lastError}`);
-}
-
-/** Doubles single quotes so a value is safe inside one SQL string literal. */
-function sqlText(value) {
-  return String(value).replace(/'/g, "''");
-}
-
 /**
  * Seeds one failed thread with a single failed turn. `error_code` is a provider
  * failure (never `auth_required`), which is exactly what the shims cannot emit.

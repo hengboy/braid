@@ -11,6 +11,7 @@
 //! `<data_dir>/logs`, where a bounded number of files is retained. The directory is created
 //! owner-only because the files carry the same provider traffic as the terminal.
 
+use braid_core::sync::MutexRecovery;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -171,7 +172,7 @@ impl LogSink {
 fn lock_appender(
     file: &Mutex<RollingFileAppender>,
 ) -> std::sync::MutexGuard<'_, RollingFileAppender> {
-    file.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    file.lock_or_recover()
 }
 
 /// Creates one [`RedactingWriter`] per formatted event.

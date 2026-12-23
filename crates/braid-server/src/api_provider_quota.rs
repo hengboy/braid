@@ -42,9 +42,7 @@ pub(crate) async fn refresh_provider_quotas(
     body: Result<Json<ProviderQuotaRefreshRequest>, JsonRejection>,
 ) -> Result<Json<ProviderQuotasResponse>, ApiError> {
     require_local(&state)?;
-    let Json(request) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let provider = match request.provider_id.as_deref() {
         None => None,
         Some(id) => Some(QuotaProvider::from_id(id).ok_or_else(|| {

@@ -3,6 +3,8 @@
 //! The registry owns the adapters a host can dispatch to and caches the provider summaries derived
 //! from their health, version, model and capability probes.
 
+use braid_core::sync::MutexRecovery;
+use braid_core::sync::RwLockRecovery;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -184,10 +186,7 @@ impl AdapterRegistry {
                 .filter(|summary| ids.contains(&summary.provider_id.as_str()))
                 .collect();
             if !filtered.is_empty() {
-                *self
-                    .summaries
-                    .write()
-                    .unwrap_or_else(|poison| poison.into_inner()) = filtered;
+                *self.summaries.write_or_recover() = filtered;
                 self.hydrated = true;
             }
         }
@@ -286,18 +285,9 @@ impl AdapterRegistry {
                 summary.catalog_is_authoritative = true;
             }
         }
-        *self
-            .providers
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = adapters;
-        *self
-            .summaries
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = summaries.clone();
-        *self
-            .last_refresh
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        *self.providers.write_or_recover() = adapters;
+        *self.summaries.write_or_recover() = summaries.clone();
+        *self.last_refresh.lock_or_recover() = Some(Instant::now());
         persist_catalog(self.catalog_cache.as_deref(), &summaries);
         if committed != summaries {
             self.catalog_tx
@@ -345,8 +335,7 @@ impl AdapterRegistry {
             let fresh = cacheable
                 && self
                     .last_refresh
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
+                    .lock_or_recover()
                     .is_some_and(|last| now.saturating_duration_since(last) < REFRESH_INTERVAL);
             if fresh {
                 return summaries;
@@ -364,10 +353,7 @@ impl AdapterRegistry {
             return;
         }
         let adapters = self.effective_adapters();
-        *self
-            .providers
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = adapters.clone();
+        *self.providers.write_or_recover() = adapters.clone();
         for adapter in adapters {
             tokio::spawn(async move {
                 loop {
@@ -379,11 +365,7 @@ impl AdapterRegistry {
     }
 
     fn effective_adapters(&self) -> Vec<Arc<dyn ProviderAdapter>> {
-        let mut adapters = self
-            .providers
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let mut adapters = self.providers.read_or_recover().clone();
         let limits = self.limits;
         let proxy_env = self
             .proxy
@@ -445,18 +427,14 @@ impl AdapterRegistry {
 impl ProviderRegistry for AdapterRegistry {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
         self.providers
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .read_or_recover()
             .iter()
             .find(|adapter| adapter.provider_id() == provider_id)
             .cloned()
     }
 
     fn summaries(&self) -> Vec<ProviderSummary> {
-        self.summaries
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.summaries.read_or_recover().clone()
     }
 
     fn refresh(&self) -> Pin<Box<dyn Future<Output = Vec<ProviderSummary>> + Send + '_>> {
@@ -613,21 +591,12 @@ mod tests {
         }
 
         fn set_status(&self, status: ProviderHealthStatus, detail: &str) {
-            *self
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = status;
-            *self
-                .detail
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = detail.to_owned();
+            *self.status.lock_or_recover() = status;
+            *self.detail.lock_or_recover() = detail.to_owned();
         }
 
         fn set_on_demand_model(&self, model_id: &str) {
-            *self
-                .on_demand_model
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(model_id.to_owned());
+            *self.on_demand_model.lock_or_recover() = Some(model_id.to_owned());
         }
 
         fn on_demand_lists(&self) -> usize {
@@ -644,10 +613,7 @@ mod tests {
         }
 
         fn set_model(&self, model_id: &str) {
-            *self
-                .models
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Self::catalog(model_id);
+            *self.models.lock_or_recover() = Self::catalog(model_id);
         }
 
         fn probes(&self) -> usize {
@@ -671,15 +637,8 @@ mod tests {
 
         async fn probe_health(&self) -> ProviderHealth {
             self.probes.fetch_add(1, Ordering::SeqCst);
-            let status = *self
-                .status
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let detail = self
-                .detail
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone();
+            let status = *self.status.lock_or_recover();
+            let detail = self.detail.lock_or_recover().clone();
             ProviderHealth {
                 status,
                 detail: Some(detail),
@@ -691,20 +650,12 @@ mod tests {
             if self.fail_lists.load(Ordering::SeqCst) {
                 return Err(AdapterError::Io("catalog probe failed".to_owned()));
             }
-            Ok(self
-                .models
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone())
+            Ok(self.models.lock_or_recover().clone())
         }
 
         async fn list_models_on_demand(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
             self.on_demand_lists.fetch_add(1, Ordering::SeqCst);
-            let on_demand = self
-                .on_demand_model
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone();
+            let on_demand = self.on_demand_model.lock_or_recover().clone();
             if let Some(model_id) = on_demand {
                 return Ok(Self::catalog(&model_id));
             }

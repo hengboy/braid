@@ -15,6 +15,7 @@ import {
   mergeChangedFiles,
   parseChangedFiles,
 } from "./lib/changed.js";
+import { isFrozen, utcToday } from "./lib/check-util.js";
 import { formatCommand, tailLines } from "./lib/output.js";
 
 const scriptDir = import.meta.dirname;
@@ -252,14 +253,6 @@ function selectChecks(checks, options) {
   });
 }
 
-function todayUtc() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function isFrozen(check, today) {
-  return typeof check.frozen_until === "string" && check.frozen_until >= today;
-}
-
 function runGit(args) {
   const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
     cwd: root,
@@ -443,7 +436,7 @@ function reportFailure(check, outcome, durationMs, tail) {
 }
 
 function printList(checks) {
-  const today = todayUtc();
+  const today = utcToday();
   for (const check of checks) {
     const state = isFrozen(check, today)
       ? `frozen until ${check.frozen_until}`
@@ -469,7 +462,7 @@ async function main() {
     envValue = changedFilesEnv(changedFiles);
   }
 
-  const today = todayUtc();
+  const today = utcToday();
   const results = [];
   let failedCount = 0;
 

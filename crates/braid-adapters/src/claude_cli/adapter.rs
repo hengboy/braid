@@ -13,18 +13,19 @@
 //! remainder of its own stream in order. All per-session environment values, notably
 //! `CLAUDE_CONFIG_DIR`, are applied to the child only.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, BackgroundTaskStatus,
     BackgroundTaskSummary, InteractionMode, PermissionMode, SubagentCapabilities, SubagentItemKind,
@@ -76,22 +77,6 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on one outbound control request round trip, such as a `stop_task`.
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Which stream a partial delta belongs to.
 ///
@@ -212,10 +197,7 @@ impl TurnRuntime {
 
     /// Records `text` as a live partial delta of `stream`.
     fn record_streamed(&self, stream: DeltaStream, text: &str) {
-        self.streamed(stream)
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_str(text);
+        self.streamed(stream).lock_or_recover().push_str(text);
     }
 
     /// Consumes `text` from the unstreamed remainder of `stream` when it was already delivered as
@@ -225,10 +207,7 @@ impl TurnRuntime {
     /// remainder. A part the stream never produced is not consumed and is published as new
     /// content, which keeps a genuinely repeated later message from being suppressed.
     fn take_streamed(&self, stream: DeltaStream, text: &str) -> bool {
-        let mut streamed = self
-            .streamed(stream)
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut streamed = self.streamed(stream).lock_or_recover();
         if !streamed.starts_with(text) {
             return false;
         }
@@ -239,8 +218,7 @@ impl TurnRuntime {
     /// Registers a child run, reporting whether it is new.
     fn start_child(&self, tool_call_id: &str) -> bool {
         self.children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(
                 tool_call_id.to_owned(),
                 ChildRunState {
@@ -253,10 +231,7 @@ impl TurnRuntime {
 
     /// Records `text` as a live partial delta of one child stream.
     fn record_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut children = self.children.lock_or_recover();
         let Some(run) = children.get_mut(child) else {
             return;
         };
@@ -270,10 +245,7 @@ impl TurnRuntime {
     /// Consumes `text` from one child's unstreamed remainder when a partial delta already delivered
     /// it, mirroring the parent stream's final-block suppression.
     fn take_child_streamed(&self, child: &str, kind: SubagentItemKind, text: &str) -> bool {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut children = self.children.lock_or_recover();
         let Some(run) = children.get_mut(child) else {
             return false;
         };
@@ -291,18 +263,12 @@ impl TurnRuntime {
 
     /// Whether a run was launched for this tool call id.
     fn is_child(&self, tool_call_id: &str) -> bool {
-        self.children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains_key(tool_call_id)
+        self.children.lock_or_recover().contains_key(tool_call_id)
     }
 
     /// Marks one child run completed, reporting whether this call is the first terminal one.
     fn finish_child(&self, tool_call_id: &str) -> bool {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut children = self.children.lock_or_recover();
         let Some(run) = children.get_mut(tool_call_id) else {
             return false;
         };
@@ -315,10 +281,7 @@ impl TurnRuntime {
 
     /// Marks every still-open child run completed and returns their ids.
     fn finish_open_children(&self) -> Vec<String> {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut children = self.children.lock_or_recover();
         children
             .iter_mut()
             .filter(|(_, run)| !run.completed)
@@ -330,9 +293,7 @@ impl TurnRuntime {
     }
 
     fn shell_tasks(&self) -> std::sync::MutexGuard<'_, ShellTasks> {
-        self.shell_tasks
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.shell_tasks.lock_or_recover()
     }
 
     /// Records a CLI shell task and the tool call that launched it.
@@ -389,26 +350,18 @@ impl TurnRuntime {
     ) -> oneshot::Receiver<Result<Value, AdapterError>> {
         let (sender, receiver) = oneshot::channel();
         self.pending_requests
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(request_id, sender);
         receiver
     }
 
     fn forget_request(&self, request_id: &str) {
-        self.pending_requests
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(request_id);
+        self.pending_requests.lock_or_recover().remove(request_id);
     }
 
     /// Completes the pending control request `request_id` with the CLI's answer.
     fn resolve_request(&self, request_id: &str, result: Result<Value, AdapterError>) {
-        let sender = self
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(request_id);
+        let sender = self.pending_requests.lock_or_recover().remove(request_id);
         if let Some(sender) = sender {
             let _ = sender.send(result);
         }
@@ -423,25 +376,15 @@ struct TurnTable {
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(turn_id, runtime);
+        self.turns.lock_or_recover().insert(turn_id, runtime);
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(turn_id)
-            .cloned()
+        self.turns.lock_or_recover().get(turn_id).cloned()
     }
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(turn_id)
+        self.turns.lock_or_recover().remove(turn_id)
     }
 
     /// Removes and returns the turns bound to a provider session so their child processes can be
@@ -451,20 +394,10 @@ impl TurnTable {
         let Some(session) = session else {
             return Vec::new();
         };
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
-            .filter(|(_, runtime)| {
-                runtime
-                    .session
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .as_deref()
-                    == Some(session)
-            })
+            .filter(|(_, runtime)| runtime.session.lock_or_recover().as_deref() == Some(session))
             .map(|(turn_id, _)| turn_id.clone())
             .collect();
         ids.into_iter()
@@ -478,10 +411,7 @@ impl TurnTable {
     /// finished turn with a live backgrounded shell task stays tracked so the CLI process keeps
     /// owning that task until its terminal frame drops the correlation.
     fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
             .filter(|(_, runtime)| {
@@ -500,8 +430,7 @@ impl TurnTable {
     /// `None` means no reaped turn has finished, so there is nothing to wait for.
     fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
         self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .values()
             .filter(|runtime| !runtime.has_live_background_tasks())
             .filter_map(|runtime| runtime.monitor.idle_wait(idle))
@@ -514,10 +443,7 @@ impl TurnTable {
         turn_id: &str,
         runtime: &Arc<TurnRuntime>,
     ) -> Option<Arc<TurnRuntime>> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         if !turns
             .get(turn_id)
             .is_some_and(|current| Arc::ptr_eq(current, runtime))
@@ -1216,11 +1142,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             .turns
             .get(&handle.turn_id)
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
-        let session = runtime
-            .session
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let session = runtime.session.lock_or_recover().clone();
         // A steer is a second user message, so it carries the same content blocks as a turn start:
         // images as base64 blocks and other files as local-path metadata.
         let content = protocol::user_content(&input.text, &input.resolved_attachments)?;
@@ -1356,11 +1278,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             .turns
             .get(&handle.turn_id)
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
-        let removed = runtime
-            .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(request_id);
+        let removed = runtime.pending.lock_or_recover().remove(request_id);
         if removed.is_none() {
             return Err(AdapterError::Protocol(format!(
                 "no pending approval {request_id}"
@@ -1388,8 +1306,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let request = runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
         let input = request.get("input").cloned().unwrap_or(Value::Null);
@@ -1438,10 +1355,7 @@ async fn handle_frame(
                         .get("session_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    *runtime
-                        .session
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner()) = session_id.clone();
+                    *runtime.session.lock_or_recover() = session_id.clone();
                     send(
                         tx,
                         NormalizedAgentEvent::TurnStarted {
@@ -1696,8 +1610,7 @@ async fn handle_frame(
             runtime.monitor.pause();
             runtime
                 .pending
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .insert(request_id.clone(), request.clone());
             send(
                 tx,
@@ -2152,6 +2065,7 @@ fn claude_child_capabilities() -> SubagentCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn neutral_claude_fallback_is_declared_as_the_placeholder() {

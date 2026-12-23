@@ -7,10 +7,7 @@ import type {
 import { ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
-import {
-  ApprovalCard,
-  approvalFailureMessage,
-} from "@/components/agentic/approval-card";
+import { ApprovalCard } from "@/components/agentic/approval-card";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +23,7 @@ import {
   collabWorktreeMergeLabel,
   shortCollabModel,
 } from "./collab-runs";
+import { useApprovalResponder } from "./use-approval-responder";
 
 export type CollabWorktreeActionsProps = {
   run: CollabRunSummary;
@@ -128,40 +126,10 @@ export function CollabApprovalBars({
   approvals,
   onCommand,
 }: CollabApprovalBarsProps) {
-  const t = useT();
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const respond = (approval: Approval, decision: ApprovalDecision) => {
-    void (async () => {
-      try {
-        const result = await onCommand({
-          method: "approval_respond",
-          thread_id: approval.thread_id,
-          approval_id: approval.approval_id,
-          decision,
-        });
-        const message = approvalFailureMessage(result, t);
-        setErrors((current) => {
-          if (message === null) {
-            if (!(approval.approval_id in current)) {
-              return current;
-            }
-            const next = { ...current };
-            delete next[approval.approval_id];
-            return next;
-          }
-          return { ...current, [approval.approval_id]: message };
-        });
-      } catch (cause) {
-        setErrors((current) => ({
-          ...current,
-          [approval.approval_id]: describeError(
-            cause,
-            t("The decision could not be sent."),
-          ),
-        }));
-      }
-    })();
-  };
+  const { errors, respond } = useApprovalResponder(onCommand, {
+    fallback: "The decision could not be sent.",
+    includePayload: true,
+  });
   if (approvals.length === 0) {
     return null;
   }

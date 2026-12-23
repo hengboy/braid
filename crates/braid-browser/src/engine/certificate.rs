@@ -7,6 +7,7 @@
 //! single-use challenges bound to `(session_id, origin, error_code)`. Public sites, private LAN
 //! addresses and cloud metadata endpoints are never eligible.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -428,9 +429,7 @@ impl LocalCertificateTrustController {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ControllerState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock_or_recover()
     }
 }
 

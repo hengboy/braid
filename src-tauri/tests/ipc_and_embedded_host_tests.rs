@@ -382,24 +382,21 @@ fn reveal_in_file_manager_spec_builds_shell_free_platform_command() {
     assert_eq!(program, "xdg-open");
 }
 
-#[test]
-fn desktop_invoke_handler_registers_reveal_in_file_manager() {
-    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let contents = fs::read_to_string(&lib).expect("read src-tauri/src/lib.rs");
+fn assert_desktop_command_registered(command: &str) {
     assert!(
-        contents.contains("commands::reveal_in_file_manager"),
-        "src-tauri/src/lib.rs invoke handler must register reveal_in_file_manager"
+        desktop_shell_source().contains(command),
+        "src-tauri/src/lib.rs invoke handler must register {command}"
     );
 }
 
 #[test]
+fn desktop_invoke_handler_registers_reveal_in_file_manager() {
+    assert_desktop_command_registered("commands::reveal_in_file_manager");
+}
+
+#[test]
 fn desktop_invoke_handler_registers_save_text_file() {
-    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let contents = fs::read_to_string(&lib).expect("read src-tauri/src/lib.rs");
-    assert!(
-        contents.contains("commands::save_text_file"),
-        "src-tauri/src/lib.rs invoke handler must register save_text_file"
-    );
+    assert_desktop_command_registered("commands::save_text_file");
 }
 
 // --- AC-012 boundary 1: absent config uses defaults and keeps HostKind::LocalEmbedded. ---
@@ -1058,25 +1055,33 @@ fn redacting_writer_flushes_an_unterminated_line_on_drop() {
     );
 }
 
-async fn get_health(endpoint: &LocalHostEndpoint) -> String {
+async fn raw_http(endpoint: &LocalHostEndpoint, request: String) -> String {
     let addr = endpoint.http_url.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
-        .expect("connect to the health endpoint");
-    let request = format!(
-        "GET /api/health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        endpoint.session_token
-    );
+        .expect("connect to embedded host");
     stream
         .write_all(request.as_bytes())
         .await
-        .expect("write health request");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
+        .expect("write embedded host request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
         .await
-        .expect("read health response");
-    response
+        .expect("embedded host responds promptly")
+        .expect("read response");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+async fn get_health(endpoint: &LocalHostEndpoint) -> String {
+    let addr = endpoint.http_url.trim_start_matches("http://");
+    raw_http(
+        endpoint,
+        format!(
+            "GET /api/health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            endpoint.session_token
+        ),
+    )
+    .await
 }
 
 async fn connect_ws(
@@ -1102,32 +1107,32 @@ async fn connect_ws(
     connect_async(request).await
 }
 
+async fn desktop_http_raw(
+    endpoint: &LocalHostEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> String {
+    let addr = endpoint.http_url.trim_start_matches("http://");
+    let payload = body.unwrap_or_default();
+    raw_http(
+        endpoint,
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            endpoint.session_token,
+            payload.len()
+        ),
+    )
+    .await
+}
+
 async fn desktop_http(
     endpoint: &LocalHostEndpoint,
     method: &str,
     path: &str,
     body: Option<String>,
 ) -> (String, String) {
-    let addr = endpoint.http_url.trim_start_matches("http://");
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connect to embedded host");
-    let payload = body.unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        endpoint.session_token,
-        payload.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write embedded host request");
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
-        .await
-        .expect("embedded host responds promptly")
-        .expect("read response");
-    let response = String::from_utf8_lossy(&response).into_owned();
+    let response = desktop_http_raw(endpoint, method, path, body).await;
     let status = response
         .lines()
         .next()
@@ -1139,35 +1144,6 @@ async fn desktop_http(
         .map(|(_, body)| body.to_owned())
         .unwrap_or_default();
     (status, body)
-}
-
-/// Same request as `desktop_http`, retaining the full response so header checks are possible.
-async fn desktop_http_raw(
-    endpoint: &LocalHostEndpoint,
-    method: &str,
-    path: &str,
-    body: Option<String>,
-) -> String {
-    let addr = endpoint.http_url.trim_start_matches("http://");
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connect to embedded host");
-    let payload = body.unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        endpoint.session_token,
-        payload.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write embedded host request");
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
-        .await
-        .expect("embedded host responds promptly")
-        .expect("read response");
-    String::from_utf8_lossy(&response).into_owned()
 }
 
 /// AC-012/AC-018: the embedded host wires the federation registry and diagnostics export into

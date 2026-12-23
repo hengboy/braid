@@ -50,6 +50,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { type Translate, useT } from "@/lib/i18n";
+import { useMediaQuery } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import {
   PickerQuotaFooter,
@@ -443,26 +444,7 @@ function providerCapabilities(
  * third column and inlines the effort list under the clicked model instead.
  */
 function useCompactViewport(): boolean {
-  const query = "(max-width: 639px)";
-  const [compact, setCompact] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(query).matches
-      : false,
-  );
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return;
-    }
-    const list = window.matchMedia(query);
-    setCompact(list.matches);
-    const onChange = (event: MediaQueryListEvent) => setCompact(event.matches);
-    list.addEventListener("change", onChange);
-    return () => list.removeEventListener("change", onChange);
-  }, []);
-  return compact;
+  return useMediaQuery("(max-width: 639px)");
 }
 
 // One fixed-height list area keeps the picker steady while a click loads the

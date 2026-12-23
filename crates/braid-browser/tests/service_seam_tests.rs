@@ -1,6 +1,7 @@
 //! Full BrowserService seam tests: cross-domain upload clearing, approved upload submission and
 //! sensitive-page screenshot/snapshot masking.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,10 +143,7 @@ impl BrowserEngine for FakeEngine {
         space: &braid_protocol::browser::BrowserSpace,
         config: &BrowserLaunchConfig,
     ) -> braid_browser::BrowserResult<BrowserSpaceRuntime> {
-        self.launched_configs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push(config.clone());
+        self.launched_configs.lock_or_recover().push(config.clone());
         Ok(BrowserSpaceRuntime {
             space_id: space.space_id.clone(),
             engine: "fake".to_owned(),
@@ -158,8 +156,7 @@ impl BrowserEngine for FakeEngine {
 
     async fn stop_space(&self, space_id: &str) -> braid_browser::BrowserResult<()> {
         self.stopped_spaces
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push(space_id.to_owned());
         Ok(())
     }
@@ -188,17 +185,13 @@ impl BrowserEngine for FakeEngine {
             ..Default::default()
         };
         self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session.session_id.clone(), session.clone());
         Ok(session)
     }
 
     async fn close_session(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.sessions.lock_or_recover().remove(session_id);
         Ok(())
     }
 
@@ -210,21 +203,16 @@ impl BrowserEngine for FakeEngine {
     ) -> braid_browser::BrowserResult<NavigationOutcome> {
         let ignoring_cert = self
             .ignore_cert_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .copied()
             .unwrap_or(false);
         let injected_error = self
             .nav_errors_by_url
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(&request.url)
             .cloned();
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut sessions = self.sessions.lock_or_recover();
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
@@ -267,8 +255,7 @@ impl BrowserEngine for FakeEngine {
         self.snapshot_calls.fetch_add(1, Ordering::Relaxed);
         let session = self
             .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default();
@@ -301,21 +288,11 @@ impl BrowserEngine for FakeEngine {
         session_id: &str,
         request: &BrowserActRequest,
     ) -> braid_browser::BrowserResult<BrowserActResponse> {
-        self.act_requests
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push(request.clone());
+        self.act_requests.lock_or_recover().push(request.clone());
         if let Some(text) = &request.text {
-            self.uploads
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .push(text.clone());
+            self.uploads.lock_or_recover().push(text.clone());
         }
-        let console_errors = self
-            .console_errors_on_act
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let console_errors = self.console_errors_on_act.lock_or_recover().clone();
         for (index, text) in console_errors.into_iter().enumerate() {
             let _ = self
                 .events_tx
@@ -330,11 +307,7 @@ impl BrowserEngine for FakeEngine {
                     timestamp: braid_core::now_ms(),
                 }));
         }
-        let final_url = self
-            .act_final_url
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let final_url = self.act_final_url.lock_or_recover().clone();
         let facts = BrowserHostFacts {
             facts: vec!["fake upload".to_owned()],
             final_url: final_url.clone(),
@@ -357,11 +330,7 @@ impl BrowserEngine for FakeEngine {
     }
 
     async fn resolve_ref_point(&self, _session_id: &str, node_ref: &str) -> Option<(f64, f64)> {
-        self.ref_points
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(node_ref)
-            .copied()
+        self.ref_points.lock_or_recover().get(node_ref).copied()
     }
 
     async fn grab_hover(
@@ -370,8 +339,7 @@ impl BrowserEngine for FakeEngine {
         request: &BrowserGrabHoverRequest,
     ) -> braid_browser::BrowserResult<BrowserGrabHoverResponse> {
         self.grab_hover_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), request.x, request.y));
         Ok(BrowserGrabHoverResponse {
             found: true,
@@ -395,8 +363,7 @@ impl BrowserEngine for FakeEngine {
         request: &BrowserGrabRequest,
     ) -> braid_browser::BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
         self.grab_element_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), request.clone()));
         let payload = BrowserGrabPayload {
             url: "https://app.example.com/start".to_owned(),
@@ -423,10 +390,7 @@ impl BrowserEngine for FakeEngine {
             captured_at: braid_core::now_ms(),
         };
         let png = if request.include_screenshot {
-            self.grab_png
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone()
+            self.grab_png.lock_or_recover().clone()
         } else {
             None
         };
@@ -453,11 +417,7 @@ impl BrowserEngine for FakeEngine {
         session_id: &str,
         request: &BrowserScreenshotRequest,
     ) -> braid_browser::BrowserResult<(BrowserScreenshotResponse, Option<Vec<u8>>)> {
-        let png = self
-            .screenshot_png
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let png = self.screenshot_png.lock_or_recover().clone();
         let response = self.screenshot(session_id, request).await?;
         Ok((response, png))
     }
@@ -470,17 +430,19 @@ impl BrowserEngine for FakeEngine {
         dpr_x100: Option<u32>,
         mobile: bool,
     ) -> braid_browser::BrowserResult<()> {
-        self.viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push((session_id.to_owned(), width, height, dpr_x100, mobile));
+        self.viewport_calls.lock_or_recover().push((
+            session_id.to_owned(),
+            width,
+            height,
+            dpr_x100,
+            mobile,
+        ));
         Ok(())
     }
 
     async fn clear_viewport_override(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
         self.clear_viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push(session_id.to_owned());
         Ok(())
     }
@@ -491,8 +453,7 @@ impl BrowserEngine for FakeEngine {
         enabled: bool,
     ) -> braid_browser::BrowserResult<()> {
         self.touch_emulation_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), enabled));
         Ok(())
     }
@@ -503,8 +464,7 @@ impl BrowserEngine for FakeEngine {
         mode: BrowserAppearanceMode,
     ) -> braid_browser::BrowserResult<()> {
         self.color_scheme_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), mode));
         Ok(())
     }
@@ -515,16 +475,14 @@ impl BrowserEngine for FakeEngine {
         guid: &str,
     ) -> braid_browser::BrowserResult<()> {
         self.cancel_download_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), guid.to_owned()));
         Ok(())
     }
 
     async fn stop_loading(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
         self.stop_loading_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push(session_id.to_owned());
         Ok(())
     }
@@ -535,13 +493,11 @@ impl BrowserEngine for FakeEngine {
         ignore_cache: bool,
     ) -> braid_browser::BrowserResult<braid_protocol::browser::BrowserNavigateResponse> {
         self.reload_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), ignore_cache));
         let session = self
             .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
@@ -554,15 +510,9 @@ impl BrowserEngine for FakeEngine {
 
     async fn set_muted(&self, session_id: &str, muted: bool) -> braid_browser::BrowserResult<()> {
         self.mute_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), muted));
-        if let Some(session) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get_mut(session_id)
-        {
+        if let Some(session) = self.sessions.lock_or_recover().get_mut(session_id) {
             session.muted = muted;
         }
         Ok(())
@@ -574,12 +524,10 @@ impl BrowserEngine for FakeEngine {
         ignore: bool,
     ) -> braid_browser::BrowserResult<()> {
         self.ignore_cert_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), ignore));
         self.ignore_cert_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned(), ignore);
         Ok(())
     }
@@ -618,10 +566,11 @@ impl BrowserEngine for FakeEngine {
         prompt_id: &str,
         request: &BrowserPromptRespondRequest,
     ) -> braid_browser::BrowserResult<()> {
-        self.prompt_responses
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push((session_id.to_owned(), prompt_id.to_owned(), request.clone()));
+        self.prompt_responses.lock_or_recover().push((
+            session_id.to_owned(),
+            prompt_id.to_owned(),
+            request.clone(),
+        ));
         Ok(())
     }
 
@@ -633,8 +582,7 @@ impl BrowserEngine for FakeEngine {
         find_next: bool,
     ) -> braid_browser::BrowserResult<(u32, u32)> {
         self.find_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((text.to_owned(), forward, find_next));
         if text.trim().is_empty() {
             Ok((0, 0))
@@ -644,10 +592,7 @@ impl BrowserEngine for FakeEngine {
     }
 
     async fn set_zoom(&self, _session_id: &str, percent: u32) -> braid_browser::BrowserResult<()> {
-        self.zoom_values
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push(percent);
+        self.zoom_values.lock_or_recover().push(percent);
         self.zoom_percent.store(percent as usize, Ordering::Relaxed);
         Ok(())
     }
@@ -670,8 +615,7 @@ impl BrowserEngine for FakeEngine {
         user_agent: &str,
     ) -> braid_browser::BrowserResult<()> {
         self.user_agent_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), user_agent.to_owned()));
         Ok(())
     }
@@ -682,8 +626,7 @@ impl BrowserEngine for FakeEngine {
         cookies: &[BrowserCookieInput],
     ) -> braid_browser::BrowserResult<()> {
         self.imported_cookies
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), cookies.to_vec()));
         Ok(())
     }
@@ -694,8 +637,7 @@ impl BrowserEngine for FakeEngine {
         domain: Option<&str>,
     ) -> braid_browser::BrowserResult<()> {
         self.cleared_cookies
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .push((session_id.to_owned(), domain.map(str::to_owned)));
         Ok(())
     }
@@ -819,8 +761,7 @@ async fn ensure_project_space_defaults_headless_and_normalizes_existing_headful(
     assert!(
         engine
             .stopped_spaces
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .contains(&existing.space_id),
         "normalizing an existing headful space must stop it before relaunch"
     );
@@ -831,11 +772,7 @@ async fn shutdown_stops_every_persisted_browser_space() {
     let (_dir, service, engine, _storage) = service_rig().await;
     let session = open_session(&service).await;
     service.shutdown().await;
-    let stopped = engine
-        .stopped_spaces
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let stopped = engine.stopped_spaces.lock_or_recover().clone();
     assert!(
         stopped.contains(&session.space_id),
         "host shutdown must stop every managed browser space: {stopped:?}"
@@ -982,11 +919,7 @@ async fn service_submit_upload_requires_approval_and_forwards_resolved_sandbox_p
     let response = result.expect("approved upload succeeds");
     assert!(response.approval_id.is_some());
 
-    let forwarded = engine
-        .uploads
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let forwarded = engine.uploads.lock_or_recover().clone();
     assert_eq!(forwarded.len(), 1, "engine must receive one upload action");
     let paths: Vec<String> = serde_json::from_str(&forwarded[0]).expect("path list JSON");
     assert_eq!(paths, vec![staged.sandbox_path]);
@@ -1078,11 +1011,7 @@ async fn service_find_zoom_and_history_validate_sessions_and_clamp_zoom() {
     assert_eq!(found.matches_count, 3);
     assert_eq!(found.active_match_ordinal, 2);
     assert_eq!(
-        engine
-            .find_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_slice(),
+        engine.find_calls.lock_or_recover().as_slice(),
         &[("needle".to_owned(), false, true)]
     );
 
@@ -1093,12 +1022,7 @@ async fn service_find_zoom_and_history_validate_sessions_and_clamp_zoom() {
     assert_eq!(cleared.matches_count, 0);
     assert_eq!(cleared.active_match_ordinal, 0);
     assert_eq!(
-        engine
-            .find_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .last()
-            .cloned(),
+        engine.find_calls.lock_or_recover().last().cloned(),
         Some((String::new(), false, false))
     );
 
@@ -1118,11 +1042,7 @@ async fn service_find_zoom_and_history_validate_sessions_and_clamp_zoom() {
         .expect("zoom accepted");
     assert_eq!(exact.percent, 150);
     assert_eq!(
-        engine
-            .zoom_values
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_slice(),
+        engine.zoom_values.lock_or_recover().as_slice(),
         &[25, 300, 150]
     );
 
@@ -1422,11 +1342,7 @@ async fn input_resize_updates_viewport_clamped_without_audit_noise() {
         .expect("clamped resize succeeds");
     assert!(result.is_none());
 
-    let calls = engine
-        .viewport_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let calls = engine.viewport_calls.lock_or_recover().clone();
     assert_eq!(
         calls,
         vec![
@@ -1497,11 +1413,7 @@ async fn input_move_skips_audit_while_click_and_key_forward_button_and_modifiers
         .await
         .expect("modified key succeeds");
 
-    let recorded = engine
-        .act_requests
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let recorded = engine.act_requests.lock_or_recover().clone();
     assert_eq!(recorded.len(), 5, "3 moves + 1 click + 1 key");
     assert!(
         recorded[0..3]
@@ -1539,11 +1451,7 @@ async fn stop_loading_forwards_to_engine_and_validates_session() {
         .await
         .expect("stop_loading succeeds");
     assert_eq!(
-        engine
-            .stop_loading_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_slice(),
+        engine.stop_loading_calls.lock_or_recover().as_slice(),
         std::slice::from_ref(&session.session_id)
     );
 
@@ -1559,10 +1467,7 @@ async fn screenshots_persist_real_and_masked_png_bytes_into_blob_store() {
     let (_dir, service, engine, storage) = service_rig().await;
     let session = open_session(&service).await;
     let sample_png = braid_browser::engine::chromium::solid_color_png(8, 8, [12, 34, 56]);
-    *engine
-        .screenshot_png
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(sample_png.clone());
+    *engine.screenshot_png.lock_or_recover() = Some(sample_png.clone());
 
     let shot = service
         .screenshot(
@@ -1967,8 +1872,7 @@ async fn agent_act_emits_browser_agent_cursor_and_human_input_never_does() {
     // 2. Agent act_as targeting node_ref resolves ref center coordinates via engine.resolve_ref_point.
     engine
         .ref_points
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .lock_or_recover()
         .insert("e7".to_owned(), (310.0, 420.5));
     service
         .act_as(
@@ -2078,11 +1982,7 @@ async fn hard_reload_forwards_ignore_cache_and_mute_persists_and_broadcasts() {
         .await
         .expect("hard reload succeeds");
     assert_eq!(
-        engine
-            .reload_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_slice(),
+        engine.reload_calls.lock_or_recover().as_slice(),
         &[
             (session.session_id.clone(), false),
             (session.session_id.clone(), true),
@@ -2124,11 +2024,7 @@ async fn hard_reload_forwards_ignore_cache_and_mute_persists_and_broadcasts() {
         .expect("unmute succeeds");
     assert!(!unmuted.muted);
     assert_eq!(
-        engine
-            .mute_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_slice(),
+        engine.mute_calls.lock_or_recover().as_slice(),
         &[
             (session.session_id.clone(), true),
             (session.session_id.clone(), false),
@@ -2271,10 +2167,7 @@ async fn navigation_errors_and_loopback_cert_trust_flow_and_auto_reset() {
         .expect("allow local https port");
 
     {
-        let mut errors = engine
-            .nav_errors_by_url
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut errors = engine.nav_errors_by_url.lock_or_recover();
         errors.insert(
             "https://localhost:8443/app".to_owned(),
             "net::ERR_CERT_AUTHORITY_INVALID".to_owned(),
@@ -2354,11 +2247,7 @@ async fn navigation_errors_and_loopback_cert_trust_flow_and_auto_reset() {
         .await
         .expect("navigate away succeeds");
     assert_eq!(left.navigation_error, None);
-    let calls = engine
-        .ignore_cert_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let calls = engine.ignore_cert_calls.lock_or_recover().clone();
     assert!(calls.contains(&(session.session_id.clone(), true)));
     assert_eq!(calls.last(), Some(&(session.session_id.clone(), false)));
 }
@@ -2696,11 +2585,7 @@ async fn safe_download_lifecycle_started_progress_completed_and_cancel() {
     assert_eq!(canceled.status, BrowserDownloadStatus::Cancelled);
     assert_eq!(canceled.guid.as_deref(), Some("guid-cancel"));
 
-    let cancel_calls = engine
-        .cancel_download_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let cancel_calls = engine.cancel_download_calls.lock_or_recover().clone();
     assert_eq!(
         cancel_calls,
         vec![(session.session_id.clone(), "guid-cancel".to_owned())]
@@ -2788,17 +2673,11 @@ async fn viewport_presets_reset_and_appearance_emulation() {
         .await
         .expect("set clamped mobile viewport");
     assert_eq!(
-        *engine
-            .viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()),
+        *engine.viewport_calls.lock_or_recover(),
         vec![(session.session_id.clone(), 240, 4096, Some(300), true)]
     );
     assert_eq!(
-        *engine
-            .touch_emulation_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()),
+        *engine.touch_emulation_calls.lock_or_recover(),
         vec![(session.session_id.clone(), true)]
     );
 
@@ -2814,10 +2693,7 @@ async fn viewport_presets_reset_and_appearance_emulation() {
         .await
         .expect("reset viewport");
     assert_eq!(
-        *engine
-            .clear_viewport_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()),
+        *engine.clear_viewport_calls.lock_or_recover(),
         vec![session.session_id.clone()]
     );
 
@@ -2840,10 +2716,7 @@ async fn viewport_presets_reset_and_appearance_emulation() {
         .expect_err("unknown appearance rejected");
     assert!(matches!(invalid, BrowserError::InvalidRequest(_)));
     assert_eq!(
-        *engine
-            .color_scheme_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()),
+        *engine.color_scheme_calls.lock_or_recover(),
         vec![
             (session.session_id.clone(), BrowserAppearanceMode::Dark),
             (session.session_id.clone(), BrowserAppearanceMode::Light),
@@ -2869,18 +2742,12 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
     assert_eq!(hover.component_name.as_deref(), Some("SaveButton"));
     assert_eq!(hover.rect.expect("hover rect").width, 120.0);
     assert_eq!(
-        *engine
-            .grab_hover_calls
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()),
+        *engine.grab_hover_calls.lock_or_recover(),
         vec![(session.session_id.clone(), 42.5, 88.0)]
     );
 
     let sample_png = braid_browser::engine::chromium::solid_color_png(8, 8, [9, 8, 7]);
-    *engine
-        .grab_png
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(sample_png.clone());
+    *engine.grab_png.lock_or_recover() = Some(sample_png.clone());
 
     let grabbed = service
         .grab_element(
@@ -2912,11 +2779,7 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
         "service must re-redact untrusted payload: {}",
         grabbed.payload.text_snippet
     );
-    let calls = engine
-        .grab_element_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let calls = engine.grab_element_calls.lock_or_recover().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, session.session_id);
     assert!(calls[0].1.include_screenshot);
@@ -2945,11 +2808,7 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
         .upsert_browser_session(&stored_session)
         .await
         .expect("session updated");
-    let before = engine
-        .grab_element_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .len();
+    let before = engine.grab_element_calls.lock_or_recover().len();
     let error = service
         .grab_element(
             &session.session_id,
@@ -2965,11 +2824,7 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
         matches!(error, BrowserError::PolicyDenied(_)),
         "expected PolicyDenied, got {error:?}"
     );
-    let after = engine
-        .grab_element_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .len();
+    let after = engine.grab_element_calls.lock_or_recover().len();
     assert_eq!(
         before, after,
         "sensitive page must be rejected before calling the engine"
@@ -3133,11 +2988,7 @@ async fn page_prompt_events_enqueue_respond_and_broadcast_resolution() {
             .prompts
             .is_empty()
     );
-    let recorded = engine
-        .prompt_responses
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let recorded = engine.prompt_responses.lock_or_recover().clone();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].0, session.session_id);
     assert_eq!(recorded[0].1, prompt.prompt_id);
@@ -3180,15 +3031,9 @@ async fn act_as_returns_action_effects_with_auth_notice_and_console_errors() {
         .expect("lease acquired")
         .lease
         .expect("lease present");
-    *engine
-        .act_final_url
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) =
+    *engine.act_final_url.lock_or_recover() =
         Some("https://app.example.com/login?next=/dashboard".to_owned());
-    *engine
-        .console_errors_on_act
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) =
+    *engine.console_errors_on_act.lock_or_recover() =
         vec!["TypeError: cannot read properties of undefined".to_owned()];
 
     let response = service
@@ -3288,11 +3133,7 @@ async fn memory_saver_sweep_discards_only_old_non_last_tab_and_restores() {
         .await
         .expect("restore");
     assert_ne!(restored.discarded, Some(true));
-    let engine_sessions = engine
-        .sessions
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .len();
+    let engine_sessions = engine.sessions.lock_or_recover().len();
     assert_eq!(engine_sessions, 2);
 }
 
@@ -3339,11 +3180,7 @@ async fn service_space_identity_persists_metadata_applies_ua_and_broadcasts() {
         "profile identity metadata must be persisted"
     );
 
-    let calls = engine
-        .user_agent_calls
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let calls = engine.user_agent_calls.lock_or_recover().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, session.session_id);
     assert!(calls[0].1.contains("Chrome/"));
@@ -3405,11 +3242,7 @@ async fn service_cookie_import_validates_filters_device_bound_and_clears() {
     assert_eq!(response.imported_count, 1);
     assert_eq!(response.skipped_count, 2);
     assert_eq!(response.warnings.len(), 2);
-    let imported = engine
-        .imported_cookies
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let imported = engine.imported_cookies.lock_or_recover().clone();
     assert_eq!(imported.len(), 1);
     assert_eq!(imported[0].0, session.session_id);
     assert_eq!(imported[0].1.len(), 1);
@@ -3428,11 +3261,7 @@ async fn service_cookie_import_validates_filters_device_bound_and_clears() {
         .clear_cookies(&session.space_id, &BrowserClearCookiesRequest::default())
         .await
         .expect("clear all cookies");
-    let cleared = engine
-        .cleared_cookies
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let cleared = engine.cleared_cookies.lock_or_recover().clone();
     assert_eq!(
         cleared,
         vec![
@@ -3533,8 +3362,7 @@ async fn service_extensions_lifecycle_and_launch_argument_attachment() {
     manager.launch_space(&space).await.expect("space launch");
     let launched = engine
         .launched_configs
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .lock_or_recover()
         .last()
         .cloned()
         .expect("launch config recorded");

@@ -7,6 +7,7 @@
 //! and the mirrored pending approvals; anything that arrives between those reads is deduplicated
 //! against the snapshot, which is what makes a mid-stream reconnect exact instead of approximate.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -660,5 +661,5 @@ fn is_summary_event(event: &ServerEvent) -> bool {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }

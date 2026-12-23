@@ -6,6 +6,7 @@
 //! forwards normalised events to the runtime sink, and bridges persisted approval decisions back to
 //! the turn that is blocked on them.
 
+use crate::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1059,11 +1060,6 @@ impl ActiveRunSupervisor {
         for token in tokens {
             token.cancel();
         }
-    }
-
-    /// Whether a collaborative child run currently holds a supervised slot.
-    pub fn is_collab_active(&self, run_id: &str) -> bool {
-        lock(&self.state).collab_slots.contains_key(run_id)
     }
 
     /// Whether any collaborative child run of one parent thread still holds a slot.
@@ -2665,7 +2661,7 @@ pub(crate) fn background_task_cancel_error(error: AdapterError) -> CoreError {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// Builds the extra environment for one provider turn, including Braid CLI coordinates.

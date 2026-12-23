@@ -72,7 +72,7 @@ pub(crate) async fn create_host(
 ) -> Result<Json<RemoteHostSummary>, ApiError> {
     require_local_embedded(&state)?;
     let registry = require_registry(&state)?;
-    let Json(body) = body.map_err(rejection)?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     let CreateRemoteHostRequest {
         display_name,
         base_url,
@@ -115,7 +115,7 @@ pub(crate) async fn update_host(
 ) -> Result<Json<RemoteHostSummary>, ApiError> {
     require_local_embedded(&state)?;
     let registry = require_registry(&state)?;
-    let Json(body) = body.map_err(rejection)?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
 
     if let Some(base_url) = body.base_url.as_deref() {
         validate_base_url(base_url).map_err(|_| invalid_base_url())?;
@@ -525,11 +525,6 @@ fn origin_change_needs_credential() -> ApiError {
 /// a caller cannot use this endpoint to probe addresses it cannot reach.
 fn redemption_failed() -> ApiError {
     ApiError::bad_request(ErrorCode::ValidationFailed, "pairing redemption failed")
-}
-
-/// Render a body rejection as the canonical validation failure.
-fn rejection(rejection: JsonRejection) -> ApiError {
-    ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
 }
 
 #[cfg(test)]

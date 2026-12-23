@@ -37,7 +37,7 @@ use braid_protocol::http::{
 };
 use braid_pty::PtyError;
 
-use crate::router::{ApiError, RateLimitClass, RateLimiter};
+use crate::router::{ApiError, RateLimitClass, RateLimiter, require_project};
 use crate::state::ServerState;
 
 /// Terminal width used when a create request omits `cols`.
@@ -604,9 +604,7 @@ pub(crate) async fn commit_message(
     body: Result<Json<CommitMessageRequest>, JsonRejection>,
 ) -> Result<Json<CommitMessageResponse>, ApiError> {
     limiter.check(RateLimitClass::CommitMessage, &context)?;
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     let project = require_project(&state, &project_id).await?;
     let thread_id = body
         .thread_id
@@ -712,9 +710,7 @@ pub(crate) async fn create_pty_session(
     UrlPath(workspace_id): UrlPath<String>,
     body: Result<Json<PtyCreateRequest>, JsonRejection>,
 ) -> Result<Json<PtySessionInfo>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     if !body.workspace_id.trim().is_empty() && body.workspace_id != workspace_id {
         return Err(ApiError::bad_request(
             ErrorCode::ValidationFailed,
@@ -878,20 +874,6 @@ async fn resolve_workspace(
         ));
     }
     Ok(workspace)
-}
-
-/// Load a project or report it missing.
-async fn require_project(
-    state: &ServerState,
-    project_id: &str,
-) -> Result<braid_protocol::domain::Project, ApiError> {
-    state
-        .storage
-        .list_projects()
-        .await?
-        .into_iter()
-        .find(|project| project.project_id == project_id)
-        .ok_or_else(|| ApiError::not_found("project not found"))
 }
 
 /// Quote `value` as a SQLite string literal.

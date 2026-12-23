@@ -9,7 +9,6 @@
 // fails loudly when the `sqlite3` client is missing instead of silently
 // degrading the coverage.
 
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,10 +22,14 @@ import {
   ensureBaseline,
   ensureProject,
   projectIdByName,
+  projectThreads,
+  runSeedSql,
   selectCodexModel,
   selectProject,
+  sqlText,
   startNewThread,
   submitViaForm,
+  waitForNewThread,
   waitForThreadIdle,
   workspacesOf,
 } from "../helpers.js";
@@ -37,34 +40,10 @@ import {
   LONG_TIMEOUT,
 } from "../suite-context.js";
 
-/** Thread rows of one project through the authenticated HTTP projection. */
-async function projectThreads(page, projectId) {
-  const response = await apiJson(page, `/api/projects/${projectId}/threads`);
-  return Array.isArray(response) ? response : response.threads;
-}
-
 /** Turns of one thread through the authenticated HTTP projection. */
 async function threadTurns(page, threadId) {
   const response = await apiJson(page, `/api/threads/${threadId}/turns`);
   return Array.isArray(response) ? response : response.turns;
-}
-
-/** Waits for the thread row this case just created. */
-async function waitForNewThread(
-  page,
-  projectId,
-  known,
-  timeout = LONG_TIMEOUT,
-) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const fresh = (await projectThreads(page, projectId)).filter(
-      (row) => !known.has(row.thread_id),
-    );
-    if (fresh.length > 0) return fresh[0];
-    await delay(200);
-  }
-  throw new Error(`No new thread appeared in project ${projectId}`);
 }
 
 /** Local project threads that still hold an active turn. */
@@ -132,38 +111,6 @@ async function selectClaudeModel(page) {
   } else {
     await page.keyboard.press("Escape");
   }
-}
-
-/** True when the `sqlite3` client is on PATH; the seed helper needs it. */
-function sqliteAvailable() {
-  return spawnSync("sqlite3", ["-version"], { encoding: "utf8" }).status === 0;
-}
-
-/** Doubles single quotes so a value is safe inside one SQL string literal. */
-function sqlText(value) {
-  return String(value).replace(/'/g, "''");
-}
-
-/**
- * Runs one SQL script against the host's database with a bounded busy retry,
- * because the idle host keeps its single writer connection open.
- */
-function runSeedSql(home, sql) {
-  if (!sqliteAvailable()) {
-    throw new Error(
-      "Seeding host rows needs the `sqlite3` CLI on PATH; install it or run these cases on a machine that has it.",
-    );
-  }
-  const db = path.join(home, ".braid", "braid.db");
-  if (!existsSync(db)) throw new Error(`Host database missing: ${db}`);
-  let lastError = "";
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const result = spawnSync("sqlite3", [db], { input: sql, encoding: "utf8" });
-    if (result.status === 0) return;
-    lastError = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
-    spawnSync("sleep", ["0.25"]);
-  }
-  throw new Error(`SQL seed failed: ${lastError}`);
 }
 
 /** One `file_change` tool call a seeded turn reports as its own edit. */

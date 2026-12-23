@@ -5,18 +5,19 @@
 //! per-turn runtime keeps the child's stdin, pending approval ids and activity monitor so steering,
 //! approval responses and cancellation can reach the same process.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers,
 };
-use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, InteractionMode,
     PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus, ToolCallStatus,
@@ -52,22 +53,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on `model/list` pages one discovery reads, so a hostile or buggy provider cannot
 /// keep pagination running forever.
 const MAX_MODEL_PAGES: usize = 64;
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Model id of the neutral descriptor used when the CLI reports no model at all.
 const DEFAULT_MODEL_ID: &str = "codex/default";
@@ -123,29 +108,18 @@ impl TurnRuntime {
     /// Registers the reply slot of request `id` before the request is written.
     fn await_reply(&self, id: u64) -> oneshot::Receiver<Result<Value, AdapterError>> {
         let (sender, receiver) = oneshot::channel();
-        self.awaited
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(id, sender);
+        self.awaited.lock_or_recover().insert(id, sender);
         receiver
     }
 
     /// Forgets a reply slot whose request could not be written.
     fn abandon_reply(&self, id: u64) {
-        self.awaited
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&id);
+        self.awaited.lock_or_recover().remove(&id);
     }
 
     /// Delivers the reply of request `id` to its awaiting caller, if any.
     fn complete_reply(&self, id: u64, result: Result<Value, AdapterError>) {
-        let Some(sender) = self
-            .awaited
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&id)
-        else {
+        let Some(sender) = self.awaited.lock_or_recover().remove(&id) else {
             return;
         };
         let _ = sender.send(result);
@@ -154,26 +128,19 @@ impl TurnRuntime {
     /// Registers a child thread, reporting whether it is new.
     fn start_child(&self, thread_id: &str) -> bool {
         self.children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(thread_id.to_owned(), ChildThreadState { completed: false })
             .is_none()
     }
 
     /// Whether a thread was launched as a child of this turn.
     fn is_child(&self, thread_id: &str) -> bool {
-        self.children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains_key(thread_id)
+        self.children.lock_or_recover().contains_key(thread_id)
     }
 
     /// Marks one child thread completed, reporting whether this is its first terminal event.
     fn finish_child(&self, thread_id: &str) -> bool {
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut children = self.children.lock_or_recover();
         let Some(child) = children.get_mut(thread_id) else {
             return false;
         };
@@ -190,10 +157,7 @@ impl TurnRuntime {
     /// reports only the tokens generated from this turn onward whether the server sends one frame
     /// per request or one cumulative frame at turn end.
     fn record_token_usage(&self, total: &TurnUsage, last: &TurnUsage) {
-        let mut baseline = self
-            .usage_baseline
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut baseline = self.usage_baseline.lock_or_recover();
         let base = match baseline.as_ref() {
             Some(existing) if total.total_tokens >= existing.total_tokens => existing.clone(),
             _ => {
@@ -203,18 +167,12 @@ impl TurnRuntime {
             }
         };
         let delta = subtract_usage(total, &base);
-        *self
-            .last_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(delta);
+        *self.last_usage.lock_or_recover() = Some(delta);
     }
 
     /// Latest per-turn usage derived from token usage notifications.
     fn last_usage(&self) -> Option<TurnUsage> {
-        self.last_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.last_usage.lock_or_recover().clone()
     }
 }
 
@@ -243,25 +201,15 @@ struct TurnTable {
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(turn_id, runtime);
+        self.turns.lock_or_recover().insert(turn_id, runtime);
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(turn_id)
-            .cloned()
+        self.turns.lock_or_recover().get(turn_id).cloned()
     }
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(turn_id)
+        self.turns.lock_or_recover().remove(turn_id)
     }
 
     /// Removes and returns the turns bound to a provider session so their child processes can be
@@ -271,10 +219,7 @@ impl TurnTable {
         let Some(session) = session else {
             return Vec::new();
         };
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
             .filter(|(_, runtime)| runtime.thread_id == session)
@@ -289,10 +234,7 @@ impl TurnTable {
     ///
     /// Active turns stay tracked because their monitor has not reached a terminal state.
     fn take_idle(&self, idle: Duration) -> Vec<Arc<TurnRuntime>> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
             .filter(|(_, runtime)| runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
@@ -308,8 +250,7 @@ impl TurnTable {
     /// `None` means no tracked turn has finished, so there is nothing to wait for.
     fn next_idle_wait(&self, idle: Duration) -> Option<Duration> {
         self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .values()
             .filter_map(|runtime| runtime.monitor.idle_wait(idle))
             .min()
@@ -1052,8 +993,7 @@ impl ProviderAdapter for CodexAdapter {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let pending = runtime
             .pending_approvals
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .ok_or_else(|| AdapterError::Protocol(format!("no pending approval {request_id}")))?;
         let approved = matches!(
@@ -1085,22 +1025,19 @@ impl ProviderAdapter for CodexAdapter {
             .ok_or_else(|| AdapterError::Internal(format!("unknown turn {}", handle.turn_id)))?;
         let raw_id = runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .ok_or_else(|| AdapterError::Protocol(format!("no pending question {request_id}")))?;
         let question_ids = runtime
             .pending_questions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id)
             .unwrap_or_default();
         // A form-mode MCP elicitation keeps its request params, which carry the schema the reply's
         // typed content is built from.
         let elicitation = runtime
             .pending_elicitations
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(request_id);
         let result = match elicitation {
             Some(params) => protocol::elicitation_response(&params, &answers),
@@ -1153,17 +1090,12 @@ async fn handle_frame(
         let request_id = protocol::id_to_string(&raw_id);
         runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(request_id.clone(), raw_id);
-        runtime
-            .pending_questions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(
-                request_id.clone(),
-                protocol::user_input_question_ids(&params),
-            );
+        runtime.pending_questions.lock_or_recover().insert(
+            request_id.clone(),
+            protocol::user_input_question_ids(&params),
+        );
         send(
             tx,
             NormalizedAgentEvent::ApprovalRequested {
@@ -1198,13 +1130,11 @@ async fn handle_frame(
         runtime.monitor.pause();
         runtime
             .pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(request_id.clone(), raw_id);
         runtime
             .pending_elicitations
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(request_id.clone(), params.clone());
         send(
             tx,
@@ -1227,18 +1157,14 @@ async fn handle_frame(
         let raw_id = frame.get("id").cloned().unwrap_or(Value::Null);
         let request_id = protocol::id_to_string(&raw_id);
         let request = protocol::approval_request(method, &params);
-        runtime
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(
-                request_id.clone(),
-                PendingApproval {
-                    raw_id,
-                    family,
-                    params: params.clone(),
-                },
-            );
+        runtime.pending_approvals.lock_or_recover().insert(
+            request_id.clone(),
+            PendingApproval {
+                raw_id,
+                family,
+                params: params.clone(),
+            },
+        );
         send(
             tx,
             NormalizedAgentEvent::ApprovalRequested {
@@ -1644,6 +1570,7 @@ fn codex_child_capabilities() -> SubagentCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn provider_messages_are_redacted_and_bounded() {

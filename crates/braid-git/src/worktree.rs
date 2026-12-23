@@ -11,6 +11,7 @@
 //! an external `git worktree remove`, even with `--force`, and only `remove_worktree` releases the
 //! lock, so a concurrent cleanup cannot pull the directory out from under a running turn.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -67,20 +68,13 @@ impl GitWorkspace {
 
     /// Remember the shared repository a project's managed work is rooted in.
     pub(crate) fn remember_repository(&self, project_id: &str, repository_root: &Path) {
-        let mut repositories = self
-            .repositories
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut repositories = self.repositories.lock_or_recover();
         repositories.insert(project_id.to_owned(), repository_root.to_path_buf());
     }
 
     /// The shared repository recorded for a project.
     pub(crate) fn repository_for(&self, project_id: &str) -> Option<PathBuf> {
-        self.repositories
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(project_id)
-            .cloned()
+        self.repositories.lock_or_recover().get(project_id).cloned()
     }
 
     fn managed_roots(&self) -> Vec<&Path> {

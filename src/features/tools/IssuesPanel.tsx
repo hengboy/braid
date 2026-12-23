@@ -1,6 +1,6 @@
 import type { IssueSummary, Project, ProjectIssues } from "@braid/protocol-ts";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, ExternalLink, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useSessionLinkOpener } from "@/components/agentic/session-link-context";
 import { Button } from "@/components/ui/button";
@@ -55,6 +55,8 @@ import {
   AnalysisUnavailableBanner,
   CrossLinkChip,
   ToolBadge,
+  ToolDetailHeader,
+  ToolDetailLink,
   ToolStageFilters,
   ToolTimelineCard,
 } from "./toolWorkflowParts";
@@ -536,36 +538,12 @@ export function IssuesPanel({
               {project.name}
             </span>
             {url && isHttpUrl(url) ? (
-              <a
-                href={url}
-                target={opener ? undefined : "_blank"}
-                rel="noopener noreferrer"
-                onClick={(event) => {
-                  if (opener && isHttpUrl(url) && opener(url)) {
-                    event.preventDefault();
-                  }
-                }}
-                onAuxClick={(event) => {
-                  if (
-                    event.button === 1 &&
-                    opener &&
-                    isHttpUrl(url) &&
-                    opener(url)
-                  ) {
-                    event.preventDefault();
-                  }
-                }}
-                className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
-              >
+              <ToolDetailLink url={url} opener={opener}>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
                   #{derived ? row.issue.displayNumber : number}
                 </span>
                 <span className="min-w-0 truncate">{rowTitle(row)}</span>
-                <ExternalLink
-                  aria-hidden="true"
-                  className="size-3 shrink-0 text-muted-foreground"
-                />
-              </a>
+              </ToolDetailLink>
             ) : (
               <span className="inline-flex min-w-0 items-center gap-1 text-sm font-medium">
                 <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -705,50 +683,16 @@ export function IssuesPanel({
         data-testid="research-screen"
         className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-background p-4"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={backToList}>
-            <ArrowLeft aria-hidden="true" className="size-4" />
-            {t("Back to list")}
-          </Button>
-          <h2 className="text-sm font-semibold">
-            {t("Research")} · #{derived ? derived.displayNumber : number}
-          </h2>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ProjectColorDot projectId={projectId} />
-            {projectLabel(projectId, projects)}
-          </span>
+        <ToolDetailHeader
+          title={`${t("Research")} · #${derived ? derived.displayNumber : number}`}
+          projectId={projectId}
+          projects={projects}
+          onBack={backToList}
+        >
           {row && rowUrl(row) && isHttpUrl(rowUrl(row)) ? (
-            <a
-              href={rowUrl(row)}
-              target={opener ? undefined : "_blank"}
-              rel="noopener noreferrer"
-              onClick={(event) => {
-                const target = rowUrl(row);
-                if (opener && isHttpUrl(target) && opener(target)) {
-                  event.preventDefault();
-                }
-              }}
-              onAuxClick={(event) => {
-                const target = rowUrl(row);
-                if (
-                  event.button === 1 &&
-                  opener &&
-                  isHttpUrl(target) &&
-                  opener(target)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              className="inline-flex min-w-0 items-center gap-1 text-sm font-medium hover:underline"
-            >
+            <ToolDetailLink url={rowUrl(row)} opener={opener}>
               <span className="min-w-0 truncate">{rowTitle(row)}</span>
-              <ExternalLink
-                aria-hidden="true"
-                className="size-3 shrink-0 text-muted-foreground"
-              />
-            </a>
+            </ToolDetailLink>
           ) : row ? (
             <span className="min-w-0 truncate text-sm font-medium">
               {rowTitle(row)}
@@ -780,7 +724,7 @@ export function IssuesPanel({
               {t("Produced PR #{number}", { number: linkedPr })}
             </CrossLinkChip>
           ) : null}
-        </div>
+        </ToolDetailHeader>
         {renderDetailActions(
           projectId,
           number,
@@ -894,24 +838,17 @@ export function IssuesPanel({
         data-testid="implementation-session-screen"
         className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-background p-4"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={backToList}>
-            <ArrowLeft aria-hidden="true" className="size-4" />
-            {t("Back to list")}
-          </Button>
-          <h2 className="text-sm font-semibold">
-            {t("Implementation session")} · #
-            {derived ? derived.displayNumber : number}
-          </h2>
-          <ToolBadge tone={session?.status === "done" ? "success" : "accent"}>
-            {session?.status === "done" ? t("Done") : t("Running")}
-          </ToolBadge>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-            <ProjectColorDot projectId={projectId} />
-            {projectLabel(projectId, projects)}
-          </span>
+        <ToolDetailHeader
+          title={`${t("Implementation session")} · #${derived ? derived.displayNumber : number}`}
+          badges={
+            <ToolBadge tone={session?.status === "done" ? "success" : "accent"}>
+              {session?.status === "done" ? t("Done") : t("Running")}
+            </ToolBadge>
+          }
+          projectId={projectId}
+          projects={projects}
+          onBack={backToList}
+        >
           {row ? (
             <span className="min-w-0 truncate text-sm font-medium">
               {title}
@@ -931,7 +868,7 @@ export function IssuesPanel({
               {t("From PR #{number}", { number: derived.sourcePrNumber })}
             </CrossLinkChip>
           ) : null}
-        </div>
+        </ToolDetailHeader>
         <div className="flex flex-col gap-1 rounded-md border border-border bg-surface p-3 text-xs">
           <h3 className="font-semibold text-muted-foreground uppercase">
             {t("Worktree")}

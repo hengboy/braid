@@ -1,5 +1,57 @@
 use super::*;
 
+async fn cancel_late_approval(
+    transaction: &mut Transaction<'_, Sqlite>,
+    approval: &mut Approval,
+    decision: &ApprovalDecision,
+    client_id: Option<String>,
+    now: i64,
+) -> Result<(), CoreError> {
+    let mut late = decision.clone();
+    late.outcome = ApprovalOutcome::Cancelled;
+    sqlx::query(
+        "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, \
+         resolved_by_client = ?, resolved_at = ? WHERE approval_id = ?",
+    )
+    .bind(serde_json::to_string(&late)?)
+    .bind(client_id.as_deref())
+    .bind(now)
+    .bind(&approval.approval_id)
+    .execute(&mut **transaction)
+    .await?;
+    approval.status = ApprovalStatus::Cancelled;
+    approval.decision = Some(late);
+    approval.resolved_by_client = client_id;
+    approval.resolved_at = Some(now);
+    Ok(())
+}
+
+async fn resolve_approval(
+    transaction: &mut Transaction<'_, Sqlite>,
+    approval: &mut Approval,
+    decision: &ApprovalDecision,
+    client_id: Option<String>,
+    now: i64,
+) -> Result<ApprovalStatus, CoreError> {
+    let status = resolved_status(decision.outcome);
+    sqlx::query(
+        "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
+         resolved_at = ? WHERE approval_id = ?",
+    )
+    .bind(status.as_str())
+    .bind(serde_json::to_string(decision)?)
+    .bind(client_id.as_deref())
+    .bind(now)
+    .bind(&approval.approval_id)
+    .execute(&mut **transaction)
+    .await?;
+    approval.status = status;
+    approval.decision = Some(decision.clone());
+    approval.resolved_by_client = client_id;
+    approval.resolved_at = Some(now);
+    Ok(status)
+}
+
 impl Actor {
     pub(super) async fn plan_approval_respond(
         &self,
@@ -35,22 +87,7 @@ impl Actor {
             && let Some(run) = Storage::get_subagent_in_tx(transaction, &subagent_id).await?
             && subagents::run_is_terminal(run.status)
         {
-            let mut late = decision.clone();
-            late.outcome = ApprovalOutcome::Cancelled;
-            sqlx::query(
-                "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, \
-                 resolved_by_client = ?, resolved_at = ? WHERE approval_id = ?",
-            )
-            .bind(serde_json::to_string(&late)?)
-            .bind(client_id.as_deref())
-            .bind(now)
-            .bind(approval_id)
-            .execute(&mut **transaction)
-            .await?;
-            approval.status = ApprovalStatus::Cancelled;
-            approval.decision = Some(late);
-            approval.resolved_by_client = client_id;
-            approval.resolved_at = Some(now);
+            cancel_late_approval(transaction, &mut approval, &decision, client_id, now).await?;
             let mut outcome = Outcome::accepted(approval.thread_id.clone());
             outcome.data = json!({
                 "status": "cancelled",
@@ -86,22 +123,7 @@ impl Actor {
                 .as_ref()
                 .is_some_and(|run| !collab_run_is_terminal(run.status));
             if !actionable {
-                let mut late = decision.clone();
-                late.outcome = ApprovalOutcome::Cancelled;
-                sqlx::query(
-                    "UPDATE proj_approvals SET status = 'cancelled', decision_json = ?, \
-                     resolved_by_client = ?, resolved_at = ? WHERE approval_id = ?",
-                )
-                .bind(serde_json::to_string(&late)?)
-                .bind(client_id.as_deref())
-                .bind(now)
-                .bind(approval_id)
-                .execute(&mut **transaction)
-                .await?;
-                approval.status = ApprovalStatus::Cancelled;
-                approval.decision = Some(late);
-                approval.resolved_by_client = client_id;
-                approval.resolved_at = Some(now);
+                cancel_late_approval(transaction, &mut approval, &decision, client_id, now).await?;
                 let mut outcome = Outcome::accepted(approval.thread_id.clone());
                 outcome.data = json!({
                     "status": "cancelled",
@@ -114,22 +136,8 @@ impl Actor {
                 ));
                 return Ok(outcome);
             }
-            let status = resolved_status(decision.outcome);
-            sqlx::query(
-                "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
-                 resolved_at = ? WHERE approval_id = ?",
-            )
-            .bind(status.as_str())
-            .bind(serde_json::to_string(&decision)?)
-            .bind(client_id.as_deref())
-            .bind(now)
-            .bind(approval_id)
-            .execute(&mut **transaction)
-            .await?;
-            approval.status = status;
-            approval.decision = Some(decision.clone());
-            approval.resolved_by_client = client_id;
-            approval.resolved_at = Some(now);
+            let status =
+                resolve_approval(transaction, &mut approval, &decision, client_id, now).await?;
 
             let request_id = approval_id
                 .split_once(':')
@@ -174,22 +182,8 @@ impl Actor {
             });
             return Ok(outcome);
         }
-        let status = resolved_status(decision.outcome);
-        sqlx::query(
-            "UPDATE proj_approvals SET status = ?, decision_json = ?, resolved_by_client = ?, \
-             resolved_at = ? WHERE approval_id = ?",
-        )
-        .bind(status.as_str())
-        .bind(serde_json::to_string(&decision)?)
-        .bind(client_id.as_deref())
-        .bind(now)
-        .bind(approval_id)
-        .execute(&mut **transaction)
-        .await?;
-        approval.status = status;
-        approval.decision = Some(decision.clone());
-        approval.resolved_by_client = client_id;
-        approval.resolved_at = Some(now);
+        let status =
+            resolve_approval(transaction, &mut approval, &decision, client_id, now).await?;
 
         sqlx::query(
             "UPDATE proj_turns SET status = 'running' \
@@ -273,36 +267,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_action_approval_respond(&mut transaction, &approval_id, decision, now)

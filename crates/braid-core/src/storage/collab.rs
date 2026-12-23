@@ -10,7 +10,7 @@ use braid_protocol::collab::{
 };
 use braid_protocol::domain::{MergeConflict, ToolFileChange, TurnUsage};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use super::{Storage, decode_wire_enum};
 use crate::error::CoreError;
@@ -320,62 +320,9 @@ impl Storage {
 
     /// Persist a new collaborative child run attached to a parent thread.
     pub async fn insert_collab_run(&self, run: &CollabRunSummary) -> Result<(), CoreError> {
-        let merge_conflict_json = match &run.merge_conflict {
-            Some(conflict) => Some(serde_json::to_string(conflict)?),
-            None => None,
-        };
-        let task_packet_json = serde_json::to_string(&run.task_packet)?;
-        let usage_json = match &run.usage {
-            Some(usage) => Some(serde_json::to_string(usage)?),
-            None => None,
-        };
-        let changed_files_json = serde_json::to_string(&run.changed_files)?;
-
         crate::metrics::global().record_persist_tx();
-        sqlx::query(
-            "INSERT INTO proj_collab_runs \
-             (run_id, parent_thread_id, parent_turn_id, trigger_source, role_id, title, provider, \
-              provider_session_id, model, reasoning_effort, permission_policy, isolation_mode, \
-              workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
-              task_packet_json, status, verdict, result_summary, error_code, error_message, \
-              usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-              last_sequence, created_at, started_at, finished_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&run.run_id)
-        .bind(&run.parent_thread_id)
-        .bind(run.parent_turn_id.as_deref())
-        .bind(run.trigger_source.as_str())
-        .bind(run.role_id.as_deref())
-        .bind(&run.title)
-        .bind(&run.provider)
-        .bind(run.provider_session_id.as_deref())
-        .bind(&run.model)
-        .bind(run.reasoning_effort.as_deref())
-        .bind(run.permission_policy.as_str())
-        .bind(run.isolation_mode.as_str())
-        .bind(&run.workspace_id)
-        .bind(run.worktree_branch.as_deref())
-        .bind(run.worktree_merge_state.as_str())
-        .bind(merge_conflict_json.as_deref())
-        .bind(&task_packet_json)
-        .bind(run.status.as_str())
-        .bind(run.verdict.map(|verdict| verdict.as_str()))
-        .bind(run.result_summary.as_deref())
-        .bind(run.error_code.as_deref())
-        .bind(run.error_message.as_deref())
-        .bind(usage_json.as_deref())
-        .bind(&changed_files_json)
-        .bind(i64::from(run.review_round))
-        .bind(i64::from(run.summarized_to_lead))
-        .bind(run.item_count)
-        .bind(run.last_sequence)
-        .bind(run.created_at)
-        .bind(run.started_at)
-        .bind(run.finished_at)
-        .execute(&self.write_pool)
-        .await?;
-        Ok(())
+        let mut connection = self.write_pool.acquire().await?;
+        insert_collab_run_on(&mut connection, run).await
     }
 
     /// Look up one collaborative child run by identifier.
@@ -519,49 +466,11 @@ impl Storage {
         created_at: i64,
     ) -> Result<CollabRunItem, CoreError> {
         let mut transaction = self.begin_write().await?;
-        let last_sequence: Option<i64> =
-            sqlx::query_scalar("SELECT last_sequence FROM proj_collab_runs WHERE run_id = ?")
-                .bind(run_id)
-                .fetch_optional(&mut *transaction)
+        let item =
+            insert_collab_item_on(&mut transaction, run_id, kind, text, tool_name, created_at)
                 .await?;
-        let Some(last_sequence) = last_sequence else {
-            return Err(CoreError::NotFound);
-        };
-        let next_sequence = last_sequence.saturating_add(1);
-
-        sqlx::query(
-            "INSERT INTO proj_collab_items \
-             (run_id, sequence, kind, text, tool_name, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(run_id)
-        .bind(next_sequence)
-        .bind(kind.as_str())
-        .bind(text)
-        .bind(tool_name)
-        .bind(created_at)
-        .execute(&mut *transaction)
-        .await?;
-
-        sqlx::query(
-            "UPDATE proj_collab_runs \
-             SET item_count = item_count + 1, last_sequence = ? \
-             WHERE run_id = ?",
-        )
-        .bind(next_sequence)
-        .bind(run_id)
-        .execute(&mut *transaction)
-        .await?;
-
         transaction.commit().await?;
-        Ok(CollabRunItem {
-            run_id: run_id.to_owned(),
-            sequence: next_sequence,
-            kind,
-            text: text.to_owned(),
-            tool_name: tool_name.map(str::to_owned),
-            created_at,
-        })
+        Ok(item)
     }
 
     /// Read one page of trace items for a collaborative child run strictly after `after_sequence`.
@@ -864,4 +773,115 @@ fn apply_collab_run_patch(run: &mut CollabRunSummary, patch: &CollabRunPatch) {
     if let Some(finished_at) = patch.finished_at {
         run.finished_at = finished_at;
     }
+}
+
+/// Persist a new collaborative child run on a caller-provided connection.
+pub(crate) async fn insert_collab_run_on(
+    connection: &mut SqliteConnection,
+    run: &CollabRunSummary,
+) -> Result<(), CoreError> {
+    let merge_conflict_json = match &run.merge_conflict {
+        Some(conflict) => Some(serde_json::to_string(conflict)?),
+        None => None,
+    };
+    let task_packet_json = serde_json::to_string(&run.task_packet)?;
+    let usage_json = match &run.usage {
+        Some(usage) => Some(serde_json::to_string(usage)?),
+        None => None,
+    };
+    let changed_files_json = serde_json::to_string(&run.changed_files)?;
+
+    sqlx::query(
+        "INSERT INTO proj_collab_runs \
+         (run_id, parent_thread_id, parent_turn_id, trigger_source, role_id, title, provider, \
+          provider_session_id, model, reasoning_effort, permission_policy, isolation_mode, \
+          workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
+          task_packet_json, status, verdict, result_summary, error_code, error_message, \
+          usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
+          last_sequence, created_at, started_at, finished_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&run.run_id)
+    .bind(&run.parent_thread_id)
+    .bind(run.parent_turn_id.as_deref())
+    .bind(run.trigger_source.as_str())
+    .bind(run.role_id.as_deref())
+    .bind(&run.title)
+    .bind(&run.provider)
+    .bind(run.provider_session_id.as_deref())
+    .bind(&run.model)
+    .bind(run.reasoning_effort.as_deref())
+    .bind(run.permission_policy.as_str())
+    .bind(run.isolation_mode.as_str())
+    .bind(&run.workspace_id)
+    .bind(run.worktree_branch.as_deref())
+    .bind(run.worktree_merge_state.as_str())
+    .bind(merge_conflict_json.as_deref())
+    .bind(&task_packet_json)
+    .bind(run.status.as_str())
+    .bind(run.verdict.map(|verdict| verdict.as_str()))
+    .bind(run.result_summary.as_deref())
+    .bind(run.error_code.as_deref())
+    .bind(run.error_message.as_deref())
+    .bind(usage_json.as_deref())
+    .bind(&changed_files_json)
+    .bind(i64::from(run.review_round))
+    .bind(i64::from(run.summarized_to_lead))
+    .bind(run.item_count)
+    .bind(run.last_sequence)
+    .bind(run.created_at)
+    .bind(run.started_at)
+    .bind(run.finished_at)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Append one ordered trace item on a caller-provided connection without committing.
+pub(crate) async fn insert_collab_item_on(
+    connection: &mut SqliteConnection,
+    run_id: &str,
+    kind: CollabItemKind,
+    text: &str,
+    tool_name: Option<&str>,
+    created_at: i64,
+) -> Result<CollabRunItem, CoreError> {
+    let last_sequence: Option<i64> =
+        sqlx::query_scalar("SELECT last_sequence FROM proj_collab_runs WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    let Some(last_sequence) = last_sequence else {
+        return Err(CoreError::NotFound);
+    };
+    let next_sequence = last_sequence.saturating_add(1);
+    sqlx::query(
+        "INSERT INTO proj_collab_items \
+         (run_id, sequence, kind, text, tool_name, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(run_id)
+    .bind(next_sequence)
+    .bind(kind.as_str())
+    .bind(text)
+    .bind(tool_name)
+    .bind(created_at)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "UPDATE proj_collab_runs SET item_count = item_count + 1, last_sequence = ? \
+         WHERE run_id = ?",
+    )
+    .bind(next_sequence)
+    .bind(run_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(CollabRunItem {
+        run_id: run_id.to_owned(),
+        sequence: next_sequence,
+        kind,
+        text: text.to_owned(),
+        tool_name: tool_name.map(str::to_owned),
+        created_at,
+    })
 }

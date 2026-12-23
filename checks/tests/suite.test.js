@@ -77,6 +77,10 @@ function suiteFixture(
     path.join(sourceRoot, "scripts", "check-suite.js"),
     path.join(root, "scripts", "check-suite.js"),
   );
+  fs.cpSync(
+    path.join(sourceRoot, "scripts", "lib", "check-util.js"),
+    path.join(root, "scripts", "lib", "check-util.js"),
+  );
 
   fs.mkdirSync(path.join(root, "checks"), { recursive: true });
   fs.writeFileSync(

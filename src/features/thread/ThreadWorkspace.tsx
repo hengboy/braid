@@ -22,7 +22,6 @@ import type {
   SubagentItem,
   SubagentSummary,
   Thread,
-  ThreadStatus,
   ToolCallProgress,
   Turn,
   Workspace,
@@ -37,10 +36,8 @@ import {
   useState,
 } from "react";
 import { useBraidSlice } from "@/app/use-braid-slice";
-import { approvalFailureMessage } from "@/components/agentic/approval-card";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { PendingQuestionPanel } from "@/components/agentic/pending-question-panel";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
@@ -78,6 +75,7 @@ import {
 } from "./ThreadActionsMenu";
 import { ScratchProjectIcon } from "./thread-card-meta";
 import { isUnstartedThread, threadDisplayTitle } from "./thread-sections";
+import { useApprovalResponder } from "./use-approval-responder";
 import { type PushPreviewSource, usePushPreview } from "./usePushPreview";
 import {
   type SessionChangesSource,
@@ -447,20 +445,6 @@ function resolveWelcomeProjectName(
   return resolved || undefined;
 }
 
-const THREAD_STATUS: Record<
-  ThreadStatus,
-  { label: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }
-> = {
-  idle: { label: "Idle", tone: "neutral" },
-  preparing: { label: "Preparing", tone: "info" },
-  working: { label: "Working", tone: "info" },
-  waiting_approval: { label: "Waiting approval", tone: "warning" },
-  auth_required: { label: "Authentication required", tone: "danger" },
-  interrupted: { label: "Interrupted", tone: "warning" },
-  error: { label: "Error", tone: "danger" },
-  unknown: { label: "Unknown", tone: "neutral" },
-};
-
 /**
  * Subscribes one timeline to the selected thread's full hot snapshot. Only
  * this wrapper and `VirtualTimeline` re-render on streaming text deltas;
@@ -481,13 +465,6 @@ function LiveThreadTimeline({
     hotThreadId ? state.hosts[hostId]?.hotByThread[hotThreadId] : undefined,
   );
   return <VirtualTimeline {...props} hot={hot} />;
-}
-
-/** Thread status label used by status-driven surfaces such as previews. */
-export function ThreadStatusBadge({ status }: { status: ThreadStatus }) {
-  const t = useT();
-  const descriptor = THREAD_STATUS[status] ?? THREAD_STATUS.unknown;
-  return <Badge tone={descriptor.tone}>{t(descriptor.label)}</Badge>;
 }
 
 /**
@@ -693,10 +670,6 @@ export function ThreadWorkspace({
    * only pending approvals must not erase an outcome the reader already saw.
    */
   const [resolvedApprovals, setResolvedApprovals] = useState<Approval[]>([]);
-  /** Host error reported for a question answer that was rejected. */
-  const [questionErrors, setQuestionErrors] = useState<Record<string, string>>(
-    {},
-  );
   /** Whether the narrow-window context overlay is open over the conversation. */
   const [contextOpen, setContextOpen] = useState(false);
   const [composerEpoch, setComposerEpoch] = useState(0);
@@ -748,6 +721,12 @@ export function ThreadWorkspace({
   }, [editingTitle]);
 
   const threadId = thread?.thread_id ?? null;
+  /** Host error reported for a question answer that was rejected. */
+  const { errors: questionErrors, respond: respondToQuestion } =
+    useApprovalResponder(onCommand, {
+      fallback: "The answer could not be sent.",
+      resetKey: threadId,
+    });
   // The hidden "No Project" space binds no checkout, so the card names neither
   // a workspace nor live diff totals there.
   const hiddenSpace = thread?.project_id === NO_PROJECT_ID;
@@ -896,7 +875,6 @@ export function ThreadWorkspace({
     setCopyError(null);
     setOpenSubagentId(null);
     setResolvedApprovals([]);
-    setQuestionErrors({});
     setContextOpen(false);
   }, [threadId]);
 
@@ -980,47 +958,6 @@ export function ThreadWorkspace({
     (approval) =>
       approval.kind === "user_input_question" && approval.status === "pending",
   );
-
-  /**
-   * Sends one answer on the thread's command channel. A rejected answer stays
-   * on the panel with the host's message instead of clearing the question.
-   */
-  const respondToQuestion = (
-    approval: Approval,
-    decision: ApprovalDecision,
-  ) => {
-    void (async () => {
-      try {
-        const result = await onCommand?.({
-          method: "approval_respond",
-          thread_id: approval.thread_id,
-          approval_id: approval.approval_id,
-          decision,
-        });
-        const message = approvalFailureMessage(result, t);
-        setQuestionErrors((current) => {
-          if (message === null) {
-            if (!(approval.approval_id in current)) {
-              return current;
-            }
-            const next = { ...current };
-            delete next[approval.approval_id];
-            return next;
-          }
-          return { ...current, [approval.approval_id]: message };
-        });
-      } catch (error) {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : t("The answer could not be sent.");
-        setQuestionErrors((current) => ({
-          ...current,
-          [approval.approval_id]: message,
-        }));
-      }
-    })();
-  };
 
   // The hidden "No Project" space may hold no thread yet, but its composer
   // project control must stay reachable so the operator can pick a project or

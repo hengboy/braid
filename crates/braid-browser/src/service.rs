@@ -1,5 +1,7 @@
 //! Unified browser service facade shared by REST, WebSocket, MCP and stdio callers.
 
+use braid_core::sync::MutexRecovery;
+use braid_core::sync::RwLockRecovery;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,9 +121,7 @@ impl BrowserApprovalRouter {
     fn pending(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<BrowserApprovalStatus>>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.pending.lock_or_recover()
     }
 }
 
@@ -142,11 +142,7 @@ fn apply_download_meta(
     mut download: BrowserDownload,
     meta: &std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>,
 ) -> BrowserDownload {
-    let entry = meta
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&download.download_id)
-        .cloned();
+    let entry = meta.lock_or_recover().get(&download.download_id).cloned();
     if let Some(entry) = entry {
         if download.total_bytes.is_none() {
             download.total_bytes = entry.total_bytes;
@@ -162,12 +158,24 @@ fn apply_download_meta(
 }
 
 fn publish_event_slot(slot: &std::sync::RwLock<Option<EventBus>>, event: ServerEvent) {
-    let bus = slot
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let bus = slot.read_or_recover().clone();
     if let Some(bus) = bus {
         publish_envelope(&bus, event);
+    }
+}
+
+async fn update_and_publish_download(
+    storage: &Storage,
+    download_meta: &std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>,
+    event_bus: &std::sync::RwLock<Option<EventBus>>,
+    download: BrowserDownload,
+) {
+    if let Ok(saved) = storage.update_browser_download(&download).await {
+        let enriched = apply_download_meta(saved, download_meta);
+        publish_event_slot(
+            event_bus,
+            ServerEvent::BrowserDownloadUpdated { download: enriched },
+        );
     }
 }
 
@@ -261,17 +269,14 @@ impl BrowserService {
                                 || download.total_bytes.is_some()
                                 || download.received_bytes.is_some()
                             {
-                                download_meta_events
-                                    .lock()
-                                    .unwrap_or_else(|poison| poison.into_inner())
-                                    .insert(
-                                        download.download_id.clone(),
-                                        DownloadRuntimeMeta {
-                                            total_bytes: download.total_bytes,
-                                            received_bytes: download.received_bytes,
-                                            guid: download.guid.clone(),
-                                        },
-                                    );
+                                download_meta_events.lock_or_recover().insert(
+                                    download.download_id.clone(),
+                                    DownloadRuntimeMeta {
+                                        total_bytes: download.total_bytes,
+                                        received_bytes: download.received_bytes,
+                                        guid: download.guid.clone(),
+                                    },
+                                );
                             }
                             let _ = download_storage.insert_browser_download(&download).await;
                             publish_event_slot(
@@ -298,11 +303,7 @@ impl BrowserService {
                                     prompt.permission.as_deref(),
                                     prompt.kind,
                                 );
-                                site_permissions_events
-                                    .lock()
-                                    .unwrap_or_else(|poison| poison.into_inner())
-                                    .get(&key)
-                                    .copied()
+                                site_permissions_events.lock_or_recover().get(&key).copied()
                             } else {
                                 None
                             };
@@ -321,8 +322,7 @@ impl BrowserService {
                                     });
                             } else {
                                 pending_prompts_events
-                                    .lock()
-                                    .unwrap_or_else(|poison| poison.into_inner())
+                                    .lock_or_recover()
                                     .entry(prompt.session_id.clone())
                                     .or_default()
                                     .push(prompt.clone());
@@ -335,8 +335,7 @@ impl BrowserService {
                             prompt_id,
                         }) => {
                             if let Some(prompts) = pending_prompts_events
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
+                                .lock_or_recover()
                                 .get_mut(&session_id)
                             {
                                 prompts.retain(|prompt| prompt.prompt_id != prompt_id);
@@ -352,13 +351,9 @@ impl BrowserService {
                             ..
                         }) => {
                             allowlist_events
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
+                                .lock_or_recover()
                                 .retain(|(sid, _, _)| sid != &session_id);
-                            pending_prompts_events
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
-                                .remove(&session_id);
+                            pending_prompts_events.lock_or_recover().remove(&session_id);
                             if cert_trust_events.on_session_closed(&session_id) {
                                 let _ = engine_events
                                     .set_ignore_certificate_errors(&session_id, false)
@@ -414,10 +409,7 @@ impl BrowserService {
 
     /// Attach the host event bus so browser events reach connected clients.
     pub fn with_event_bus(self, bus: EventBus) -> Self {
-        *self
-            .event_bus
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(bus.clone());
+        *self.event_bus.write_or_recover() = Some(bus.clone());
         self.sessions.set_event_bus(bus.clone());
         let mut changes = self.leases.subscribe();
         tokio::spawn(async move {
@@ -515,11 +507,7 @@ impl BrowserService {
         &self,
         request: &BrowserPrepareRuntimeRequest,
     ) -> BrowserResult<BrowserRuntimeStatusResponse> {
-        let bus = self
-            .event_bus
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let bus = self.event_bus.read_or_recover().clone();
         let sink: Option<DownloadProgressSink> = bus.map(|bus| {
             Arc::new(move |progress: BrowserDownloadProgress| {
                 publish_envelope(
@@ -953,8 +941,7 @@ impl BrowserService {
     fn overlay_discarded(&self, mut session: BrowserSession) -> BrowserSession {
         let discarded = self
             .discarded_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .contains_key(&session.session_id);
         if discarded {
             session.discarded = Some(true);
@@ -967,8 +954,7 @@ impl BrowserService {
         self.sessions.get_session(session_id).await?;
         let prompts = self
             .pending_prompts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default();
@@ -984,10 +970,7 @@ impl BrowserService {
     ) -> BrowserResult<()> {
         self.sessions.get_session(session_id).await?;
         let prompt = {
-            let prompts = self
-                .pending_prompts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let prompts = self.pending_prompts.lock_or_recover();
             prompts
                 .get(session_id)
                 .and_then(|entries| {
@@ -1008,15 +991,11 @@ impl BrowserService {
                 prompt.kind,
             );
             self.site_permissions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .insert(key, request.accept);
         }
         {
-            let mut prompts = self
-                .pending_prompts
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut prompts = self.pending_prompts.lock_or_recover();
             if let Some(entries) = prompts.get_mut(session_id) {
                 entries.retain(|entry| entry.prompt_id != prompt_id);
                 if entries.is_empty() {
@@ -1044,19 +1023,12 @@ impl BrowserService {
         kind: braid_protocol::browser::BrowserPromptKind,
     ) -> Option<bool> {
         let key = site_permission_key(origin, permission, kind);
-        self.site_permissions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&key)
-            .copied()
+        self.site_permissions.lock_or_recover().get(&key).copied()
     }
 
     /// Mark whether a session is currently playing unmuted audio.
     pub fn set_audio_playing(&self, session_id: &str, playing: bool) {
-        let mut playing_set = self
-            .audio_playing_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut playing_set = self.audio_playing_sessions.lock_or_recover();
         if playing {
             playing_set.insert(session_id.to_owned());
         } else {
@@ -1066,10 +1038,7 @@ impl BrowserService {
 
     /// Mark whether a session currently holds unsaved form edits.
     pub fn set_unsaved_edits(&self, session_id: &str, unsaved: bool) {
-        let mut edits = self
-            .unsaved_edit_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut edits = self.unsaved_edit_sessions.lock_or_recover();
         if unsaved {
             edits.insert(session_id.to_owned());
         } else {
@@ -1083,26 +1052,21 @@ impl BrowserService {
             return;
         }
         self.subagent_step_console_errors
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(step_id.to_owned(), errors);
     }
 
     /// Recover console errors recorded for one subagent step.
     pub(crate) fn subagent_step_console_errors(&self, step_id: &str) -> Option<Vec<String>> {
         self.subagent_step_console_errors
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(step_id)
             .cloned()
     }
 
     /// Mark whether DevTools is currently attached to a session.
     pub fn set_devtools_attached(&self, session_id: &str, attached: bool) {
-        let mut sessions = self
-            .devtools_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut sessions = self.devtools_sessions.lock_or_recover();
         if attached {
             sessions.insert(session_id.to_owned());
         } else {
@@ -1112,8 +1076,7 @@ impl BrowserService {
 
     fn session_has_pending_prompt(&self, session_id: &str) -> bool {
         self.pending_prompts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .is_some_and(|prompts| !prompts.is_empty())
     }
@@ -1141,8 +1104,7 @@ impl BrowserService {
         for session in &sessions {
             let already_discarded = self
                 .discarded_sessions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .contains_key(&session.session_id);
             if !already_discarded
                 && !matches!(
@@ -1159,8 +1121,7 @@ impl BrowserService {
         for session in ordered {
             let already_discarded = self
                 .discarded_sessions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .contains_key(&session.session_id);
             if already_discarded
                 || matches!(
@@ -1179,18 +1140,15 @@ impl BrowserService {
             let audio_playing = !session.muted
                 && self
                     .audio_playing_sessions
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
+                    .lock_or_recover()
                     .contains(&session.session_id);
             let has_unsaved_edits = self
                 .unsaved_edit_sessions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .contains(&session.session_id);
             let devtools_attached = self
                 .devtools_sessions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .contains(&session.session_id);
             let active_tabs_in_space = active_counts.get(&session.space_id).copied().unwrap_or(0);
             let candidate = MemorySaverCandidate {
@@ -1211,13 +1169,10 @@ impl BrowserService {
                         tracing::debug!(%error, session_id = %session.session_id, "memory saver discard failed");
                         continue;
                     }
-                    self.discarded_sessions
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .insert(
-                            session.session_id.clone(),
-                            (session.url.clone(), session.title.clone()),
-                        );
+                    self.discarded_sessions.lock_or_recover().insert(
+                        session.session_id.clone(),
+                        (session.url.clone(), session.title.clone()),
+                    );
                     if let Some(count) = active_counts.get_mut(&session.space_id) {
                         *count = count.saturating_sub(1);
                     }
@@ -1241,11 +1196,7 @@ impl BrowserService {
     /// Restore a previously discarded session to its saved page.
     pub async fn restore_session(&self, session_id: &str) -> BrowserResult<BrowserSession> {
         let mut session = self.sessions.get_session(session_id).await?;
-        let saved = self
-            .discarded_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        let saved = self.discarded_sessions.lock_or_recover().remove(session_id);
         let Some((url, _title)) = saved else {
             return Ok(session);
         };
@@ -1282,27 +1233,16 @@ impl BrowserService {
             .sandbox
             .clear_uploads(session_id, "session_closed")
             .await;
-        self.last_snapshots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.last_snapshots.lock_or_recover().remove(session_id);
         self.clear_session_allowlist(session_id);
-        self.discarded_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
-        self.pending_prompts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.discarded_sessions.lock_or_recover().remove(session_id);
+        self.pending_prompts.lock_or_recover().remove(session_id);
         for set in [
             &self.audio_playing_sessions,
             &self.unsaved_edit_sessions,
             &self.devtools_sessions,
         ] {
-            set.lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(session_id);
+            set.lock_or_recover().remove(session_id);
         }
         if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
             self.publish(ServerEvent::BrowserSessionUpdated { session });
@@ -1989,8 +1929,7 @@ impl BrowserService {
             if request.include_diff
                 && let Some(previous) = self
                     .last_snapshots
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
+                    .lock_or_recover()
                     .get(session_id)
                     .cloned()
             {
@@ -2017,8 +1956,7 @@ impl BrowserService {
             snapshot.diff = None;
         }
         self.last_snapshots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned(), snapshot.clone());
         self.storage.insert_browser_snapshot(&snapshot).await?;
         if let Ok(Some(mut stored)) = self.storage.get_browser_session(session_id).await {
@@ -2308,8 +2246,7 @@ impl BrowserService {
             .and_then(|entry| entry.status);
         let snapshot_text = self
             .last_snapshots
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .map(|snapshot| snapshot.text_excerpt.clone())
             .unwrap_or_default();
@@ -3391,8 +3328,7 @@ impl BrowserService {
         }
         let guid = self
             .download_meta
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(download_id)
             .and_then(|meta| meta.guid.clone())
             .unwrap_or_else(|| download_id.to_owned());
@@ -3442,10 +3378,7 @@ impl BrowserService {
                 }
             }
         }
-        self.session_allowlist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
+        self.session_allowlist.lock_or_recover().clear();
         if let Ok(pending) = self.storage.list_pending_browser_approvals().await {
             for approval in pending {
                 if let Ok(resolved) = self
@@ -3475,10 +3408,11 @@ impl BrowserService {
         if origin.is_empty() {
             return;
         }
-        self.session_allowlist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert((session_id.to_owned(), origin, action_kind));
+        self.session_allowlist.lock_or_recover().insert((
+            session_id.to_owned(),
+            origin,
+            action_kind,
+        ));
     }
 
     fn is_session_allowed(
@@ -3491,16 +3425,16 @@ impl BrowserService {
         if origin.is_empty() {
             return false;
         }
-        self.session_allowlist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains(&(session_id.to_owned(), origin, action_kind))
+        self.session_allowlist.lock_or_recover().contains(&(
+            session_id.to_owned(),
+            origin,
+            action_kind,
+        ))
     }
 
     fn clear_session_allowlist(&self, session_id: &str) {
         self.session_allowlist
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .retain(|(sid, _, _)| sid != session_id);
     }
 
@@ -3527,8 +3461,7 @@ impl BrowserService {
             }
             let from_snapshot = self
                 .last_snapshots
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .get(session_id)
                 .and_then(|snapshot| {
                     snapshot
@@ -3689,9 +3622,7 @@ async fn handle_download_event(
                 sandbox_path
             };
             {
-                let mut meta = download_meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut meta = download_meta.lock_or_recover();
                 meta.insert(
                     download_id.clone(),
                     DownloadRuntimeMeta {
@@ -3743,9 +3674,7 @@ async fn handle_download_event(
             ..
         } => {
             {
-                let mut meta = download_meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut meta = download_meta.lock_or_recover();
                 let entry = meta.entry(download_id.clone()).or_default();
                 entry.received_bytes = Some(received_bytes);
                 if total_bytes.is_some() {
@@ -3764,13 +3693,7 @@ async fn handle_download_event(
                 download.status = BrowserDownloadStatus::Downloading;
                 download.size_bytes = received_bytes;
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
         DownloadEvent::DownloadCompleted {
@@ -3782,9 +3705,7 @@ async fn handle_download_event(
             ..
         } => {
             {
-                let mut meta = download_meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut meta = download_meta.lock_or_recover();
                 let entry = meta.entry(download_id.clone()).or_default();
                 entry.received_bytes = Some(byte_size);
                 if total_bytes.is_some() {
@@ -3810,22 +3731,14 @@ async fn handle_download_event(
                     download.sandbox_path = path;
                 }
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
         DownloadEvent::DownloadCanceled {
             download_id, guid, ..
         } => {
             if !guid.is_empty() {
-                let mut meta = download_meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut meta = download_meta.lock_or_recover();
                 meta.entry(download_id.clone()).or_default().guid = Some(guid);
             }
             if let Ok(Some(mut download)) = storage.get_browser_download(&download_id).await
@@ -3836,13 +3749,7 @@ async fn handle_download_event(
             {
                 download.status = BrowserDownloadStatus::Cancelled;
                 download.updated_at = now;
-                if let Ok(saved) = storage.update_browser_download(&download).await {
-                    let enriched = apply_download_meta(saved, download_meta);
-                    publish_event_slot(
-                        event_bus,
-                        ServerEvent::BrowserDownloadUpdated { download: enriched },
-                    );
-                }
+                update_and_publish_download(storage, download_meta, event_bus, download).await;
             }
         }
     }

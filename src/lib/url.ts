@@ -13,3 +13,18 @@ export function isHttpUrl(raw: string): boolean {
     return false;
   }
 }
+
+/** True for empty URLs and the blank browser start page. */
+export function isBlankBrowserUrl(url: string | null | undefined): boolean {
+  const trimmed = (url ?? "").trim().toLowerCase();
+  return trimmed === "" || trimmed === "about:blank";
+}
+
+/** Host portion of a URL, falling back to the original value when unparsable. */
+export function urlHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}

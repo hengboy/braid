@@ -322,36 +322,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_workspace_reopen_command(&mut transaction, &project_id, &workspace_id, now)
@@ -472,36 +447,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_workspace_merge(
@@ -808,36 +758,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_workspace_finish(&mut transaction, &project_id, &workspace_id, now)
@@ -1104,36 +1029,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_workspace_clean(&mut transaction, &project_id, &workspace_id, force, now)
@@ -1357,36 +1257,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_checkpoint_restore(
@@ -1778,36 +1653,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_checkpoint_undo(&mut transaction, &thread_id, now)
@@ -2463,36 +2313,11 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
-        match self.receipt_response(&command_id).await {
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        }
-        if self.command_in_flight(&command_id) {
-            let _ = reply.send(Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidState,
-                    message: "the command is still being applied".to_owned(),
-                    detail: None,
-                }),
-            }));
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
-        }
-        let mut transaction = match self.storage.begin_write().await {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
         };
         let preflight = match self
             .preflight_workspace_setup_retry(&mut transaction, &project_id, &workspace_id, now)

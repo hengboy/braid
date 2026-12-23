@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fixed browser E2E runner: one isolated sandbox, one real host, 14 suites and
+// Fixed browser E2E runner: one isolated sandbox, one real host, 15 suites and
 // one versioned JSON/HTML report.
 
 import { spawnSync } from "node:child_process";
@@ -486,8 +486,7 @@ async function main() {
     report.run.status = "failed";
     report.run.error = String(runError.stack ?? runError);
   }
-  const problems = assertReport(report);
-  void problems;
+  assertReport(report);
   const missingShots = missingScreenshotFiles(report, reportDir);
   if (missingShots.length > 0) {
     console.error(`Missing screenshots: ${missingShots.join(", ")}`);

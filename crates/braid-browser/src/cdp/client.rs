@@ -1,5 +1,6 @@
 //! Thin asynchronous Chromium DevTools Protocol client.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -207,12 +208,7 @@ impl<T: CdpTransport + 'static> CdpClient<T> {
     pub async fn close(&self) -> BrowserResult<()> {
         let close_result = self.transport.close().await;
         self.fail_pending("CDP connection closed");
-        if let Some(task) = self
-            .reader_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+        if let Some(task) = self.reader_task.lock_or_recover().take() {
             task.abort();
         }
         self.started.store(false, Ordering::Release);
@@ -233,18 +229,13 @@ impl<T: CdpTransport + 'static> CdpClient<T> {
         let task = handle.spawn(async move {
             reader_loop(transport, pending, events).await;
         });
-        *self
-            .reader_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+        *self.reader_task.lock_or_recover() = Some(task);
     }
 
     fn lock_pending(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.pending.lock_or_recover()
     }
 
     fn fail_pending(&self, message: &str) {
@@ -286,9 +277,7 @@ async fn reader_loop<T: CdpTransport + 'static>(
         };
         if let Some(id) = response.id {
             let sender = {
-                let mut pending = pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut pending = pending.lock_or_recover();
                 pending.remove(&id)
             };
             if let Some(sender) = sender {
@@ -303,9 +292,7 @@ async fn reader_loop<T: CdpTransport + 'static>(
         }
     }
     let drained: Vec<_> = {
-        let mut pending = pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pending = pending.lock_or_recover();
         pending.drain().map(|(_, sender)| sender).collect()
     };
     for sender in drained {

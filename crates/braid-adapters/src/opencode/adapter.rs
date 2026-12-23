@@ -14,19 +14,20 @@
 //! resumed session keeps its server; `close_session` only releases its session state, the idle
 //! reaper stops an unused server and dropping the adapter terminates it.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::provider_message::sanitize_provider_message;
 use async_trait::async_trait;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
     SteerInput, TurnContext, TurnHandle, UserInputAnswers, WaitOutcome,
 };
-use braid_core::redaction::redact;
 use braid_core::runtime::background_tasks;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
@@ -65,22 +66,6 @@ const ATTACHED_URL_ENV: &str = "OPENCODE_SERVER_URL";
 
 /// Environment variable holding that server's password.
 const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
-
-/// Maximum UTF-8 byte length of a provider-supplied message emitted by this adapter.
-const MAX_PROVIDER_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Masks credentials and bounds the length of a provider-supplied message before it is emitted.
-fn sanitize_provider_message(message: &str) -> String {
-    let redacted = redact(message);
-    if redacted.len() <= MAX_PROVIDER_MESSAGE_BYTES {
-        return redacted;
-    }
-    let mut end = MAX_PROVIDER_MESSAGE_BYTES;
-    while !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    redacted[..end].to_owned()
-}
 
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
@@ -851,10 +836,7 @@ struct TurnRuntime {
 
 impl TurnRuntime {
     fn record_streamed(&self, text: &str) {
-        let mut streamed = self
-            .streamed_text
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut streamed = self.streamed_text.lock_or_recover();
         let remaining = MAX_STREAMED_TEXT_BYTES.saturating_sub(streamed.len());
         if remaining == 0 {
             return;
@@ -872,42 +854,25 @@ impl TurnRuntime {
 
     /// Consumes the streamed prefix once, so the recovered answer compares against it only once.
     fn streamed(&self) -> String {
-        std::mem::take(
-            &mut *self
-                .streamed_text
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        )
+        std::mem::take(&mut *self.streamed_text.lock_or_recover())
     }
 
     /// Releases the streamed prefix once the turn no longer needs it for reconciliation.
     fn clear_streamed(&self) {
-        *self
-            .streamed_text
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = String::new();
+        *self.streamed_text.lock_or_recover() = String::new();
     }
 
     fn record_usage(&self, usage: &Option<TurnUsage>) {
-        *self
-            .last_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = usage.clone();
+        *self.last_usage.lock_or_recover() = usage.clone();
     }
 
     fn last_usage(&self) -> Option<TurnUsage> {
-        self.last_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        self.last_usage.lock_or_recover().clone()
     }
 
     /// Adds one model step's usage to this turn's accumulated total.
     fn accumulate_step_usage(&self, usage: TurnUsage) {
-        let mut total = self
-            .step_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut total = self.step_usage.lock_or_recover();
         match total.as_mut() {
             Some(existing) => {
                 existing.input_tokens = existing.input_tokens.saturating_add(usage.input_tokens);
@@ -931,30 +896,21 @@ impl TurnRuntime {
     }
 
     fn step_started(&self, at: u64) {
-        *self
-            .step_clock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = StepClock {
+        *self.step_clock.lock_or_recover() = StepClock {
             started_at: Some(at),
             streamed_at: None,
         };
     }
 
     fn step_streamed(&self, at: u64) {
-        let mut clock = self
-            .step_clock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut clock = self.step_clock.lock_or_recover();
         if clock.started_at.is_some() {
             clock.streamed_at = Some(at);
         }
     }
 
     fn finish_step(&self, mut usage: TurnUsage, ended_at: Option<u64>) {
-        let mut clock = self
-            .step_clock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut clock = self.step_clock.lock_or_recover();
         usage.generation_ms = match (clock.started_at, clock.streamed_at.or(ended_at)) {
             (Some(started), Some(ended)) if ended >= started => Some(ended - started),
             _ => None,
@@ -967,26 +923,21 @@ impl TurnRuntime {
     /// Usage reported for this turn: durable step totals first, then the ephemeral session delta.
     fn turn_usage(&self) -> Option<TurnUsage> {
         self.step_usage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .clone()
             .or_else(|| self.last_usage())
     }
 
     fn record_session_usage(&self, session_id: &str, cumulative: TurnUsage) {
         self.session_usages
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned(), cumulative);
     }
 
     /// Converts a cumulative session usage frame into the delta generated by this turn, resetting
     /// the baseline when the server counter restarted below it.
     fn turn_usage_delta(&self, cumulative: &TurnUsage) -> TurnUsage {
-        let mut baseline = self
-            .usage_baseline
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut baseline = self.usage_baseline.lock_or_recover();
         if cumulative.total_tokens < baseline.total_tokens {
             *baseline = TurnUsage::default();
         }
@@ -996,16 +947,14 @@ impl TurnRuntime {
     /// Records the ordered fields of a form so its reply can map answers back to them.
     fn record_form(&self, form_id: &str, fields: Vec<protocol::FormField>) {
         self.form_fields
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(form_id.to_owned(), fields);
     }
 
     /// Returns the recorded fields of one form, empty when it was never observed.
     fn form_fields(&self, form_id: &str) -> Vec<protocol::FormField> {
         self.form_fields
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(form_id)
             .cloned()
             .unwrap_or_default()
@@ -1013,19 +962,13 @@ impl TurnRuntime {
 
     /// Runs one action against the turn's child-session bookkeeping.
     fn subagents<T>(&self, action: impl FnOnce(&mut SubagentTracker) -> T) -> T {
-        let mut tracker = self
-            .subagents
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut tracker = self.subagents.lock_or_recover();
         action(&mut tracker)
     }
 
     /// Records one background job status change of this session.
     fn record_job(&self, job_id: &str, running: bool) {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut jobs = self.jobs.lock_or_recover();
         if running {
             jobs.insert(job_id.to_owned());
         } else {
@@ -1039,11 +982,7 @@ impl TurnRuntime {
 
     /// Whether a background job that will wake this session with its result is still running.
     fn has_live_jobs(&self) -> bool {
-        !self
-            .jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_empty()
+        !self.jobs.lock_or_recover().is_empty()
     }
 
     /// Marks that this turn's single terminal event (`TurnCompleted` or failure) was published and
@@ -1061,26 +1000,21 @@ impl TurnRuntime {
     /// Binds a raised approval to the provider session that owns it.
     fn record_approval_session(&self, request_id: &str, session: &str) {
         self.approval_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(request_id.to_owned(), session.to_owned());
     }
 
     /// Returns the provider session bound to one raised approval, without consuming it.
     fn approval_session(&self, request_id: &str) -> Option<String> {
         self.approval_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(request_id)
             .cloned()
     }
 
     /// Consumes the provider session bound to one raised approval.
     fn take_approval_session(&self, request_id: &str) -> Option<String> {
-        self.approval_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(request_id)
+        self.approval_sessions.lock_or_recover().remove(request_id)
     }
 
     /// Marks that the parent's execution finished while a child session or job was still live.
@@ -1102,12 +1036,7 @@ impl TurnRuntime {
     /// Invalidates the pending grace task, if any, so it can never complete a progressed turn.
     fn disarm_wake_grace(&self) {
         self.wake_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(handle) = self
-            .wake_grace
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.wake_grace.lock_or_recover().take() {
             handle.abort();
         }
     }
@@ -1119,18 +1048,12 @@ impl TurnRuntime {
 
     /// Records that a frame owned by this turn (its parent or a child session) was seen.
     fn touch_own(&self) {
-        *self
-            .last_own_frame
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_own_frame.lock_or_recover() = Instant::now();
     }
 
     /// Time since the last frame of this turn, ignoring foreign sessions on the shared stream.
     fn own_idle_for(&self) -> Duration {
-        self.last_own_frame
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .elapsed()
+        self.last_own_frame.lock_or_recover().elapsed()
     }
 
     /// Synchronizes the live-child wait lease and wait events with current child liveness.
@@ -1148,10 +1071,7 @@ impl TurnRuntime {
         let summary = format!("Waiting for {count} subagent(s)");
         let mut lease = None;
         let event = {
-            let mut active = self
-                .wait
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut active = self.wait.lock_or_recover();
             match active.as_mut() {
                 Some(wait) => {
                     if wait.summary == summary && wait.references == references {
@@ -1200,11 +1120,7 @@ impl TurnRuntime {
 
     /// Ends the active wait, releases its watchdog lease and publishes `WaitEnded`.
     async fn end_wait(&self, outcome: WaitOutcome, tx: &mpsc::Sender<NormalizedAgentEvent>) {
-        let active = self
-            .wait
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let active = self.wait.lock_or_recover().take();
         if let Some(wait) = active {
             self.monitor.set_wait_lease(None);
             let _ = tx
@@ -1258,8 +1174,7 @@ impl TurnRuntime {
         });
         let previous = self
             .wake_grace
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .replace(handle.abort_handle());
         if let Some(previous) = previous {
             previous.abort();
@@ -1305,10 +1220,7 @@ struct TurnTable {
 
 impl TurnTable {
     fn insert(&self, turn_id: String, runtime: Arc<TurnRuntime>) {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         Self::prune_locked(&mut turns);
         if turns.len() >= MAX_TRACKED_TURNS {
             Self::evict_one(&mut turns, Some(turn_id.as_str()));
@@ -1324,10 +1236,7 @@ impl TurnTable {
     }
 
     fn get(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         Self::prune_locked(&mut turns);
         let entry = turns.get_mut(turn_id)?;
         entry.last_used = Instant::now();
@@ -1336,17 +1245,13 @@ impl TurnTable {
 
     fn remove(&self, turn_id: &str) -> Option<Arc<TurnRuntime>> {
         self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(turn_id)
             .map(|entry| entry.runtime)
     }
 
     fn clear(&self) {
-        self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
+        self.turns.lock_or_recover().clear();
     }
 
     /// Drops completed turns past their grace window and enforces the hard capacity cap.
@@ -1380,18 +1285,14 @@ impl TurnTable {
     /// An empty table is idle: no turn holds the shared server open, so the reaper may stop it.
     fn all_idle(&self, idle: Duration) -> bool {
         self.turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .values()
             .all(|entry| entry.runtime.monitor.idle_wait(idle) == Some(Duration::ZERO))
     }
 
     /// Whether any tracked turn is still live (not finished or cancelled).
     fn has_live_turns(&self) -> bool {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         Self::prune_locked(&mut turns);
         turns
             .values()
@@ -1400,10 +1301,7 @@ impl TurnTable {
 
     /// Removes and returns the turns bound to one provider session.
     fn take_session(&self, session: &str) -> Vec<Arc<TurnRuntime>> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut turns = self.turns.lock_or_recover();
         let ids: Vec<String> = turns
             .iter()
             .filter(|(_, entry)| entry.runtime.session.as_deref() == Some(session))
@@ -1704,10 +1602,7 @@ impl OpenCodeAdapter {
     ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
         if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
-            *self
-                .last_used
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+            *self.last_used.lock_or_recover() = Instant::now();
             return Ok(server.endpoint.clone());
         }
         let server = self.spawn_managed(cwd, env, access).await?;
@@ -1733,10 +1628,7 @@ impl OpenCodeAdapter {
         }
         let managed = self.managed.lock().await;
         let server = managed.get(MANAGED_SERVER_KEY)?;
-        *self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_used.lock_or_recover() = Instant::now();
         Some(server.endpoint.clone())
     }
 
@@ -1835,10 +1727,7 @@ impl OpenCodeAdapter {
         let (process, io) = ManagedProcess::spawn(&program, &args, cwd, &env)?;
         // A freshly spawned server counts as just used before it announces, so a reaper that acquires
         // the managed lock while this spawn is still waiting cannot terminate it.
-        *self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_used.lock_or_recover() = Instant::now();
         process::spawn_stderr_drain(io.stderr, "opencode", None);
         let mut stdout = io.stdout;
         let mut url = None;
@@ -1904,10 +1793,7 @@ impl OpenCodeAdapter {
             }
         }
         // A freshly spawned server counts as just used, so the reaper gives it a full idle window.
-        *self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_used.lock_or_recover() = Instant::now();
         Ok(Arc::new(ManagedServer {
             endpoint: Arc::new(ServerEndpoint {
                 base_url,
@@ -2079,16 +1965,12 @@ impl OpenCodeAdapter {
 
     fn record_session_setup(&self, session_id: &str, setup: SessionSetup) {
         self.session_setups
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned(), setup);
     }
 
     fn forget_session_setup(&self, session_id: &str) {
-        self.session_setups
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.session_setups.lock_or_recover().remove(session_id);
     }
 
     /// Brings an existing session's permission and model state to the turn's request.
@@ -2103,8 +1985,7 @@ impl OpenCodeAdapter {
     ) -> Result<(), AdapterError> {
         let cached = self
             .session_setups
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned();
         if cached.as_ref() == Some(desired) {
@@ -2151,16 +2032,12 @@ impl OpenCodeAdapter {
 
     fn mark_pending_interrupt(&self, session_id: &str) {
         self.pending_interrupts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session_id.to_owned());
     }
 
     fn take_pending_interrupt(&self, session_id: &str) -> bool {
-        self.pending_interrupts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id)
+        self.pending_interrupts.lock_or_recover().remove(session_id)
     }
 
     /// Posts the turn's message as the structured invocation OpenCode understands.
@@ -2284,10 +2161,7 @@ impl OpenCodeAdapter {
             return Err(error);
         }
         let (target_live, sibling_live) = {
-            let jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let jobs = self.jobs.lock_or_recover();
             let target_live = jobs.iter().any(|(job_id, tracking)| {
                 job_id == task_id && tracking.live && same_endpoint(&tracking.endpoint, endpoint)
             });
@@ -2314,10 +2188,7 @@ impl OpenCodeAdapter {
         };
         drop(managed);
         let removed: Vec<(String, JobTracking)> = {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut jobs = self.jobs.lock_or_recover();
             let ids: Vec<String> = jobs
                 .iter()
                 .filter(|(_, tracking)| same_endpoint(&tracking.endpoint, &server.endpoint))
@@ -2339,8 +2210,7 @@ impl OpenCodeAdapter {
     /// Whether the adapter job registry still tracks a live provider background job.
     fn has_live_background_jobs(&self) -> bool {
         self.jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .values()
             .any(|tracking| tracking.live)
     }
@@ -2349,10 +2219,7 @@ impl OpenCodeAdapter {
     /// runtime's live job set, without touching other turns' or sessions' jobs.
     fn clear_turn_jobs(&self, turn_id: &str) {
         let removed: Vec<(String, JobTracking)> = {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut jobs = self.jobs.lock_or_recover();
             let ids: Vec<String> = jobs
                 .iter()
                 .filter(|(_, tracking)| tracking.owner_turn_id == turn_id)
@@ -2372,8 +2239,7 @@ impl OpenCodeAdapter {
     /// Live provider jobs owned by one session, captured before the registry entries are dropped.
     fn live_jobs_for_session(&self, session_id: &str) -> Vec<(String, Arc<ServerEndpoint>)> {
         self.jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .iter()
             .filter(|(_, tracking)| tracking.session_id == session_id && tracking.live)
             .map(|(job_id, tracking)| (job_id.clone(), Arc::clone(&tracking.endpoint)))
@@ -2383,8 +2249,7 @@ impl OpenCodeAdapter {
     /// Live provider jobs owned by one turn, captured before the registry entries are dropped.
     fn live_jobs_for_turn(&self, turn_id: &str) -> Vec<(String, Arc<ServerEndpoint>)> {
         self.jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .iter()
             .filter(|(_, tracking)| tracking.owner_turn_id == turn_id && tracking.live)
             .map(|(job_id, tracking)| (job_id.clone(), Arc::clone(&tracking.endpoint)))
@@ -2432,8 +2297,7 @@ impl OpenCodeAdapter {
     ) -> TurnRuntime {
         let usage_baseline = self
             .session_usages
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(&session_id)
             .cloned()
             .unwrap_or_default();
@@ -2472,11 +2336,7 @@ impl OpenCodeAdapter {
     }
 
     fn has_pending_wakes(&self) -> bool {
-        !self
-            .wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_empty()
+        !self.wake_pending.lock_or_recover().is_empty()
     }
 }
 
@@ -2733,10 +2593,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             tx: tx.clone(),
         };
         let handle = tokio::spawn(reader.run(stream));
-        *runtime
-            .abort
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(handle.abort_handle());
+        *runtime.abort.lock_or_recover() = Some(handle.abort_handle());
         spawn_turn_watchdog(
             runtime.clone(),
             self.watchdog,
@@ -2759,8 +2616,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     ) -> Result<TurnHandle, AdapterError> {
         let slot = self
             .wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .remove(wake_key)
             .ok_or_else(|| {
                 AdapterError::Internal(format!("opencode wake `{wake_key}` is no longer pending"))
@@ -2788,16 +2644,8 @@ impl ProviderAdapter for OpenCodeAdapter {
             Arc::clone(&old_runtime.endpoint),
             session_id.clone(),
         ));
-        if let Some(abort) = old_runtime
-            .abort
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-        {
-            *runtime
-                .abort
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(abort);
+        if let Some(abort) = old_runtime.abort.lock_or_recover().clone() {
+            *runtime.abort.lock_or_recover() = Some(abort);
         }
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         spawn_turn_watchdog(
@@ -2836,11 +2684,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     }
 
     async fn cancel_wake(&self, wake_key: &str) -> Result<(), AdapterError> {
-        let slot = self
-            .wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(wake_key);
+        let slot = self.wake_pending.lock_or_recover().remove(wake_key);
         if let Some(slot) = slot
             && let Some(runtime) = slot.source_runtime.upgrade()
         {
@@ -2868,30 +2712,21 @@ impl ProviderAdapter for OpenCodeAdapter {
     async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
         // Keep the shared server alive until the interrupt below is posted: removing the runtime
         // first empties the turn table, and the reaper must not terminate the server mid-interrupt.
-        *self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_used.lock_or_recover() = Instant::now();
         let live_jobs = self.live_jobs_for_turn(&handle.turn_id);
         let Some(runtime) = self.turns.remove(&handle.turn_id) else {
             // A completed turn can be pruned while its detached job watcher still holds the
             // runtime; cancel that watcher too so it stops consuming frames for the turn.
             let runtimes: Vec<Arc<TurnRuntime>> = self
                 .jobs
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
+                .lock_or_recover()
                 .values()
                 .filter(|tracking| tracking.owner_turn_id == handle.turn_id)
                 .filter_map(|tracking| tracking.runtime.upgrade())
                 .collect();
             for runtime in runtimes {
                 runtime.monitor.cancel();
-                if let Some(abort) = runtime
-                    .abort
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take()
-                {
+                if let Some(abort) = runtime.abort.lock_or_recover().take() {
                     abort.abort();
                 }
             }
@@ -2901,12 +2736,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         };
         let child_ids = runtime.subagents(|tracker| tracker.live_child_ids());
         runtime.monitor.cancel();
-        if let Some(abort) = runtime
-            .abort
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
-        {
+        if let Some(abort) = runtime.abort.lock_or_recover().take() {
             abort.abort();
         }
         self.cancel_live_jobs(live_jobs).await;
@@ -3004,11 +2834,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     fn can_cancel_background_task(&self, task: &BackgroundTaskSummary) -> bool {
         task.status == BackgroundTaskStatus::Running
             && (task.source == BackgroundTaskSource::ProviderJob
-                || self
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .contains_key(&task.task_id))
+                || self.jobs.lock_or_recover().contains_key(&task.task_id))
     }
 
     async fn cancel_background_task(
@@ -3020,8 +2846,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         // no observed job frame still resolves through its runtime for existing callers.
         let tracked_endpoint = self
             .jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(task_id)
             .map(|tracking| Arc::clone(&tracking.endpoint));
         let endpoint = match tracked_endpoint {
@@ -3053,11 +2878,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         .await;
         match cancelled {
             Ok(Ok(_)) => {
-                let removed = self
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .remove(task_id);
+                let removed = self.jobs.lock_or_recover().remove(task_id);
                 if let Some(tracking) = removed
                     && let Some(runtime) = tracking.runtime.upgrade()
                 {
@@ -3192,10 +3013,7 @@ impl ProviderAdapter for OpenCodeAdapter {
     async fn close_session(&self, session_id: &str) -> Result<(), AdapterError> {
         self.take_pending_interrupt(session_id);
         self.forget_session_setup(session_id);
-        self.session_usages
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.session_usages.lock_or_recover().remove(session_id);
         // A service job can outlive its owning completed turn; stop its live provider jobs before
         // dropping the tracking so deleting or archiving the thread does not leak the process.
         let live_jobs = self.live_jobs_for_session(session_id);
@@ -3203,21 +3021,14 @@ impl ProviderAdapter for OpenCodeAdapter {
         // Its watcher is aborted above, so drop every registry entry of the closed session rather
         // than leaving live tombstones that block the reaper forever. Other sessions' jobs stay.
         self.jobs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .retain(|_, tracking| tracking.session_id != session_id);
         self.wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .retain(|_, slot| slot.session_id != session_id);
         for runtime in self.turns.take_session(session_id) {
             runtime.monitor.cancel();
-            if let Some(abort) = runtime
-                .abort
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-            {
+            if let Some(abort) = runtime.abort.lock_or_recover().take() {
                 abort.abort();
             }
         }
@@ -3304,12 +3115,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         if !self.turns.all_idle(self.idle_reap) {
             return;
         }
-        let idle_elapsed = self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .elapsed()
-            >= self.idle_reap;
+        let idle_elapsed = self.last_used.lock_or_recover().elapsed() >= self.idle_reap;
         if !idle_elapsed {
             return;
         }
@@ -3319,12 +3125,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         if self.has_live_background_jobs() || self.has_pending_wakes() {
             return;
         }
-        let idle_elapsed = self
-            .last_used
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .elapsed()
-            >= self.idle_reap;
+        let idle_elapsed = self.last_used.lock_or_recover().elapsed() >= self.idle_reap;
         if !idle_elapsed {
             return;
         }
@@ -3640,18 +3441,14 @@ impl TurnReader {
         let serial = self.runtime.wake_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let wake_key = format!("{}:{}:{}", session_id, self.runtime.turn_id, serial);
         let (attach_tx, attach_rx) = oneshot::channel();
-        self.runtime
-            .wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(
-                wake_key.clone(),
-                PendingWakeSlot {
-                    session_id: session_id.clone(),
-                    source_runtime: Arc::downgrade(&self.runtime),
-                    attach_tx,
-                },
-            );
+        self.runtime.wake_pending.lock_or_recover().insert(
+            wake_key.clone(),
+            PendingWakeSlot {
+                session_id: session_id.clone(),
+                source_runtime: Arc::downgrade(&self.runtime),
+                attach_tx,
+            },
+        );
         if self
             .tx
             .send(NormalizedAgentEvent::WakeRequested {
@@ -3694,12 +3491,7 @@ impl TurnReader {
                     continue;
                 };
                 if let Some(job) = protocol::job_update(&frame, &self.session_id) {
-                    let old_job = self
-                        .runtime
-                        .jobs
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .contains(&job.job_id);
+                    let old_job = self.runtime.jobs.lock_or_recover().contains(&job.job_id);
                     if old_job {
                         apply_job_update(&self.runtime, &self.session_id, job, &self.tx, true)
                             .await;
@@ -3761,11 +3553,7 @@ impl TurnReader {
     }
 
     fn discard_pending_wake(&self, wake_key: &str) {
-        self.runtime
-            .wake_pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(wake_key);
+        self.runtime.wake_pending.lock_or_recover().remove(wake_key);
     }
 
     /// Publishes the buffered child text batch, if one is pending.
@@ -3819,20 +3607,11 @@ async fn flush_subagent_text(text: &mut TextBuffer, tx: &mpsc::Sender<Normalized
 /// Emits a failed terminal update for every still-live job of a turn whose SSE stream closed before
 /// the provider reported those jobs' terminal states, and clears them from runtime and registry.
 async fn converge_live_jobs(runtime: &TurnRuntime, tx: &mpsc::Sender<NormalizedAgentEvent>) {
-    let ids: Vec<String> = runtime
-        .jobs
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .iter()
-        .cloned()
-        .collect();
+    let ids: Vec<String> = runtime.jobs.lock_or_recover().iter().cloned().collect();
     for job_id in ids {
         runtime.record_job(&job_id, false);
         {
-            let mut registry = runtime
-                .job_registry
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut registry = runtime.job_registry.lock_or_recover();
             if let Some(tracking) = registry.get_mut(&job_id)
                 && tracking.owner_turn_id == runtime.turn_id
             {
@@ -3869,10 +3648,7 @@ async fn apply_job_update(
 ) {
     let running = job.status == BackgroundTaskStatus::Running;
     let owned = {
-        let mut registry = runtime
-            .job_registry
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut registry = runtime.job_registry.lock_or_recover();
         match registry.get_mut(&job.job_id) {
             Some(tracking) => {
                 if tracking.owner_turn_id != runtime.turn_id {
@@ -4483,12 +4259,7 @@ fn spawn_turn_watchdog(
                 // Keep the reader alive so its detached watcher can observe the live jobs; it
                 // wakes through `completion_notify` and stops reading turn frames.
                 runtime.mark_completed();
-            } else if let Some(abort) = runtime
-                .abort
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-            {
+            } else if let Some(abort) = runtime.abort.lock_or_recover().take() {
                 abort.abort();
             }
             if let Some(session) = runtime.session.clone()
@@ -4503,10 +4274,7 @@ fn spawn_turn_watchdog(
             {
                 // The interrupt's own trailing frame may reach the next turn's stream, so the
                 // session is remembered exactly as an operator cancel remembers it.
-                pending_interrupts
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .insert(session);
+                pending_interrupts.lock_or_recover().insert(session);
             }
             return;
         }
@@ -4678,6 +4446,7 @@ fn normalize_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
 
     #[test]
     fn silence_is_ignored_while_a_child_session_is_live() {
@@ -4796,21 +4565,13 @@ mod tests {
             runtime.monitor.finish();
             table.insert(format!("turn-{index}"), runtime);
         }
-        let len = table
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len();
+        let len = table.turns.lock_or_recover().len();
         assert!(len <= MAX_TRACKED_TURNS);
         assert!(table.get("turn-0").is_none());
         assert!(table.get("turn-199").is_some());
 
         table.clear();
-        let len = table
-            .turns
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len();
+        let len = table.turns.lock_or_recover().len();
         assert_eq!(len, 0);
     }
 

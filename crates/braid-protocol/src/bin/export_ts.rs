@@ -9,117 +9,13 @@ use std::path::{Path, PathBuf};
 
 use ts_rs::{Config, TS};
 
-use braid_protocol::browser::{
-    AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionEffects, BrowserActionKind, BrowserActionPermission, BrowserActionResult,
-    BrowserAppearanceMode, BrowserAppearanceRequest, BrowserApproval, BrowserApprovalActionKind,
-    BrowserApprovalRespondRequest, BrowserApprovalResponse, BrowserApprovalStatus,
-    BrowserApprovalsResponse, BrowserAuditResponse, BrowserAuthNotice, BrowserAuthNoticeKind,
-    BrowserCapabilities, BrowserCapabilitiesResponse, BrowserClearCookiesRequest,
-    BrowserConsoleEntry, BrowserConsoleLevel, BrowserCookieImportRequest,
-    BrowserCookieImportResponse, BrowserCookieInput, BrowserDisplayMode, BrowserDownload,
-    BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
-    BrowserDownloadsResponse, BrowserErrorCode, BrowserExtensionEntry, BrowserExtensionsResponse,
-    BrowserFindRequest, BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
-    BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserGrabResponse,
-    BrowserHistoryResponse, BrowserHostFacts, BrowserIdentityRequest, BrowserInputEvent,
-    BrowserLeaseResponse, BrowserLocalServerEntry, BrowserLocalServersResponse,
-    BrowserMemorySaverConfig, BrowserMuteRequest, BrowserNavigateResponse, BrowserNavigationError,
-    BrowserNavigationErrorKind, BrowserNetworkEntry, BrowserNetworkResponse, BrowserPagePrompt,
-    BrowserPasswordSummary, BrowserPasswordsResponse, BrowserPolicy, BrowserPrepareRuntimeRequest,
-    BrowserProfileScope, BrowserPromptKind, BrowserPromptRespondRequest, BrowserPromptsResponse,
-    BrowserReleaseControlRequest, BrowserRuntimeInstallStatus, BrowserRuntimeStatus,
-    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionResponse, BrowserSessionStatus, BrowserSessionsResponse,
-    BrowserSnapshot, BrowserSnapshotDiff, BrowserSnapshotFormat, BrowserSnapshotNode,
-    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpace, BrowserSpaceResponse,
-    BrowserSpaceStatus, BrowserSpacesResponse, BrowserSubagentAction,
-    BrowserSubagentDetailResponse, BrowserSubagentHostFacts, BrowserSubagentMessageRequest,
-    BrowserSubagentRun, BrowserSubagentRunResponse, BrowserSubagentRunsResponse,
-    BrowserSubagentStatus, BrowserSubagentStep, BrowserTakeoverRequest, BrowserUploadStageRequest,
-    BrowserUploadStagedFile, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
-    BrowserUploadsResponse, BrowserUserAgentMode, BrowserViewportRequest, BrowserVisitEntry,
-    BrowserVisitsResponse, BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest,
-    BrowserZoomResponse, ClearBrowserVisitsRequest, ClientToHost, ControlLease,
-    CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind, LeaseStatus,
-    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    ReloadBrowserRequest, RestoreBrowserVisitsRequest, RevealBrowserPasswordResponse,
-    SaveBrowserPasswordRequest, StartBrowserSubagentRequest, ToggleBrowserExtensionRequest,
-    TrustLocalCertificateRequest, UpdateBrowserPolicyRequest, UrlPolicyRule,
-};
-use braid_protocol::collab::{
-    CollabIsolationMode, CollabItemKind, CollabPermissionPolicy, CollabPolicy, CollabRoleProfile,
-    CollabRoleScopeKind, CollabRoleUpsertInput, CollabRunItem, CollabRunStatus, CollabRunSummary,
-    CollabTaskPacket, CollabTriggerSource, CollabVerdict, CollabWorktreeMergeState,
-};
-use braid_protocol::domain::{
-    ActionApproval, ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus,
-    Activity, ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome,
-    ApprovalRequest, ApprovalStatus, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
-    BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, CheckpointKind,
-    CheckpointRecord, CheckpointRestoreResult, CheckpointUndoResult, ContextCompactionPayload,
-    DeliveryIntent, DispatchMode, InteractionMode, MergeConflict, PermissionMode, Project,
-    PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult, QuickActionCommand,
-    QuickActionRunResult, QuickActionSummary, QuickActionTrustStatus, RestoreMode, ReviewNote,
-    ReviewNoteSide, ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem,
-    SubagentItemKind, SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus,
-    ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata,
-    ToolFileChange, ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus,
-    ToolWebMetadata, ToolWebResult, TrustWarning, Turn, TurnItem, TurnItemKind, TurnOrigin,
-    TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage, Workspace,
-    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
-    WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus,
-    WorktreeBootstrapSkipped, WorktreeRisk, WorktreeSetupAction, WorktreeSetupPayload,
-    WorktreeSetupStartup, WorktreeSetupStatus,
-};
+use braid_protocol::browser::*;
+use braid_protocol::collab::*;
+use braid_protocol::domain::*;
 use braid_protocol::error::ErrorCode;
-use braid_protocol::host::{
-    HostCapabilities, HostDescriptor, HostKind, ModelDescriptor, ProviderCapabilities,
-    ProviderHealth, ProviderHealthStatus, ProviderSummary,
-};
-use braid_protocol::http::{
-    AgentExtensionEntry, AgentExtensionKind, AgentExtensionList, AgentExtensionSource,
-    ArchivedSessionCleanupItem, ArchivedSessionCleanupResponse, ArchivedSessionCleanupRules,
-    AttachmentInfo, AttachmentsResponse, AuthTokenInfo, AuthTokensResponse, BraidSkillTarget,
-    CheckpointsResponse, CliControlStatus, CommitMessageRequest, CommitMessageResponse,
-    CreateProjectRequest, CreateRemoteHostRequest, DiagnosticsBundle, DiagnosticsRuntimeSummary,
-    DiffFilePatch, DiffFileSummary, ErrorBody, FileSearchEntry, FileSearchResponse,
-    ForgeAnalysisRunner, FsListEntry, FsListEntryKind, FsListResponse, HealthResponse,
-    InitProjectRequest, IssueSummary, LogoutResponse, MergePullRequestResponse, NetworkProxyStatus,
-    OpenPreviewRequest, OpenPreviewResponse, PaginatedDiffResponse, PairRequest, PairResponse,
-    PrereviewRequest, PrereviewResponse, PrereviewResult, ProjectBranch, ProjectBranchesResponse,
-    ProjectDefaultsResponse, ProjectIssues, ProjectPullRequests, ProjectRepositoryResponse,
-    ProjectsResponse, ProviderQuotaGroup, ProviderQuotaRefreshRequest, ProviderQuotaSnapshot,
-    ProviderQuotaStatus, ProviderQuotaWindow, ProviderQuotasResponse, PtyClientMessage,
-    PtyCreateRequest, PtyServerMessage, PtySessionInfo, PtySessionStatus, PtySessionsResponse,
-    PullRequestRecord, PullRequestState, PullRequestSummary, PullRequestsResponse, PushCommit,
-    PushPreviewResponse, QuickActionsResponse, RemoteHostCredentialsResponse, RemoteHostSummary,
-    RemoteHostsResponse, ResearchRequest, ResearchResponse, ResearchResult, ReviewNotesResponse,
-    RunningBackgroundTasksResponse, TextGenerationSource, ThreadMatchKind, ThreadSearchResponse,
-    ThreadSearchResult, ThreadsResponse, TurnsResponse, UpdateArchivedSessionCleanupRulesRequest,
-    UpdateCliControlRequest, UpdateNetworkProxyRequest, UpdateProjectRequest,
-    UpdateRemoteHostRequest, UpdateWorktreeCleanupRulesRequest, UpdateWorktreeConfigRequest,
-    UsageBucket, UsageCost, UsageGroup, UsageSummary, WorkspacesResponse, WorktreeCleanupRules,
-    WorktreeConfigResponse, WorktreeResource, WorktreeResourcesResponse,
-};
-use braid_protocol::rpc::{
-    AgentSessionCandidate, AgentSessionPreviewMessage, AgentSessionProjectCandidate,
-    AgentSessionsHistoryAdoptParams, AgentSessionsHistoryAdoptResult,
-    AgentSessionsHistoryScanResult, AgentSessionsImportParams, AgentSessionsImportResult,
-    AgentSessionsScanResult, CollabPolicyUpdateParams, CollabRoleDeleteParams,
-    CollabRoleListParams, CollabRoleListResult, CollabRolePreviewPromptParams,
-    CollabRolePreviewPromptResult, CollabRoleResetParams, CollabRoleResetResult,
-    CollabRoleUpsertParams, CollabRoleUpsertResult, CollabRunCancelParams, CollabRunFollowupParams,
-    CollabRunHandoffParams, CollabRunHistoryParams, CollabRunHistoryResult, CollabRunRetryParams,
-    CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget, CollabRunSteerParams,
-    CollabWorktreeDiscardParams, CollabWorktreeMergeParams, CollabWorktreeMergeResult, Command,
-    CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, GlobalSubscribeResult,
-    HelloParams, HelloResult, MessageSubmitParams, PongResult, ProviderRefreshResult,
-    ProviderUpdateCheck, ProviderUpdateCheckResult, ProviderUpdateStart, ProviderUpdateStartParams,
-    ProviderUpdateStatusParams, RpcErrorObject, RpcErrorResponse, RpcId, RpcRequest, RpcSuccess,
-    SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeParams, ThreadSubscribeResult,
-    TurnHotSnapshot, UpdateAvailability, UpdateJob, UpdateJobStatus,
-};
+use braid_protocol::host::*;
+use braid_protocol::http::*;
+use braid_protocol::rpc::*;
 
 /// Header written at the top of every generated file.
 const HEADER: &str = "// This file was generated by ts-rs. Do not edit manually.\n";

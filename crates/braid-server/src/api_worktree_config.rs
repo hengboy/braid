@@ -25,7 +25,7 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{UpdateWorktreeConfigRequest, WorktreeConfigResponse};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value, value};
 
-use crate::router::ApiError;
+use crate::router::{ApiError, require_project};
 use crate::state::ServerState;
 
 /// Largest number of entries a worktree path list may carry.
@@ -50,9 +50,7 @@ pub(crate) async fn update_worktree_config(
     UrlPath(project_id): UrlPath<String>,
     body: Result<Json<UpdateWorktreeConfigRequest>, JsonRejection>,
 ) -> Result<Json<WorktreeConfigResponse>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     let project = require_project(&state, &project_id).await?;
     let root = require_repository_root(&project)?;
 
@@ -166,16 +164,6 @@ pub(crate) async fn update_worktree_config(
 
     let response = build_response(&state, &project, &root)?;
     Ok(Json(response))
-}
-
-async fn require_project(state: &ServerState, project_id: &str) -> Result<Project, ApiError> {
-    state
-        .storage
-        .list_projects()
-        .await?
-        .into_iter()
-        .find(|project| project.project_id == project_id)
-        .ok_or_else(|| ApiError::not_found("project not found"))
 }
 
 fn require_repository_root(project: &Project) -> Result<PathBuf, ApiError> {

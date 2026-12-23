@@ -5,7 +5,6 @@ import type {
   CollabRunStatus,
   CollabRunSummary,
   CollabTaskPacket,
-  CollabTriggerSource,
   CollabWorktreeMergeState,
   PermissionMode,
 } from "@braid/protocol-ts";
@@ -237,30 +236,6 @@ export function collabTargetsForMessage(
   }));
 }
 
-/** Builds the `collab_run_spawn` command parameters for a mention message. */
-export function collabSpawnCommand(params: {
-  threadId: string;
-  message: string;
-  permissionMode: PermissionMode;
-  triggerSource?: CollabTriggerSource;
-  parentTurnId?: string | null;
-}): Record<string, unknown> | null {
-  const targets = collabTargetsForMessage(
-    params.message,
-    params.permissionMode,
-  );
-  if (targets.length === 0) {
-    return null;
-  }
-  return {
-    method: "collab_run_spawn",
-    thread_id: params.threadId,
-    parent_turn_id: params.parentTurnId ?? null,
-    trigger_source: params.triggerSource ?? "user_mention",
-    targets,
-  };
-}
-
 /** Human-readable trace item text of one collaborative child run. */
 export function collabRunItemKindLabel(kind: CollabRunItem["kind"]): string {
   switch (kind) {
@@ -281,8 +256,4 @@ export function collabRunItemKindLabel(kind: CollabRunItem["kind"]): string {
     default:
       return "Item";
   }
-}
-
-export function isCollabPendingApproval(run: CollabRunSummary): boolean {
-  return run.status === "waiting_approval";
 }

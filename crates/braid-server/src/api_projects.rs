@@ -138,9 +138,7 @@ pub(crate) async fn init_project(
     State(state): State<Arc<ServerState>>,
     body: Result<Json<InitProjectRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
 
     validate_project_name(&body.name).map_err(creatable_target_error)?;
     let branch = match body.default_branch.as_deref() {
@@ -512,9 +510,7 @@ pub(crate) async fn update_project(
     Path(project_id): Path<String>,
     body: Result<Json<UpdateProjectRequest>, JsonRejection>,
 ) -> Result<Json<Project>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     match body.auto_worktree {
         Some(auto_worktree) => {
             let project = state

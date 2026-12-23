@@ -22,7 +22,6 @@ import {
   quotaFieldNotes,
   quotaLastAttemptAge,
   quotaRemainingPercent,
-  quotaResetText,
   quotaStaleNote,
   quotaStatusBadgeLabel,
   quotaStatusCopy,

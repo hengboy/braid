@@ -9,6 +9,7 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/lib/i18n";
+import { providerLabel } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import {
   PERMISSION_MODE_OPTIONS,
@@ -29,10 +30,6 @@ export type ComposerSettingsPanelProps = {
 
 const SELECT_CLASS =
   "h-8 w-full rounded-md border border-border bg-surface-raised px-2 text-xs text-foreground transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";
-
-function providerLabel(provider: ProviderSummary): string {
-  return provider.display_name.trim() || provider.provider_id;
-}
 
 /**
  * Settings → Composer. New-draft defaults resolve through the same clamping

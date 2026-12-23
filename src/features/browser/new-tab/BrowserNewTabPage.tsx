@@ -32,6 +32,7 @@ import {
   formatUnfocusedUrl,
   normalizeBrowserAddress,
 } from "../omnibox/BrowserOmnibox";
+import { SiteFavicon } from "../SiteFavicon";
 
 const TOP_SITES_FETCH_LIMIT = 16;
 const TOP_SITES_DISPLAY_LIMIT = 8;
@@ -92,27 +93,6 @@ function siteDisplayTitle(visit: BrowserVisitEntry): string {
     return trimmed;
   }
   return siteHostname(visit.url);
-}
-
-function SiteFavicon({ url }: { url?: string | null }) {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  if (url && failedUrl !== url) {
-    return (
-      <img
-        src={url}
-        alt=""
-        aria-hidden="true"
-        className="size-4 shrink-0 rounded-xs object-contain"
-        onError={() => setFailedUrl(url)}
-      />
-    );
-  }
-  return (
-    <Globe
-      aria-hidden="true"
-      className="size-3.5 shrink-0 text-muted-foreground"
-    />
-  );
 }
 
 async function fetchProjectForgeJson<T>(

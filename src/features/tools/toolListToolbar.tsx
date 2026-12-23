@@ -24,16 +24,6 @@ export type ToolProjectStatus = {
   unavailable?: boolean;
 };
 
-/** Only a web address becomes a navigable external link. */
-export function isExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 /** Shared toolbar control frame so the native pickers match the page. */
 const PICKER_CLASS =
   "h-8 rounded-md border border-border bg-surface-raised px-2 text-xs text-foreground transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";

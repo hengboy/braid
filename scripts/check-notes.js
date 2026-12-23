@@ -17,14 +17,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { messageOf } from "./lib/check-util.js";
 
 const GOVERNANCE_FILES = new Set(["AGENTS.md", "README.md", "README.zh.md"]);
 const LIFECYCLES = new Set(["proposed", "implemented", "rejected", "archived"]);
 const HASH_LINE = /^(\S+):\s*([0-9a-f]{40})\s*$/;
-
-function messageOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function toPosix(relative) {
   return relative.split(path.sep).join("/");

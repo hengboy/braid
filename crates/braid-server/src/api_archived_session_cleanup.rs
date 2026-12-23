@@ -37,9 +37,7 @@ pub(crate) async fn update_archived_session_cleanup_rules(
     State(state): State<Arc<ServerState>>,
     body: Result<Json<UpdateArchivedSessionCleanupRulesRequest>, JsonRejection>,
 ) -> Result<Json<ArchivedSessionCleanupRules>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     if body.retention_days < 1 || body.retention_days > 3650 {
         return Err(ApiError::bad_request(
             ErrorCode::ValidationFailed,

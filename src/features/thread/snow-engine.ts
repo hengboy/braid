@@ -80,9 +80,6 @@ export const SNOW_PALETTES: Readonly<Record<SnowTheme, SnowPalette>> = {
 /** Deterministic seed of both static layers and the flake layout. */
 const STATIC_SEED = 20261215;
 
-/** Height of the top-edge snow cap layer in CSS pixels. */
-export const SNOW_CAP_HEIGHT = 18;
-
 /** Height of the snowfall stage in CSS pixels, matching its fixed class. */
 const SNOW_STAGE_HEIGHT = 152;
 

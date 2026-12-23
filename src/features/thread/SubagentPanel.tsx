@@ -10,10 +10,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowLeft, ArrowUp, ChevronRight, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
-import {
-  ApprovalCard,
-  approvalFailureMessage,
-} from "@/components/agentic/approval-card";
+import { ApprovalCard } from "@/components/agentic/approval-card";
 import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
 import {
   FilePreviewProvider,
@@ -58,6 +55,7 @@ import {
   type SubagentSegment,
 } from "./subagent-segments";
 import { TimelineScrollButtons } from "./TimelineScrollButtons";
+import { useApprovalResponder } from "./use-approval-responder";
 
 export type SubagentPanelProps = {
   threadId: string;
@@ -349,9 +347,6 @@ export function SubagentPanel({
   const [draft, setDraft] = useState("");
   const [steerSending, setSteerSending] = useState(false);
   const [steerError, setSteerError] = useState<string | null>(null);
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
-    {},
-  );
 
   // Fetch once per selected child unless the store already holds its complete
   // authoritative history, then reuse whatever it has.
@@ -440,6 +435,11 @@ export function SubagentPanel({
   const ended = run ? ENDED_STATUSES.has(run.status) : false;
   const nativeEvents = run?.capabilities.native_child_events !== false;
   const actionable = isRunning && nativeEvents;
+  const { errors: approvalErrors, respond: respondToApproval } =
+    useApprovalResponder(onCommand, {
+      canRespond: actionable,
+      fallback: "The decision could not be sent.",
+    });
   const childApproval = run?.capabilities.child_approval === true;
   const childApprovals = approvals.filter(
     (approval) => approval.subagent_id === subagentId,
@@ -557,45 +557,6 @@ export function SubagentPanel({
           },
         }));
       });
-  };
-
-  const respondToApproval = (
-    approval: Approval,
-    decision: ApprovalDecision,
-  ) => {
-    if (!actionable) {
-      return;
-    }
-    void (async () => {
-      try {
-        const result = await onCommand?.({
-          method: "approval_respond",
-          thread_id: approval.thread_id,
-          approval_id: approval.approval_id,
-          decision,
-        });
-        const message = approvalFailureMessage(result, t);
-        setApprovalErrors((current) => {
-          if (message === null) {
-            if (!(approval.approval_id in current)) {
-              return current;
-            }
-            const next = { ...current };
-            delete next[approval.approval_id];
-            return next;
-          }
-          return { ...current, [approval.approval_id]: message };
-        });
-      } catch (error) {
-        setApprovalErrors((current) => ({
-          ...current,
-          [approval.approval_id]:
-            error instanceof Error && error.message
-              ? error.message
-              : t("The decision could not be sent."),
-        }));
-      }
-    })();
   };
 
   const sendSteer = async () => {

@@ -11,6 +11,9 @@ use braid_protocol::domain::{
 };
 use serde_json::Value;
 
+use crate::json_fields::{string_field, unsigned_field};
+use crate::text::floor_char_boundary;
+
 /// Bytes of a display input kept inline before the explicit truncation marker is set.
 pub const MAX_DISPLAY_INPUT_BYTES: usize = 8 * 1024;
 
@@ -180,16 +183,6 @@ fn file_path(input: &Value) -> Option<String> {
     })
 }
 
-/// First non-empty string field among `keys`.
-fn string_field<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|key| {
-        input
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-    })
-}
-
 /// Builds the inline preview of a tool's raw input.
 ///
 /// A command shows its command text, because that is the evidence a reader inspects; every other
@@ -254,15 +247,6 @@ fn short_title(text: &str) -> String {
     title.push_str(&first_line[..end]);
     title.push(marker);
     title
-}
-
-/// Largest byte offset at or below `limit` that lands on a UTF-8 boundary of `text`.
-fn floor_char_boundary(text: &str, limit: usize) -> usize {
-    let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
 }
 
 /// Derives typed evidence only from fields the provider actually supplied.
@@ -422,14 +406,6 @@ fn todo_status(status: Option<&str>) -> ToolTodoStatus {
         }
         _ => ToolTodoStatus::Pending,
     }
-}
-
-/// An unsigned numeric field, accepting a JSON integer.
-fn unsigned_field(input: &Value, key: &str) -> Option<u32> {
-    input
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
 }
 
 #[cfg(test)]

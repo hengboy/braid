@@ -8,6 +8,7 @@
 //! staging watchdog.
 
 #[cfg(unix)]
+use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -359,10 +360,7 @@ impl ManagedProcess {
     /// Associates a PID registry file that will be removed on [`Self::terminate`],
     /// [`Self::force_kill`], or [`Drop`].
     pub fn set_registry_file(&self, path: PathBuf) {
-        *self
-            .registry_file
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(path);
+        *self.registry_file.lock_or_recover() = Some(path);
     }
 
     /// Terminates the child: `SIGTERM` to its process group, up to two seconds of grace while
@@ -452,31 +450,21 @@ impl ManagedProcess {
     }
 
     fn remove_registry_file(&self) {
-        let path = self
-            .registry_file
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let path = self.registry_file.lock_or_recover().take();
         if let Some(path) = path {
             remove_file_if_exists(&path);
         }
     }
 
     fn start_kill(&self) {
-        let mut guard = self
-            .child
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.child.lock_or_recover();
         if let Some(child) = guard.as_mut() {
             let _ = child.start_kill();
         }
     }
 
     fn try_reap(&self) -> bool {
-        let mut guard = self
-            .child
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.child.lock_or_recover();
         let reaped = match guard.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(Some(_))),
             None => true,
@@ -1109,10 +1097,7 @@ impl ActivityMonitor {
 
     /// Records provider output.
     pub fn touch(&self) {
-        *self
-            .last_activity
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        *self.last_activity.lock_or_recover() = Instant::now();
     }
 
     /// Selects the stage whose budget guards the next silence window.
@@ -1124,10 +1109,7 @@ impl ActivityMonitor {
             self.pause();
             return;
         }
-        let mut current = self
-            .stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut current = self.stage.lock_or_recover();
         if *current == ActivityStage::WaitingApproval {
             return;
         }
@@ -1137,25 +1119,16 @@ impl ActivityMonitor {
     }
 
     pub fn stage(&self) -> ActivityStage {
-        *self
-            .stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.stage.lock_or_recover()
     }
 
     /// Stops the timer while a human decision is pending.
     pub fn pause(&self) {
-        let mut stage = self
-            .stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut stage = self.stage.lock_or_recover();
         if *stage == ActivityStage::WaitingApproval {
             return;
         }
-        *self
-            .resume_stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(*stage);
+        *self.resume_stage.lock_or_recover() = Some(*stage);
         *stage = ActivityStage::WaitingApproval;
         drop(stage);
         self.touch();
@@ -1163,14 +1136,10 @@ impl ActivityMonitor {
 
     /// Restarts the timer on the stage that was active before the human decision.
     pub fn resume(&self) {
-        let mut stage = self
-            .stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut stage = self.stage.lock_or_recover();
         let previous = self
             .resume_stage
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .take()
             .unwrap_or(ActivityStage::Streaming);
         *stage = previous;
@@ -1192,10 +1161,7 @@ impl ActivityMonitor {
     }
 
     fn record_terminal(&self) {
-        let mut at = self
-            .finished_at
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut at = self.finished_at.lock_or_recover();
         if at.is_none() {
             *at = Some(Instant::now());
         }
@@ -1211,20 +1177,14 @@ impl ActivityMonitor {
 
     /// Reports the active background-work lease, if the turn is waiting.
     pub fn wait_lease(&self) -> Option<WaitLease> {
-        *self
-            .wait_lease
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.wait_lease.lock_or_recover()
     }
 
     /// Installs or clears the background-work lease.
     ///
     /// A change records activity so the resumed silence timer never expires on stale elapsed time.
     pub fn set_wait_lease(&self, lease: Option<WaitLease>) {
-        let mut current = self
-            .wait_lease
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut current = self.wait_lease.lock_or_recover();
         if *current != lease {
             *current = lease;
             drop(current);
@@ -1243,16 +1203,9 @@ impl ActivityMonitor {
             .is_some_and(|lease| Instant::now() >= lease.deadline)
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.stage() == ActivityStage::WaitingApproval
-    }
-
     /// Time at which the turn reached a terminal state, if it has.
     pub fn finished_at(&self) -> Option<Instant> {
-        *self
-            .finished_at
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        *self.finished_at.lock_or_recover()
     }
 
     /// Remaining idle budget of a finished turn; `None` while the turn is still active.
@@ -1262,10 +1215,7 @@ impl ActivityMonitor {
     }
 
     pub fn idle_for(&self) -> Duration {
-        self.last_activity
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .elapsed()
+        self.last_activity.lock_or_recover().elapsed()
     }
 }
 
@@ -1499,10 +1449,7 @@ mod tests {
     }
 
     fn backdate_activity(monitor: &ActivityMonitor, age: Duration) {
-        *monitor
-            .last_activity
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now()
+        *monitor.last_activity.lock_or_recover() = Instant::now()
             .checked_sub(age)
             .expect("clock has enough history");
     }

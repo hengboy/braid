@@ -11,6 +11,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { browserStorage } from "@/lib/storage";
 import {
   attachmentTabId,
   backgroundTaskTabId,
@@ -64,17 +65,6 @@ function serializedByteLength(value: string): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function storage(): Storage | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.localStorage ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function isValidScopeKey(key: string): boolean {
@@ -282,7 +272,7 @@ function normalizeScopedTabs(
 }
 
 function readStoredTabs(): Record<string, ScopedTabState> {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return {};
   }
@@ -373,7 +363,7 @@ function serializeScopedTabs(
 }
 
 function persistScopedTabs(scopes: Record<string, ScopedTabState>): void {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return;
   }

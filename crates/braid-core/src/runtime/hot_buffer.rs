@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::blob_store::{BlobAppender, BlobStore};
 use crate::error::CoreError;
 use crate::runtime::tool_activity::classify;
+use crate::text::floor_char_boundary;
 
 /// Bytes of head and tail kept from a spilled tool output.
 const TOOL_PREVIEW_EDGE_BYTES: usize = 4096;
@@ -1216,16 +1217,6 @@ fn head_tail_preview(value: &str, edge: usize) -> String {
     let head_end = floor_char_boundary(value, edge);
     let tail_start = ceil_char_boundary(value, value.len() - edge);
     format!("{}\n…\n{}", &value[..head_end], &value[tail_start..])
-}
-
-fn floor_char_boundary(value: &str, mut index: usize) -> usize {
-    if index >= value.len() {
-        return value.len();
-    }
-    while !value.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 fn ceil_char_boundary(value: &str, mut index: usize) -> usize {

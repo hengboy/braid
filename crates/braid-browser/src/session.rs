@@ -1,5 +1,7 @@
 //! Browser session (tab) lifecycle and page operations.
 
+use braid_core::sync::MutexRecovery;
+use braid_core::sync::RwLockRecovery;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -66,10 +68,7 @@ impl BrowserSessionManager {
 
     /// Record or clear the transient navigation failure for one session.
     pub(crate) fn set_last_error(&self, session_id: &str, error: Option<BrowserNavigationError>) {
-        let mut guard = self
-            .last_errors
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.last_errors.lock_or_recover();
         match error {
             Some(err) => {
                 guard.insert(session_id.to_owned(), err);
@@ -82,11 +81,7 @@ impl BrowserSessionManager {
 
     /// Look up the transient navigation failure recorded for one session.
     pub(crate) fn get_last_error(&self, session_id: &str) -> Option<BrowserNavigationError> {
-        self.last_errors
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(session_id)
-            .cloned()
+        self.last_errors.lock_or_recover().get(session_id).cloned()
     }
 
     fn attach_last_error(&self, mut session: BrowserSession) -> BrowserSession {
@@ -96,10 +91,7 @@ impl BrowserSessionManager {
 
     /// Attach the host event bus so engine-originated session updates fan out immediately.
     pub(crate) fn set_event_bus(&self, bus: EventBus) {
-        *self
-            .event_bus
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(bus);
+        *self.event_bus.write_or_recover() = Some(bus);
         self.ensure_event_listener();
     }
 
@@ -360,20 +352,14 @@ impl BrowserSessionManager {
                             crashed,
                             ..
                         } => {
-                            last_errors
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
-                                .remove(&session_id);
+                            last_errors.lock_or_recover().remove(&session_id);
                             mark_session_terminal(&storage, &event_bus, &session_id, crashed).await;
                         }
                         EngineEvent::TargetDestroyed {
                             session_id: Some(session_id),
                             ..
                         } => {
-                            last_errors
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
-                                .remove(&session_id);
+                            last_errors.lock_or_recover().remove(&session_id);
                             mark_session_terminal(&storage, &event_bus, &session_id, false).await;
                         }
                         EngineEvent::SessionUpdated {
@@ -424,8 +410,7 @@ impl BrowserSessionManager {
                                         storage.upsert_browser_session(&session).await
                                     {
                                         persisted.last_error = last_errors
-                                            .lock()
-                                            .unwrap_or_else(|poison| poison.into_inner())
+                                            .lock_or_recover()
                                             .get(&persisted.session_id)
                                             .cloned();
                                         if let Some(sanitized_url) =
@@ -468,10 +453,7 @@ impl BrowserSessionManager {
 }
 
 fn publish_session_updated(event_bus: &RwLock<Option<EventBus>>, session: BrowserSession) {
-    let bus = event_bus
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+    let bus = event_bus.read_or_recover().clone();
     if let Some(bus) = bus {
         bus.broadcast(EventEnvelope {
             seq: 0,

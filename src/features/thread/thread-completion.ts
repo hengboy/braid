@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { browserStorage } from "@/lib/storage";
 import { isRestartInterrupted, isRunInFlight } from "./thread-sections";
 
 /** Thread ids with a completed-but-unopened run, keyed to completion time. */
@@ -40,17 +41,6 @@ const SEEN_STORAGE_KEY = "braid.thread-run-completions-seen";
 
 /** Upper bound on persisted local marks per host, keeping the newest completions. */
 const MAX_MARKS_PER_HOST = 500;
-
-function storage(): Storage | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.localStorage ?? null;
-  } catch {
-    return null;
-  }
-}
 
 function isCompletionTime(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -124,7 +114,7 @@ function readStoredMarks(
   key: string,
   normalize: (marks: CompletionMarks) => CompletionMarks,
 ): CompletionMarksByHost {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return {};
   }
@@ -155,7 +145,7 @@ function readStoredMarks(
 }
 
 function writeStoredMarks(key: string, marks: CompletionMarksByHost): void {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return;
   }

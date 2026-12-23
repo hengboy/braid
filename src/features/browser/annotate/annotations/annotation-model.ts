@@ -1,4 +1,5 @@
 import type { BrowserGrabPayload, BrowserGrabRect } from "@braid/protocol-ts";
+import { browserStorage } from "@/lib/storage";
 
 export type BrowserAnnotationIntent = "change" | "question";
 
@@ -32,17 +33,6 @@ function nextAnnotationId(): string {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
-}
-
-function browserStorage(): Storage | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.localStorage ?? null;
-  } catch {
-    return null;
-  }
 }
 
 export function browserAnnotationsStorageKey(url: string): string {

@@ -13,6 +13,7 @@ pub mod secret;
 mod shell_path;
 pub mod tray;
 
+use braid_core::sync::MutexRecovery;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -281,10 +282,7 @@ impl LocalHostHandle {
     /// call it without racing each other.
     pub async fn shutdown(&self) {
         let service = {
-            let mut slot = self
-                .service
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut slot = self.service.lock_or_recover();
             slot.take()
         };
         if let Some(mut service) = service {

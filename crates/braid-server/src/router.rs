@@ -7,6 +7,7 @@
 //! `ipc_and_embedded_host_tests.rs`, so it stays a recorded trade-off rather than a per-listener
 //! policy.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,6 +15,7 @@ use std::time::Instant;
 
 use axum::Extension;
 use axum::Router;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
@@ -90,6 +92,11 @@ impl ApiError {
         }
     }
 
+    /// Render a body rejection as the canonical validation failure.
+    pub(crate) fn from_json_rejection(rejection: JsonRejection) -> Self {
+        Self::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
+    }
+
     /// A caller-supplied value was rejected.
     pub(crate) fn bad_request(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
@@ -108,6 +115,20 @@ impl ApiError {
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
     }
+}
+
+/// Load a visible project or report it missing.
+pub(crate) async fn require_project(
+    state: &ServerState,
+    project_id: &str,
+) -> Result<braid_protocol::domain::Project, ApiError> {
+    state
+        .storage
+        .list_projects()
+        .await?
+        .into_iter()
+        .find(|project| project.project_id == project_id)
+        .ok_or_else(|| ApiError::not_found("project not found"))
 }
 
 impl From<CoreError> for ApiError {
@@ -236,10 +257,7 @@ impl RateLimiter {
             .unwrap_or_else(|| format!("device:{}", context.device_name));
         let key = (class, owner);
         let now = Instant::now();
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut buckets = self.buckets.lock_or_recover();
         let bucket = buckets.entry(key).or_insert_with(|| TokenBucket {
             available: class.capacity(),
             last_refill: now,

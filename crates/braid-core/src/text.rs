@@ -25,3 +25,12 @@ pub fn sanitize_and_bound(text: &str, max_bytes: usize) -> String {
     }
     out
 }
+
+/// Largest byte offset at or below `limit` that lands on a UTF-8 boundary of `text`.
+pub(crate) fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}

@@ -774,21 +774,6 @@ impl Storage {
         rows.first().map(project_from_row).transpose()
     }
 
-    /// Whether a project is the hidden "No Project" scratch space.
-    pub async fn project_is_hidden(&self, project_id: &str) -> Result<bool, CoreError> {
-        let rows = self
-            .fetch_all_read(
-                sqlx::query("SELECT hidden FROM proj_projects WHERE project_id = ?")
-                    .bind(project_id),
-            )
-            .await?;
-        rows.first()
-            .map(|row| row.try_get::<i64, _>("hidden").map(|value| value != 0))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(CoreError::from)
-    }
-
     /// List the workspaces of a project ordered by creation.
     pub async fn list_workspaces(&self, project_id: &str) -> Result<Vec<Workspace>, CoreError> {
         let sql = format!(
@@ -2410,26 +2395,9 @@ impl Storage {
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(workspace_id))
             .await?;
-        let mut cancelled = Vec::with_capacity(rows.len());
-        for row in &rows {
-            cancelled.push(row.try_get::<String, _>("approval_id")?);
-        }
-        if cancelled.is_empty() {
-            return Ok(cancelled);
-        }
-
-        let mut transaction = self.begin_write().await?;
-        for approval_id in &cancelled {
-            sqlx::query(
-                "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
-                 WHERE approval_id = ? AND status = 'pending'",
-            )
-            .bind(resolved_at)
-            .bind(approval_id)
-            .execute(&mut *transaction)
+        let cancelled = action_approval_ids(&rows)?;
+        self.cancel_action_approvals(&cancelled, resolved_at)
             .await?;
-        }
-        transaction.commit().await?;
         Ok(cancelled)
     }
 
@@ -2444,16 +2412,22 @@ impl Storage {
              WHERE status = 'pending' ORDER BY created_at, approval_id"
         );
         let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
-        let mut cancelled = Vec::with_capacity(rows.len());
-        for row in &rows {
-            cancelled.push(row.try_get::<String, _>("approval_id")?);
-        }
-        if cancelled.is_empty() {
-            return Ok(cancelled);
-        }
+        let cancelled = action_approval_ids(&rows)?;
+        self.cancel_action_approvals(&cancelled, resolved_at)
+            .await?;
+        Ok(cancelled)
+    }
 
+    async fn cancel_action_approvals(
+        &self,
+        cancelled: &[String],
+        resolved_at: i64,
+    ) -> Result<(), CoreError> {
+        if cancelled.is_empty() {
+            return Ok(());
+        }
         let mut transaction = self.begin_write().await?;
-        for approval_id in &cancelled {
+        for approval_id in cancelled {
             sqlx::query(
                 "UPDATE proj_action_approvals SET status = 'cancelled', resolved_at = ? \
                  WHERE approval_id = ? AND status = 'pending'",
@@ -2464,7 +2438,7 @@ impl Storage {
             .await?;
         }
         transaction.commit().await?;
-        Ok(cancelled)
+        Ok(())
     }
 
     /// Insert one subagent run inside a command transaction.
@@ -3003,22 +2977,6 @@ impl Storage {
             .execute(&self.write_pool)
             .await?
             .rows_affected();
-        Ok(affected)
-    }
-
-    /// Remove every background task row of one project's threads.
-    pub async fn delete_background_tasks_for_project(
-        &self,
-        project_id: &str,
-    ) -> Result<u64, CoreError> {
-        let affected = sqlx::query(
-            "DELETE FROM proj_background_tasks WHERE thread_id IN \
-             (SELECT thread_id FROM proj_threads WHERE project_id = ?)",
-        )
-        .bind(project_id)
-        .execute(&self.write_pool)
-        .await?
-        .rows_affected();
         Ok(affected)
     }
 
@@ -3833,19 +3791,7 @@ fn parse_date_key(key: &str) -> Option<i64> {
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    Some(days_from_civil(year, month, day))
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian civil date.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let day = i64::from(day);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    Some(crate::days_from_civil(year, month, day))
 }
 
 /// Proleptic Gregorian civil date of days since 1970-01-01.
@@ -4168,6 +4114,15 @@ pub(crate) fn attachment_from_row(row: &SqliteRow) -> Result<AttachmentRecord, C
 }
 
 /// Decode a Quick Action approval row selected with [`ACTION_APPROVAL_COLUMNS`].
+fn action_approval_ids(rows: &[SqliteRow]) -> Result<Vec<String>, CoreError> {
+    rows.iter()
+        .map(|row| {
+            row.try_get::<String, _>("approval_id")
+                .map_err(CoreError::from)
+        })
+        .collect()
+}
+
 pub(crate) fn action_approval_from_row(row: &SqliteRow) -> Result<ActionApprovalRecord, CoreError> {
     let outcome = match row.try_get::<Option<String>, _>("outcome")? {
         Some(raw) => Some(decode_wire_enum::<ActionApprovalOutcome>(&raw)?),

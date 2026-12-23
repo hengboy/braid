@@ -40,6 +40,7 @@ import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-s
 import { CopyButton } from "@/components/agentic/copy-button";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import {
+  backgroundTaskDuration,
   formatElapsed,
   SubagentStatusDot,
 } from "@/components/agentic/subagent-row";
@@ -51,6 +52,7 @@ import {
   backgroundTaskCategoryLabel,
   isHostServiceTask,
 } from "@/lib/background-tasks";
+import { isRejectedCommandResult } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
@@ -301,38 +303,11 @@ function historyTime(run: SubagentSummary): number {
   return run.finished_at ?? run.started_at;
 }
 
-function backgroundTaskDuration(
-  task: BackgroundTaskSummary,
-  t: Translate,
-): string {
-  const end =
-    task.status === "running"
-      ? task.finished_at
-      : (task.finished_at ?? task.updated_at);
-  return formatElapsed(task.started_at, end, undefined, t);
-}
-
 function backgroundTaskCommandPreview(
   task: BackgroundTaskSummary,
 ): string | null {
   const command = task.command?.replace(/\s+/g, " ").trim();
   return command ? command : null;
-}
-
-/**
- * Whether a command result reports that the host refused it, matching the
- * rejection tests `App`'s own command channel applies to a stop request.
- */
-function commandRejected(result: unknown): boolean {
-  if (typeof result !== "object" || result === null) {
-    return false;
-  }
-  const record = result as Record<string, unknown>;
-  return (
-    record.ok === false ||
-    record.status === "rejected" ||
-    record.status === "failed"
-  );
 }
 
 function BackgroundTaskRow({
@@ -563,7 +538,7 @@ export function SessionContextPanel({
     const settle = (result: unknown) => {
       // An accepted command stays disabled until the task row itself changes;
       // a refusal, thrown or settled, hands the control back for a retry.
-      if (commandRejected(result)) {
+      if (isRejectedCommandResult(result)) {
         release();
       }
     };

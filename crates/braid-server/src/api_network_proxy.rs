@@ -26,9 +26,7 @@ pub(crate) async fn update_network_proxy(
     body: Result<Json<UpdateNetworkProxyRequest>, JsonRejection>,
 ) -> Result<Json<NetworkProxyStatus>, ApiError> {
     let proxy = require_proxy(&state)?;
-    let Json(request) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(request) = body.map_err(ApiError::from_json_rejection)?;
     let mode = match request.mode.trim() {
         "auto" => ProxyMode::Auto,
         "manual" => ProxyMode::Manual,

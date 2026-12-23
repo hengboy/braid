@@ -13,6 +13,7 @@ import type {
   BrowserDownload,
   BrowserGrabHoverResponse,
   BrowserGrabPayload,
+  BrowserLeaseResponse,
   BrowserLocalServerEntry,
   BrowserNavigationError,
   BrowserPolicy,
@@ -46,6 +47,7 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { requestComposerInsert } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
+import { isBlankBrowserUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import { getPlatform, platformMode } from "@/platform";
 import {
@@ -161,11 +163,6 @@ function errorMessage(
   fallback = "Browser request failed",
 ): string {
   return error instanceof Error && error.message ? error.message : fallback;
-}
-
-function isBlankBrowserUrl(url: string | null | undefined): boolean {
-  const trimmed = (url ?? "").trim().toLowerCase();
-  return trimmed === "" || trimmed === "about:blank";
 }
 
 function isHttpUrl(url: string | null | undefined): boolean {
@@ -1208,28 +1205,7 @@ export function BrowserPanel({
             ? "agent"
             : "idle";
 
-  const navigate = async (url: string) => {
-    if (!browser || !activeSession) {
-      return;
-    }
-    setLoading(true);
-    setActionError(null);
-    setLinkOpenError(null);
-    setLinkExternalError(null);
-    try {
-      const response = await browser.navigate(activeSession.session_id, {
-        url,
-      });
-      applyNavigationResponse(response.session.session_id, response);
-      void refreshHistory(response.session.session_id);
-    } catch (error) {
-      setActionError(errorMessage(error));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const navigateHistory = async (
+  const runNavigation = async (
     action: (sessionId: string) => Promise<{
       session: BrowserSession;
       navigation_error?: BrowserNavigationError | null;
@@ -1251,6 +1227,23 @@ export function BrowserPanel({
     } finally {
       setLoading(false);
     }
+  };
+
+  const navigate = async (url: string) => {
+    if (!browser || !activeSession) {
+      return;
+    }
+    const client = browser;
+    await runNavigation((sessionId) => client.navigate(sessionId, { url }));
+  };
+
+  const navigateHistory = async (
+    action: (sessionId: string) => Promise<{
+      session: BrowserSession;
+      navigation_error?: BrowserNavigationError | null;
+    }>,
+  ) => {
+    await runNavigation(action);
   };
 
   const handleProceedUnsafe = async (challengeId: string) => {
@@ -1290,34 +1283,51 @@ export function BrowserPanel({
     void browser.stop(activeSession.session_id).catch(() => {});
   };
 
+  const runControlAction = async (
+    sessionId: string,
+    action: () => Promise<BrowserLeaseResponse>,
+  ): Promise<boolean> => {
+    if (controlBusyRef.current) {
+      return false;
+    }
+    controlBusyRef.current = true;
+    setControlBusy(true);
+    setActionError(null);
+    try {
+      const response = await action();
+      store.setBrowserLease(hostId, sessionId, response.lease ?? null);
+      return true;
+    } catch (error) {
+      setActionError(errorMessage(error));
+      return false;
+    } finally {
+      controlBusyRef.current = false;
+      setControlBusy(false);
+    }
+  };
+
   const takeControl = async (targetSessionId?: string) => {
     const sessionId = targetSessionId ?? activeSession?.session_id;
     if (!browser || !sessionId || controlBusyRef.current) {
       return;
     }
-    controlBusyRef.current = true;
-    setControlBusy(true);
-    setActionError(null);
     // Remove the Agent activity banner and cursor immediately while the lease commits.
     setLocalHumanSessionId(sessionId);
     store.setBrowserAgentCursor(hostId, sessionId, null);
-    try {
-      const response = await browser.takeover(sessionId);
-      store.setBrowserLease(hostId, sessionId, response.lease ?? null);
-      if (
-        sessionId !== activeSession?.session_id &&
-        spaceSessions.some((session) => session.session_id === sessionId)
-      ) {
-        selectSession(sessionId);
-      }
-    } catch (error) {
+    const ok = await runControlAction(sessionId, () =>
+      browser.takeover(sessionId),
+    );
+    if (!ok) {
       setLocalHumanSessionId((current) =>
         current === sessionId ? null : current,
       );
-      setActionError(errorMessage(error));
-    } finally {
-      controlBusyRef.current = false;
-      setControlBusy(false);
+      return;
+    }
+    if (
+      sessionId !== activeSession?.session_id &&
+      spaceSessions.some((session) => session.session_id === sessionId)
+    ) {
+      selectSession(sessionId);
     }
   };
 
@@ -1326,20 +1336,13 @@ export function BrowserPanel({
     if (!browser || !sessionId || controlBusyRef.current) {
       return;
     }
-    controlBusyRef.current = true;
-    setControlBusy(true);
-    setActionError(null);
-    try {
-      const response = await browser.releaseControl(sessionId);
-      store.setBrowserLease(hostId, sessionId, response.lease ?? null);
+    const ok = await runControlAction(sessionId, () =>
+      browser.releaseControl(sessionId),
+    );
+    if (ok) {
       setLocalHumanSessionId((current) =>
         current === sessionId ? null : current,
       );
-    } catch (error) {
-      setActionError(errorMessage(error));
-    } finally {
-      controlBusyRef.current = false;
-      setControlBusy(false);
     }
   };
 
@@ -1385,20 +1388,28 @@ export function BrowserPanel({
     }
   };
 
+  const openBlankSession = async (targetThreadId: string | null) => {
+    if (!browser || !activeSpace) {
+      return null;
+    }
+    const opened = await browser.openSession({
+      space_id: activeSpace.space_id,
+      thread_id: targetThreadId,
+      url: "about:blank",
+    });
+    store.upsertBrowserSession(hostId, opened);
+    clearLinkErrors();
+    selectSession(opened.session_id);
+    return opened;
+  };
+
   const openNewTab = async () => {
     if (!browser || !activeSpace) {
       return;
     }
     setActionError(null);
     try {
-      const opened = await browser.openSession({
-        space_id: activeSpace.space_id,
-        thread_id: threadId ?? null,
-        url: "about:blank",
-      });
-      store.upsertBrowserSession(hostId, opened);
-      clearLinkErrors();
-      selectSession(opened.session_id);
+      await openBlankSession(threadId ?? null);
     } catch (error) {
       setActionError(errorMessage(error));
     }
@@ -1433,14 +1444,7 @@ export function BrowserPanel({
         selectSession(remaining[0]?.session_id ?? null);
       }
       if (remaining.length === 0 && activeSpace) {
-        const opened = await browser.openSession({
-          space_id: activeSpace.space_id,
-          thread_id: threadId ?? null,
-          url: "about:blank",
-        });
-        store.upsertBrowserSession(hostId, opened);
-        clearLinkErrors();
-        selectSession(opened.session_id);
+        await openBlankSession(threadId ?? null);
       }
     } catch (error) {
       setActionError(errorMessage(error));
@@ -1461,14 +1465,10 @@ export function BrowserPanel({
       setTabScope("project");
     }
     try {
-      const opened = await browser.openSession({
-        space_id: activeSpace.space_id,
-        thread_id: targetThreadId,
-        url: "about:blank",
-      });
-      store.upsertBrowserSession(hostId, opened);
-      clearLinkErrors();
-      selectSession(opened.session_id);
+      const opened = await openBlankSession(targetThreadId);
+      if (!opened) {
+        return;
+      }
       setLoading(true);
       try {
         const navigated = await browser.navigate(opened.session_id, {

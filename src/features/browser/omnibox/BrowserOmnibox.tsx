@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { useT } from "@/lib/i18n";
+import { isBlankBrowserUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 
 const LOADING_DELAY_MS = 200;
@@ -140,11 +141,6 @@ function sessionDisplayTitle(session: BrowserSession): string {
   } catch {
     return session.url;
   }
-}
-
-function isBlankUrl(url: string | null | undefined): boolean {
-  const trimmed = (url ?? "").trim().toLowerCase();
-  return trimmed === "" || trimmed === "about:blank";
 }
 
 function compactUrl(url: string): string {
@@ -382,7 +378,7 @@ export function BrowserOmnibox({
         if (
           session.session_id === activeSessionId ||
           session.status === "closed" ||
-          isBlankUrl(session.url)
+          isBlankBrowserUrl(session.url)
         ) {
           return false;
         }

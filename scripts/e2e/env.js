@@ -167,24 +167,6 @@ export function parseServeBanner(lines) {
   return { address, code };
 }
 
-/** Picks a still-free loopback port so a host can restart on the same URL. */
-export async function freeLoopbackPort() {
-  const { createServer } = await import("node:net");
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => {
-        if (port === 0) reject(new Error("no free loopback port"));
-        else resolve(port);
-      });
-    });
-  });
-}
-
 /** Writes the host configuration shared by every host in this sandbox. */
 function writeHostConfig(home, { projectsDirectory }) {
   const dataDir = path.join(home, ".braid");

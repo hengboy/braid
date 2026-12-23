@@ -541,14 +541,8 @@ pub(crate) fn mask_sensitive_snapshot(snapshot: &mut BrowserSnapshot) {
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_owned(), false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].to_owned(), true)
+    let cut = text.len() > max_bytes;
+    (crate::audit::truncate_utf8_bytes(text, max_bytes), cut)
 }
 
 /// Detect HTTP authentication errors, sign-in page redirects and 404 login prompts.

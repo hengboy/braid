@@ -2,10 +2,10 @@ import { X } from "lucide-react";
 import type { CSSProperties, RefObject } from "react";
 import { useEffect, useRef, useState } from "react";
 import { useT } from "@/lib/i18n";
+import { useMediaQuery } from "@/lib/media";
 import { useResolvedTheme } from "@/lib/theme";
 import {
   buildSnowflakes,
-  prefersReducedMotion,
   renderFrostTexture,
   renderSnowCap,
   SNOW_PALETTES,
@@ -38,22 +38,7 @@ type SnowVarStyle = CSSProperties & Record<`--${string}`, string | number>;
  * missing media-query API reads as "no preference" instead of throwing.
  */
 export function usePrefersReducedMotion(): boolean {
-  const query = "(prefers-reduced-motion: reduce)";
-  const [reduced, setReduced] = useState(prefersReducedMotion);
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return;
-    }
-    const list = window.matchMedia(query);
-    setReduced(list.matches);
-    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
-    list.addEventListener("change", onChange);
-    return () => list.removeEventListener("change", onChange);
-  }, []);
-  return reduced;
+  return useMediaQuery("(prefers-reduced-motion: reduce)");
 }
 
 /**

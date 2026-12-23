@@ -4,11 +4,11 @@ import {
   type ReactNode,
   useCallback,
   useContext,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useState,
 } from "react";
+import { useMediaQuery } from "@/lib/media";
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -89,23 +89,10 @@ export function ThemeProvider({
 }): ReactElement {
   const [preference, setPreferenceState] =
     useState<ThemePreference>(readThemePreference);
-  const [prefersDark, setPrefersDark] = useState(systemPrefersDark);
-  const resolved = resolveTheme(preference, prefersDark);
-
   // The system preference can change while the app runs, so `system` follows
   // it live instead of only at mount.
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") {
-      return;
-    }
-    const query = window.matchMedia(DARK_QUERY);
-    const onChange = (event: MediaQueryListEvent) => {
-      setPrefersDark(event.matches);
-    };
-    query.addEventListener("change", onChange);
-    setPrefersDark(query.matches);
-    return () => query.removeEventListener("change", onChange);
-  }, []);
+  const prefersDark = useMediaQuery(DARK_QUERY, true);
+  const resolved = resolveTheme(preference, prefersDark);
 
   // Layout effect keeps the attribute in step with React before paint.
   useLayoutEffect(() => {

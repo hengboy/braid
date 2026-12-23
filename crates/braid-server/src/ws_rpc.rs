@@ -5,6 +5,7 @@
 //! `session.hello`, `thread.subscribe` and the runtime command methods, and fans committed and
 //! transient events out as flat `braid.event` frames.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,24 +231,17 @@ fn origin_throttle_key(state: &ServerState, origin: Option<&str>) -> String {
 }
 
 fn origin_throttle_blocked(key: &str, now_ms: i64) -> bool {
-    ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .blocked(key, now_ms)
+    ORIGIN_THROTTLE.lock_or_recover().blocked(key, now_ms)
 }
 
 fn origin_throttle_failure(key: String, now_ms: i64) {
     ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_or_recover()
         .record_failure(key, now_ms);
 }
 
 fn origin_throttle_reset(key: &str) {
-    ORIGIN_THROTTLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .reset(key);
+    ORIGIN_THROTTLE.lock_or_recover().reset(key);
 }
 
 /// Commands whose success payload is the tagged result document itself.
@@ -924,6 +918,39 @@ async fn agent_sessions_import_result(
     })
 }
 
+/// Remember one persisted thread's provider session for the agent-history projection.
+async fn remember_known_session(
+    state: &ServerState,
+    known: &mut HashMap<(String, String), (String, String, u32, i64)>,
+    thread: &braid_protocol::domain::Thread,
+    project_id: &str,
+) -> Result<(), String> {
+    let Some(session_id) = thread
+        .provider_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+    else {
+        return Ok(());
+    };
+    let turns = state
+        .storage
+        .list_turns(&thread.thread_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let turn_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
+    known.insert(
+        (thread.provider.clone(), session_id.to_owned()),
+        (
+            thread.thread_id.clone(),
+            project_id.to_owned(),
+            turn_count,
+            thread.updated_at,
+        ),
+    );
+    Ok(())
+}
+
 /// Scan local agent histories for individual sessions and annotate each with its Braid thread.
 async fn agent_sessions_history_scan_result(
     state: &ServerState,
@@ -941,29 +968,7 @@ async fn agent_sessions_history_scan_result(
             .await
             .map_err(|error| error.to_string())?;
         for thread in threads {
-            let Some(session_id) = thread
-                .provider_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|session_id| !session_id.is_empty())
-            else {
-                continue;
-            };
-            let turns = state
-                .storage
-                .list_turns(&thread.thread_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let turn_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
-            known.insert(
-                (thread.provider.clone(), session_id.to_owned()),
-                (
-                    thread.thread_id.clone(),
-                    project.project_id.clone(),
-                    turn_count,
-                    thread.updated_at,
-                ),
-            );
+            remember_known_session(state, &mut known, &thread, &project.project_id).await?;
         }
     }
     let archived_threads = state
@@ -972,29 +977,7 @@ async fn agent_sessions_history_scan_result(
         .await
         .map_err(|error| error.to_string())?;
     for thread in archived_threads {
-        let Some(session_id) = thread
-            .provider_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|session_id| !session_id.is_empty())
-        else {
-            continue;
-        };
-        let turns = state
-            .storage
-            .list_turns(&thread.thread_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let turn_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
-        known.insert(
-            (thread.provider.clone(), session_id.to_owned()),
-            (
-                thread.thread_id.clone(),
-                thread.project_id.clone(),
-                turn_count,
-                thread.updated_at,
-            ),
-        );
+        remember_known_session(state, &mut known, &thread, &thread.project_id).await?;
     }
     let home = state.home_dir.clone();
     tokio::task::spawn_blocking(move || {

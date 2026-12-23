@@ -15,6 +15,7 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
+use crate::json_fields::{string_field, unsigned_field};
 use crate::runtime::tool_activity;
 use crate::storage::Storage;
 
@@ -235,22 +236,6 @@ fn file_path(value: &Value) -> Option<String> {
         ],
     )
     .map(str::to_owned)
-}
-
-fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|key| {
-        value
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    })
-}
-
-fn unsigned_field(value: &Value, key: &str) -> Option<u32> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|number| u32::try_from(number).ok())
 }
 
 /// Parses the `*** Begin Patch` sections apply-patch tools emit as their input text.

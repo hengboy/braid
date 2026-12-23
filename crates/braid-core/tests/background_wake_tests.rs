@@ -1,6 +1,7 @@
 //! Cross-turn provider background wake: actor validation, deduplication, queue priority and
 //! attachment through the provider adapter.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,7 +131,7 @@ impl ProviderAdapter for WakeProvider {
             provider_session_id: Some("session-1".to_owned()),
         };
         {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock_or_recover();
             state.started.push(ctx.turn_id.clone());
             state.calls.push(("start", ctx.turn_id.clone()));
             state.senders.insert(ctx.turn_id.clone(), tx.clone());
@@ -166,7 +167,7 @@ impl ProviderAdapter for WakeProvider {
         tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError> {
         {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock_or_recover();
             state.attached.push((wake_key.to_owned(), ctx.clone()));
             state.calls.push(("wake", ctx.turn_id.clone()));
         }
@@ -349,8 +350,7 @@ impl Rig {
     async fn emit_event(&self, source_turn_id: &str, event: NormalizedAgentEvent) {
         let sender = self
             .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_or_recover()
             .senders
             .get(source_turn_id)
             .cloned()

@@ -5,6 +5,7 @@
 //! start, wait for an approval decision, wait for cancellation or fail on demand, which lets a
 //! test observe the runtime's state transitions without a subprocess.
 
+use crate::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -598,7 +599,7 @@ fn is_cancelled(shared: &MockShared, turn_id: &str) -> bool {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex.lock_or_recover()
 }
 
 /// A registry over a fixed set of [`MockProvider`]s.

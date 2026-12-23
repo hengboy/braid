@@ -107,7 +107,6 @@ import { FolderPlus, PanelLeft, Plus, Search, Settings } from "lucide-react";
 import {
   type ComponentType,
   lazy,
-  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
@@ -192,13 +191,18 @@ import {
   useToolWorkflowState,
   WorktreeResourcesPanel,
 } from "../features/tools";
-import { describeError, failureOf } from "../lib/errors";
+import {
+  describeError,
+  failureOf,
+  isRejectedCommandResult,
+} from "../lib/errors";
 import {
   I18nProvider,
   type Language,
   normalizeLanguage,
   useI18n,
 } from "../lib/i18n";
+import { useMediaQuery } from "../lib/media";
 import { useTheme } from "../lib/theme";
 import { isHttpUrl } from "../lib/url";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
@@ -1409,12 +1413,7 @@ function AppContent({
   const [focusedProjectId, setFocusedProjectId] = useState<string | null>(null);
   const [hostsOpen, setHostsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [narrow, setNarrow] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(max-width: 900px)").matches,
-  );
+  const narrow = useMediaQuery("(max-width: 900px)");
   const [hostDialog, setHostDialog] = useState<HostDialogState | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -1522,20 +1521,10 @@ function AppContent({
   // shell without a reload; widening restores the pane, whose `Show sidebar`
   // control only exists below the breakpoint.
   useEffect(() => {
-    if (typeof window === "undefined" || !window.matchMedia) {
-      return;
+    if (!narrow) {
+      setSidebarOpen(true);
     }
-    const query = window.matchMedia("(max-width: 900px)");
-    const update = () => {
-      setNarrow(query.matches);
-      if (!query.matches) {
-        setSidebarOpen(true);
-      }
-    };
-    update();
-    query.addEventListener?.("change", update);
-    return () => query.removeEventListener?.("change", update);
-  }, []);
+  }, [narrow]);
 
   // The desktop collapse preference persists across reloads; the narrow
   // overlay keeps its own ephemeral visibility so widening the window restores
@@ -1670,7 +1659,6 @@ function AppContent({
 
   const {
     projectsQuery,
-    threadsQuery,
     noProjectKey,
     noProjectProject,
     sidebarArchivedThreads,
@@ -2894,20 +2882,12 @@ function AppContent({
         );
       }
     }
-    const reject = (result: unknown): boolean => {
-      const record = asRecord(result);
-      return (
-        record?.ok === false ||
-        record?.status === "rejected" ||
-        record?.status === "failed"
-      );
-    };
     try {
       const result = await client.submit({
         ...command,
         command_id: nextCommandId(),
       });
-      const rejected = reject(result);
+      const rejected = isRejectedCommandResult(result);
       if (rejected || command.method === "message_submit") {
         // A send's placeholder lives only for the round trip; the committed
         // turn event owns the real row once the host has accepted it.

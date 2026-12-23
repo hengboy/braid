@@ -9,6 +9,18 @@ import { createNdjsonBridge, SessionManager } from "../src/bridge";
 const HOST_CLI = "/usr/local/bin/claude";
 type QueryOptions = Record<string, any>;
 
+function emptyMcpServer() {
+  return {};
+}
+
+function parseNdjsonLines(line: string): Array<Record<string, any>> {
+  const parsed: Array<Record<string, any>> = [];
+  for (const raw of line.split("\n")) {
+    if (raw.trim()) parsed.push(JSON.parse(raw));
+  }
+  return parsed;
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((r) => {
@@ -193,7 +205,7 @@ test("concurrent turns keep per-query cwd and env isolated", async () => {
   const captured: QueryOptions[] = [];
   const bothStarted = deferred<void>();
   const options: SessionManagerOptions = {
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ options }) => {
       captured.push(options);
       if (captured.length === 2) bothStarted.resolve();
@@ -246,7 +258,7 @@ test("turn.cancel aborts only the targeted turn", async () => {
   }) as typeof process.kill;
   try {
     const options: SessionManagerOptions = {
-      createMcpServer: () => ({}),
+      createMcpServer: emptyMcpServer,
       queryFn: ({ prompt, options }) => {
         const turnId = prompt;
         const controller = options.abortController as AbortController;
@@ -318,7 +330,7 @@ test("NDJSON framing preserves id types and rejects unknown methods", async () =
   const responses: Array<Record<string, unknown>> = [];
   const events: Array<Record<string, unknown>> = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       (async function* () {
         yield textDelta("hi");
@@ -351,9 +363,7 @@ test("NDJSON framing preserves id types and rejects unknown methods", async () =
   }
   await withTimeout(
     createNdjsonBridge(manager, input(), (line) => {
-      for (const raw of line.split("\n")) {
-        if (!raw.trim()) continue;
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
+      for (const parsed of parseNdjsonLines(line)) {
         if ("id" in parsed && ("result" in parsed || "error" in parsed)) {
           responses.push(parsed);
         } else {
@@ -429,7 +439,7 @@ test("supervised turns request permission and resolve allow or deny per turn", a
   const seen = new Set<string>();
 
   const options: SessionManagerOptions = {
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ prompt, options }) => {
       captured.push(options);
       const turnId = prompt;
@@ -593,7 +603,7 @@ test("AskUserQuestion answers are replayed as updatedInput", async () => {
   };
 
   const options: SessionManagerOptions = {
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ options }) => {
       return (async function* () {
         const call = options.canUseTool as CanUseToolFn;
@@ -648,7 +658,7 @@ test("full_access canUseTool auto-allows without a permission event", async () =
   const input = { command: "echo full" };
 
   const options: SessionManagerOptions = {
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ options }) => {
       captured.push(options);
       return (async function* () {
@@ -682,7 +692,7 @@ test("NDJSON streams permission requests and routes responses by turn and reques
   const bothRequested = deferred<void>();
 
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ prompt, options }) => {
       const turnId = prompt;
       return (async function* () {
@@ -752,9 +762,7 @@ test("NDJSON streams permission requests and routes responses by turn and reques
 
   await withTimeout(
     createNdjsonBridge(manager, input(), (line) => {
-      for (const raw of line.split("\n")) {
-        if (!raw.trim()) continue;
-        const parsed = JSON.parse(raw) as Record<string, any>;
+      for (const parsed of parseNdjsonLines(line)) {
         lines.push(parsed);
         if (parsed.type === "permission.requested") {
           requestIds[parsed.turn_id] = parsed.request_id;
@@ -835,7 +843,7 @@ function toolResultUserMessage(
 
 test("assistant tool_use and user tool_result emit tool events with enriched evidence", async () => {
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       (async function* () {
         yield toolUseAssistantMessage([
@@ -955,7 +963,7 @@ function childToolResultMessage(
 
 test("child blocks forward as subagent items without parent deltas", async () => {
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       (async function* () {
         yield toolUseAssistantMessage([
@@ -1082,7 +1090,7 @@ test("child blocks forward as subagent items without parent deltas", async () =>
 test("session instructions append to the SDK system prompt when present", async () => {
   const captured: QueryOptions[] = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: ({ options }) => {
       captured.push(options);
       return (async function* () {
@@ -1181,7 +1189,7 @@ test("background shell tasks publish lifecycle events and stop the mapped CLI ta
   const running = deferred<void>();
   const events: TurnEvent[] = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       queryWithStopTask(
         () =>
@@ -1244,7 +1252,7 @@ test("background shell tasks publish lifecycle events and stop the mapped CLI ta
 
 test("foreground and non-shell tasks do not publish background jobs", async () => {
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       (async function* () {
         yield taskStartedMessage({ is_backgrounded: false });
@@ -1272,7 +1280,7 @@ test("foreground and non-shell tasks do not publish background jobs", async () =
 
 test("a task that moves to the background publishes its running state", async () => {
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       (async function* () {
         yield taskStartedMessage({ is_backgrounded: false });
@@ -1303,7 +1311,7 @@ test("NDJSON background_task.cancel answers per mapped task", async () => {
   const answered = deferred<void>();
   const results: Array<Record<string, any>> = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       queryWithStopTask(
         () =>
@@ -1346,9 +1354,7 @@ test("NDJSON background_task.cancel answers per mapped task", async () => {
 
   await withTimeout(
     createNdjsonBridge(manager, input(), (line) => {
-      for (const raw of line.split("\n")) {
-        if (!raw.trim()) continue;
-        const parsed = JSON.parse(raw) as Record<string, any>;
+      for (const parsed of parseNdjsonLines(line)) {
         if ("result" in parsed || "error" in parsed) {
           if (parsed.id === "stop-bg" || parsed.id === 2) {
             results.push(parsed);
@@ -1378,7 +1384,7 @@ test("NDJSON background_task.cancel answers per mapped task", async () => {
 test("background task of a completed turn stays cancellable through retained tasks", async () => {
   const stops: string[] = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       queryWithStopTask(
         () =>
@@ -1421,7 +1427,7 @@ test("post-terminal task notifications still publish without a second turn termi
   const release = deferred<void>();
   const events: TurnEvent[] = [];
   const manager = new SessionManager({
-    createMcpServer: () => ({}),
+    createMcpServer: emptyMcpServer,
     queryFn: () =>
       queryWithStopTask(
         () =>

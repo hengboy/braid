@@ -4,6 +4,7 @@
 //! writes per project so a checkpoint and a merge cannot contend for the same administrative files.
 //! A bounded retry absorbs a lock left by an unrelated Git process.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,10 +27,7 @@ impl RepoLock {
     /// Acquire the project's exclusive slot, creating it on first use.
     pub(crate) async fn acquire(&self, project_id: &str) -> OwnedMutexGuard<()> {
         let mutex = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut entries = self.entries.lock_or_recover();
             entries
                 .entry(project_id.to_owned())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))

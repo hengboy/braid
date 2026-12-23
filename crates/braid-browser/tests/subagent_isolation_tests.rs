@@ -1,6 +1,7 @@
 //! Isolated browser subagent tests: exclusive tab binding, idle wake reuse, human takeover,
 //! sensitive-page interception/masking with host-fact aggregation and cross-tab rejection.
 
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,10 +43,7 @@ struct FakeEngine {
 
 impl FakeEngine {
     fn set_redirect(&self, url: Option<&str>) {
-        *self
-            .redirect_to
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = url.map(str::to_owned);
+        *self.redirect_to.lock_or_recover() = url.map(str::to_owned);
     }
 
     fn navigate_calls(&self) -> usize {
@@ -110,17 +108,13 @@ impl BrowserEngine for FakeEngine {
             ..Default::default()
         };
         self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .insert(session.session_id.clone(), session.clone());
         Ok(session)
     }
 
     async fn close_session(&self, session_id: &str) -> braid_browser::BrowserResult<()> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(session_id);
+        self.sessions.lock_or_recover().remove(session_id);
         Ok(())
     }
 
@@ -133,14 +127,10 @@ impl BrowserEngine for FakeEngine {
         self.navigate_calls.fetch_add(1, Ordering::Relaxed);
         let final_url = self
             .redirect_to
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .clone()
             .unwrap_or_else(|| request.url.clone());
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut sessions = self.sessions.lock_or_recover();
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
@@ -166,8 +156,7 @@ impl BrowserEngine for FakeEngine {
     ) -> braid_browser::BrowserResult<BrowserSnapshot> {
         let session = self
             .sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_or_recover()
             .get(session_id)
             .cloned()
             .unwrap_or_default();

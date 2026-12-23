@@ -1,4 +1,7 @@
-import type { SubagentSummary } from "@braid/protocol-ts";
+import type {
+  BackgroundTaskSummary,
+  SubagentSummary,
+} from "@braid/protocol-ts";
 import { type Translate, translate, useT } from "@/lib/i18n";
 import type { BadgeTone } from "../ui/badge";
 import { StatusIcon, type StatusIconKind } from "./status-icon";
@@ -65,6 +68,18 @@ export function formatElapsed(
   }
   const hours = Math.floor(minutes / 60);
   return t("{hours}h {minutes}m", { hours, minutes: minutes % 60 });
+}
+
+/** Wall-clock duration of a background task from its start to finish or last update. */
+export function backgroundTaskDuration(
+  task: BackgroundTaskSummary,
+  t: Translate,
+): string {
+  const end =
+    task.status === "running"
+      ? task.finished_at
+      : (task.finished_at ?? task.updated_at);
+  return formatElapsed(task.started_at, end, undefined, t);
 }
 
 /** One status marker shared by the child view and the session context card. */

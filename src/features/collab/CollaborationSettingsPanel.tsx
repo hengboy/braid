@@ -24,7 +24,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
-import { providerFallbackName } from "@/lib/providers";
+import { providerFallbackName, providerLabel } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
 /** Override precedence scopes exposed by the Collaboration settings panel. */
@@ -179,10 +179,6 @@ function effortOptionsFor(current: string): string[] {
     options.push(current);
   }
   return options;
-}
-
-function providerLabel(provider: ProviderSummary): string {
-  return provider.display_name.trim() || provider.provider_id;
 }
 
 function clampNumber(value: number, min: number, max: number): number {

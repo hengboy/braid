@@ -40,9 +40,7 @@ pub(crate) async fn update_worktree_cleanup_rules(
     State(state): State<Arc<ServerState>>,
     body: Result<Json<UpdateWorktreeCleanupRulesRequest>, JsonRejection>,
 ) -> Result<Json<WorktreeCleanupRules>, ApiError> {
-    let Json(body) = body.map_err(|rejection| {
-        ApiError::bad_request(ErrorCode::ValidationFailed, rejection.body_text())
-    })?;
+    let Json(body) = body.map_err(ApiError::from_json_rejection)?;
     if body.idle_days < 1 || body.idle_days > 3650 {
         return Err(ApiError::bad_request(
             ErrorCode::ValidationFailed,

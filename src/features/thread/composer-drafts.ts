@@ -4,6 +4,7 @@ import type {
   PermissionMode,
 } from "@braid/protocol-ts";
 import { useSyncExternalStore } from "react";
+import { browserStorage } from "@/lib/storage";
 import type { ComposerMention } from "./agentExtensions";
 
 /**
@@ -74,19 +75,8 @@ const listeners = new Set<() => void>();
 let cachedSnapshot: { raw: string | null; ids: ReadonlySet<string> } | null =
   null;
 
-function storage(): Storage | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.localStorage ?? null;
-  } catch {
-    return null;
-  }
-}
-
 function readRaw(): string | null {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return null;
   }
@@ -368,7 +358,7 @@ function readDrafts(): DraftMap {
 }
 
 function writeDrafts(drafts: DraftMap): void {
-  const store = storage();
+  const store = browserStorage();
   if (!store) {
     return;
   }

@@ -1,3 +1,4 @@
+use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,10 +89,7 @@ impl BrowserEngine for MockEngine {
         space: &BrowserSpace,
         config: &BrowserLaunchConfig,
     ) -> braid_browser::error::BrowserResult<BrowserSpaceRuntime> {
-        self.launched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(config.clone());
+        self.launched.lock_or_recover().push(config.clone());
         Ok(BrowserSpaceRuntime {
             space_id: space.space_id.clone(),
             engine: "mock".to_owned(),
@@ -103,10 +101,7 @@ impl BrowserEngine for MockEngine {
     }
 
     async fn stop_space(&self, space_id: &str) -> braid_browser::error::BrowserResult<()> {
-        self.stopped
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(space_id.to_owned());
+        self.stopped.lock_or_recover().push(space_id.to_owned());
         Ok(())
     }
 
@@ -542,11 +537,7 @@ async fn ensuring_existing_project_space_headless_stops_headful_runtime() {
     assert_eq!(normalized.display_mode, BrowserDisplayMode::Headless);
     assert_eq!(normalized.status, BrowserSpaceStatus::Closed);
     assert!(
-        engine
-            .stopped
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&space.space_id),
+        engine.stopped.lock_or_recover().contains(&space.space_id),
         "switching a space to headless must stop its headful runtime"
     );
     let session = storage
@@ -633,10 +624,7 @@ async fn project_spaces_are_isolated_private_and_persisted() {
     assert_eq!(runtime.display_mode, BrowserDisplayMode::Headful);
     assert_eq!(runtime.browser_version.as_deref(), Some("128.0.mock"));
     {
-        let launched = engine
-            .launched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let launched = engine.launched.lock_or_recover();
         assert_eq!(launched.len(), 1);
         assert_eq!(launched[0].profile_dir, alpha_dir);
         assert_eq!(launched[0].display_mode, BrowserDisplayMode::Headful);
