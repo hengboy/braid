@@ -23,10 +23,10 @@ export type ProjectGroup = {
   projectId: string;
   name: string;
   /**
-   * Every non-archived, non-pinned thread of the project: in-flight, idle
-   * background-running and interrupted rows by newest creation first, then
-   * remaining non-done rows by newest creation first, then done rows by newest
-   * completion first.
+   * Every listed non-archived, non-pinned thread of the project: in-flight,
+   * idle background-running and interrupted rows by newest creation first,
+   * then rows without a completion time by newest creation first, then
+   * completed rows by newest completion first.
    */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
@@ -233,12 +233,32 @@ export function newestCreatedFirst(threads: Thread[]): Thread[] {
   });
 }
 
+function completionTime(
+  thread: Thread,
+  doneThreadTimes?: Readonly<Record<string, number>>,
+): number | null {
+  const hostCompletedAt = thread.completed_at;
+  if (
+    typeof hostCompletedAt === "number" &&
+    Number.isFinite(hostCompletedAt) &&
+    hostCompletedAt > 0
+  ) {
+    return hostCompletedAt;
+  }
+  const mark = doneThreadTimes?.[thread.thread_id];
+  return typeof mark === "number" && Number.isFinite(mark) && mark > 0
+    ? mark
+    : null;
+}
+
 /**
  * Orders one project group: in-flight (`preparing`, `working`,
  * `waiting_approval`), idle rows whose background task is still running, and
  * restart-interrupted conversations first, then the remaining conversations
- * without a completion mark, both in newest-creation order, followed by done
- * conversations ordered by newest completion time.
+ * without a completion time in newest-creation order, followed by completed
+ * conversations ordered by newest completion time. Host `completed_at` stays
+ * authoritative after a completion is opened, so clearing the Done mark never
+ * regresses the row to creation order.
  */
 export function orderProjectThreads(
   threads: Thread[],
@@ -247,7 +267,7 @@ export function orderProjectThreads(
 ): Thread[] {
   const live: Thread[] = [];
   const active: Thread[] = [];
-  const done: Thread[] = [];
+  const done: Array<{ thread: Thread; completedAt: number }> = [];
   for (const thread of threads) {
     const runningBackground =
       thread.status === "idle" &&
@@ -258,18 +278,24 @@ export function orderProjectThreads(
       runningBackground
     ) {
       live.push(thread);
-    } else if (doneThreadTimes?.[thread.thread_id] !== undefined) {
-      done.push(thread);
+      continue;
+    }
+    const completedAt =
+      thread.status === "idle" || thread.status === "unknown"
+        ? completionTime(thread, doneThreadTimes)
+        : null;
+    if (completedAt !== null) {
+      done.push({ thread, completedAt });
     } else {
       active.push(thread);
     }
   }
-  done.sort(
-    (left, right) =>
-      (doneThreadTimes?.[right.thread_id] ?? 0) -
-      (doneThreadTimes?.[left.thread_id] ?? 0),
-  );
-  return [...newestCreatedFirst(live), ...newestCreatedFirst(active), ...done];
+  done.sort((left, right) => right.completedAt - left.completedAt);
+  return [
+    ...newestCreatedFirst(live),
+    ...newestCreatedFirst(active),
+    ...done.map((entry) => entry.thread),
+  ];
 }
 
 /**
@@ -420,8 +446,10 @@ function projectGroup(
  * archived list, pinned rows leave their project for one top-most pinned list
  * (but still keep their project visible), in-flight, idle background-running
  * and restart-interrupted rows stay under their own project, and No Project
- * sorts last. Each project keeps its non-done threads newest-creation first
- * and its done threads newest-completion first.
+ * sorts last. Unstarted draft rows stay out of the listed sections so a fresh
+ * empty conversation appears only while composing. Each project keeps its
+ * active threads newest-creation first and its completed threads
+ * newest-completion first.
  */
 export function buildProjectGroups(
   projects: Project[],
@@ -429,6 +457,7 @@ export function buildProjectGroups(
   t?: Translate,
   doneThreadTimes?: Readonly<Record<string, number>>,
   backgroundRunningThreadIds?: ReadonlySet<string>,
+  turnsByThread?: Readonly<Record<string, readonly Turn[]>>,
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const unarchivedProjectIds = new Set<string>();
@@ -438,6 +467,9 @@ export function buildProjectGroups(
   for (const thread of threads) {
     if (thread.archived_at !== null && thread.archived_at !== undefined) {
       archived.push(thread);
+      continue;
+    }
+    if (isUnstartedThread(thread, turnsByThread?.[thread.thread_id])) {
       continue;
     }
     unarchivedProjectIds.add(thread.project_id);

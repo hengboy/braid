@@ -283,6 +283,66 @@ describe("project-grouped thread sections", () => {
     ]);
   });
 
+  it("orders completed conversations by host completion time even after their Done mark clears", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const running = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
+      status: "working",
+    });
+    const doneEarly = thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a", {
+      completed_at: 1_000,
+    });
+    const doneLate = thread("018f0b6e-1c02-7000-8000-000000000003", "proj-a", {
+      completed_at: 3_000,
+    });
+    const doneMiddle = thread(
+      "018f0b6e-1c03-7000-8000-000000000004",
+      "proj-a",
+      {
+        completed_at: 2_000,
+      },
+    );
+
+    const result = buildProjectGroups(
+      projects,
+      [doneEarly, doneMiddle, doneLate, running],
+      undefined,
+      // Only opened legacy rows would have no mark; host completion time still
+      // orders every completed row newest first.
+      {},
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      running.thread_id,
+      doneLate.thread_id,
+      doneMiddle.thread_id,
+      doneEarly.thread_id,
+    ]);
+  });
+
+  it("hides unstarted draft conversations from the sidebar list", () => {
+    const projects = [
+      project("proj-draft", "Draft Only"),
+      project("proj-a", "Alpha"),
+    ];
+    const draft = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a", {
+      title: "New Thread",
+    });
+    const started = thread("018f0b6e-1c01-7000-8000-000000000002", "proj-a", {
+      title: "Started conversation",
+    });
+    const draftOnly = thread(
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "proj-draft",
+      { title: "" },
+    );
+
+    const result = buildProjectGroups(projects, [draft, started, draftOnly]);
+
+    expect(result.groups.map((group) => group.projectId)).toEqual(["proj-a"]);
+    expect(ids(at(result.groups, 0).threads)).toEqual([started.thread_id]);
+    expect(at(result.groups, 0).count).toBe(1);
+  });
+
   it("keeps archived restart-interrupted conversations in Archived only", () => {
     const result = buildProjectGroups(
       [project("proj-a", "Alpha")],

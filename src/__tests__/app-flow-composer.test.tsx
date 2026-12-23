@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeThreadDraft } from "../features/thread/composer-drafts";
 import type {
   AnyRecord,
   FakeClient,
@@ -2639,20 +2640,23 @@ describe("project New Thread draft reuse", () => {
       unstarted({ thread_id: "thread-draft-old", updated_at: 2 }),
       unstarted({ thread_id: "thread-draft-new", updated_at: 3 }),
     ]);
+    writeThreadDraft("thread-draft-old", "older draft");
+    writeThreadDraft("thread-draft-new", "newer draft");
     renderApp(client);
     await screen.findByText("Auth refactor");
+    expect(
+      document.querySelector('[data-thread-id="thread-draft-new"]'),
+    ).toBeNull();
 
     await clickProjectNewThread(user, "braid");
 
     expect(dispatched(client, "thread_create")).toHaveLength(0);
     await waitFor(() =>
       expect(
-        document.querySelector('[data-thread-id="thread-draft-new"]'),
-      ).toHaveAttribute("aria-current", "true"),
+        screen.getByPlaceholderText("Ask anything, @ for skills and commands")
+          .textContent,
+      ).toBe("newer draft"),
     );
-    expect(
-      document.querySelector('[data-thread-id="thread-draft-old"]'),
-    ).not.toHaveAttribute("aria-current");
   });
 
   it("restores the draft's text, model, effort, permission and branch after a switch", async () => {
@@ -2670,13 +2674,11 @@ describe("project New Thread draft reuse", () => {
     ]);
     renderApp(client);
     await screen.findByText("Auth refactor");
+    expect(
+      document.querySelector('[data-thread-id="thread-draft"]'),
+    ).toBeNull();
 
-    const draftRow = document.querySelector(
-      '[data-thread-id="thread-draft"]',
-    ) as HTMLElement;
-    await user.click(
-      within(draftRow).getByRole("button", { name: "New thread" }),
-    );
+    await clickProjectNewThread(user, "braid");
     const composer = await screen.findByPlaceholderText(
       "Ask anything, @ for skills and commands",
     );

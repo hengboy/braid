@@ -332,6 +332,7 @@ function resolveHostView(
     t,
     input.doneThreadTimes,
     input.backgroundRunningThreadIds,
+    input.turnsByThread,
   );
   const allActiveThreads = [
     ...projectGroups.pinned,
@@ -467,12 +468,14 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * last only when non-empty), while projects without any unarchived
  * conversation are hidden; within each group in-flight (`preparing`,
  * `working`, `waiting_approval`) and restart-interrupted conversations come
- * first by newest creation, then the remaining non-done conversations by
- * newest creation, then done conversations by newest completion, so opening or
- * refreshing a conversation never reshuffles it. In-flight conversations and
- * the conversations a host restart interrupted stay inside their own project
- * group with that same order, so an in-flight run never leaves the project the
- * reader is watching while still sitting above idle rows. Grouped cards omit the
+ * first by newest creation, then the remaining conversations without a
+ * completion time by newest creation, then completed conversations by newest
+ * completion, so opening or refreshing a conversation never reshuffles it.
+ * Unstarted draft rows stay out of the list until the first message starts a
+ * run. In-flight conversations and the conversations a host restart interrupted
+ * stay inside their own project group with that same order, so an in-flight run
+ * never leaves the project the reader is watching while still sitting above
+ * idle rows. Grouped cards omit the
  * redundant project label while cross-project Pinned cards retain full
  * three-row cards and Archived rows collapse to a two-line compact card: the
  * title line keeps the in-flight running mark beside a capped agent stack and

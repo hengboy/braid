@@ -632,7 +632,7 @@ describe("Braid workbench app flow — part 4", () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    seedThread(client, { title: "" });
+    seedThread(client, { title: "" }, { turns: [persistedTurn()] });
     client.http.listThreads.mockResolvedValue([thread({ title: "" })]);
 
     renderApp(client);
