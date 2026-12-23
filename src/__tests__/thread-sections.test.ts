@@ -213,6 +213,49 @@ describe("project-grouped thread sections", () => {
     ]);
   });
 
+  it("orders idle background-running conversations in the running block", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const olderRunning = thread(
+      "018f0b6e-1c00-7000-8000-000000000001",
+      "proj-a",
+      { status: "working", updated_at: 100 },
+    );
+    const backgroundRunning = thread(
+      "018f0b6e-1c01-7000-8000-000000000002",
+      "proj-a",
+      { status: "idle", updated_at: 200 },
+    );
+    const backgroundDone = thread(
+      "018f0b6e-1c02-7000-8000-000000000003",
+      "proj-a",
+      { status: "idle", updated_at: 250 },
+    );
+    const newerIdle = thread("018f0b6e-1c03-7000-8000-000000000004", "proj-a", {
+      status: "idle",
+      updated_at: 900,
+    });
+    const done = thread("018f0b6e-1c04-7000-8000-000000000005", "proj-a", {
+      status: "idle",
+      updated_at: 950,
+    });
+
+    const result = buildProjectGroups(
+      projects,
+      [olderRunning, backgroundRunning, backgroundDone, newerIdle, done],
+      undefined,
+      { [backgroundDone.thread_id]: 1_000, [done.thread_id]: 2_000 },
+      new Set([backgroundRunning.thread_id, backgroundDone.thread_id]),
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      backgroundDone.thread_id,
+      backgroundRunning.thread_id,
+      olderRunning.thread_id,
+      newerIdle.thread_id,
+      done.thread_id,
+    ]);
+  });
+
   it("orders done conversations after non-done ones by newest completion time", () => {
     const projects = [project("proj-a", "Alpha")];
     const oldest = thread("018f0b6e-1c00-7000-8000-000000000001", "proj-a");

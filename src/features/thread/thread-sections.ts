@@ -23,9 +23,10 @@ export type ProjectGroup = {
   projectId: string;
   name: string;
   /**
-   * Every non-archived, non-pinned thread of the project: in-flight and
-   * interrupted rows by newest creation first, then remaining non-done rows by
-   * newest creation first, then done rows by newest completion first.
+   * Every non-archived, non-pinned thread of the project: in-flight, idle
+   * background-running and interrupted rows by newest creation first, then
+   * remaining non-done rows by newest creation first, then done rows by newest
+   * completion first.
    */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
@@ -234,25 +235,31 @@ export function newestCreatedFirst(threads: Thread[]): Thread[] {
 
 /**
  * Orders one project group: in-flight (`preparing`, `working`,
- * `waiting_approval`) and restart-interrupted conversations first, then the
- * remaining conversations without a completion mark, both in newest-creation
- * order, followed by done conversations ordered by newest completion time.
+ * `waiting_approval`), idle rows whose background task is still running, and
+ * restart-interrupted conversations first, then the remaining conversations
+ * without a completion mark, both in newest-creation order, followed by done
+ * conversations ordered by newest completion time.
  */
 export function orderProjectThreads(
   threads: Thread[],
   doneThreadTimes?: Readonly<Record<string, number>>,
+  backgroundRunningThreadIds?: ReadonlySet<string>,
 ): Thread[] {
   const live: Thread[] = [];
   const active: Thread[] = [];
   const done: Thread[] = [];
   for (const thread of threads) {
-    if (doneThreadTimes?.[thread.thread_id] !== undefined) {
-      done.push(thread);
-    } else if (
+    const runningBackground =
+      thread.status === "idle" &&
+      backgroundRunningThreadIds?.has(thread.thread_id) === true;
+    if (
       isRunInFlight(thread.status) ||
-      isRestartInterrupted(thread.status)
+      isRestartInterrupted(thread.status) ||
+      runningBackground
     ) {
       live.push(thread);
+    } else if (doneThreadTimes?.[thread.thread_id] !== undefined) {
+      done.push(thread);
     } else {
       active.push(thread);
     }
@@ -392,11 +399,16 @@ function projectGroup(
   name: string,
   rows: Thread[],
   doneThreadTimes?: Readonly<Record<string, number>>,
+  backgroundRunningThreadIds?: ReadonlySet<string>,
 ): ProjectGroup {
   return {
     projectId,
     name,
-    threads: orderProjectThreads(rows, doneThreadTimes),
+    threads: orderProjectThreads(
+      rows,
+      doneThreadTimes,
+      backgroundRunningThreadIds,
+    ),
     count: rows.length,
     statusDot: highestPriorityDot(rows),
   };
@@ -406,16 +418,17 @@ function projectGroup(
  * Groups visible projects in display order, omitting projects with no
  * unarchived conversations. Archived rows leave their project for one global
  * archived list, pinned rows leave their project for one top-most pinned list
- * (but still keep their project visible), in-flight and restart-interrupted
- * rows stay under their own project, and No Project sorts last. Each project
- * keeps its non-done threads newest-creation first and its done threads
- * newest-completion first.
+ * (but still keep their project visible), in-flight, idle background-running
+ * and restart-interrupted rows stay under their own project, and No Project
+ * sorts last. Each project keeps its non-done threads newest-creation first
+ * and its done threads newest-completion first.
  */
 export function buildProjectGroups(
   projects: Project[],
   threads: Thread[],
   t?: Translate,
   doneThreadTimes?: Readonly<Record<string, number>>,
+  backgroundRunningThreadIds?: ReadonlySet<string>,
 ): ProjectGroups {
   const byProject = new Map<string, Thread[]>();
   const unarchivedProjectIds = new Set<string>();
@@ -451,6 +464,7 @@ export function buildProjectGroups(
         projectName(project.project_id, project.name || undefined, t),
         byProject.get(project.project_id) ?? [],
         doneThreadTimes,
+        backgroundRunningThreadIds,
       ),
     );
   }
@@ -463,6 +477,7 @@ export function buildProjectGroups(
         projectName(NO_PROJECT_ID, undefined, t),
         scratchRows,
         doneThreadTimes,
+        backgroundRunningThreadIds,
       ),
     );
   }
