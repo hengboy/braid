@@ -355,12 +355,31 @@ impl ProviderAdapter for AntigravityAdapter {
             .await
     }
 
-    async fn fork_session(&self, session_id: &str) -> Result<String, AdapterError> {
+    async fn fork_session(&self, session_id: &str, cwd: &Path) -> Result<String, AdapterError> {
         let command = self
             .resolve_program()
             .unwrap_or_else(|| self.program.clone());
+        let binding = crate::acp::browser_mcp::BrowserMcpBinding {
+            provider: PROVIDER_ID.to_owned(),
+            actor: PROVIDER_ID.to_owned(),
+            thread_id: None,
+            turn_id: None,
+            project_id: None,
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+        };
+        let browser_access = crate::acp::browser_mcp::resolve_access(&binding).await;
         self.engine
-            .fork_session(PROVIDER_ID, &command, &self.acp_args, session_id, &self.env)
+            .fork_session(crate::acp::client::AcpForkRequest {
+                provider_id: PROVIDER_ID,
+                command: &command,
+                args: &self.acp_args,
+                session_id,
+                cwd,
+                env: &self.env,
+                browser_access: browser_access.as_ref(),
+            })
             .await
     }
 
