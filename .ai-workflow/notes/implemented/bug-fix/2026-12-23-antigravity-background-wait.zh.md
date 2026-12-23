@@ -10,12 +10,12 @@ Status: implemented
 
 ## Decision
 
-内置的 Antigravity ACP 适配器在提供商托管的背景工作存活期间挂起分级静默看门狗，这通过启动时的适配器策略实现，不涉及任何线协议、配置或模式变更：
+内置的 Antigravity ACP 适配器在提供商托管的背景工作存活期间驱动[有界后台等待租约与 Turn.wait 投影](../feature/2026-12-23-background-wait-lease-and-turn-wait.zh.md)所定义的共享有界等待租约，这通过启动时的适配器策略实现：
 
 - 一个运行中的 ACP `Command` 类别工具调用（例如 `run_command`）会被跟踪为存活的背景工作，并保持跟踪直到它的 `ToolCallUpdate` 报告 `Completed` 或 `Failed`。
 - 一个已完成的 `invoke_subagent` 启动会进入等待子代理状态：启动后的第一个 ACP `messageId` 步骤是启动确认并保持挂起，而任何不同的 `messageId` 步骤（唤醒）、确认之后的新 `ToolCall`，或轮次结束都会清除该等待。
-- 挂起期间跳过所有静默预算（`Streaming`、`Reasoning` 与 `ToolRunning`），但进程退出仍通过 `fail_on_closed_stream`/`stream_closed` 使轮次失败。
-- 通用的已配置 `AcpAdapter` 代理保持 `waits_for_background_work = false` 及其不变的分级预算，其他提供商也保持不变。本记录在[后台任务逐任务停止与准入](../feature/2026-12-16-background-task-stop-and-admission.zh.md)旁边新增 Antigravity 看门狗等待语义；该记录保持有效，负责后台任务的准入与逐任务停止；两者互不取代。
+- 等待租约存活期间跳过所有静默预算（`Streaming`、`Reasoning` 与 `ToolRunning`），而进程退出通过 `fail_on_closed_stream`/`stream_closed` 使轮次失败，绝对截止时间 `background_wait_timeout_secs` 到期则以 `background_wait_timeout` 失败。
+- 通用的已配置 `AcpAdapter` 代理保持 `waits_for_background_work = false` 及其不变的分级预算，其他提供商也保持不变。本记录在[后台任务逐任务停止与准入](../feature/2026-12-16-background-task-stop-and-admission.zh.md)旁边新增 Antigravity 等待语义；该记录保持有效，负责后台任务的准入与逐任务停止；两者互不取代。
 
 ## Alternatives considered
 
@@ -27,6 +27,6 @@ Status: implemented
 ## Consequences
 
 - 长背景等待得以存活：运行中的后台命令或稍后唤醒父级的已启动子代理不再触发静默看门狗。
-- 真正卡死的提供商托管背景任务会保持打开，直到操作者取消该轮次；轮次取消仍然有效。
+- 真正卡死的提供商托管背景任务会在配置的截止时间以 `background_wait_timeout` 失败，或更早被操作者取消；轮次取消仍然有效。
 - 通用 ACP 代理与其他提供商保持不变，Antigravity 在等待期间若提供商进程退出仍会使轮次失败。
-- 没有线协议、配置或模式层面的变更，因此现有的宿主与客户端无需迁移。
+- 线协议、配置与 schema 变更由共享等待租约记录承担；本记录只新增 Antigravity 特有的启用与唤醒清除行为。

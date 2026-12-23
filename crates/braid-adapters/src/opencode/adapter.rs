@@ -18,19 +18,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderSessionCleanup, SteerAck,
-    SteerInput, TurnContext, TurnHandle, UserInputAnswers,
+    SteerInput, TurnContext, TurnHandle, UserInputAnswers, WaitOutcome,
 };
 use braid_core::redaction::redact;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskSource, BackgroundTaskStatus,
     BackgroundTaskSummary, PermissionMode, SubagentCapabilities, SubagentItemKind, SubagentStatus,
-    TurnUsage,
+    TurnUsage, TurnWaitKind,
 };
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
@@ -47,7 +47,9 @@ use crate::acp::browser_mcp::{self, BrowserMcpAccess, BrowserMcpBinding};
 use crate::agent_session_cleanup;
 use crate::executable;
 use crate::extensions::list_agent_extensions;
-use crate::process::{self, ActivityMonitor, ActivityStage, ManagedProcess, WatchdogTimeouts};
+use crate::process::{
+    self, ActivityMonitor, ActivityStage, ManagedProcess, WaitLease, WatchdogTimeouts,
+};
 
 use super::coalesce::{TextBatch, TextBuffer};
 use super::invocation::{self, Catalog};
@@ -123,6 +125,30 @@ const CATALOG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// child session going idle; the grace only covers a wake that follows that terminal frame after
 /// the adapter already saw the parent execution finish.
 const TURN_WAKE_GRACE: Duration = Duration::from_secs(5);
+
+/// Default absolute deadline for one live-child background wait.
+const DEFAULT_BACKGROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Maximum number of live child references one wait event carries.
+const MAX_WAIT_REFERENCES: usize = 64;
+
+/// Epoch milliseconds `duration` after now, used as a wait lease deadline on the wire.
+fn epoch_ms_after(duration: Duration) -> i64 {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    now_ms.saturating_add(duration.as_millis() as i64)
+}
+
+/// One active wait published for an OpenCode turn.
+struct ActiveWait {
+    wait_id: String,
+    kind: TurnWaitKind,
+    summary: String,
+    references: Vec<String>,
+    deadline_at: i64,
+}
 
 /// Per-turn cap on the assistant text kept to suppress a recovered answer prefix.
 const MAX_STREAMED_TEXT_BYTES: usize = 1024 * 1024;
@@ -504,6 +530,20 @@ impl SubagentTracker {
         ids
     }
 
+    /// Live child runs summarized for a wait event: total count plus sorted bounded references.
+    fn live_wait_children(&self) -> (usize, Vec<String>) {
+        let mut ids: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, run)| !run.ended && !run.completed)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        let count = ids.len();
+        ids.sort();
+        ids.truncate(MAX_WAIT_REFERENCES);
+        (count, ids)
+    }
+
     /// Completes one child exactly once.
     ///
     /// A preview stored while the child was still running is used when the close itself carries
@@ -762,6 +802,12 @@ struct TurnRuntime {
     completion_claimed: AtomicBool,
     /// When this turn last saw a frame of its own parent or of one of its child sessions.
     last_own_frame: Mutex<Instant>,
+    /// Absolute deadline budget of one live-child wait.
+    wait_timeout: Duration,
+    /// Monotonic counter naming each wait this turn starts.
+    wait_serial: AtomicU64,
+    /// Active live-child wait of this turn, if the parent is idle waiting for its children.
+    wait: Mutex<Option<ActiveWait>>,
 }
 
 impl TurnRuntime {
@@ -1048,6 +1094,89 @@ impl TurnRuntime {
             .elapsed()
     }
 
+    /// Synchronizes the live-child wait lease and wait events with current child liveness.
+    ///
+    /// While the parent is idle with at least one live child session the turn holds a bounded wait
+    /// lease and publishes `WaitStarted` once; a changed child set publishes `WaitUpdated` without
+    /// resetting the original deadline. When the wait no longer holds the active wait ends with
+    /// `ended` and its lease is released.
+    async fn sync_wait(&self, tx: &mpsc::Sender<NormalizedAgentEvent>, ended: WaitOutcome) {
+        let (count, references) = self.subagents(|tracker| tracker.live_wait_children());
+        if !self.parent_is_idle() || count == 0 {
+            self.end_wait(ended, tx).await;
+            return;
+        }
+        let summary = format!("Waiting for {count} subagent(s)");
+        let mut lease = None;
+        let event = {
+            let mut active = self
+                .wait
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match active.as_mut() {
+                Some(wait) => {
+                    if wait.summary == summary && wait.references == references {
+                        return;
+                    }
+                    wait.summary = summary.clone();
+                    wait.references = references.clone();
+                    NormalizedAgentEvent::WaitUpdated {
+                        wait_id: wait.wait_id.clone(),
+                        kind: wait.kind,
+                        summary,
+                        references,
+                        deadline_at: wait.deadline_at,
+                    }
+                }
+                None => {
+                    let serial = self.wait_serial.fetch_add(1, Ordering::SeqCst) + 1;
+                    let wait_id = format!("{}:wait:{serial}", self.turn_id);
+                    let deadline = Instant::now() + self.wait_timeout;
+                    let deadline_at = epoch_ms_after(self.wait_timeout);
+                    let wait = ActiveWait {
+                        wait_id,
+                        kind: TurnWaitKind::Subagent,
+                        summary: summary.clone(),
+                        references: references.clone(),
+                        deadline_at,
+                    };
+                    let event = NormalizedAgentEvent::WaitStarted {
+                        wait_id: wait.wait_id.clone(),
+                        kind: wait.kind,
+                        summary: wait.summary.clone(),
+                        references: wait.references.clone(),
+                        deadline_at,
+                    };
+                    *active = Some(wait);
+                    lease = Some(WaitLease { deadline });
+                    event
+                }
+            }
+        };
+        if let Some(lease) = lease {
+            self.monitor.set_wait_lease(Some(lease));
+        }
+        let _ = tx.send(event).await;
+    }
+
+    /// Ends the active wait, releases its watchdog lease and publishes `WaitEnded`.
+    async fn end_wait(&self, outcome: WaitOutcome, tx: &mpsc::Sender<NormalizedAgentEvent>) {
+        let active = self
+            .wait
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(wait) = active {
+            self.monitor.set_wait_lease(None);
+            let _ = tx
+                .send(NormalizedAgentEvent::WaitEnded {
+                    wait_id: wait.wait_id,
+                    outcome,
+                })
+                .await;
+        }
+    }
+
     /// Arms one grace task that completes the turn if the idle parent is never woken.
     ///
     /// The task only acts while its generation is still current and the parent is still idle with
@@ -1290,6 +1419,8 @@ pub struct OpenCodeAdapter {
     managed_ready_tx: watch::Sender<u64>,
     /// Proxy environment overlaid on every managed OpenCode child.
     proxy_env: braid_core::proxy::ProxyEnv,
+    /// Absolute deadline budget of one live-child background wait.
+    background_wait_timeout: Duration,
 }
 
 impl Default for OpenCodeAdapter {
@@ -1326,6 +1457,7 @@ impl OpenCodeAdapter {
             managed_registry_dir: None,
             managed_ready_tx: watch::channel(0).0,
             proxy_env: braid_core::proxy::ProxyEnv::default(),
+            background_wait_timeout: DEFAULT_BACKGROUND_WAIT_TIMEOUT,
         }
     }
 
@@ -1384,6 +1516,15 @@ impl OpenCodeAdapter {
             reasoning,
             tool_running,
         };
+        self
+    }
+
+    /// Sets the absolute deadline budget of one live-child background wait.
+    ///
+    /// The wait holds the silence budgets suspended until this deadline; expiry fails the turn with
+    /// `background_wait_timeout`.
+    pub fn with_background_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.background_wait_timeout = timeout;
         self
     }
 
@@ -2450,6 +2591,9 @@ impl ProviderAdapter for OpenCodeAdapter {
             wake_grace: Mutex::new(None),
             completion_claimed: AtomicBool::new(false),
             last_own_frame: Mutex::new(Instant::now()),
+            wait_timeout: self.background_wait_timeout,
+            wait_serial: AtomicU64::new(0),
+            wait: Mutex::new(None),
         });
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
 
@@ -3315,6 +3459,7 @@ async fn ingest(
                 *gate = TurnGate::Open;
                 flush_subagent_text(text, tx).await;
                 finish_open_children(runtime, SubagentStatus::Failed, tx).await;
+                runtime.end_wait(WaitOutcome::Failed, tx).await;
                 runtime.monitor.finish();
                 runtime.clear_streamed();
                 let _ = tx
@@ -3346,6 +3491,7 @@ async fn ingest(
     // A new parent execution (the wake run) means the parent is no longer idle: its own staged
     // silence budget applies again and a pending grace must never complete the turn under it.
     if protocol::is_execution_started(&frame, session_id) {
+        runtime.end_wait(WaitOutcome::Woke, tx).await;
         runtime.resume_parent();
     }
     if let Some(job) = protocol::job_update(&frame, session_id) {
@@ -3386,6 +3532,7 @@ async fn ingest(
                 capabilities: subagent_capabilities(),
             })
             .await;
+        runtime.sync_wait(tx, WaitOutcome::Completed).await;
         return false;
     }
     if let Some((request_id, request)) = protocol::form_request(&frame) {
@@ -3519,12 +3666,14 @@ async fn ingest(
             // this turn's terminal event.
             if runtime.subagents(|tracker| tracker.any_live()) {
                 runtime.enter_parent_idle();
+                runtime.sync_wait(tx, WaitOutcome::Completed).await;
                 return false;
             }
             if !runtime.claim_completion() {
                 return false;
             }
             runtime.disarm_wake_grace();
+            runtime.end_wait(WaitOutcome::Completed, tx).await;
             flush_subagent_text(text, tx).await;
             publish_turn_completed(runtime, session_id, tx).await;
             return true;
@@ -3534,6 +3683,7 @@ async fn ingest(
                 return false;
             }
             runtime.disarm_wake_grace();
+            runtime.end_wait(WaitOutcome::Failed, tx).await;
             flush_subagent_text(text, tx).await;
             finish_open_children(runtime, SubagentStatus::Failed, tx).await;
             runtime.monitor.finish();
@@ -3601,6 +3751,7 @@ async fn ingest_child(
                 })
                 .await;
         }
+        runtime.sync_wait(tx, WaitOutcome::Completed).await;
         runtime.disarm_wake_grace();
         return false;
     }
@@ -3675,6 +3826,7 @@ async fn ingest_child(
         }) {
             publish_finished(tx, finished).await;
         }
+        runtime.sync_wait(tx, WaitOutcome::Completed).await;
         // The last child ended while the parent was already idle: the provider is about to wake
         // the parent, so a grace window covers a wake that arrives after this frame.
         runtime.arm_wake_grace(tx);
@@ -3691,6 +3843,7 @@ async fn publish_turn_completed(
     session_id: &str,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) {
+    runtime.end_wait(WaitOutcome::Completed, tx).await;
     finish_open_children(runtime, SubagentStatus::Completed, tx).await;
     runtime.monitor.finish();
     runtime.clear_streamed();
@@ -3783,29 +3936,53 @@ fn spawn_turn_watchdog(
             if monitor.is_finished() || monitor.is_cancelled() {
                 return;
             }
-            let stage = monitor.stage();
-            let awaiting_wake =
-                runtime.parent_is_idle() && runtime.subagents(|tracker| tracker.any_live());
-            let Some(stage) = silence_failure(stage, monitor.idle_for(), awaiting_wake, &timeouts)
-            else {
-                continue;
-            };
-            let Some(limit) = timeouts.for_stage(stage) else {
-                continue;
+            let (wait_expired, error_code, message) = if let Some(lease) = monitor.wait_lease() {
+                // A live wait lease suspends the stage silence budgets; only its absolute deadline
+                // fails it, with its own error code.
+                if Instant::now() < lease.deadline {
+                    continue;
+                }
+                (
+                    true,
+                    "background_wait_timeout".to_owned(),
+                    sanitize_provider_message(&format!(
+                        "opencode background wait exceeded its {} ms deadline",
+                        runtime.wait_timeout.as_millis()
+                    )),
+                )
+            } else {
+                let stage = monitor.stage();
+                let Some(stage) = silence_failure(stage, monitor.idle_for(), false, &timeouts)
+                else {
+                    continue;
+                };
+                let Some(limit) = timeouts.for_stage(stage) else {
+                    continue;
+                };
+                (
+                    false,
+                    stage.timeout_error_code().to_owned(),
+                    sanitize_provider_message(&format!(
+                        "opencode produced no output for {} ms",
+                        limit.as_millis()
+                    )),
+                )
             };
             if !runtime.claim_completion() {
                 return;
             }
             monitor.finish();
             runtime.clear_streamed();
-            let error_code = stage.timeout_error_code().to_owned();
+            let outcome = if wait_expired {
+                WaitOutcome::Expired
+            } else {
+                WaitOutcome::Failed
+            };
+            runtime.end_wait(outcome, &tx).await;
             let _ = tx
                 .send(NormalizedAgentEvent::TurnFailed {
                     error_code,
-                    message: sanitize_provider_message(&format!(
-                        "opencode produced no output for {} ms",
-                        limit.as_millis()
-                    )),
+                    message,
                 })
                 .await;
             if runtime.has_live_jobs() {
@@ -3879,6 +4056,7 @@ async fn reconcile(
             })
             .await;
     }
+    runtime.end_wait(WaitOutcome::Completed, tx).await;
     runtime.monitor.finish();
     runtime.clear_streamed();
     // The provider may generate its title just after the turn stream closes, so the session is
@@ -4054,6 +4232,9 @@ mod tests {
             wake_grace: Mutex::new(None),
             completion_claimed: AtomicBool::new(false),
             last_own_frame: Mutex::new(Instant::now()),
+            wait_timeout: DEFAULT_BACKGROUND_WAIT_TIMEOUT,
+            wait_serial: AtomicU64::new(0),
+            wait: Mutex::new(None),
         })
     }
 

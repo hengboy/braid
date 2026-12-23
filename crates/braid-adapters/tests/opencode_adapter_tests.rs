@@ -19,11 +19,12 @@ use braid_adapters::opencode::OpenCodeAdapter;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
     NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
+    WaitOutcome,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskSource, BackgroundTaskStatus,
     BackgroundTaskSummary, InteractionMode, PermissionMode, SubagentItemKind, SubagentStatus,
-    ToolCallStatus, UserMessage,
+    ToolCallStatus, TurnWaitKind, UserMessage,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -6600,11 +6601,15 @@ async fn live_child_silence_outlives_the_streaming_budget() {
         .start_turn(ctx(dir.path(), None), tx)
         .await
         .expect("start live-child watchdog turn");
+    let mut before = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
-                Some(NormalizedAgentEvent::SubagentStarted { .. }) => break,
-                Some(_) => {}
+                Some(event @ NormalizedAgentEvent::SubagentStarted { .. }) => {
+                    before.push(event);
+                    break;
+                }
+                Some(event) => before.push(event),
                 None => panic!("event stream closed before the child started"),
             }
         }
@@ -6621,28 +6626,55 @@ async fn live_child_silence_outlives_the_streaming_budget() {
                 {
                     break;
                 }
-                Some(_) => {}
+                Some(event) => before.push(event),
                 None => panic!("event stream closed before the parent idle marker"),
             }
         }
     })
     .await
     .expect("the parent idle marker should arrive");
+    let started_wait = before
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::WaitStarted {
+                wait_id,
+                kind,
+                summary,
+                references,
+                deadline_at,
+            } => Some((
+                wait_id.clone(),
+                *kind,
+                summary.clone(),
+                references.clone(),
+                *deadline_at,
+            )),
+            _ => None,
+        })
+        .expect("waiting on a live child must publish WaitStarted");
+    assert_eq!(started_wait.1, TurnWaitKind::Subagent);
+    assert_eq!(started_wait.2, "Waiting for 1 subagent(s)");
+    assert_eq!(started_wait.3, vec!["session-child".to_owned()]);
+    assert!(started_wait.4 > 0);
 
     // The parent execution already finished, so its own budget is exhausted; only the live-child
     // exemption can keep the turn open. Drain longer than the 60ms budget.
+    let mut during = Vec::new();
     let _ = tokio::time::timeout(Duration::from_millis(250), async {
         loop {
             match rx.recv().await {
-                Some(event) => assert!(
-                    !matches!(
-                        event,
-                        NormalizedAgentEvent::TurnCompleted { .. }
-                            | NormalizedAgentEvent::TurnFailed { .. }
-                            | NormalizedAgentEvent::AuthRequired { .. }
-                    ),
-                    "the watchdog ended a turn waiting on a live child: {event:?}"
-                ),
+                Some(event) => {
+                    assert!(
+                        !matches!(
+                            event,
+                            NormalizedAgentEvent::TurnCompleted { .. }
+                                | NormalizedAgentEvent::TurnFailed { .. }
+                                | NormalizedAgentEvent::AuthRequired { .. }
+                        ),
+                        "the watchdog ended a turn waiting on a live child: {event:?}"
+                    );
+                    during.push(event);
+                }
                 None => panic!("event stream closed while waiting on a live child"),
             }
         }
@@ -6666,6 +6698,170 @@ async fn live_child_silence_outlives_the_streaming_budget() {
             .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
         "the turn must not fail after the child ends: {events:?}"
     );
+    assert!(
+        during
+            .iter()
+            .all(|event| !matches!(event, NormalizedAgentEvent::WaitEnded { .. })),
+        "the wait must stay live until the child ends: {during:?}"
+    );
+    let ended = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::WaitEnded { wait_id, outcome } => {
+                Some((wait_id.clone(), *outcome))
+            }
+            _ => None,
+        })
+        .expect("the end of the wait must publish WaitEnded");
+    assert_eq!(ended.0, started_wait.0);
+    assert_eq!(ended.1, WaitOutcome::Completed);
+}
+
+// A wake execution started while the live child wait is active ends that wait as Woke.
+#[tokio::test]
+async fn live_child_wait_ends_woke_when_wake_execution_starts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![child_session_created(), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start wake wait turn");
+
+    let wait_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::WaitStarted { wait_id, kind, .. }) => {
+                    assert_eq!(kind, TurnWaitKind::Subagent);
+                    return wait_id;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before WaitStarted"),
+            }
+        }
+    })
+    .await
+    .expect("a live child wait must start");
+
+    server.send(parent_execution_started());
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(event @ NormalizedAgentEvent::WaitEnded { .. }) => return event,
+                Some(_) => {}
+                None => panic!("event stream closed before WaitEnded"),
+            }
+        }
+    })
+    .await
+    .expect("a wake execution must end the wait");
+    match ended {
+        NormalizedAgentEvent::WaitEnded {
+            wait_id: ended_id,
+            outcome,
+        } => {
+            assert_eq!(ended_id, wait_id);
+            assert_eq!(outcome, WaitOutcome::Woke);
+        }
+        other => panic!("expected WaitEnded, got {other:?}"),
+    }
+}
+
+// An expired live-child wait fails with its own code and still keeps the live-job watcher alive.
+#[tokio::test]
+async fn expired_live_child_wait_fails_with_background_wait_timeout_and_keeps_job_watcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            child_session_created(),
+            parent_execution_succeeded(),
+            parent_job("job-1", "running"),
+        ],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned())
+        .with_watchdog_timeouts(
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        )
+        .with_background_wait_timeout(Duration::from_millis(150));
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start expired-wait turn");
+
+    let events = collect_to_completion(&mut rx).await;
+    let failed = events.iter().find_map(|event| match event {
+        NormalizedAgentEvent::TurnFailed {
+            error_code,
+            message,
+        } => Some((error_code.as_str(), message.as_str())),
+        _ => None,
+    });
+    let (error_code, message) = failed.expect("an expired wait must fail the turn");
+    assert_eq!(error_code, "background_wait_timeout", "{events:?}");
+    assert!(message.contains("opencode"), "{message}");
+
+    let started_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::WaitStarted { .. }))
+        .expect("the wait must have started");
+    let ended_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                NormalizedAgentEvent::WaitEnded {
+                    outcome: WaitOutcome::Expired,
+                    ..
+                }
+            )
+        })
+        .expect("the expired wait must publish WaitEnded(Expired)");
+    let failed_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. }))
+        .expect("failure present");
+    assert!(started_index < ended_index && ended_index < failed_index);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+    );
+
+    // A live background job survived the wait failure: its detached watcher keeps forwarding.
+    server.send(parent_job("job-1", "completed"));
+    let late = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(event) => {
+                    if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                    {
+                        return update;
+                    }
+                }
+                None => panic!("the sender closed before the late job update arrived"),
+            }
+        }
+    })
+    .await
+    .expect("the live-job watcher must keep forwarding after the wait expires");
+    assert_eq!(late.job_id, "job-1");
+    assert_eq!(late.status, BackgroundTaskStatus::Completed);
 }
 
 // Foreign sessions share the server's event stream; their frames must not reset the turn's wake

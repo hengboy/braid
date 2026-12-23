@@ -457,6 +457,29 @@ pub struct Thread {
     pub queued_count: u32,
 }
 
+wire_enum! {
+    /// Kind of background work a live turn wait is waiting on.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    TurnWaitKind {
+        Subagent => "subagent",
+        BackgroundCommand => "background_command",
+        AwaitedSubagent => "awaited_subagent",
+    }
+}
+
+/// Bounded projection of the background wait a live turn is currently blocked on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct TurnWaitSummary {
+    pub wait_id: String,
+    pub kind: TurnWaitKind,
+    pub summary: String,
+    pub started_at: i64,
+    pub last_activity_at: i64,
+    pub deadline_at: i64,
+}
+
 /// One user-agent exchange, including first-class queued turns.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -478,6 +501,10 @@ pub struct Turn {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub error_message: Option<String>,
+    /// Active background wait the turn is blocked on, absent when the turn is not waiting.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wait: Option<TurnWaitSummary>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,

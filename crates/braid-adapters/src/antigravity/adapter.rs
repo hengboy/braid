@@ -131,6 +131,12 @@ impl AntigravityAdapter {
         self
     }
 
+    /// Sets the absolute deadline budget of one provider-managed background wait.
+    pub fn with_background_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.engine = self.engine.with_background_wait_timeout(timeout);
+        self
+    }
+
     fn resolve_program(&self) -> Option<String> {
         let candidate = Path::new(&self.program);
         if candidate.components().count() > 1 {

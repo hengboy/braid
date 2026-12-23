@@ -849,11 +849,14 @@ impl ActiveRunSupervisor {
         let buffer_for_task = buffer.clone();
         let forward_adapter = adapter.clone();
         let forward_handle = handle.clone();
+        let forward_token = token.clone();
         let forwarder = tokio::spawn(async move {
             let mut forward_done_tx = Some(forward_done_tx);
             let mut released = false;
+            let mut wait_deadline: Option<WaitDeadlineGuard> = None;
             while let Some(event) = received.recv().await {
                 if released {
+                    wait_deadline = None;
                     // After the terminal event only late background job updates are still
                     // meaningful; the owning turn has already handed its slot back so a queued
                     // turn can start while the adapter's detached watcher stays alive.
@@ -920,6 +923,58 @@ impl ActiveRunSupervisor {
                         }
                     });
                     continue;
+                }
+
+                // Track the live wait deadline so a host-side backstop still fails a turn whose
+                // adapter watchdog never fires; stale timers are dropped on any end or terminal
+                // frame and whenever this forwarder stops.
+                match &event {
+                    NormalizedAgentEvent::WaitStarted {
+                        wait_id,
+                        deadline_at,
+                        ..
+                    } => {
+                        wait_deadline = Some(arm_wait_deadline(
+                            forward_turn.clone(),
+                            bounded_wait_id(wait_id),
+                            *deadline_at,
+                            sink_forward.clone(),
+                            forward_token.clone(),
+                        ));
+                    }
+                    NormalizedAgentEvent::WaitUpdated {
+                        wait_id,
+                        deadline_at,
+                        ..
+                    } => {
+                        let bounded = bounded_wait_id(wait_id);
+                        if wait_deadline
+                            .as_ref()
+                            .is_some_and(|guard| guard.wait_id == bounded)
+                        {
+                            wait_deadline = Some(arm_wait_deadline(
+                                forward_turn.clone(),
+                                bounded,
+                                *deadline_at,
+                                sink_forward.clone(),
+                                forward_token.clone(),
+                            ));
+                        }
+                    }
+                    NormalizedAgentEvent::WaitEnded { wait_id, .. } => {
+                        if wait_deadline
+                            .as_ref()
+                            .is_some_and(|guard| guard.wait_id == bounded_wait_id(wait_id))
+                        {
+                            wait_deadline = None;
+                        }
+                    }
+                    NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+                    | NormalizedAgentEvent::AuthRequired { .. } => {
+                        wait_deadline = None;
+                    }
+                    _ => {}
                 }
 
                 let terminal = matches!(
@@ -1341,6 +1396,8 @@ impl ActiveRunSupervisor {
             .bind(&turn_id)
             .execute(&mut *transaction)
             .await?;
+            // A wait active when the host stopped is closed with the turn that owned it.
+            Storage::close_turn_waits_in_tx(&mut transaction, &turn_id, "interrupted", now).await?;
             let event = ServerEvent::TurnInterrupted {
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.clone(),
@@ -1435,6 +1492,16 @@ impl ActiveRunSupervisor {
             published.push((thread_id, update));
             turns_interrupted += 1;
         }
+
+        // Safety sweep: no waiting row may survive host startup, even one whose turn was not in an
+        // unfinished status.
+        sqlx::query(
+            "UPDATE proj_turn_waits SET status = 'interrupted', ended_at = ? \
+             WHERE status = 'waiting'",
+        )
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
 
         let mut approvals_cancelled = 0usize;
         let pending = sqlx::query(
@@ -1627,6 +1694,67 @@ async fn run_approval_op(
             )
             .await;
     }
+}
+
+/// Bound a provider-reported wait id carried in a host timeout message.
+fn bounded_wait_id(wait_id: &str) -> String {
+    const MAX_BYTES: usize = 128;
+    if wait_id.len() <= MAX_BYTES {
+        return wait_id.to_owned();
+    }
+    let mut end = MAX_BYTES;
+    while !wait_id.is_char_boundary(end) {
+        end -= 1;
+    }
+    wait_id[..end].to_owned()
+}
+
+/// Owns one host deadline timer and aborts it when dropped, including forwarder cancellation.
+struct WaitDeadlineGuard {
+    wait_id: String,
+    handle: tokio::task::AbortHandle,
+}
+
+impl Drop for WaitDeadlineGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Arm one host deadline timer for `wait_id`, replacing and aborting any tracked timer.
+fn arm_wait_deadline(
+    turn_id: String,
+    wait_id: String,
+    deadline_at: i64,
+    sink: Arc<dyn RuntimeSink>,
+    token: CancelToken,
+) -> WaitDeadlineGuard {
+    let handle = spawn_wait_deadline(turn_id, wait_id.clone(), deadline_at, sink, token);
+    WaitDeadlineGuard { wait_id, handle }
+}
+
+/// Fail a turn whose live background wait outlived its deadline, then cancel its worker.
+fn spawn_wait_deadline(
+    turn_id: String,
+    wait_id: String,
+    deadline_at: i64,
+    sink: Arc<dyn RuntimeSink>,
+    token: CancelToken,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let wait_ms = deadline_at.saturating_sub(crate::now_ms()).max(0) as u64;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        sink.agent_event(
+            turn_id,
+            NormalizedAgentEvent::TurnFailed {
+                error_code: "background_wait_timeout".to_owned(),
+                message: format!("background wait {wait_id} exceeded its deadline"),
+            },
+        )
+        .await;
+        token.cancel();
+    })
+    .abort_handle()
 }
 
 /// Ask an adapter to cancel one turn, bounded so a stuck provider can never pin its slot.

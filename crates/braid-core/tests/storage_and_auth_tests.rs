@@ -1256,8 +1256,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 29,
-        "all twenty-nine migrations must be recorded once"
+        applied, 32,
+        "all thirty-two migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1294,9 +1294,12 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "26".to_string(),
             "27".to_string(),
             "28".to_string(),
-            "29".to_string()
+            "29".to_string(),
+            "30".to_string(),
+            "31".to_string(),
+            "34".to_string()
         ],
-        "all twenty-nine migrations must be recorded once"
+        "all thirty-two migrations must be recorded once"
     );
 
     let decoded = second
@@ -1485,6 +1488,7 @@ fn host_config_falls_back_to_every_documented_default_when_file_is_absent() {
     assert_eq!(loaded.watchdog_streaming_timeout_secs, 120);
     assert_eq!(loaded.watchdog_reasoning_timeout_secs, 300);
     assert_eq!(loaded.watchdog_tool_timeout_secs, 600);
+    assert_eq!(loaded.background_wait_timeout_secs, 3600);
     assert_eq!(loaded.idle_process_reap_secs, 60);
 
     assert_eq!(defaults.display_name, None);
@@ -1494,6 +1498,7 @@ fn host_config_falls_back_to_every_documented_default_when_file_is_absent() {
     assert_eq!(defaults.watchdog_streaming_timeout_secs, 120);
     assert_eq!(defaults.watchdog_reasoning_timeout_secs, 300);
     assert_eq!(defaults.watchdog_tool_timeout_secs, 600);
+    assert_eq!(defaults.background_wait_timeout_secs, 3600);
     assert_eq!(defaults.idle_process_reap_secs, 60);
 }
 
@@ -1511,6 +1516,7 @@ maintenance_interval_secs = 45
 watchdog_streaming_timeout_secs = 31
 watchdog_reasoning_timeout_secs = 62
 watchdog_tool_timeout_secs = 93
+background_wait_timeout_secs = 144
 idle_process_reap_secs = 17
 "#,
     );
@@ -1530,6 +1536,7 @@ idle_process_reap_secs = 17
     assert_eq!(loaded.watchdog_streaming_timeout_secs, 31);
     assert_eq!(loaded.watchdog_reasoning_timeout_secs, 62);
     assert_eq!(loaded.watchdog_tool_timeout_secs, 93);
+    assert_eq!(loaded.background_wait_timeout_secs, 144);
     assert_eq!(loaded.idle_process_reap_secs, 17);
 }
 
@@ -1561,6 +1568,7 @@ fn every_zero_interval_fails_closed() {
         "watchdog_streaming_timeout_secs",
         "watchdog_reasoning_timeout_secs",
         "watchdog_tool_timeout_secs",
+        "background_wait_timeout_secs",
         "idle_process_reap_secs",
     ] {
         let home = tempfile::tempdir().expect("isolated home");
@@ -1738,8 +1746,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        29,
-        "all twenty-nine migrations must be recorded"
+        32,
+        "all thirty-two migrations must be recorded"
     );
 }
 

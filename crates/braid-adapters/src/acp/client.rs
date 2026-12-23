@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v1::schema::{
     CancelNotification, CloseSessionRequest, ForkSessionRequest, LoadSessionRequest,
@@ -19,13 +19,13 @@ use agent_client_protocol::v1::schema::{
 };
 use braid_core::ports::{
     AdapterError, NormalizedAgentEvent, SteerAck, SteerInput, TurnContext, TurnHandle,
-    UserInputAnswers,
+    UserInputAnswers, WaitOutcome,
 };
 use braid_core::redaction::redact;
 use braid_core::runtime::tool_activity;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, PermissionMode,
-    ToolCallCategory, ToolCallStatus,
+    ToolCallCategory, ToolCallStatus, TurnWaitKind,
 };
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -34,13 +34,29 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::acp::browser_mcp::{self, BrowserMcpBinding};
 use crate::process::{
-    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WatchdogTimeouts,
+    self, ActivityMonitor, ActivityStage, ManagedProcess, StderrAuthProbe, WaitLease,
+    WatchdogTimeouts,
 };
 
 use super::protocol::{self, ELICITATION_CREATE, REQUEST_PERMISSION, SESSION_UPDATE};
 
 /// JSON-RPC id of the `initialize` request, always the first frame of an ACP connection.
 const INITIALIZE_ID: u64 = 1;
+
+/// Default absolute deadline for one provider-managed background wait.
+const DEFAULT_BACKGROUND_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Maximum number of references one bounded wait event carries.
+const MAX_WAIT_REFERENCES: usize = 64;
+
+/// Epoch milliseconds `duration` after now, used as a wait lease deadline on the wire.
+fn epoch_ms_after(duration: Duration) -> i64 {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    now_ms.saturating_add(duration.as_millis() as i64)
+}
 
 /// Upper bound on short control-plane RPCs such as `session/fork`.
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -92,13 +108,54 @@ struct BackgroundWaitState {
 }
 
 impl BackgroundWaitState {
-    fn is_waiting(&self) -> bool {
-        self.awaiting_subagent
-            || self
-                .tools
-                .values()
-                .any(|kind| matches!(kind, BackgroundToolKind::Command))
+    /// Provider-neutral wait projected from the tracked background work, if any is active.
+    ///
+    /// An awaited subagent launch takes priority over a running command when both are active.
+    fn wait_snapshot(&self) -> Option<WaitSnapshot> {
+        let awaiting = self.awaiting_subagent;
+        let has_command = self
+            .tools
+            .values()
+            .any(|kind| matches!(kind, BackgroundToolKind::Command));
+        if !awaiting && !has_command {
+            return None;
+        }
+        let mut references: Vec<String> = self.tools.keys().cloned().collect();
+        if awaiting {
+            references.push("invoke_subagent".to_owned());
+        }
+        references.sort();
+        references.truncate(MAX_WAIT_REFERENCES);
+        let (kind, summary) = if awaiting {
+            (TurnWaitKind::AwaitedSubagent, "Waiting for subagent")
+        } else {
+            (
+                TurnWaitKind::BackgroundCommand,
+                "Waiting for background command",
+            )
+        };
+        Some(WaitSnapshot {
+            kind,
+            summary,
+            references,
+        })
     }
+}
+
+/// Owned wait projection derived from one background-work state.
+struct WaitSnapshot {
+    kind: TurnWaitKind,
+    summary: &'static str,
+    references: Vec<String>,
+}
+
+/// One active wait published for an ACP turn.
+struct ActiveWait {
+    wait_id: String,
+    kind: TurnWaitKind,
+    summary: String,
+    references: Vec<String>,
+    deadline_at: i64,
 }
 
 /// Stored metadata for one pending permission prompt awaiting a human decision.
@@ -115,6 +172,9 @@ struct PendingElicitation {
 
 /// Per-turn state shared by the reader task, watchdog and public adapter methods.
 struct TurnRuntime {
+    turn_id: String,
+    /// Transport to the host, used to publish wait lifecycle events from any turn transition.
+    tx: mpsc::Sender<NormalizedAgentEvent>,
     process: Arc<ManagedProcess>,
     stdin: AsyncMutex<ChildStdin>,
     session: Mutex<Option<String>>,
@@ -128,6 +188,12 @@ struct TurnRuntime {
     /// Whether this provider tracks background work and suspends the silence watchdog for it.
     track_background_work: bool,
     background: Mutex<BackgroundWaitState>,
+    /// Absolute deadline budget of one background wait.
+    wait_timeout: Duration,
+    /// Monotonic counter naming each wait this turn starts.
+    wait_serial: AtomicU64,
+    /// Active wait published for this turn, if the provider is waiting on background work.
+    wait: Mutex<Option<ActiveWait>>,
     /// Latest in-flight `session/prompt` JSON-RPC id. Older ids answered early after a steer are
     /// treated as acceptance acknowledgements rather than turn completion.
     active_prompt_id: AtomicU64,
@@ -147,22 +213,109 @@ impl TurnRuntime {
             .clone()
     }
 
-    /// Mutates the background-work state and publishes the resulting wait to the watchdog.
+    /// Mutates the background-work state and synchronizes the wait lease and wait events.
     ///
-    /// The state lock is released before `set_waiting_background` so no lock is held across it.
-    fn update_background(&self, update: impl FnOnce(&mut BackgroundWaitState)) {
+    /// The state lock is released before the lease or event work so no lock is held across it.
+    async fn update_background(
+        &self,
+        update: impl FnOnce(&mut BackgroundWaitState) -> bool,
+        ended: WaitOutcome,
+    ) {
         if !self.track_background_work {
             return;
         }
-        let waiting = {
+        let (woke, snapshot) = {
             let mut state = self
                 .background
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            update(&mut state);
-            state.is_waiting()
+            let woke = update(&mut state);
+            (woke, state.wait_snapshot())
         };
-        self.monitor.set_waiting_background(waiting);
+        let ended = if woke { WaitOutcome::Woke } else { ended };
+        self.sync_wait(snapshot, ended).await;
+    }
+
+    /// Publishes the wait snapshot or ends the active wait, keeping the watchdog lease in step.
+    async fn sync_wait(&self, snapshot: Option<WaitSnapshot>, ended: WaitOutcome) {
+        let Some(snapshot) = snapshot else {
+            self.end_wait(ended).await;
+            return;
+        };
+        let mut lease = None;
+        let event = {
+            let mut active = self
+                .wait
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match active.as_mut() {
+                Some(wait) => {
+                    if wait.kind == snapshot.kind
+                        && wait.summary == snapshot.summary
+                        && wait.references == snapshot.references
+                    {
+                        return;
+                    }
+                    wait.kind = snapshot.kind;
+                    wait.summary = snapshot.summary.to_owned();
+                    wait.references = snapshot.references.clone();
+                    NormalizedAgentEvent::WaitUpdated {
+                        wait_id: wait.wait_id.clone(),
+                        kind: snapshot.kind,
+                        summary: wait.summary.clone(),
+                        references: wait.references.clone(),
+                        deadline_at: wait.deadline_at,
+                    }
+                }
+                None => {
+                    let serial = self.wait_serial.fetch_add(1, Ordering::SeqCst) + 1;
+                    let wait_id = format!("{}:wait:{serial}", self.turn_id);
+                    let deadline = Instant::now() + self.wait_timeout;
+                    let deadline_at = epoch_ms_after(self.wait_timeout);
+                    let wait = ActiveWait {
+                        wait_id: wait_id.clone(),
+                        kind: snapshot.kind,
+                        summary: snapshot.summary.to_owned(),
+                        references: snapshot.references.clone(),
+                        deadline_at,
+                    };
+                    let event = NormalizedAgentEvent::WaitStarted {
+                        wait_id,
+                        kind: snapshot.kind,
+                        summary: snapshot.summary.to_owned(),
+                        references: snapshot.references.clone(),
+                        deadline_at,
+                    };
+                    *active = Some(wait);
+                    lease = Some(WaitLease { deadline });
+                    event
+                }
+            }
+        };
+        if let Some(lease) = lease {
+            self.monitor.set_wait_lease(Some(lease));
+        }
+        send(&self.tx, event).await;
+    }
+
+    /// Clears the active wait, releases the watchdog lease and publishes its end.
+    async fn end_wait(&self, outcome: WaitOutcome) {
+        let active = self
+            .wait
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(wait) = active {
+            self.monitor.set_wait_lease(None);
+            send(
+                &self.tx,
+                NormalizedAgentEvent::WaitEnded {
+                    wait_id: wait.wait_id,
+                    outcome,
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -178,23 +331,37 @@ fn normalize_tool_name(name: &str) -> String {
 ///
 /// The first chunk step after the launch is the acknowledgement and stays suspended; a different
 /// message id starts a new model step, which is the wake and clears the wait.
-fn observe_background_chunk(runtime: &TurnRuntime, message_id: Option<&str>) {
-    runtime.update_background(|state| {
-        if !state.awaiting_subagent {
-            return;
-        }
-        let Some(id) = message_id else {
-            return;
-        };
-        match state.subagent_message_id.as_deref() {
-            None => state.subagent_message_id = Some(id.to_owned()),
-            Some(current) if current == id => {}
-            Some(_) => {
-                state.awaiting_subagent = false;
-                state.subagent_message_id = None;
+async fn observe_background_chunk(runtime: &TurnRuntime, message_id: Option<&str>) {
+    if !runtime.track_background_work {
+        return;
+    }
+    let mut woke = false;
+    let snapshot = {
+        let mut state = runtime
+            .background
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.awaiting_subagent
+            && let Some(id) = message_id
+        {
+            match state.subagent_message_id.as_deref() {
+                None => state.subagent_message_id = Some(id.to_owned()),
+                Some(current) if current == id => {}
+                Some(_) => {
+                    state.awaiting_subagent = false;
+                    state.subagent_message_id = None;
+                    woke = true;
+                }
             }
         }
-    });
+        state.wait_snapshot()
+    };
+    let ended = if woke {
+        WaitOutcome::Woke
+    } else {
+        WaitOutcome::Completed
+    };
+    runtime.sync_wait(snapshot, ended).await;
 }
 
 /// Live turns and remembered session working directories for one adapter instance.
@@ -271,6 +438,7 @@ impl TurnTable {
 /// Shared ACP v1 stdio client engine.
 pub(crate) struct AcpClientEngine {
     watchdog: WatchdogTimeouts,
+    background_wait_timeout: Duration,
     turns: Arc<TurnTable>,
 }
 
@@ -278,12 +446,19 @@ impl AcpClientEngine {
     pub(crate) fn new() -> Self {
         Self {
             watchdog: WatchdogTimeouts::default(),
+            background_wait_timeout: DEFAULT_BACKGROUND_WAIT_TIMEOUT,
             turns: Arc::new(TurnTable::default()),
         }
     }
 
     pub(crate) fn with_watchdog_timeouts(mut self, timeouts: WatchdogTimeouts) -> Self {
         self.watchdog = timeouts;
+        self
+    }
+
+    /// Sets the absolute deadline budget of one provider-managed background wait.
+    pub(crate) fn with_background_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.background_wait_timeout = timeout;
         self
     }
 
@@ -296,6 +471,7 @@ impl AcpClientEngine {
     ) -> Result<TurnHandle, AdapterError> {
         for stale in self.turns.take_session(ctx.provider_session_id.as_deref()) {
             stale.monitor.cancel();
+            stale.end_wait(WaitOutcome::Cancelled).await;
             stale.process.terminate().await;
         }
 
@@ -468,6 +644,8 @@ impl AcpClientEngine {
         }
 
         let runtime = Arc::new(TurnRuntime {
+            turn_id: ctx.turn_id.clone(),
+            tx: tx.clone(),
             process: process.clone(),
             stdin: AsyncMutex::new(stdin),
             session: Mutex::new(Some(session.clone())),
@@ -480,6 +658,9 @@ impl AcpClientEngine {
             supports_close,
             track_background_work: launch.waits_for_background_work,
             background: Mutex::new(BackgroundWaitState::default()),
+            wait_timeout: self.background_wait_timeout,
+            wait_serial: AtomicU64::new(0),
+            wait: Mutex::new(None),
             active_prompt_id: AtomicU64::new(prompt_id),
             next_request_id: AtomicU64::new(next_id),
         });
@@ -584,6 +765,7 @@ impl AcpClientEngine {
             return Ok(());
         };
         runtime.monitor.cancel();
+        runtime.end_wait(WaitOutcome::Cancelled).await;
         if let Some(session) = runtime.session() {
             let notification = CancelNotification::new(session);
             if let Ok(frame) = protocol::notification_frame(&notification) {
@@ -713,6 +895,7 @@ impl AcpClientEngine {
         self.turns.forget_session_cwd(session_id);
         for runtime in self.turns.take_session(Some(session_id)) {
             runtime.monitor.cancel();
+            runtime.end_wait(WaitOutcome::Cancelled).await;
             if runtime.supports_close {
                 let close_id = runtime.next_request_id.fetch_add(1, Ordering::SeqCst);
                 let close_req = CloseSessionRequest::new(session_id.to_owned());
@@ -1089,6 +1272,12 @@ async fn finish_prompt(
     if runtime.monitor.is_cancelled() {
         return;
     }
+    let outcome = if frame.get("error").is_some() {
+        WaitOutcome::Failed
+    } else {
+        WaitOutcome::Completed
+    };
+    runtime.end_wait(outcome).await;
     runtime.monitor.finish();
     match frame.get("error") {
         Some(error) => {
@@ -1138,7 +1327,8 @@ async fn apply_update(
                         .as_ref()
                         .map(|id| id.0.to_string())
                         .as_deref(),
-                );
+                )
+                .await;
                 send(
                     tx,
                     NormalizedAgentEvent::TextDelta {
@@ -1161,7 +1351,8 @@ async fn apply_update(
                         .as_ref()
                         .map(|id| id.0.to_string())
                         .as_deref(),
-                );
+                )
+                .await;
                 send(
                     tx,
                     NormalizedAgentEvent::ReasoningDelta {
@@ -1185,32 +1376,40 @@ async fn apply_update(
                     call.status,
                     AcpToolCallStatus::Completed | AcpToolCallStatus::Failed
                 );
-                runtime.update_background(|state| {
-                    if state.awaiting_subagent && state.subagent_message_id.is_some() {
-                        state.awaiting_subagent = false;
-                        state.subagent_message_id = None;
-                    }
-                    if is_command && !terminal_status {
-                        state
-                            .tools
-                            .insert(tool_call_id.clone(), BackgroundToolKind::Command);
-                    }
-                    if is_subagent_launch {
-                        match call.status {
-                            AcpToolCallStatus::Completed => {
-                                state.awaiting_subagent = true;
+                runtime
+                    .update_background(
+                        |state| {
+                            let mut woke = false;
+                            if state.awaiting_subagent && state.subagent_message_id.is_some() {
+                                state.awaiting_subagent = false;
                                 state.subagent_message_id = None;
+                                woke = true;
                             }
-                            AcpToolCallStatus::Failed => {}
-                            _ => {
-                                state.tools.insert(
-                                    tool_call_id.clone(),
-                                    BackgroundToolKind::SubagentLaunch,
-                                );
+                            if is_command && !terminal_status {
+                                state
+                                    .tools
+                                    .insert(tool_call_id.clone(), BackgroundToolKind::Command);
                             }
-                        }
-                    }
-                });
+                            if is_subagent_launch {
+                                match call.status {
+                                    AcpToolCallStatus::Completed => {
+                                        state.awaiting_subagent = true;
+                                        state.subagent_message_id = None;
+                                    }
+                                    AcpToolCallStatus::Failed => {}
+                                    _ => {
+                                        state.tools.insert(
+                                            tool_call_id.clone(),
+                                            BackgroundToolKind::SubagentLaunch,
+                                        );
+                                    }
+                                }
+                            }
+                            woke
+                        },
+                        WaitOutcome::Completed,
+                    )
+                    .await;
             }
             send(
                 tx,
@@ -1226,32 +1425,38 @@ async fn apply_update(
             runtime.monitor.set_stage(ActivityStage::ToolRunning);
             let tool_call_id = update.tool_call_id.to_string();
             let status = update.fields.status;
-            runtime.update_background(|state| {
-                let Some(kind) = state.tools.get(&tool_call_id).copied() else {
-                    return;
-                };
-                match kind {
-                    BackgroundToolKind::Command => {
-                        if matches!(
-                            status,
-                            Some(AcpToolCallStatus::Completed | AcpToolCallStatus::Failed)
-                        ) {
-                            state.tools.remove(&tool_call_id);
+            runtime
+                .update_background(
+                    |state| {
+                        let Some(kind) = state.tools.get(&tool_call_id).copied() else {
+                            return false;
+                        };
+                        match kind {
+                            BackgroundToolKind::Command => {
+                                if matches!(
+                                    status,
+                                    Some(AcpToolCallStatus::Completed | AcpToolCallStatus::Failed)
+                                ) {
+                                    state.tools.remove(&tool_call_id);
+                                }
+                            }
+                            BackgroundToolKind::SubagentLaunch => match status {
+                                Some(AcpToolCallStatus::Completed) => {
+                                    state.tools.remove(&tool_call_id);
+                                    state.awaiting_subagent = true;
+                                    state.subagent_message_id = None;
+                                }
+                                Some(AcpToolCallStatus::Failed) => {
+                                    state.tools.remove(&tool_call_id);
+                                }
+                                _ => {}
+                            },
                         }
-                    }
-                    BackgroundToolKind::SubagentLaunch => match status {
-                        Some(AcpToolCallStatus::Completed) => {
-                            state.tools.remove(&tool_call_id);
-                            state.awaiting_subagent = true;
-                            state.subagent_message_id = None;
-                        }
-                        Some(AcpToolCallStatus::Failed) => {
-                            state.tools.remove(&tool_call_id);
-                        }
-                        _ => {}
+                        false
                     },
-                }
-            });
+                    WaitOutcome::Completed,
+                )
+                .await;
             let (preview, exit_code, metadata) = protocol::extract_tool_update_details(update);
             match update.fields.status {
                 Some(AcpToolCallStatus::Completed) => {

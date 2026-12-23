@@ -71,6 +71,8 @@ pub struct HostConfig {
     pub watchdog_reasoning_timeout_secs: u64,
     /// Runtime allowed for a single tool call, in seconds.
     pub watchdog_tool_timeout_secs: u64,
+    /// Absolute deadline allowed for one provider-managed background wait, in seconds.
+    pub background_wait_timeout_secs: u64,
     /// Age at which a completed idle subprocess is reaped, in seconds.
     pub idle_process_reap_secs: u64,
     /// Directory that holds every isolated worktree this host creates.
@@ -127,6 +129,7 @@ impl Default for HostConfig {
             watchdog_streaming_timeout_secs: 120,
             watchdog_reasoning_timeout_secs: 300,
             watchdog_tool_timeout_secs: 600,
+            background_wait_timeout_secs: 3600,
             idle_process_reap_secs: 60,
             worktrees_directory: crate::storage::default_data_dir().join(WORKTREES_DIR),
             previous_worktrees_directories: Vec::new(),
@@ -251,6 +254,12 @@ impl HostConfig {
             table,
             "watchdog_tool_timeout_secs",
             defaults.watchdog_tool_timeout_secs,
+        )?;
+        config.background_wait_timeout_secs = positive_integer(
+            path,
+            table,
+            "background_wait_timeout_secs",
+            defaults.background_wait_timeout_secs,
         )?;
         config.idle_process_reap_secs = positive_integer(
             path,

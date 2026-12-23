@@ -148,6 +148,8 @@ pub struct HostLimits {
     pub watchdog_reasoning_timeout_secs: u64,
     /// Runtime allowed for a single tool call, in seconds.
     pub watchdog_tool_timeout_secs: u64,
+    /// Absolute deadline allowed for one provider-managed background wait, in seconds.
+    pub background_wait_timeout_secs: u64,
     /// Age at which a completed idle subprocess is reaped, in seconds.
     pub idle_process_reap_secs: u64,
     /// Upper bound on exclusive provider subprocesses; `0` means unlimited.
@@ -163,6 +165,7 @@ impl HostLimits {
             watchdog_streaming_timeout_secs: config.watchdog_streaming_timeout_secs,
             watchdog_reasoning_timeout_secs: config.watchdog_reasoning_timeout_secs,
             watchdog_tool_timeout_secs: config.watchdog_tool_timeout_secs,
+            background_wait_timeout_secs: config.background_wait_timeout_secs,
             idle_process_reap_secs: config.idle_process_reap_secs,
             max_provider_processes: config.max_provider_processes,
         }
@@ -177,6 +180,7 @@ impl HostLimits {
                 tool_running: Duration::from_secs(self.watchdog_tool_timeout_secs),
             },
             idle_reap: Duration::from_secs(self.idle_process_reap_secs),
+            background_wait: Duration::from_secs(self.background_wait_timeout_secs),
         }
     }
 }
@@ -292,7 +296,8 @@ fn opencode_adapter(
         limits.watchdog.reasoning,
         limits.watchdog.tool_running,
     )
-    .with_idle_reap_secs(limits.idle_reap);
+    .with_idle_reap_secs(limits.idle_reap)
+    .with_background_wait_timeout(limits.background_wait);
     match &config.opencode_server_url {
         Some(url) => adapter.with_server_url(url.clone()),
         None => adapter,
@@ -338,6 +343,7 @@ pub async fn build_providers(
     }
     let adapter_limits = limits.adapter_limits();
     let watchdog = adapter_limits.watchdog;
+    let background_wait = adapter_limits.background_wait;
     let opencode = Arc::new(opencode_adapter(
         config,
         managed_registry_dir,
@@ -354,7 +360,8 @@ pub async fn build_providers(
                     watchdog.streaming,
                     watchdog.reasoning,
                     watchdog.tool_running,
-                ),
+                )
+                .with_background_wait_timeout(background_wait),
         ),
     ];
     for agent in &config.acp_agents {
@@ -363,11 +370,13 @@ pub async fn build_providers(
         // being rebuilt per registration.
         let provider_id: &'static str = Box::leak(agent.agent_id.clone().into_boxed_str());
         adapters.push(Arc::new(
-            AcpAdapter::new(provider_id, agent.clone()).with_watchdog_timeouts(
-                watchdog.streaming,
-                watchdog.reasoning,
-                watchdog.tool_running,
-            ),
+            AcpAdapter::new(provider_id, agent.clone())
+                .with_watchdog_timeouts(
+                    watchdog.streaming,
+                    watchdog.reasoning,
+                    watchdog.tool_running,
+                )
+                .with_background_wait_timeout(background_wait),
         ));
     }
     let sdk_bridge_path = config

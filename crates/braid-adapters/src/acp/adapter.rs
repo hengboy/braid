@@ -61,6 +61,12 @@ impl AcpAdapter {
         self
     }
 
+    /// Sets the absolute deadline budget of one provider-managed background wait.
+    pub fn with_background_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.engine = self.engine.with_background_wait_timeout(timeout);
+        self
+    }
+
     /// Reports whether the configured command resolves to a file this host can launch.
     fn command_available(&self) -> bool {
         let command = Path::new(&self.config.command);

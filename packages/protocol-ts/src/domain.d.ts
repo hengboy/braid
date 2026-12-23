@@ -381,7 +381,11 @@ export type Turn = { turn_id: string, thread_id: string, ordinal: number, status
 /**
  * Human-readable failure message recorded when the turn failed.
  */
-error_message?: string | null, created_at: number, started_at: number | null, finished_at: number | null, 
+error_message?: string | null, 
+/**
+ * Active background wait the turn is blocked on, absent when the turn is not waiting.
+ */
+wait?: TurnWaitSummary | null, created_at: number, started_at: number | null, finished_at: number | null, 
 /**
  * Host receipt time of the first observable model output (text, reasoning, tool call or
  * approval request), used for TTFT.
@@ -415,6 +419,16 @@ export type TurnUsage = { input_tokens: number, output_tokens: number, total_tok
  * per-step timing. Excludes tool execution and other gaps between provider requests.
  */
 generation_ms?: number | null, };
+
+/**
+ * Kind of background work a live turn wait is waiting on.
+ */
+export type TurnWaitKind = "subagent" | "background_command" | "awaited_subagent" | "unknown";
+
+/**
+ * Bounded projection of the background wait a live turn is currently blocked on.
+ */
+export type TurnWaitSummary = { wait_id: string, kind: TurnWaitKind, summary: string, started_at: number, last_activity_at: number, deadline_at: number, };
 
 /**
  * The prompt and attachments that started a turn.
