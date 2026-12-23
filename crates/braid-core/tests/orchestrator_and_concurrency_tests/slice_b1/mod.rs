@@ -155,6 +155,7 @@ impl GitWorkspacePort for FakePorts {
             .parent()
             .map(|parent| parent.join(&directory))
             .unwrap_or_else(|| PathBuf::from(&directory));
+        std::fs::create_dir_all(&worktree_path).expect("renamed worktree directory");
         Ok(WorktreeRenameOutcome {
             branch_name: request.proposed_branch,
             worktree_path,

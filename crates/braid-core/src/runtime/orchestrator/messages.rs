@@ -223,6 +223,9 @@ struct FirstMessageBranchPlan {
 impl Actor {
     /// Commit and dispatch the oldest ordinary queued turn of an idle, unheld thread.
     pub(super) async fn drain_idle_thread_queue(&self, thread_id: &str) -> Result<bool, CoreError> {
+        if self.reservation_held(&Self::thread_operation_key(thread_id)) {
+            return Ok(false);
+        }
         let now = crate::now_ms();
         let mut transaction = self.storage.begin_write().await?;
         let Some(outcome) = plan_drain_idle_queue(&mut transaction, thread_id, now).await? else {
@@ -386,57 +389,29 @@ impl Actor {
                 let _ = reply.send(response);
                 return;
             }
-            let providers = self.providers.clone();
-            let git = self.ports.git.clone();
-            let requests = self.requests.clone();
-            let timeout = self.lightweight_generation_timeout;
-            let task_command_id = command_id.clone();
-            let task_params = params.clone();
-            tokio::spawn(async move {
-                let renamed = match super::effects::generate_branch_name_for_title(
-                    &providers,
-                    &plan.thread_id,
-                    &plan.provider_id,
-                    &plan.model,
-                    &plan.title,
-                    timeout,
-                )
-                .await
-                {
-                    Some(proposed_branch) => match git
-                        .rename_worktree(WorktreeRenameRequest {
-                            project_id: plan.workspace.project_id.clone(),
-                            workspace_id: plan.workspace.workspace_id.clone(),
-                            repository_root: plan.repository_root,
-                            worktree_path: PathBuf::from(&plan.workspace.worktree_path),
-                            branch_name: plan.workspace.branch_name.clone(),
-                            proposed_branch,
-                        })
-                        .await
-                    {
-                        Ok(renamed) => Some(renamed),
-                        Err(error) => {
-                            tracing::warn!(
-                                thread_id = %plan.thread_id,
-                                %error,
-                                "renaming a worktree for the first message failed"
-                            );
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                let _ = requests
-                    .send(RuntimeRequest::MessageSubmitBranchReady {
-                        command_id: task_command_id,
-                        params: task_params,
-                        now,
-                        workspace: plan.workspace,
-                        renamed,
-                        reply,
-                    })
-                    .await;
-            });
+            // Commit the message first so opening a new session never waits on the provider
+            // lightweight call that names its worktree: the turn stays held out of dispatch until
+            // the rename settles, and the workbench already shows the conversation. The future is
+            // boxed to keep the actor's command path off the stack budget.
+            match Box::pin(self.commit_first_message_with_deferred_branch(
+                &command_id,
+                params,
+                now,
+                plan,
+            ))
+            .await
+            {
+                Ok((response, accepted)) => {
+                    let _ = reply.send(Ok(response));
+                    if !accepted {
+                        self.release_operation(&command_id);
+                    }
+                }
+                Err(error) => {
+                    self.release_operation(&command_id);
+                    let _ = reply.send(Err(error));
+                }
+            }
             return;
         }
         let mut transaction = match self.storage.begin_write().await {
@@ -509,6 +484,102 @@ impl Actor {
         }
     }
 
+    /// Commit one first-message submission now and hold its dispatch behind the branch rename.
+    ///
+    /// The message and its preparing turn become visible immediately, while the lightweight branch
+    /// name and Git rename run off the actor loop. The returned dispatch is sent back through the
+    /// actor once the rename settles, so a provider process never runs in a checkout being moved.
+    async fn commit_first_message_with_deferred_branch(
+        &self,
+        command_id: &str,
+        params: MessageSubmitParams,
+        now: i64,
+        plan: FirstMessageBranchPlan,
+    ) -> Result<(CommandResponse, bool), CoreError> {
+        let prepared_handoff = self.prepare_handoff(&params).await?;
+        let prepared_restart = self.prepare_restart_outputs_for_message(&params).await;
+        let mut transaction = self.storage.begin_write().await?;
+        let mut outcome = match self
+            .plan_message_submit(
+                &mut transaction,
+                params,
+                now,
+                prepared_handoff,
+                prepared_restart,
+                None,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                return Err(error);
+            }
+        };
+        let deferred_dispatch = outcome
+            .actions
+            .iter()
+            .position(|action| matches!(action, Action::Dispatch { .. }))
+            .map(|index| outcome.actions.remove(index));
+        let accepted = outcome.status == CommandStatus::Accepted;
+        let response = self
+            .commit_command_outcome(command_id, transaction, outcome, now)
+            .await?;
+        if accepted {
+            let providers = self.providers.clone();
+            let git = self.ports.git.clone();
+            let requests = self.requests.clone();
+            let timeout = self.lightweight_generation_timeout;
+            let task_command_id = command_id.to_owned();
+            let task_thread_id = plan.thread_id.clone();
+            tokio::spawn(async move {
+                let renamed = match super::effects::generate_branch_name_for_title(
+                    &providers,
+                    &plan.thread_id,
+                    &plan.provider_id,
+                    &plan.model,
+                    &plan.title,
+                    timeout,
+                )
+                .await
+                {
+                    Some(proposed_branch) => match git
+                        .rename_worktree(WorktreeRenameRequest {
+                            project_id: plan.workspace.project_id.clone(),
+                            workspace_id: plan.workspace.workspace_id.clone(),
+                            repository_root: plan.repository_root,
+                            worktree_path: PathBuf::from(&plan.workspace.worktree_path),
+                            branch_name: plan.workspace.branch_name.clone(),
+                            proposed_branch,
+                        })
+                        .await
+                    {
+                        Ok(renamed) => Some(renamed),
+                        Err(error) => {
+                            tracing::warn!(
+                                thread_id = %plan.thread_id,
+                                %error,
+                                "renaming a worktree for the first message failed"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let _ = requests
+                    .send(RuntimeRequest::MessageSubmitBranchReady {
+                        command_id: task_command_id,
+                        thread_id: task_thread_id,
+                        workspace: plan.workspace,
+                        renamed,
+                        dispatch: deferred_dispatch.map(Box::new),
+                    })
+                    .await;
+            });
+        }
+        Ok((response, accepted))
+    }
+
     /// Describe a first-message branch rename when the idle placeholder worktree can take one now.
     async fn first_message_branch_plan(
         &self,
@@ -552,25 +623,55 @@ impl Actor {
         }))
     }
 
-    /// Complete a first-message branch rename and then commit the message submission normally.
-    pub(super) async fn finish_message_submit_with_branch(
+    /// Apply one first-message branch rename, then run or release the dispatch held behind it.
+    pub(super) async fn finish_message_submit_branch(
         &self,
         command_id: String,
-        params: MessageSubmitParams,
-        now: i64,
+        thread_id: String,
         workspace: Workspace,
         renamed: Option<crate::ports::WorktreeRenameOutcome>,
-    ) -> Result<CommandResponse, CoreError> {
-        if let Some(renamed) = renamed
-            && let Err(error) = self.persist_renamed_worktree(workspace, renamed, now).await
-        {
-            tracing::warn!(%error, "persisting a generated worktree branch name failed");
+        mut dispatch: Option<Box<Action>>,
+    ) {
+        if let Some(renamed) = renamed {
+            let renamed_path = renamed.worktree_path.clone();
+            if let Err(error) = self
+                .persist_renamed_worktree(workspace, renamed, crate::now_ms())
+                .await
+            {
+                tracing::warn!(%error, "persisting a generated worktree branch name failed");
+            } else if let Some(Action::Dispatch { cwd, .. }) = dispatch.as_deref_mut() {
+                *cwd = renamed_path;
+            }
         }
-        self.handle_command(CommandEnvelope {
-            command_id,
-            command: Command::MessageSubmit(params),
-        })
-        .await
+        self.release_operation(&command_id);
+        if let Some(dispatch) = dispatch {
+            if self.deferred_dispatch_is_current(&dispatch).await {
+                self.execute(vec![*dispatch]).await;
+            }
+        } else if let Err(error) = self.drain_idle_thread_queue(&thread_id).await {
+            tracing::warn!(
+                %thread_id,
+                %error,
+                "draining a thread after its first branch rename failed"
+            );
+        }
+    }
+
+    /// Whether a dispatch held behind first-message branch naming is still runnable.
+    pub(super) async fn deferred_dispatch_is_current(&self, dispatch: &Action) -> bool {
+        let Action::Dispatch { thread, turn, .. } = dispatch else {
+            return true;
+        };
+        let Ok(Some(current)) = self.storage.get_thread(&thread.thread_id).await else {
+            return false;
+        };
+        if current.archived_at.is_some() || current.status != ThreadStatus::Preparing {
+            return false;
+        }
+        matches!(
+            self.storage.get_turn(&turn.turn_id).await,
+            Ok(Some(current_turn)) if current_turn.status == TurnStatus::Preparing
+        )
     }
 
     async fn forward_sync_message_submit(

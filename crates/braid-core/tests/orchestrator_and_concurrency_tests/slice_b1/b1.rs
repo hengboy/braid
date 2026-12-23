@@ -3213,6 +3213,7 @@ async fn b1_first_message_renames_placeholder_worktree_before_turn_completion() 
     std::fs::create_dir_all(root.join("worktree")).expect("usable worktree root");
     let storage = open_storage(dir.path()).await;
     let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.set_lightweight_delay(Duration::from_millis(400));
     provider.queue_lightweight(Ok("fix/login bug\n".to_owned()));
     let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider.clone()]));
     let ports = Arc::new(FakePorts::default());
@@ -3277,6 +3278,7 @@ async fn b1_first_message_renames_placeholder_worktree_before_turn_completion() 
         gate_start: true,
         ..Default::default()
     });
+    let submit_started = std::time::Instant::now();
     let submitted = handle
         .submit(envelope(
             "send-first-message",
@@ -3298,6 +3300,15 @@ async fn b1_first_message_renames_placeholder_worktree_before_turn_completion() 
         .await
         .expect("submit message");
     assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    assert!(
+        submit_started.elapsed() < Duration::from_millis(250),
+        "the accepted submit must not wait for the branch name: {:?}",
+        submit_started.elapsed()
+    );
+    assert!(
+        ports.calls().renamed.is_empty(),
+        "the message commits before the lightweight branch rename finishes"
+    );
 
     let storage_wait = storage.clone();
     let thread_wait = thread.workspace_id.clone();
@@ -3373,5 +3384,144 @@ async fn b1_first_message_renames_placeholder_worktree_before_turn_completion() 
         1,
         "the completed turn must not rename an already named worktree again"
     );
+    handle.shutdown().await;
+}
+
+// A cancel that arrives while the first-message branch name is still being generated invalidates
+// the held dispatch, so the renamed checkout stays idle instead of starting the cancelled turn.
+#[tokio::test]
+async fn b1_cancelled_first_message_skips_held_dispatch_after_branch_rename() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("repo-root");
+    std::fs::create_dir_all(root.join("worktree")).expect("usable worktree root");
+    let storage = open_storage(dir.path()).await;
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.set_lightweight_delay(Duration::from_millis(250));
+    provider.queue_lightweight(Ok("fix/login bug\n".to_owned()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider.clone()]));
+    let ports = Arc::new(FakePorts::default());
+    let handle = Runtime::spawn_with_ports(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig {
+            outbox_poll_interval: Duration::from_millis(5),
+            ..RuntimeConfig::default()
+        },
+        RuntimePorts {
+            git: ports.clone() as Arc<dyn GitWorkspacePort>,
+            watcher: ports.clone() as Arc<dyn WorkspaceWatcherPort>,
+            quick_action: ports.clone() as Arc<dyn QuickActionRunnerPort>,
+            ..RuntimePorts::default()
+        },
+    )
+    .await
+    .expect("runtime with injected ports");
+    let pid = storage
+        .create_project("Demo", root.to_str().expect("utf8 root"), "main")
+        .await
+        .expect("project")
+        .project_id;
+    let response = handle
+        .submit(envelope(
+            "create-cancel-rename-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: pid,
+                title: "New Thread".to_owned(),
+                provider: "codex".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("submit thread create");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let tid = response.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    let submitted = handle
+        .submit(envelope(
+            "send-cancelled-first-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: tid.clone(),
+                message: UserMessage {
+                    text: "修复登录页面的 401 报错".to_owned(),
+                    attachments: vec![],
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        ))
+        .await
+        .expect("submit message");
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let cancelled = handle
+        .submit(envelope(
+            "cancel-first-message",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel message");
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+
+    let storage_wait = storage.clone();
+    let workspace_id = thread.workspace_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_wait.clone();
+            let workspace_id = workspace_id.clone();
+            async move {
+                storage
+                    .get_workspace(&workspace_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|workspace| workspace.branch_name == "fix/login-bug")
+            }
+        })
+        .await,
+        "the cancelled first message still applies the generated branch name"
+    );
+    let turn = storage
+        .get_turn(&turn_id)
+        .await
+        .expect("turn")
+        .expect("persisted turn");
+    assert_eq!(turn.status, TurnStatus::Cancelled);
+    let thread = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread")
+        .expect("persisted thread");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(
+        provider.start_calls(),
+        0,
+        "a cancelled held turn must not dispatch after the rename settles"
+    );
+    assert_eq!(ports.calls().renamed.len(), 1);
     handle.shutdown().await;
 }
