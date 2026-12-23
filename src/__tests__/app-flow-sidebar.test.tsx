@@ -1551,7 +1551,7 @@ describe("global archived sidebar section", () => {
     expect(dispatched(client, "thread_unarchive")).toEqual([]);
   });
 
-  it("renders archived rows as compact title-and-agent rows with hover detail", async () => {
+  it("renders archived rows as compact two-line cards with hover detail", async () => {
     renderApp(archivedClient());
 
     const sidebar = await screen.findByRole("complementary", {
@@ -1563,8 +1563,19 @@ describe("global archived sidebar section", () => {
     expect(card.querySelector("[data-project-badge]")).toBeNull();
     expect(card.querySelector("[data-thread-host]")).toBeNull();
     expect(card.querySelector("[data-status-signal]")).toBeNull();
-    expect(within(card).queryByText("No Project")).toBeNull();
-    expect(card.querySelector("[data-agent-logo]")).not.toBeNull();
+    const meta = card.querySelector("[data-compact-meta]");
+    expect(meta).not.toBeNull();
+    expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
+      "No Project",
+    );
+    expect(card.querySelector("[data-compact-branch]")).not.toBeNull();
+    expect(card.querySelector("[data-agent-line]")).toBeNull();
+    expect(card.querySelector("[data-collab-agent-lines]")).toBeNull();
+    expect(
+      card.querySelector(
+        '[data-compact-agent="codex"] [data-agent-logo="codex"]',
+      ),
+    ).not.toBeNull();
 
     const trigger = card.parentElement as HTMLElement;
     fireEvent.mouseMove(trigger);

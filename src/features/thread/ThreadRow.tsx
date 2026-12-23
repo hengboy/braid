@@ -225,7 +225,11 @@ export type ThreadRowProps = {
   reasoningEffortLabel?: string;
   /** Hides the redundant top project row when rendered under a project header. */
   hideProjectBadge?: boolean;
-  /** Renders the archived compact card: no project row, same card structure. */
+  /**
+   * Renders the archived compact card: a title line with status, capped agent
+   * stack and activity time, followed by a project and branch summary line.
+   * Model and per-agent detail stay in the hover preview.
+   */
   compact?: boolean;
   /** Previous provider id when a handoff activity has been observed. */
   handedOffFromProvider?: string | null;
@@ -467,6 +471,44 @@ export function ThreadRow({
           current: providerId === thread.provider,
         }));
   const multiAgent = agents.length > 1;
+  // Collaborative child runs can involve providers beyond the parent turns;
+  // include them in the archived card's icon stack and hover detail so no
+  // participating tool disappears when the per-run rows are folded away.
+  const collabOnlyAgents: ThreadRowAgent[] = [];
+  for (const run of collabRuns ?? []) {
+    if (
+      agents.some((agent) => agent.providerId === run.provider) ||
+      collabOnlyAgents.some((agent) => agent.providerId === run.provider)
+    ) {
+      continue;
+    }
+    const displayName = providerDisplayName(run.provider);
+    collabOnlyAgents.push({
+      providerId: run.provider,
+      modelLabel: shortCollabModel(run.model) || displayName,
+      displayName,
+      current: false,
+    });
+  }
+  const detailAgents: readonly ThreadRowAgent[] = [
+    ...agents,
+    ...collabOnlyAgents,
+  ];
+  const detailMultiAgent = detailAgents.length > 1;
+  // Archived cards lead with the current agent, then fold the rest to three
+  // visible marks plus an overflow count in the hover detail.
+  const currentDetailAgent = detailAgents.find(
+    (agent) => agent.providerId === thread.provider,
+  );
+  const compactAgents = currentDetailAgent
+    ? [
+        currentDetailAgent,
+        ...detailAgents.filter((agent) => agent.providerId !== thread.provider),
+      ]
+    : detailAgents;
+  const compactVisibleAgents = compactAgents.slice(0, 3);
+  const compactAgentOverflow =
+    compactAgents.length - compactVisibleAgents.length;
 
   const beginRename = () => {
     setDraft(thread.title.trim() || t("New thread"));
@@ -535,10 +577,10 @@ export function ThreadRow({
             <dd className="min-w-0 truncate">{modelLabel}</dd>
           </div>
         ) : null}
-        {multiAgent ? (
+        {detailMultiAgent ? (
           <div data-preview-field="agents" className="flex flex-col gap-1">
             <dt className="sr-only">{t("Agents")}</dt>
-            {agents.map((agent) => (
+            {detailAgents.map((agent) => (
               <div
                 key={agent.providerId}
                 data-preview-agent={agent.providerId}
@@ -548,7 +590,26 @@ export function ThreadRow({
                   providerId={agent.providerId}
                   className="size-3.5 shrink-0"
                 />
-                <dd className="min-w-0 truncate">{agent.displayName}</dd>
+                <dd className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="min-w-0 truncate">{agent.displayName}</span>
+                  {agent.modelLabel &&
+                  agent.modelLabel !== agent.displayName ? (
+                    <span
+                      data-preview-agent-model
+                      className="min-w-0 truncate text-[10.5px] text-muted-foreground/70"
+                    >
+                      {agent.modelLabel}
+                    </span>
+                  ) : null}
+                  {agent.current ? (
+                    <span
+                      data-preview-current
+                      className="ml-auto shrink-0 rounded bg-accent/15 px-1 py-px text-[9px] font-semibold text-accent"
+                    >
+                      {t("Current")}
+                    </span>
+                  ) : null}
+                </dd>
               </div>
             ))}
           </div>
@@ -582,6 +643,20 @@ export function ThreadRow({
               {t("Forked from {title}", {
                 title: forkSourceTitle?.trim() || t("previous thread"),
               })}
+            </dd>
+          </div>
+        ) : null}
+        {archived &&
+        typeof thread.archived_at === "number" &&
+        thread.archived_at >= MIN_ACTIVITY_MS ? (
+          <div
+            data-preview-field="archived-at"
+            className="flex items-center gap-2"
+          >
+            <dt className="sr-only">{t("Archived")}</dt>
+            <Archive aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">
+              {t("Archived")} · {new Date(thread.archived_at).toLocaleString()}
             </dd>
           </div>
         ) : null}
@@ -642,6 +717,73 @@ export function ThreadRow({
           <AgentLogo providerId={agent.providerId} className="size-3" />
         </span>
       ))}
+    </span>
+  ) : null;
+
+  const compactAgentsLabel = t("Involves {count} agents: {agents}", {
+    count: compactAgents.length,
+    agents: compactAgents.map((agent) => agent.displayName).join(" + "),
+  });
+  const compactAgentStack =
+    compactAgents.length > 0 ? (
+      <span
+        data-compact-agents
+        role="img"
+        aria-label={compactAgentsLabel}
+        title={compactAgentsLabel}
+        className="inline-flex shrink-0 items-center"
+      >
+        {compactVisibleAgents.map((agent) => (
+          <span
+            key={agent.providerId}
+            data-compact-agent={agent.providerId}
+            className="-ml-1 inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-raised ring-2 ring-surface first:ml-0"
+          >
+            <AgentLogo providerId={agent.providerId} className="size-3" />
+          </span>
+        ))}
+        {compactAgentOverflow > 0 ? (
+          <span
+            data-compact-agent-overflow
+            className="-ml-1 inline-flex h-4 min-w-[17px] shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-raised px-1 text-[8.5px] font-semibold leading-none tabular-nums text-muted-foreground ring-2 ring-surface"
+          >
+            +{compactAgentOverflow}
+          </span>
+        ) : null}
+      </span>
+    ) : null;
+
+  const compactMetaRow = compact ? (
+    <span
+      data-compact-meta
+      className="flex min-w-0 items-center gap-1 pr-1 pl-3.5 text-[10px] leading-[14px] text-muted-foreground"
+    >
+      <span
+        data-compact-project
+        className="max-w-[46%] shrink-0 truncate text-muted-foreground/70"
+        title={projectName}
+      >
+        {projectName}
+      </span>
+      <span aria-hidden="true" className="shrink-0 text-muted-foreground/45">
+        ·
+      </span>
+      {effectiveBranchRaw ? (
+        <span
+          data-compact-branch
+          className="min-w-0 flex-1 truncate font-mono text-[9.5px]"
+          title={effectiveBranchRaw}
+        >
+          {effectiveBranchRaw}
+        </span>
+      ) : (
+        <span
+          data-compact-branch
+          className="min-w-0 flex-1 truncate italic text-muted-foreground/55"
+        >
+          {t("No branch")}
+        </span>
+      )}
     </span>
   ) : null;
 
@@ -727,6 +869,57 @@ export function ThreadRow({
               />
             </form>
           </div>
+        ) : compact ? (
+          <button
+            type="button"
+            aria-label={title}
+            onClick={() => onSelect?.(thread.thread_id, projectId)}
+            className={cn(
+              "flex w-full flex-col rounded-xl px-2.5 pt-1.5 pb-1.5 text-left",
+              "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            )}
+          >
+            <span className="flex w-full items-center gap-1.5">
+              <span className="flex w-2 shrink-0 items-center justify-center">
+                {leadingStatus}
+              </span>
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-[12px] font-medium leading-[18px]",
+                  selected
+                    ? "font-semibold text-foreground"
+                    : "text-foreground/90",
+                )}
+              >
+                {title}
+              </span>
+              {mark !== null && showsLeadingStatusDot ? (
+                <CardMarkChip
+                  mark={mark}
+                  queuedCount={queuedCount}
+                  targetBranch={mergeConflict?.target_branch ?? ""}
+                />
+              ) : null}
+              {compactAgentStack}
+              {pinned ? (
+                <Pin
+                  aria-hidden="true"
+                  data-thread-marker="pinned"
+                  className="size-3 shrink-0 text-muted-foreground/75"
+                />
+              ) : null}
+              {activity ? (
+                <span
+                  data-compact-time
+                  className="shrink-0 text-[9.5px] font-medium leading-none tabular-nums text-muted-foreground/70"
+                  title={new Date(thread.updated_at).toLocaleString()}
+                >
+                  {activity}
+                </span>
+              ) : null}
+            </span>
+            {compactMetaRow}
+          </button>
         ) : (
           <>
             <button
@@ -734,8 +927,7 @@ export function ThreadRow({
               aria-label={title}
               onClick={() => onSelect?.(thread.thread_id, projectId)}
               className={cn(
-                "flex w-full flex-col rounded-xl px-2.5 text-left",
-                compact ? "pt-2 pb-1" : "pt-2",
+                "flex w-full flex-col rounded-xl px-2.5 pt-2 text-left",
                 "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
               )}
             >

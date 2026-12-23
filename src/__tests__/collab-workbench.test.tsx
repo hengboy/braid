@@ -7,7 +7,13 @@ import type {
   ProviderSummary,
   Thread,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { collabTabId, upsertTab } from "../features/review/tabs";
@@ -287,6 +293,195 @@ describe("collaborative workbench UI", () => {
     expect(
       container.querySelectorAll("[data-agent-lines] [data-agent-line]"),
     ).toHaveLength(1);
+  });
+
+  it("folds an archived multi-agent card into two lines with a capped icon stack and full hover detail", async () => {
+    const now = 1_700_000_260_000;
+    const { container } = render(
+      <ThreadRow
+        thread={harnessThread({
+          thread_id: "archived-multi",
+          title: "Archived multi-agent thread",
+          archived_at: now - 60_000,
+          updated_at: now - 60_000,
+          provider: "codex",
+          model: "codex-model",
+          reasoning_effort: "high",
+          forked_from_thread_id: "source-thread",
+        })}
+        projectId="proj-1"
+        projectName="braid"
+        projectPath="/work/braid"
+        branchName="fix/ci-flaky"
+        modelLabel="Codex Model"
+        reasoningEffortLabel="High"
+        hostName="Build Mac"
+        handedOffFromProvider="claude"
+        handedOffFromLabel="Claude Code"
+        forkSourceTitle="Refactor pipeline"
+        involvedAgents={[
+          {
+            providerId: "claude",
+            modelLabel: "Claude Sonnet 4.6",
+            displayName: "Claude Code",
+            current: false,
+          },
+          {
+            providerId: "gemini",
+            modelLabel: "Gemini 3 Pro",
+            displayName: "Gemini CLI",
+            current: false,
+          },
+          {
+            providerId: "opencode",
+            modelLabel: "Qwen Coder",
+            displayName: "OpenCode",
+            current: false,
+          },
+          {
+            providerId: "codex",
+            modelLabel: "Codex Model",
+            displayName: "Codex",
+            current: true,
+          },
+        ]}
+        collabRuns={[
+          collabRun({
+            run_id: "run-antigravity",
+            provider: "antigravity",
+            model: "antigravity-model",
+            title: "Audit the retry queue",
+          }),
+        ]}
+        compact
+        selected={false}
+        nowMs={now}
+      />,
+    );
+
+    const card = container.querySelector(
+      '[data-thread-id="archived-multi"]',
+    ) as HTMLElement;
+    expect(card).toHaveAttribute("data-archived", "true");
+    expect(card.querySelector("[data-agent-line]")).toBeNull();
+    expect(card.querySelector("[data-collab-agent-lines]")).toBeNull();
+    expect(card).not.toHaveTextContent("Claude Sonnet 4.6");
+    expect(card).not.toHaveTextContent("Codex Model");
+    expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
+      "braid",
+    );
+    expect(card.querySelector("[data-compact-branch]")).toHaveTextContent(
+      "fix/ci-flaky",
+    );
+    expect(card.querySelector("[data-compact-time]")).toHaveTextContent("1m");
+
+    const stack = card.querySelector("[data-compact-agents]") as HTMLElement;
+    expect(stack.getAttribute("aria-label")).toContain("Involves 5 agents");
+    expect(
+      [...stack.querySelectorAll("[data-compact-agent]")].map((node) =>
+        node.getAttribute("data-compact-agent"),
+      ),
+    ).toEqual(["codex", "claude", "gemini"]);
+    expect(
+      stack.querySelector(
+        '[data-compact-agent="codex"] [data-agent-logo="codex"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      stack.querySelector("[data-compact-agent-overflow]"),
+    ).toHaveTextContent("+2");
+
+    const trigger = card.parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+
+    const popup = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="archived-multi"]',
+        ) as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+    expect(
+      popup.querySelector('[data-preview-field="model"]'),
+    ).toHaveTextContent("Codex Model");
+    expect(
+      popup.querySelector('[data-preview-field="reasoning-effort"]'),
+    ).toHaveTextContent("High");
+    expect(
+      popup.querySelector('[data-preview-field="archived-at"]'),
+    ).toHaveTextContent("Archived");
+    expect(
+      popup.querySelector('[data-preview-field="agents"]'),
+    ).toHaveTextContent("Claude Sonnet 4.6");
+    expect(
+      popup.querySelector('[data-preview-field="agents"]'),
+    ).toHaveTextContent("Gemini 3 Pro");
+    expect(
+      popup.querySelector('[data-preview-field="agents"]'),
+    ).toHaveTextContent("Qwen Coder");
+    expect(popup.querySelectorAll("[data-preview-agent]")).toHaveLength(5);
+    expect(
+      popup.querySelector(
+        '[data-preview-agent="antigravity"] [data-preview-agent-model]',
+      ),
+    ).toHaveTextContent("antigravity-model");
+    expect(
+      popup.querySelector(
+        '[data-preview-agent="codex"] [data-preview-current]',
+      ),
+    ).toHaveTextContent("Current");
+    expect(
+      popup.querySelector(
+        '[data-preview-agent="claude"] [data-preview-current]',
+      ),
+    ).toBeNull();
+    expect(popup).toHaveTextContent("Handed off from Claude Code");
+    expect(popup).toHaveTextContent("Forked from Refactor pipeline");
+  });
+
+  it("shows the localized no-branch label on a compact archived card", () => {
+    const now = 1_700_000_260_000;
+    const { container } = render(
+      <ThreadRow
+        thread={harnessThread({
+          thread_id: "archived-no-branch",
+          title: "Archived no-branch thread",
+          archived_at: now - 60_000,
+          updated_at: now - 60_000,
+        })}
+        projectId="proj-1"
+        projectName="braid"
+        projectPath="/work/braid"
+        branchName={null}
+        modelLabel="Codex Model"
+        compact
+        selected={false}
+        nowMs={now}
+      />,
+    );
+
+    const card = container.querySelector(
+      '[data-thread-id="archived-no-branch"]',
+    ) as HTMLElement;
+    expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
+      "braid",
+    );
+    expect(card.querySelector("[data-compact-branch]")).toHaveTextContent(
+      "No branch",
+    );
+    expect(card.querySelector("[data-agent-line]")).toBeNull();
+    expect(
+      card.querySelector(
+        '[data-compact-agent="codex"] [data-agent-logo="codex"]',
+      ),
+    ).not.toBeNull();
+    expect(card.querySelector("[data-compact-agent-overflow]")).toBeNull();
   });
 
   it("answers collaborative approvals and merges, discards or hands off a run", async () => {

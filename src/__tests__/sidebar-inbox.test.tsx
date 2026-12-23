@@ -3001,7 +3001,11 @@ describe("project groups, sections and row interactions", () => {
       "data-status-ring",
       "running",
     );
-    expect(within(card("ar")).queryByText("Alpha")).toBeNull();
+    expect(
+      card("ar").querySelector("[data-compact-project]"),
+    ).toHaveTextContent("Alpha");
+    expect(card("ar").querySelector("[data-compact-meta]")).not.toBeNull();
+    expect(card("ar").querySelector("[data-agent-line]")).toBeNull();
     expect(card("ar").querySelector("[data-agent-logo]")).not.toBeNull();
     expect(card("ar").textContent).not.toMatch(/\bArchived\b/);
     expect(

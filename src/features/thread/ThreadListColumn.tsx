@@ -474,10 +474,11 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * group with that same order, so an in-flight run never leaves the project the
  * reader is watching while still sitting above idle rows. Grouped cards omit the
  * redundant project label while cross-project Pinned cards retain full
- * three-row cards and Archived rows collapse to one
- * compact title row that still carries the in-flight running mark beside the
- * agent marks; every card's hover detail card shows its project, host, branch
- * and separate Model and Reasoning effort rows.
+ * three-row cards and Archived rows collapse to a two-line compact card: the
+ * title line keeps the in-flight running mark beside a capped agent stack and
+ * activity time, and the second line carries project and branch. Every card's
+ * hover detail card shows its project, host, branch, separate Model and
+ * Reasoning effort rows, per-agent models and archived time.
  *
  * When `hostGroups` is supplied the sidebar renders one host section per group
  * inside the same scroll area, each with its own header, Pinned block, project
