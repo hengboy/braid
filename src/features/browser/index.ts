@@ -17,19 +17,19 @@ export {
   saveBrowserAnnotations,
   updateBrowserAnnotation,
 } from "./annotate/annotations/annotation-model";
-export type { BrowserAnnotateOverlayProps } from "./annotate/annotations/BrowserAnnotateOverlay";
-export { BrowserAnnotateOverlay } from "./annotate/annotations/BrowserAnnotateOverlay";
+export type {
+  BrowserPageAnnotationOverlayProps,
+  BrowserPageAnnotationPhase,
+  BrowserPageAnnotationSelection,
+} from "./annotate/annotations/BrowserPageAnnotationOverlay";
+export { BrowserPageAnnotationOverlay } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 export type { BrowserDrawOverlayProps } from "./annotate/draw/BrowserDrawOverlay";
 export { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
-export type {
-  AttachGrabPayloadToComposerOptions,
-  GrabConfirmationSheetProps,
-} from "./annotate/grab/GrabConfirmationSheet";
+export type { AttachGrabPayloadToComposerOptions } from "./annotate/grab/grab-context";
 export {
   attachGrabPayloadToComposer,
   formatGrabPayloadAsMarkdown,
-  GrabConfirmationSheet,
-} from "./annotate/grab/GrabConfirmationSheet";
+} from "./annotate/grab/grab-context";
 export type {
   BrowserApprovalCardProps,
   BrowserApprovalDecision,
@@ -47,24 +47,17 @@ export type {
   BrowserPanelProps,
 } from "./BrowserPanel";
 export { BrowserPanel } from "./BrowserPanel";
+export type { BrowserScreenshotSheetProps } from "./BrowserScreenshotSheet";
+export { BrowserScreenshotSheet } from "./BrowserScreenshotSheet";
 export type {
   BrowserStartPageProps,
   BrowserStartPageQuickLink,
 } from "./BrowserStartPage";
 export { BrowserStartPage } from "./BrowserStartPage";
 export type {
-  BrowserDelegateFormProps,
-  BrowserSubagentStripProps,
-} from "./BrowserSubagentStrip";
-export {
-  BrowserDelegateForm,
-  BrowserSubagentStrip,
-} from "./BrowserSubagentStrip";
-export type {
   BrowserAiMode,
   BrowserControlMode,
   BrowserFindResult,
-  BrowserTabScope,
   BrowserToolbarProps,
   FormattedUnfocusedUrl,
 } from "./BrowserToolbar";
@@ -74,6 +67,7 @@ export {
   formatUnfocusedUrl,
   isDirectUrlInput,
   normalizeBrowserAddress,
+  PageAnnotationIcon,
   splitBrowserUrl,
 } from "./BrowserToolbar";
 export type {
@@ -94,8 +88,6 @@ export {
 } from "./downloads/BrowserDownloadShelf";
 export type { BrowserErrorOverlayProps } from "./errors/BrowserErrorOverlay";
 export { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
-export type { BrowserHistoryDialogProps } from "./history/BrowserHistoryDialog";
-export { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 export type { HumanSessionCandidate } from "./human-session";
 export { pickHumanBrowserSession } from "./human-session";
 export type { BrowserNewTabPageProps } from "./new-tab/BrowserNewTabPage";
@@ -111,10 +103,6 @@ export type {
 export { BrowserSpaceAdvancedTabs } from "./policy/BrowserSpaceAdvancedTabs";
 export type { BrowserPagePromptDialogProps } from "./prompts/BrowserPagePromptDialog";
 export { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
-export type { BrowserTabStripProps } from "./tabs/BrowserTabStrip";
-export { BrowserTabStrip } from "./tabs/BrowserTabStrip";
-export type { BrowserActivityBannerProps } from "./viewport/BrowserActivityBanner";
-export { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
 export type {
   SiteAppearanceMode,
   SiteDisplayPrefs,

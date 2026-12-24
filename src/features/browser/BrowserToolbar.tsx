@@ -6,26 +6,27 @@ import type {
 import {
   ArrowLeft,
   ArrowRight,
-  Bot,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
-  Clock,
   Code,
-  Crosshair,
   Download,
   Ellipsis,
   ExternalLink,
+  Globe,
+  Lock,
   Maximize2,
-  MessageSquarePlus,
   Monitor,
   MonitorUp,
   Moon,
+  Pause,
   Pencil,
   RefreshCw,
   RotateCcw,
   ScrollText,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Square,
   Sun,
@@ -49,7 +50,6 @@ import {
   isDirectUrlInput,
   normalizeBrowserAddress,
 } from "./omnibox/BrowserOmnibox";
-import { BrowserTabStrip, browserSessionLabel } from "./tabs/BrowserTabStrip";
 import {
   APPEARANCE_MODES,
   formatViewportDimensions,
@@ -60,21 +60,13 @@ import {
 } from "./viewport/viewport-presets";
 
 export type { FormattedUnfocusedUrl };
-export {
-  browserSessionLabel,
-  formatUnfocusedUrl,
-  isDirectUrlInput,
-  normalizeBrowserAddress,
-};
+export { formatUnfocusedUrl, isDirectUrlInput, normalizeBrowserAddress };
 
 /** Who currently drives the hosted page. */
 export type BrowserControlMode = "agent" | "human" | "waiting_human" | "idle";
 
-/** Whether session tabs show only the current thread or the whole project Space. */
-export type BrowserTabScope = "thread" | "project";
-
 /** Active AI interaction mode layered over the browser viewport. */
-export type BrowserAiMode = "grab" | "annotate" | "draw";
+export type BrowserAiMode = "annotate" | "draw";
 
 /** One in-page find result reported by the host. */
 export type BrowserFindResult = {
@@ -97,22 +89,11 @@ export type BrowserToolbarProps = {
   onNavigate: (url: string) => void;
   addressInputRef: RefObject<HTMLInputElement | null>;
   spaceName: string;
-  sessions: BrowserSession[];
-  allSpaceSessions?: BrowserSession[];
-  activeSessionId: string | null;
-  onActivateSession: (sessionId: string) => void;
-  onCloseSession: (sessionId: string) => void;
-  onNewSession: () => void;
-  onToggleMute?: (sessionId: string, nextMuted: boolean) => void;
-  tabScope: BrowserTabScope;
-  onToggleTabScope: () => void;
-  agentSessionIds?: ReadonlySet<string>;
-  attentionSessionIds?: ReadonlySet<string>;
+  sessions?: BrowserSession[];
+  activeSessionId?: string | null;
+  onActivateSession?: (sessionId: string) => void;
   onListVisits?: (query: string, limit: number) => Promise<BrowserVisitEntry[]>;
   onDeleteVisit?: (visitId: string) => Promise<void>;
-  onOpenHistory?: () => void;
-  canReopenClosedTab?: boolean;
-  onReopenClosedTab?: () => void;
   nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
   downloads: BrowserDownload[];
@@ -122,9 +103,9 @@ export type BrowserToolbarProps = {
   onToggleAudit: () => void;
   devtoolsOpen?: boolean;
   onToggleDevTools?: () => void;
+  onScreenshot?: () => void;
+  screenshotBusy?: boolean;
   onOpenPolicy?: () => void;
-  delegateOpen?: boolean;
-  onToggleDelegate?: () => void;
   onOpenExternal: () => void;
   zoomPercent: number;
   zoomDisabled?: boolean;
@@ -149,6 +130,10 @@ export type BrowserToolbarProps = {
   onFindPrevious: () => void;
   interactMode?: BrowserAiMode | null;
   onToggleInteractMode?: (mode: BrowserAiMode) => void;
+  controlMode?: BrowserControlMode;
+  controlBusy?: boolean;
+  onTakeControl?: () => void;
+  onReturnControl?: () => void;
 };
 
 const iconButtonClass =
@@ -156,6 +141,9 @@ const iconButtonClass =
 
 const menuItemClass =
   "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
+
+const sectionButtonClass =
+  "rounded-sm border px-1.5 py-0.5 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /** Splits a URL into its highlighted origin and the rest of the address. */
 export function splitBrowserUrl(url: string): {
@@ -191,15 +179,71 @@ export function splitBrowserUrl(url: string): {
   };
 }
 
+export function browserSessionLabel(session: BrowserSession): string {
+  const title = session.title?.trim();
+  if (title && title.toLowerCase() !== "about:blank") {
+    return title;
+  }
+  try {
+    const parsed = new URL(session.url);
+    return parsed.hostname || "New Tab";
+  } catch {
+    return "New Tab";
+  }
+}
+
 function isHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
 /**
- * Browser chrome above the screencast canvas: single primary navigation row
- * with an Orca-style omnibox, optional zoom chip and a `...` overflow menu;
- * a second row holds the Space chip, tab scope toggle and horizontally
- * scrollable session tabs; the find bar appears below only while open.
+ * Antigravity circle + cursor page-annotation glyph: two concentric broken
+ * rings open at the bottom-right with a filled cursor arrow pointing up-left
+ * at center-right and a tail extending down-right.
+ */
+export function PageAnnotationIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      data-testid="browser-page-annotation-icon"
+      className={className}
+    >
+      <path
+        d="M9.5 18.4A7.5 7.5 0 1 1 17.6 14.2"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+      />
+      <path
+        d="M9.7 15.1A4.2 4.2 0 1 1 14.7 9.6"
+        stroke="currentColor"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+      />
+      <path
+        d="M11.7 11.2L16.9 13.2L14.8 14.1L16.3 17.2L14.9 17.9L13.4 14.7L11.8 16Z"
+        fill="currentColor"
+        stroke="currentColor"
+        strokeWidth="0.7"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+const SITE_VIEWPORT_SHORTCUTS: readonly ViewportPresetId[] = [
+  "responsive",
+  "mobile-m",
+  "tablet",
+];
+
+/**
+ * Browser chrome above the screencast canvas: one Antigravity-style primary
+ * row (navigation, omnibox with a site & isolation popover, Downloads, page
+ * annotation, Screenshot, open external and `...` overflow) plus a compact
+ * agent control pill and the find bar while open.
  */
 export function BrowserToolbar({
   sessionUrl,
@@ -214,22 +258,11 @@ export function BrowserToolbar({
   onNavigate,
   addressInputRef,
   spaceName,
-  sessions,
-  allSpaceSessions,
-  activeSessionId,
+  sessions = [],
+  activeSessionId = null,
   onActivateSession,
-  onCloseSession,
-  onNewSession,
-  onToggleMute,
-  tabScope,
-  onToggleTabScope,
-  agentSessionIds,
-  attentionSessionIds,
   onListVisits,
   onDeleteVisit,
-  onOpenHistory,
-  canReopenClosedTab = false,
-  onReopenClosedTab,
   nativeWindowSupported = true,
   onOpenNativeWindow,
   downloads,
@@ -239,9 +272,9 @@ export function BrowserToolbar({
   onToggleAudit,
   devtoolsOpen = false,
   onToggleDevTools,
+  onScreenshot,
+  screenshotBusy = false,
   onOpenPolicy,
-  delegateOpen = false,
-  onToggleDelegate,
   onOpenExternal,
   zoomPercent,
   zoomDisabled = false,
@@ -266,14 +299,20 @@ export function BrowserToolbar({
   onFindPrevious,
   interactMode = null,
   onToggleInteractMode,
+  controlMode = "idle",
+  controlBusy = false,
+  onTakeControl,
+  onReturnControl,
 }: BrowserToolbarProps) {
   const t = useT();
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [reloadMenuOpen, setReloadMenuOpen] = useState(false);
+  const [siteControlsOpen, setSiteControlsOpen] = useState(false);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
   useEscapeDismiss(overflowOpen, () => setOverflowOpen(false));
   useEscapeDismiss(reloadMenuOpen, () => setReloadMenuOpen(false));
+  useEscapeDismiss(siteControlsOpen, () => setSiteControlsOpen(false));
 
   useEffect(() => {
     if (!findOpen) {
@@ -303,10 +342,6 @@ export function BrowserToolbar({
       download.status === "pending" ||
       download.status === "pending_approval",
   ).length;
-  const showZoomChip = zoomPercent !== 100;
-  const activeViewportPreset = getViewportPreset(viewportPresetId);
-  const showViewportChip = !activeViewportPreset.reset;
-  const viewportDimensions = formatViewportDimensions(activeViewportPreset);
   const appearanceLabels: Record<SiteAppearanceMode, string> = {
     system: t("System"),
     light: t("Light"),
@@ -328,6 +363,40 @@ export function BrowserToolbar({
     /Mac|iPhone|iPad/i.test(navigator.platform)
       ? "⌘⌥I"
       : "Ctrl+Alt+I";
+  const formattedUrl = formatUnfocusedUrl(sessionUrl ?? "");
+  const activeViewportPreset = getViewportPreset(viewportPresetId);
+  const viewportDimensions = formatViewportDimensions(activeViewportPreset);
+  const canOpenExternal = isHttpUrl(sessionUrl ?? "");
+  const showControlPill =
+    controlMode === "agent" || controlMode === "waiting_human";
+
+  const stepZoom = (direction: 1 | -1) => {
+    if (zoomDisabled) {
+      return;
+    }
+    if (direction > 0) {
+      const next =
+        ZOOM_PRESETS.find((preset) => preset > zoomPercent) ??
+        ZOOM_PRESETS[ZOOM_PRESETS.length - 1];
+      onZoomChange(next);
+      return;
+    }
+    const smaller = [...ZOOM_PRESETS]
+      .reverse()
+      .find((preset) => preset < zoomPercent);
+    onZoomChange(smaller ?? ZOOM_PRESETS[0]);
+  };
+
+  const resetZoom = () => {
+    if (zoomDisabled) {
+      return;
+    }
+    if (onResetZoom) {
+      onResetZoom();
+    } else {
+      onZoomChange(100);
+    }
+  };
 
   return (
     <div
@@ -375,6 +444,7 @@ export function BrowserToolbar({
               }
               event.preventDefault();
               setOverflowOpen(false);
+              setSiteControlsOpen(false);
               setReloadMenuOpen(true);
             }}
             className={cn(
@@ -438,109 +508,88 @@ export function BrowserToolbar({
           sessionUrl={sessionUrl}
           loading={loading}
           addressInputRef={addressInputRef}
-          sessions={allSpaceSessions ?? sessions}
+          sessions={sessions}
           activeSessionId={activeSessionId}
           onNavigate={onNavigate}
           onActivateSession={onActivateSession}
           onListVisits={onListVisits}
           onDeleteVisit={onDeleteVisit}
+          onOpenSiteControls={() => {
+            setOverflowOpen(false);
+            setReloadMenuOpen(false);
+            setSiteControlsOpen((open) => !open);
+          }}
+          siteControlsOpen={siteControlsOpen}
         />
 
-        {showViewportChip ? (
-          <button
-            type="button"
-            data-testid="browser-viewport-chip"
-            aria-label={t("Reset viewport ({dimensions})", {
-              dimensions: viewportDimensions,
-            })}
-            title={t("Reset viewport ({dimensions})", {
-              dimensions: viewportDimensions,
-            })}
-            disabled={viewportDisabled}
-            onClick={() => onViewportPresetChange?.("responsive")}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-1.5 font-mono text-[10px] text-accent transition-colors hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
-          >
-            <span>{viewportDimensions}</span>
-            <X aria-hidden="true" className="size-2.5 shrink-0" />
-          </button>
-        ) : null}
-
-        {fitWidth ? (
-          <button
-            type="button"
-            data-testid="browser-fit-width-chip"
-            aria-label={t("Disable fit to width")}
-            title={t("Disable fit to width")}
-            onClick={() => onToggleFitWidth?.()}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-1.5 font-mono text-[10px] text-accent transition-colors hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
-            <span>{t("Fit")}</span>
-            <X aria-hidden="true" className="size-2.5 shrink-0" />
-          </button>
-        ) : null}
-
-        {showZoomChip ? (
-          <span className="inline-flex h-6 shrink-0 items-center rounded-full border border-border bg-surface-raised/80 font-mono text-[10px] text-muted-foreground">
-            <button
-              type="button"
-              data-testid="browser-zoom-chip"
-              aria-label={t("Zoom {percent}%", { percent: zoomPercent })}
-              title={t("Zoom {percent}%", { percent: zoomPercent })}
-              onClick={() => setOverflowOpen(true)}
-              className="inline-flex h-full items-center rounded-l-full pl-1.5 pr-1 transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              {zoomPercent}%
-            </button>
-            <button
-              type="button"
-              data-testid="browser-zoom-reset"
-              aria-label={t("Reset zoom")}
-              title={t("Reset zoom")}
-              disabled={zoomDisabled}
-              onClick={() => (onResetZoom ? onResetZoom() : onZoomChange(100))}
-              className="inline-flex h-full items-center rounded-r-full pr-1.5 pl-0.5 text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
-            >
-              <X aria-hidden="true" className="size-2.5" />
-            </button>
-          </span>
-        ) : null}
-
-        <fieldset
-          aria-label={t("AI tools")}
-          data-testid="browser-ai-tools"
-          className="m-0 flex min-w-0 shrink-0 items-center gap-0.5 rounded-md border border-border/70 bg-surface-raised/70 p-0.5"
+        <button
+          type="button"
+          aria-label={t("Downloads")}
+          title={t("Downloads")}
+          aria-expanded={downloadsOpen}
+          data-testid="browser-downloads-btn"
+          onClick={() => onToggleDownloads()}
+          className={cn(
+            iconButtonClass,
+            "relative",
+            downloadsOpen && "bg-surface-muted text-foreground",
+          )}
         >
-          {(
-            [
-              { mode: "grab", label: "Grab", Icon: Crosshair },
-              { mode: "annotate", label: "Annotate", Icon: MessageSquarePlus },
-              { mode: "draw", label: "Draw", Icon: Pencil },
-            ] as const
-          ).map(({ mode, label, Icon }) => {
-            const active = interactMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                aria-label={t(label)}
-                title={t(label)}
-                aria-pressed={active}
-                disabled={!onToggleInteractMode}
-                data-testid={`browser-ai-${mode}`}
-                onClick={() => onToggleInteractMode?.(mode)}
-                className={cn(
-                  "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
-                  active
-                    ? "bg-accent/15 text-accent"
-                    : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                )}
-              >
-                <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="hidden @min-[640px]:inline">{t(label)}</span>
-              </button>
-            );
-          })}
-        </fieldset>
+          <Download aria-hidden="true" className="size-4" />
+          {pendingDownloads > 0 ? (
+            <span
+              aria-hidden="true"
+              data-testid="browser-downloads-badge"
+              className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-0.5 text-[9px] leading-none font-semibold text-accent-foreground"
+            >
+              {pendingDownloads}
+            </span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          aria-label={t("Page annotation")}
+          title={t("Page annotation: hover and select a page element")}
+          aria-pressed={interactMode === "annotate"}
+          data-testid="browser-page-annotation"
+          disabled={!onToggleInteractMode}
+          onClick={() => onToggleInteractMode?.("annotate")}
+          className={cn(
+            iconButtonClass,
+            interactMode === "annotate" && "bg-accent/15 text-accent",
+          )}
+        >
+          <PageAnnotationIcon className="size-4" />
+        </button>
+
+        <button
+          type="button"
+          aria-label={t("Screenshot")}
+          title={t("Screenshot")}
+          data-testid="browser-screenshot-btn"
+          disabled={screenshotBusy || !onScreenshot}
+          onClick={() => onScreenshot?.()}
+          className={iconButtonClass}
+        >
+          {screenshotBusy ? (
+            <Spinner size="md" />
+          ) : (
+            <Camera aria-hidden="true" className="size-4" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          aria-label={t("Open in system browser")}
+          title={t("Open in system browser")}
+          data-testid="browser-open-external-btn"
+          disabled={!canOpenExternal}
+          onClick={onOpenExternal}
+          className={iconButtonClass}
+        >
+          <ExternalLink aria-hidden="true" className="size-4" />
+        </button>
 
         <div className="relative shrink-0">
           {overflowOpen ? (
@@ -556,8 +605,10 @@ export function BrowserToolbar({
             title={t("More browser actions")}
             aria-haspopup="menu"
             aria-expanded={overflowOpen}
+            data-testid="browser-overflow-btn"
             onClick={() => {
               setReloadMenuOpen(false);
+              setSiteControlsOpen(false);
               setOverflowOpen((open) => !open);
             }}
             className={cn(
@@ -576,271 +627,23 @@ export function BrowserToolbar({
             >
               <button
                 type="button"
-                role="menuitem"
-                className={menuItemClass}
-                onClick={() => {
-                  setOverflowOpen(false);
-                  onFindOpen();
-                }}
-              >
-                <Search aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate">{t("Find in page")}</span>
-              </button>
-
-              {onHardReload ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={menuItemClass}
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    onHardReload();
-                  }}
-                >
-                  <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="truncate">{t("Hard reload")}</span>
-                </button>
-              ) : null}
-
-              {onOpenHistory ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={menuItemClass}
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    onOpenHistory();
-                  }}
-                >
-                  <Clock aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="truncate">{t("History")}</span>
-                </button>
-              ) : null}
-
-              {onReopenClosedTab ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={!canReopenClosedTab}
-                  className={menuItemClass}
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    onReopenClosedTab();
-                  }}
-                >
-                  <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="truncate">{t("Reopen closed tab")}</span>
-                </button>
-              ) : null}
-
-              <fieldset
-                aria-label={t("Zoom")}
-                className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
-              >
-                <legend className="p-0 text-[11px] font-medium text-muted-foreground">
-                  {t("Zoom")}
-                </legend>
-                <div className="flex flex-wrap gap-1">
-                  {ZOOM_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      aria-pressed={zoomPercent === preset}
-                      disabled={zoomDisabled}
-                      onClick={() => onZoomChange(preset)}
-                      className={cn(
-                        "rounded-sm border px-1.5 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
-                        zoomPercent === preset
-                          ? "border-accent/60 bg-accent/15 text-accent"
-                          : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                      )}
-                    >
-                      {preset}%
-                    </button>
-                  ))}
-                </div>
-              </fieldset>
-
-              {onViewportPresetChange ? (
-                <fieldset
-                  aria-label={t("Viewport size")}
-                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
-                >
-                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
-                    {t("Viewport size")}
-                  </legend>
-                  <div className="grid grid-cols-2 gap-1">
-                    {VIEWPORT_PRESETS.map((preset) => {
-                      const dims = formatViewportDimensions(preset);
-                      const selected = viewportPresetId === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          data-testid={`browser-viewport-preset-${preset.id}`}
-                          aria-pressed={selected}
-                          disabled={viewportDisabled}
-                          onClick={() => {
-                            onViewportPresetChange(preset.id);
-                          }}
-                          className={cn(
-                            "flex items-center justify-between gap-1 rounded-sm border px-1.5 py-1 text-left text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
-                            selected
-                              ? "border-accent/60 bg-accent/15 text-accent"
-                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                          )}
-                        >
-                          <span className="truncate">{t(preset.label)}</span>
-                          {dims ? (
-                            <span className="shrink-0 font-mono text-[9px] opacity-80">
-                              {dims}
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </fieldset>
-              ) : null}
-
-              {onToggleFitWidth ? (
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={fitWidth}
-                  data-testid="browser-fit-width-toggle"
-                  className={cn(
-                    menuItemClass,
-                    fitWidth && "bg-accent/10 text-accent",
-                  )}
-                  onClick={() => onToggleFitWidth()}
-                >
-                  <Maximize2 aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">
-                    {t("Fit to width")}
-                  </span>
-                  {fitWidth ? (
-                    <Check aria-hidden="true" className="size-3.5 shrink-0" />
-                  ) : null}
-                </button>
-              ) : null}
-
-              {onAppearanceChange ? (
-                <fieldset
-                  aria-label={t("Appearance")}
-                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
-                >
-                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
-                    {t("Appearance")}
-                  </legend>
-                  <div className="grid grid-cols-3 gap-1">
-                    {APPEARANCE_MODES.map((mode) => {
-                      const selected = appearance === mode;
-                      const Icon =
-                        mode === "light"
-                          ? Sun
-                          : mode === "dark"
-                            ? Moon
-                            : Monitor;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          data-testid={`browser-appearance-${mode}`}
-                          aria-pressed={selected}
-                          disabled={appearanceDisabled}
-                          onClick={() => onAppearanceChange(mode)}
-                          className={cn(
-                            "flex items-center justify-center gap-1 rounded-sm border px-1.5 py-1 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
-                            selected
-                              ? "border-accent/60 bg-accent/15 text-accent"
-                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                          )}
-                        >
-                          <Icon
-                            aria-hidden="true"
-                            className="size-3 shrink-0"
-                          />
-                          <span className="truncate">
-                            {appearanceLabels[mode]}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </fieldset>
-              ) : null}
-
-              <div className="my-0.5 h-px bg-border" />
-
-              <button
-                type="button"
-                role="menuitem"
-                aria-label={t("Native window")}
-                disabled={!nativeWindowSupported}
-                title={
-                  nativeWindowSupported
-                    ? t("Native window")
-                    : t("Native browser window is not supported on this host")
-                }
-                className={menuItemClass}
-                onClick={() => {
-                  setOverflowOpen(false);
-                  onOpenNativeWindow();
-                }}
-              >
-                <MonitorUp aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate">{t("Native window")}</span>
-              </button>
-
-              {onToggleDelegate ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="browser-delegate-btn"
-                  aria-label={t("Delegate to isolated Browser Subagent")}
-                  aria-expanded={delegateOpen}
-                  title={t("Delegate to isolated Browser Subagent")}
-                  className={cn(
-                    menuItemClass,
-                    delegateOpen && "bg-accent/10 text-accent",
-                  )}
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    onToggleDelegate();
-                  }}
-                >
-                  <Bot aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="truncate">
-                    {t("Delegate to isolated Browser Subagent")}
-                  </span>
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                role="menuitem"
-                aria-label={t("Downloads")}
-                title={t("Downloads")}
-                aria-expanded={downloadsOpen}
+                role="menuitemcheckbox"
+                aria-checked={interactMode === "draw"}
+                data-testid="browser-draw-btn"
+                disabled={!onToggleInteractMode}
                 className={cn(
                   menuItemClass,
-                  downloadsOpen && "text-foreground",
+                  interactMode === "draw" && "bg-accent/10 text-accent",
                 )}
                 onClick={() => {
                   setOverflowOpen(false);
-                  onToggleDownloads();
+                  onToggleInteractMode?.("draw");
                 }}
               >
-                <Download aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate">{t("Downloads")}</span>
-                {pendingDownloads > 0 ? (
-                  <span
-                    aria-hidden="true"
-                    className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] leading-none font-semibold text-accent-foreground"
-                  >
-                    {pendingDownloads}
-                  </span>
+                <Pencil aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{t("Draw")}</span>
+                {interactMode === "draw" ? (
+                  <Check aria-hidden="true" className="size-3.5 shrink-0" />
                 ) : null}
               </button>
 
@@ -850,6 +653,7 @@ export function BrowserToolbar({
                 aria-label={t("Audit & network")}
                 title={t("Audit & network log")}
                 aria-expanded={auditOpen}
+                data-testid="browser-audit-menu-item"
                 className={cn(menuItemClass, auditOpen && "text-foreground")}
                 onClick={() => {
                   setOverflowOpen(false);
@@ -887,6 +691,183 @@ export function BrowserToolbar({
                 </button>
               ) : null}
 
+              <button
+                type="button"
+                role="menuitem"
+                className={menuItemClass}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onFindOpen();
+                }}
+              >
+                <Search aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Find in page")}</span>
+              </button>
+
+              <fieldset
+                aria-label={t("Zoom")}
+                className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+              >
+                <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                  {t("Zoom")}
+                </legend>
+                <div className="flex flex-wrap gap-1">
+                  {ZOOM_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      data-testid={`browser-zoom-preset-${preset}`}
+                      aria-pressed={zoomPercent === preset}
+                      disabled={zoomDisabled}
+                      onClick={() => onZoomChange(preset)}
+                      className={cn(
+                        sectionButtonClass,
+                        "font-mono",
+                        zoomPercent === preset
+                          ? "border-accent/60 bg-accent/15 text-accent"
+                          : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                      )}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+
+              {onViewportPresetChange ? (
+                <fieldset
+                  aria-label={t("Viewport size")}
+                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+                >
+                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                    {t("Viewport size")}
+                  </legend>
+                  <div className="grid grid-cols-2 gap-1">
+                    {VIEWPORT_PRESETS.map((preset) => {
+                      const dims = formatViewportDimensions(preset);
+                      const selected = viewportPresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`browser-viewport-preset-${preset.id}`}
+                          aria-pressed={selected}
+                          disabled={viewportDisabled}
+                          onClick={() => {
+                            onViewportPresetChange(preset.id);
+                          }}
+                          className={cn(
+                            sectionButtonClass,
+                            "flex items-center justify-between gap-1 px-1.5 py-1 text-left",
+                            selected
+                              ? "border-accent/60 bg-accent/15 text-accent"
+                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                          )}
+                        >
+                          <span className="truncate">{t(preset.label)}</span>
+                          {dims ? (
+                            <span className="shrink-0 font-mono text-[9px] opacity-80">
+                              {dims}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              ) : null}
+
+              {onAppearanceChange ? (
+                <fieldset
+                  aria-label={t("Appearance")}
+                  className="m-0 flex min-w-0 flex-col gap-1 rounded-sm border-0 p-2 py-1"
+                >
+                  <legend className="p-0 text-[11px] font-medium text-muted-foreground">
+                    {t("Appearance")}
+                  </legend>
+                  <div className="grid grid-cols-3 gap-1">
+                    {APPEARANCE_MODES.map((mode) => {
+                      const selected = appearance === mode;
+                      const Icon =
+                        mode === "light"
+                          ? Sun
+                          : mode === "dark"
+                            ? Moon
+                            : Monitor;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          data-testid={`browser-appearance-${mode}`}
+                          aria-pressed={selected}
+                          disabled={appearanceDisabled}
+                          onClick={() => onAppearanceChange(mode)}
+                          className={cn(
+                            sectionButtonClass,
+                            "flex items-center justify-center gap-1 px-1.5 py-1",
+                            selected
+                              ? "border-accent/60 bg-accent/15 text-accent"
+                              : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                          )}
+                        >
+                          <Icon
+                            aria-hidden="true"
+                            className="size-3 shrink-0"
+                          />
+                          <span className="truncate">
+                            {appearanceLabels[mode]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+              ) : null}
+
+              {onToggleFitWidth ? (
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={fitWidth}
+                  data-testid="browser-fit-width-toggle"
+                  className={cn(
+                    menuItemClass,
+                    fitWidth && "bg-accent/10 text-accent",
+                  )}
+                  onClick={() => onToggleFitWidth()}
+                >
+                  <Maximize2 aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("Fit to width")}
+                  </span>
+                  {fitWidth ? (
+                    <Check aria-hidden="true" className="size-3.5 shrink-0" />
+                  ) : null}
+                </button>
+              ) : null}
+
+              <div className="my-0.5 h-px bg-border" />
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={t("Native window")}
+                disabled={!nativeWindowSupported}
+                title={
+                  nativeWindowSupported
+                    ? t("Native window")
+                    : t("Native browser window is not supported on this host")
+                }
+                className={menuItemClass}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onOpenNativeWindow();
+                }}
+              >
+                <MonitorUp aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">{t("Native window")}</span>
+              </button>
+
               {onOpenPolicy ? (
                 <button
                   type="button"
@@ -909,29 +890,82 @@ export function BrowserToolbar({
                   </span>
                 </button>
               ) : null}
-
-              <button
-                type="button"
-                role="menuitem"
-                aria-label={t("Open in system browser")}
-                title={t("Open in system browser")}
-                disabled={!isHttpUrl(sessionUrl ?? "")}
-                className={menuItemClass}
-                onClick={() => {
-                  setOverflowOpen(false);
-                  onOpenExternal();
-                }}
-              >
-                <ExternalLink
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0"
-                />
-                <span className="truncate">{t("Open in system browser")}</span>
-              </button>
             </div>
           ) : null}
         </div>
       </div>
+
+      {showControlPill ? (
+        controlMode === "waiting_human" ? (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="browser-control-pill"
+            data-control-mode="waiting_human"
+            className="flex min-w-0 items-center justify-between gap-2 rounded-full border border-warning/40 bg-warning-surface/90 px-2.5 py-0.5 text-[11px] text-warning"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="relative flex size-2 shrink-0">
+                <span
+                  aria-hidden="true"
+                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-warning opacity-75"
+                />
+                <span
+                  aria-hidden="true"
+                  className="relative inline-flex size-2 rounded-full bg-warning"
+                />
+              </span>
+              <span className="truncate font-medium">
+                {t("Waiting for human")}
+              </span>
+            </span>
+            <button
+              type="button"
+              disabled={controlBusy}
+              onClick={onReturnControl}
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-success px-2 text-[10px] font-medium text-accent-foreground transition-colors hover:bg-success/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Check aria-hidden="true" className="size-3" />
+              <span>{t("Done, resume Agent")}</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="browser-control-pill"
+            data-control-mode="agent"
+            className="flex min-w-0 items-center justify-between gap-2 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-[11px] text-accent"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="relative flex size-2 shrink-0">
+                <span
+                  aria-hidden="true"
+                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-75"
+                />
+                <span
+                  aria-hidden="true"
+                  className="relative inline-flex size-2 rounded-full bg-accent"
+                />
+              </span>
+              <span className="truncate font-medium">
+                {t("Agent in control")}
+              </span>
+            </span>
+            <button
+              type="button"
+              aria-label={t("Take over and pause")}
+              title={t("Take over and pause")}
+              disabled={controlBusy}
+              onClick={onTakeControl}
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface-raised px-2 text-[10px] font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Pause aria-hidden="true" className="size-3" />
+              <span>{t("Take over and pause")}</span>
+            </button>
+          </div>
+        )
+      ) : null}
 
       {findOpen ? (
         <div
@@ -990,40 +1024,226 @@ export function BrowserToolbar({
         </div>
       ) : null}
 
-      <div
-        className="min-w-0"
-        onClickCapture={(event) => {
-          if (!onOpenPolicy) {
-            return;
-          }
-          const target = event.target;
-          if (!(target instanceof Element)) {
-            return;
-          }
-          const chip = target.closest('[title^="项目隔离 Space"]');
-          if (!chip) {
-            return;
-          }
-          event.preventDefault();
-          event.stopPropagation();
-          onOpenPolicy();
-        }}
-      >
-        <BrowserTabStrip
-          spaceName={spaceName}
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          activeLoading={loading}
-          tabScope={tabScope}
-          onToggleTabScope={onToggleTabScope}
-          onActivateSession={onActivateSession}
-          onCloseSession={onCloseSession}
-          onNewSession={onNewSession}
-          onToggleMute={onToggleMute}
-          agentSessionIds={agentSessionIds}
-          attentionSessionIds={attentionSessionIds}
-        />
-      </div>
+      {siteControlsOpen ? (
+        <>
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-40"
+            onClick={() => setSiteControlsOpen(false)}
+          />
+          <div
+            role="dialog"
+            aria-label={t("Site and isolation")}
+            data-testid="browser-site-popover"
+            className="absolute top-full left-2 z-50 mt-1 flex w-80 max-w-[calc(100%-1rem)] flex-col gap-3 rounded-card border border-border-strong bg-surface-raised/95 p-3 text-xs text-foreground shadow-2xl backdrop-blur"
+          >
+            <section className="flex flex-col gap-1.5 rounded-md border border-success/25 bg-success-surface/40 p-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ShieldCheck
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-success"
+                />
+                <span className="truncate font-medium">{spaceName}</span>
+                <span
+                  data-testid="browser-site-isolation-badge"
+                  className="shrink-0 rounded-full border border-success/30 bg-success-surface px-1.5 py-0 text-[10px] leading-4 font-medium text-success"
+                >
+                  隔离
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t(
+                  "Pages you open here stay in this project's isolated browser space.",
+                )}
+              </p>
+            </section>
+
+            <div
+              data-testid="browser-site-connection"
+              className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground"
+            >
+              {formattedUrl.secure ? (
+                <>
+                  <Lock
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-success"
+                  />
+                  <span className="truncate">{t("Secure connection")}</span>
+                </>
+              ) : formattedUrl.insecure ? (
+                <>
+                  <ShieldAlert
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-warning"
+                  />
+                  <span className="truncate">{t("Not secure")}</span>
+                </>
+              ) : (
+                <>
+                  <Globe aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {sessionUrl || "about:blank"}
+                  </span>
+                </>
+              )}
+            </div>
+
+            <section
+              aria-label={t("Zoom")}
+              className="flex items-center justify-between gap-2"
+            >
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("Zoom")}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="browser-site-zoom-out"
+                  aria-label={t("Zoom out")}
+                  title={t("Zoom out")}
+                  disabled={zoomDisabled}
+                  onClick={() => stepZoom(-1)}
+                  className={cn(sectionButtonClass, "border-border")}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  data-testid="browser-site-zoom-percent"
+                  aria-label={t("Zoom {percent}%", { percent: zoomPercent })}
+                  title={t("Reset zoom")}
+                  disabled={zoomDisabled}
+                  onClick={resetZoom}
+                  className={cn(
+                    sectionButtonClass,
+                    "min-w-12 border-border font-mono text-foreground",
+                  )}
+                >
+                  {zoomPercent}%
+                </button>
+                <button
+                  type="button"
+                  data-testid="browser-site-zoom-in"
+                  aria-label={t("Zoom in")}
+                  title={t("Zoom in")}
+                  disabled={zoomDisabled}
+                  onClick={() => stepZoom(1)}
+                  className={cn(sectionButtonClass, "border-border")}
+                >
+                  +
+                </button>
+              </div>
+            </section>
+
+            {onAppearanceChange ? (
+              <section
+                aria-label={t("Appearance")}
+                className="flex flex-col gap-1"
+              >
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t("Appearance")}
+                </span>
+                <div className="grid grid-cols-3 gap-1">
+                  {APPEARANCE_MODES.map((mode) => {
+                    const selected = appearance === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        data-testid={`browser-site-appearance-${mode}`}
+                        aria-pressed={selected}
+                        disabled={appearanceDisabled}
+                        onClick={() => onAppearanceChange(mode)}
+                        className={cn(
+                          sectionButtonClass,
+                          "px-1.5 py-1",
+                          selected
+                            ? "border-accent/60 bg-accent/15 text-accent"
+                            : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                        )}
+                      >
+                        {appearanceLabels[mode]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
+            {onViewportPresetChange ? (
+              <section
+                aria-label={t("Viewport size")}
+                className="flex flex-col gap-1"
+              >
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t("Viewport size")}
+                </span>
+                <div className="grid grid-cols-3 gap-1">
+                  {SITE_VIEWPORT_SHORTCUTS.map((id) => {
+                    const preset = getViewportPreset(id);
+                    const selected = viewportPresetId === id;
+                    const dims = formatViewportDimensions(preset);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        data-testid={`browser-site-viewport-${id}`}
+                        aria-pressed={selected}
+                        disabled={viewportDisabled}
+                        onClick={() => onViewportPresetChange(id)}
+                        className={cn(
+                          sectionButtonClass,
+                          "flex flex-col items-center gap-0.5 px-1.5 py-1",
+                          selected
+                            ? "border-accent/60 bg-accent/15 text-accent"
+                            : "border-border text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                        )}
+                      >
+                        <span className="truncate">{t(preset.label)}</span>
+                        {dims ? (
+                          <span className="font-mono text-[9px] opacity-80">
+                            {dims}
+                          </span>
+                        ) : null}
+                        {id === viewportPresetId ? (
+                          <span className="sr-only">
+                            {viewportDimensions || t("Responsive")}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
+            {onOpenPolicy ? (
+              <button
+                type="button"
+                data-testid="browser-space-policy-menu-item"
+                aria-label={t("Space policy & isolation")}
+                title={t("Space policy & isolation")}
+                className={cn(
+                  menuItemClass,
+                  "border-t border-border pt-2 text-foreground",
+                )}
+                onClick={() => {
+                  setSiteControlsOpen(false);
+                  onOpenPolicy();
+                }}
+              >
+                <ShieldCheck
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-success"
+                />
+                <span className="truncate">
+                  {t("Space policy & isolation")}
+                </span>
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }

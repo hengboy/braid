@@ -1,6 +1,7 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   AttachmentInfo,
+  BrowserSession,
   FileSearchResponse,
   FsListResponse,
   OpenPreviewRequest,
@@ -14,8 +15,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { browserStorage } from "@/lib/storage";
 import {
   attachmentTabId,
+  type BrowserTab,
   backgroundTaskTabId,
   blobTabId,
+  browserTabId,
   collabDiffTabId,
   collabTabId,
   diffTabId,
@@ -220,9 +223,17 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
       if (!normalizedTitle) {
         return null;
       }
+      const rawSessionId = value.sessionId;
+      if (rawSessionId !== null && nonEmptyString(rawSessionId) === null) {
+        // Legacy persisted browser tabs without a session binding are dropped.
+        return null;
+      }
+      const sessionId =
+        rawSessionId === null ? null : nonEmptyString(rawSessionId);
       return {
         id,
         kind: "browser",
+        sessionId,
         title: normalizedTitle,
         projectId:
           typeof value.projectId === "string" || value.projectId === null
@@ -232,6 +243,7 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
           typeof value.threadId === "string" || value.threadId === null
             ? value.threadId
             : undefined,
+        ...(value.agent === true ? { agent: true } : {}),
       };
     }
     default:
@@ -471,14 +483,23 @@ export type ReviewDrawer = {
   canOpenBrowser: boolean;
   /** Whether the browser tab is the active visible drawer tab. */
   browserActive: boolean;
-  /** Opens or focuses the project browser tab in the current scope. */
-  openBrowser: () => void;
-  /** Updates the current scope's browser tab label from the active page title. */
-  setBrowserTabTitle: (title: string) => void;
-  /** Toolbar shortcut: focuses the browser tab, or closes it when it is the sole tab. */
-  toggleBrowserTab: () => void;
+  /** Opens or focuses a dynamic browser tab and returns its tab id. */
+  openBrowserTab: (input: OpenBrowserTabInput) => string;
+  /** Binds a resolved host session to its browser tab, merging duplicates. */
+  resolveBrowserSession: (tabId: string, session: BrowserSession) => void;
+  /** Updates one browser tab label from its bound page title. */
+  setBrowserTabTitle: (tabId: string, title: string) => void;
   toggleDrawerWidth: () => void;
   closeNarrowDrawer: () => void;
+};
+
+export type OpenBrowserTabInput = {
+  tabId?: string;
+  sessionId?: string | null;
+  projectId?: string | null;
+  threadId?: string | null;
+  title: string;
+  agent?: boolean;
 };
 
 /**
@@ -517,6 +538,7 @@ export function useReviewDrawer(input: {
     Record<string, ScopedTabState>
   >(() => readStoredTabs());
   const [drawerExpanded, setDrawerExpanded] = useState(false);
+  const pendingBrowserTabRef = useRef(0);
 
   useEffect(() => {
     persistScopedTabs(tabsByScope);
@@ -1002,36 +1024,95 @@ export function useReviewDrawer(input: {
   );
 
   const canOpenBrowser = Boolean(scopeKey);
-  const browserProjectName = drawerProjectId
-    ? knownProjects.find((project) => project.project_id === drawerProjectId)
-        ?.name
-    : undefined;
 
-  const openBrowser = useCallback(() => {
-    if (!scopeKey) {
-      return;
-    }
-    updateCurrentScope((current) =>
-      upsertTab(current, {
-        id: `browser:${scopeKey}`,
+  const openBrowserTab = useCallback(
+    (input: OpenBrowserTabInput): string => {
+      if (!scopeKey) {
+        return "";
+      }
+      const sessionId = input.sessionId ?? null;
+      if (sessionId !== null) {
+        const existing = tabs.find(
+          (tab) => tab.kind === "browser" && tab.sessionId === sessionId,
+        );
+        if (existing) {
+          activateTab(existing.id);
+          return existing.id;
+        }
+      }
+      const targetId =
+        input.tabId ??
+        (sessionId !== null
+          ? browserTabId(sessionId)
+          : `browser:pending:${Date.now().toString(36)}-${++pendingBrowserTabRef.current}`);
+      const title =
+        input.title.trim().slice(0, MAX_BROWSER_TAB_TITLE_LENGTH) || "Browser";
+      const tab: BrowserTab = {
+        id: targetId,
         kind: "browser",
-        projectId: drawerProjectId,
-        threadId: selectedThread?.thread_id ?? null,
-        title: browserProjectName
-          ? `Browser · ${browserProjectName}`
-          : "Browser",
-      }),
-    );
-  }, [
-    browserProjectName,
-    drawerProjectId,
-    scopeKey,
-    selectedThread?.thread_id,
-    updateCurrentScope,
-  ]);
+        sessionId,
+        projectId: input.projectId ?? null,
+        threadId: input.threadId ?? null,
+        title,
+        ...(input.agent === true ? { agent: true } : {}),
+      };
+      updateCurrentScope((current) => upsertTab(current, tab));
+      return targetId;
+    },
+    [activateTab, scopeKey, tabs, updateCurrentScope],
+  );
+
+  const resolveBrowserSession = useCallback(
+    (tabId: string, session: BrowserSession): void => {
+      const sessionId = session.session_id;
+      const rawTitle = session.title.trim();
+      const normalizedTitle = rawTitle.slice(0, MAX_BROWSER_TAB_TITLE_LENGTH);
+      const usableTitle =
+        normalizedTitle &&
+        normalizedTitle.toLowerCase() !== "about:blank" &&
+        normalizedTitle.toLowerCase() !== "new tab"
+          ? normalizedTitle
+          : null;
+      updateCurrentScope((current) => {
+        const index = current.tabs.findIndex((tab) => tab.id === tabId);
+        const target = index === -1 ? undefined : current.tabs[index];
+        if (target?.kind !== "browser") {
+          return current;
+        }
+        const duplicate = current.tabs.find(
+          (tab) =>
+            tab.id !== tabId &&
+            tab.kind === "browser" &&
+            tab.sessionId === sessionId,
+        );
+        if (duplicate) {
+          return {
+            tabs: current.tabs.filter((tab) => tab.id !== tabId),
+            activeTabId:
+              current.activeTabId === tabId
+                ? duplicate.id
+                : current.activeTabId,
+          };
+        }
+        const nextTabs = [...current.tabs];
+        nextTabs[index] = {
+          ...target,
+          sessionId,
+          threadId: session.thread_id ?? target.threadId,
+          title: usableTitle ?? target.title,
+        };
+        return {
+          tabs: nextTabs,
+          activeTabId:
+            current.activeTabId === tabId ? tabId : current.activeTabId,
+        };
+      });
+    },
+    [updateCurrentScope],
+  );
 
   const setBrowserTabTitle = useCallback(
-    (title: string) => {
+    (tabId: string, title: string) => {
       const normalized = title.trim().slice(0, MAX_BROWSER_TAB_TITLE_LENGTH);
       if (!normalized) {
         return;
@@ -1039,7 +1120,11 @@ export function useReviewDrawer(input: {
       updateCurrentScope((current) => {
         let changed = false;
         const nextTabs = current.tabs.map((tab) => {
-          if (tab.kind !== "browser" || tab.title === normalized) {
+          if (
+            tab.id !== tabId ||
+            tab.kind !== "browser" ||
+            tab.title === normalized
+          ) {
             return tab;
           }
           changed = true;
@@ -1050,18 +1135,6 @@ export function useReviewDrawer(input: {
     },
     [updateCurrentScope],
   );
-
-  const toggleBrowserTab = useCallback(() => {
-    if (!scopeKey) {
-      return;
-    }
-    const targetId = `browser:${scopeKey}`;
-    if (tabs.length === 1 && activeTab?.id === targetId) {
-      closeTab(targetId);
-      return;
-    }
-    openBrowser();
-  }, [activeTab?.id, closeTab, openBrowser, scopeKey, tabs.length]);
 
   const toggleReviewTab = useCallback(() => {
     if (!canOpenDiff || !workspace) {
@@ -1144,9 +1217,9 @@ export function useReviewDrawer(input: {
     openAttachment,
     canOpenBrowser,
     browserActive,
-    openBrowser,
+    openBrowserTab,
+    resolveBrowserSession,
     setBrowserTabTitle,
-    toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer: closeAllTabs,
   };

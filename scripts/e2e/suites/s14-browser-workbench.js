@@ -294,6 +294,9 @@ async function workbenchTabTrigger(page) {
   );
 }
 
+const ACTIVE_BROWSER_PANEL =
+  '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]';
+
 async function openBrowserOverflow(panel) {
   const more = panel.getByRole("button", {
     name: "More browser actions",
@@ -310,7 +313,7 @@ async function openBrowserOverflow(panel) {
 }
 
 async function openBrowserTab(page) {
-  const panel = page.locator('section[aria-label="Browser panel"]');
+  const panel = page.locator(ACTIVE_BROWSER_PANEL);
   if (await panel.isVisible().catch(() => false)) {
     return panel;
   }
@@ -361,7 +364,10 @@ async function waitForBrowserSession(page) {
   const deadline = Date.now() + LONG_TIMEOUT;
   while (Date.now() < deadline) {
     const state = await page.evaluate(() => {
-      const panel = document.querySelector("[data-browser-panel]");
+      const panel =
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]");
       if (!panel) return { kind: "waiting" };
       const address = panel.querySelector('input[aria-label="Address bar"]');
       const sessionId = panel.getAttribute("data-browser-session-id");
@@ -393,18 +399,22 @@ async function waitForBrowserSession(page) {
 async function currentSessionId(page) {
   return page.evaluate(
     () =>
-      document
-        .querySelector("[data-browser-panel]")
-        ?.getAttribute("data-browser-session-id") ?? "",
+      (
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]")
+      )?.getAttribute("data-browser-session-id") ?? "",
   );
 }
 
 async function waitForStreamOpen(page) {
   await page.waitForFunction(
     () =>
-      document
-        .querySelector("[data-browser-panel]")
-        ?.getAttribute("data-stream-status") === "open",
+      (
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]")
+      )?.getAttribute("data-stream-status") === "open",
     undefined,
     { timeout: LONG_TIMEOUT },
   );
@@ -413,9 +423,11 @@ async function waitForStreamOpen(page) {
 async function waitForControlMode(page, mode) {
   await page.waitForFunction(
     (wanted) =>
-      document
-        .querySelector("[data-browser-panel]")
-        ?.getAttribute("data-browser-control-mode") === wanted,
+      (
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]")
+      )?.getAttribute("data-browser-control-mode") === wanted,
     mode,
     { timeout: LONG_TIMEOUT },
   );
@@ -424,8 +436,11 @@ async function waitForControlMode(page, mode) {
 async function waitForAddress(page, expected) {
   await page.waitForFunction(
     (wanted) =>
-      document.querySelector('input[aria-label="Address bar"]')?.value ===
-      wanted,
+      (
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]")
+      )?.querySelector('input[aria-label="Address bar"]')?.value === wanted,
     expected,
     { timeout: LONG_TIMEOUT },
   );
@@ -510,7 +525,10 @@ async function waitForCanvasPixels(page) {
   let last = { active: "", width: 0, height: 0, nonEmpty: 0 };
   while (Date.now() < deadline) {
     last = await page.evaluate(() => {
-      const panel = document.querySelector("[data-browser-panel]");
+      const panel =
+        document.querySelector(
+          '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+        ) ?? document.querySelector("[data-browser-panel]");
       const canvas = panel?.querySelector(
         'canvas[aria-label="Browser viewport"]',
       );
@@ -917,11 +935,22 @@ export default defineSuite({
               repoSession.url === "about:blank",
               `Auto-opened session started at ${repoSession.url}.`,
             );
-            const panelText = (await panel.textContent()) ?? "";
+            await panel.getByTestId("browser-site-controls").click();
+            const sitePopover = panel.getByTestId("browser-site-popover");
+            await sitePopover.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const siteText = (await sitePopover.textContent()) ?? "";
             check(
-              panelText.includes(REPO_PROJECT) && panelText.includes("隔离"),
-              "The toolbar did not show the isolated project Space indicator.",
+              siteText.includes(REPO_PROJECT) && siteText.includes("隔离"),
+              "The site popover did not show the isolated project Space indicator.",
             );
+            await page.keyboard.press("Escape");
+            await sitePopover.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
           },
           { page },
         );
@@ -930,10 +959,10 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C01-S02",
-          "Toggle the BrowserTab with Cmd/Ctrl+Shift+B while reusing the same Space and session",
+          "Toggle the BrowserTab with Cmd/Ctrl+Shift+B, closing its host session and opening a fresh one",
           async ({ check }) => {
             await page.keyboard.press(shortcut);
-            const panel = page.locator('section[aria-label="Browser panel"]');
+            const panel = page.locator(ACTIVE_BROWSER_PANEL);
             await panel.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
             check(
               (await page
@@ -949,13 +978,18 @@ export default defineSuite({
               spaces.length === 1 && spaces[0].space_id === repoSpace.space_id,
               "Reopening the BrowserTab created a duplicate project Space.",
             );
+            const closedOld = await getSession(ctx, repoSession.session_id);
+            check(
+              closedOld?.status === "closed",
+              "Closing the sole BrowserTab did not close its host session.",
+            );
             const live = (
               await sessionsForSpace(ctx, repoSpace.space_id)
             ).filter((item) => item.status !== "closed");
             check(
               live.length === 1 &&
-                live[0].session_id === repoSession.session_id,
-              "Reopening the BrowserTab did not reuse the existing session.",
+                live[0].session_id !== repoSession.session_id,
+              "Reopening the BrowserTab did not open a fresh session in the same Space.",
             );
           },
           { page },
@@ -966,7 +1000,7 @@ export default defineSuite({
           "Open the BrowserTab through the command palette",
           async ({ check }) => {
             await page.keyboard.press(shortcut);
-            const panel = page.locator('section[aria-label="Browser panel"]');
+            const panel = page.locator(ACTIVE_BROWSER_PANEL);
             await panel.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
             await page.keyboard.press("Control+k");
             const dialog = page.getByRole("dialog", {
@@ -1013,9 +1047,7 @@ export default defineSuite({
             const plain = await projectByName(page, PLAIN_PROJECT);
             check(Boolean(plain), `${PLAIN_PROJECT} was not persisted.`);
             check(
-              (await page
-                .locator('section[aria-label="Browser panel"]')
-                .count()) === 0,
+              (await page.locator(ACTIVE_BROWSER_PANEL).count()) === 0,
               "The BrowserTab leaked into another project's scope.",
             );
             await openBrowserTab(page);
@@ -1053,14 +1085,26 @@ export default defineSuite({
                 plainLive[0].session_id !== repoSession.session_id,
               "The second project reused the first project's browser session.",
             );
-            const panelText =
-              (await page
-                .locator('section[aria-label="Browser panel"]')
-                .textContent()) ?? "";
-            check(
-              panelText.includes(PLAIN_PROJECT) && panelText.includes("隔离"),
-              "The toolbar did not switch to the second project's isolated Space.",
+            const plainPanel = page.locator(ACTIVE_BROWSER_PANEL);
+            await plainPanel.getByTestId("browser-site-controls").click();
+            const plainSitePopover = plainPanel.getByTestId(
+              "browser-site-popover",
             );
+            await plainSitePopover.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const plainSiteText = (await plainSitePopover.textContent()) ?? "";
+            check(
+              plainSiteText.includes(PLAIN_PROJECT) &&
+                plainSiteText.includes("隔离"),
+              "The site popover did not switch to the second project's isolated Space.",
+            );
+            await page.keyboard.press("Escape");
+            await plainSitePopover.waitFor({
+              state: "hidden",
+              timeout: DEFAULT_TIMEOUT,
+            });
             await selectProject(page, REPO_PROJECT);
             await openBrowserTab(page);
             await waitForBrowserSession(page);
@@ -1076,11 +1120,17 @@ export default defineSuite({
             const repoLiveAfter = (
               await sessionsForSpace(ctx, repoSpace.space_id)
             ).filter((item) => item.status !== "closed");
+            const closedOriginal = await getSession(
+              ctx,
+              repoSession.session_id,
+            );
             check(
-              repoLiveAfter.some(
-                (item) => item.session_id === repoSession.session_id,
-              ),
-              "Returning to the first project lost its existing session.",
+              closedOriginal?.status === "closed" &&
+                repoLiveAfter.length > 0 &&
+                repoLiveAfter.every(
+                  (item) => item.session_id !== repoSession.session_id,
+                ),
+              "Returning to the first project did not open a fresh session inside its existing Space.",
             );
           },
           { page },
@@ -1133,8 +1183,10 @@ export default defineSuite({
                 "The managed browser did not navigate to the local fixture page.",
               );
               await waitForAddress(page, `${local.origin}/`);
-              await panel
-                .getByRole("tab", { name: "Braid Browser Test", exact: true })
+              await page
+                .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                .filter({ hasText: "Braid Browser Test" })
+                .first()
                 .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
               check(
                 (await page
@@ -1142,11 +1194,39 @@ export default defineSuite({
                   .inputValue()) === `${local.origin}/`,
                 "The address bar did not reflect the navigated URL.",
               );
+              const siteControls = panel.getByTestId("browser-site-controls");
+              await siteControls.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await siteControls.click();
+              const sitePopover = panel.getByTestId("browser-site-popover");
+              await sitePopover.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
               check(
-                (await panel.locator('[aria-label="Not secure"]').count()) ===
-                  0,
-                "A loopback HTTP page must render the neutral origin indicator instead of a warning.",
+                (
+                  (await panel
+                    .getByTestId("browser-site-isolation-badge")
+                    .textContent()) ?? ""
+                ).includes("隔离"),
+                "The site popover did not show the Space isolation badge.",
               );
+              const connectionText =
+                (await panel
+                  .getByTestId("browser-site-connection")
+                  .textContent()) ?? "";
+              check(
+                !/not secure|不安全/i.test(connectionText) &&
+                  connectionText.includes(`127.0.0.1:${local.port}`),
+                `A loopback HTTP page must show a neutral origin in the site popover (received ${JSON.stringify(connectionText)}).`,
+              );
+              await page.keyboard.press("Escape");
+              await sitePopover.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
               const omniboxDisplay = (
                 (await panel
                   .locator('[data-testid="browser-omnibox-display"]')
@@ -1191,18 +1271,33 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C02-S03",
-            "Open, navigate, switch and close a second tab in the same Space",
+            "Open, navigate, switch and close a second Browser workbench tab and its session",
             async ({ check }) => {
-              const panel = page.locator('section[aria-label="Browser panel"]');
               const firstSessionId = await currentSessionId(page);
-              await panel
-                .getByRole("button", { name: "New tab", exact: true })
-                .click();
+              const trigger = await workbenchTabTrigger(page);
+              if (!trigger) {
+                throw new Error(
+                  "The workbench did not expose a New workbench tab trigger.",
+                );
+              }
+              await trigger.click();
+              const browserItem = page
+                .getByRole("menuitem", { name: "Browser", exact: true })
+                .first();
+              await browserItem.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await browserItem.click();
               await page.waitForFunction(
                 (previous) => {
-                  const current = document
-                    .querySelector("[data-browser-panel]")
-                    ?.getAttribute("data-browser-session-id");
+                  const panel =
+                    document.querySelector(
+                      '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+                    ) ?? document.querySelector("[data-browser-panel]");
+                  const current = panel?.getAttribute(
+                    "data-browser-session-id",
+                  );
                   return Boolean(current) && current !== previous;
                 },
                 firstSessionId,
@@ -1211,11 +1306,14 @@ export default defineSuite({
               const secondSessionId = await currentSessionId(page);
               check(
                 secondSessionId !== firstSessionId,
-                "New tab did not create a distinct browser session.",
+                "Opening a second Browser tab did not create a distinct browser session.",
+              );
+              const workbenchBrowserTabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
               );
               check(
-                (await panel.getByRole("tab").count()) >= 2,
-                "The tab strip did not render the new tab.",
+                (await workbenchBrowserTabs.count()) >= 2,
+                "The workbench did not render a second dynamic Browser tab.",
               );
               await waitForAddress(page, "about:blank");
               await navigateViaAddressBar(page, `${local.origin}/page2`);
@@ -1225,25 +1323,28 @@ export default defineSuite({
                 (session) =>
                   session.url === `${local.origin}/page2` &&
                   session.title === "Braid Browser Page Two",
-                "The second tab did not navigate to page two.",
+                "The second Browser tab did not navigate to page two.",
               );
-              await panel
-                .getByRole("tab", {
-                  name: "Braid Browser Page Two",
-                  exact: true,
-                })
+              await page
+                .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                .filter({ hasText: "Braid Browser Page Two" })
+                .first()
                 .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-              await panel
-                .getByRole("tab", {
-                  name: "Braid Browser Test",
-                  exact: true,
-                })
+              await page
+                .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                .filter({ hasText: "Braid Browser Test" })
+                .first()
                 .click();
               await page.waitForFunction(
-                (wanted) =>
-                  document
-                    .querySelector("[data-browser-panel]")
-                    ?.getAttribute("data-browser-session-id") === wanted,
+                (wanted) => {
+                  const panel =
+                    document.querySelector(
+                      '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]',
+                    ) ?? document.querySelector("[data-browser-panel]");
+                  return (
+                    panel?.getAttribute("data-browser-session-id") === wanted
+                  );
+                },
                 firstSessionId,
                 { timeout: DEFAULT_TIMEOUT },
               );
@@ -1251,11 +1352,11 @@ export default defineSuite({
               check(
                 (await getSession(ctx, firstSessionId)).url ===
                   `${local.origin}/`,
-                "Switching tabs lost the first tab's URL.",
+                "Switching dynamic Browser tabs lost the first tab's URL.",
               );
-              await panel
+              await page
                 .getByRole("button", {
-                  name: "Close tab Braid Browser Page Two",
+                  name: "Close Braid Browser Page Two",
                   exact: true,
                 })
                 .click();
@@ -1263,7 +1364,14 @@ export default defineSuite({
                 ctx,
                 secondSessionId,
                 (session) => session.status === "closed",
-                "Closing the second tab did not mark its session closed.",
+                "Closing the second Browser tab did not mark its session closed.",
+              );
+              await waitForCondition(
+                async () =>
+                  (await page
+                    .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                    .count()) === 1,
+                "Closing the second Browser tab left extra workbench tabs.",
               );
               const live = (await sessionsForSpace(ctx, space.space_id)).filter(
                 (item) => item.status !== "closed",
@@ -1271,7 +1379,7 @@ export default defineSuite({
               check(
                 live.some((item) => item.session_id === firstSessionId) &&
                   !live.some((item) => item.session_id === secondSessionId),
-                "Closing the second tab left unexpected live sessions.",
+                "Closing the second Browser tab left unexpected live sessions.",
               );
             },
             { page },
@@ -1281,7 +1389,7 @@ export default defineSuite({
             "S14-C02-S04",
             "Navigate history with Back, Forward and Reload in the active tab",
             async ({ check }) => {
-              const panel = page.locator('section[aria-label="Browser panel"]');
+              const panel = page.locator(ACTIVE_BROWSER_PANEL);
               const sessionId = await currentSessionId(page);
               await navigateViaAddressBar(page, `${local.origin}/page2`);
               await waitForSession(
@@ -1431,16 +1539,18 @@ export default defineSuite({
               `Agent action with the active fencing token failed: ${toolFailureText(action)}`,
             );
             await waitForControlMode(page, "agent");
-            const agentBanner = panel.getByTestId("browser-agent-banner");
-            await agentBanner.waitFor({
+            const controlPill = panel.getByTestId("browser-control-pill");
+            await controlPill.waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
             check(
-              ((await agentBanner.textContent()) ?? "").includes(
-                "Agent is driving this page",
-              ),
-              "The agent activity banner did not appear while the agent held control.",
+              (await controlPill.getAttribute("data-control-mode")) ===
+                "agent" &&
+                ((await controlPill.textContent()) ?? "").includes(
+                  "Agent in control",
+                ),
+              "The compact agent control pill did not appear while the agent held control.",
             );
           },
           { page },
@@ -1448,11 +1558,11 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S02",
-          "A human clicks Pause on the agent banner and preempts the agent lease",
+          "A human clicks Take over and pause on the control pill and preempts the agent lease",
           async ({ check }) => {
-            const agentBanner = panel.getByTestId("browser-agent-banner");
-            const pauseButton = agentBanner.getByRole("button", {
-              name: "Pause agent",
+            const controlPill = panel.getByTestId("browser-control-pill");
+            const pauseButton = controlPill.getByRole("button", {
+              name: "Take over and pause",
               exact: true,
             });
             await pauseButton.waitFor({
@@ -1461,7 +1571,7 @@ export default defineSuite({
             });
             await pauseButton.click();
             await waitForControlMode(page, "human");
-            await agentBanner.waitFor({
+            await controlPill.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,
             });
@@ -1528,10 +1638,8 @@ export default defineSuite({
             );
             await waitForControlMode(page, "idle");
             check(
-              (await panel.getByTestId("browser-agent-banner").count()) === 0 &&
-                (await panel.getByTestId("browser-waiting-banner").count()) ===
-                  0,
-              "Activity banners should remain hidden in the idle control state.",
+              (await panel.getByTestId("browser-control-pill").count()) === 0,
+              "The control pill should remain hidden in the idle control state.",
             );
             const released = (
               await api(
@@ -1934,13 +2042,8 @@ export default defineSuite({
                   }
                 }
               }
-              const activePanel = page.locator(
-                'section[aria-label="Browser panel"]',
-              );
-              const downloadsMenu = await openBrowserOverflow(activePanel);
-              await downloadsMenu
-                .getByRole("menuitem", { name: "Downloads", exact: true })
-                .click();
+              const activePanel = page.locator(ACTIVE_BROWSER_PANEL);
+              await activePanel.getByTestId("browser-downloads-btn").click();
               const downloadsDrawer = activePanel.locator(
                 'aside[aria-label="隔离下载记录"]',
               );
@@ -2171,9 +2274,7 @@ export default defineSuite({
               );
               sessionId = session.session_id;
               spaceId = session.space_id;
-              const browserPanel = page.locator(
-                'section[aria-label="Browser panel"]',
-              );
+              const browserPanel = page.locator(ACTIVE_BROWSER_PANEL);
               await browserPanel.waitFor({
                 state: "visible",
                 timeout: LONG_TIMEOUT,
@@ -2465,7 +2566,7 @@ export default defineSuite({
     defineCase({
       id: "S14-C06",
       title:
-        "Isolated Browser Subagent delegation, tab scoping, host facts & takeover/resume",
+        "Isolated Browser Subagent delegation, backend isolation, dynamic Agent tab & takeover/resume",
       tags: ["core", "browser", "subagent"],
       timeout: 360_000,
       async run(ctx) {
@@ -2565,9 +2666,7 @@ export default defineSuite({
                 Boolean(runId) && Boolean(subagentSessionId),
                 `browser_delegate_task returned no run_id or session_id: ${JSON.stringify(started)}`,
               );
-              const browserPanel = page.locator(
-                'section[aria-label="Browser panel"]',
-              );
+              const browserPanel = page.locator(ACTIVE_BROWSER_PANEL);
               await browserPanel.waitFor({
                 state: "visible",
                 timeout: LONG_TIMEOUT,
@@ -2834,69 +2933,68 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C06-S03",
-            "Workbench opens the exclusive subagent tab and renders isolation, host facts and persisted steps",
+            "Workbench removes subagent strip, host facts and delegate UI while keeping the bound Agent Browser tab",
             async ({ check }) => {
-              panel = await openBrowserTab(page);
+              const browserTab = page.locator(
+                `[data-workbench-tab-id="browser:${subagentSessionId}"] [role="tab"]`,
+              );
+              await browserTab.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await browserTab.click();
+              panel = page.locator(ACTIVE_BROWSER_PANEL);
+              await panel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
               await waitForBrowserSession(page);
-              const tab = panel
-                .getByRole("tab", { name: /Braid Subagent Fixture/ })
-                .first();
-              await tab.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              await tab.click();
-              await page.waitForFunction(
-                (wanted) =>
-                  document
-                    .querySelector("[data-browser-panel]")
-                    ?.getAttribute("data-browser-session-id") === wanted,
-                subagentSessionId,
-                { timeout: LONG_TIMEOUT },
-              );
-              const strip = page.getByTestId("browser-subagent-strip");
-              await strip.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              const badge = page.getByTestId(
-                "browser-subagent-isolation-badge",
-              );
-              await badge.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              const badgeText = (await badge.textContent()) ?? "";
-              check(
-                /隔离|isolated|single-tab|独占/i.test(badgeText),
-                `Isolation badge did not state the subagent boundary: ${badgeText}`,
-              );
-              const status = page.getByTestId("browser-subagent-status");
-              await status.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
               await waitForCondition(
                 async () =>
-                  (await status.getAttribute("data-status")) === "idle",
-                "Subagent status badge did not reflect the idle run.",
+                  (await currentSessionId(page)) === subagentSessionId,
+                "The Browser tab was not bound to the subagent session.",
               );
-              const hostFactsLocator = page.getByTestId(
-                "browser-subagent-host-facts",
-              );
-              await hostFactsLocator.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              const hostFactsText =
-                (await hostFactsLocator.textContent()) ?? "";
               check(
-                hostFactsText.includes(local.origin),
-                `Host facts region did not render the visited origin ${local.origin}: ${hostFactsText}`,
+                (await browserTab.getAttribute("aria-selected")) === "true",
+                "The auto-opened Agent Browser tab was not selected.",
               );
-              const toggle = page.getByTestId("browser-subagent-steps-toggle");
-              await toggle.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await toggle.click();
-              const stepsLocator = page.getByTestId("browser-subagent-steps");
-              await stepsLocator.waitFor({
-                state: "visible",
+              await waitForCondition(
+                async () =>
+                  ((await browserTab.textContent()) ?? "").includes(
+                    "Braid Subagent Fixture",
+                  ),
+                "The dynamic Browser tab title did not track the subagent session page title.",
+              );
+              check(
+                (await page.getByTestId("browser-tab-agent").count()) >= 1,
+                "The agent-opened dynamic Browser tab lost its Agent badge.",
+              );
+              for (const testId of [
+                "browser-subagent-strip",
+                "browser-subagent-host-facts",
+                "browser-subagent-isolation-badge",
+                "browser-subagent-status",
+                "browser-subagent-steps-toggle",
+                "browser-delegate-btn",
+              ]) {
+                check(
+                  (await page.getByTestId(testId).count()) === 0,
+                  `The removed subagent UI still rendered ${testId}.`,
+                );
+              }
+              const delegateMenu = await openBrowserOverflow(panel);
+              check(
+                (await delegateMenu
+                  .getByTestId("browser-delegate-btn")
+                  .count()) === 0 &&
+                  (await delegateMenu
+                    .getByRole("menuitem", { name: /delegate/i })
+                    .count()) === 0,
+                "The overflow menu still exposed a delegate entry.",
+              );
+              await page.keyboard.press("Escape");
+              await delegateMenu.waitFor({
+                state: "hidden",
                 timeout: DEFAULT_TIMEOUT,
               });
               const detail = await getSubagentDetail(ctx, runId);
@@ -2904,13 +3002,6 @@ export default defineSuite({
                 detail.run.step_count === 3 && detail.steps.length === 3,
                 `Expected three persisted subagent steps before follow-up, received ${detail.steps.length}.`,
               );
-              let stepsText = "";
-              await waitForCondition(async () => {
-                stepsText = (await stepsLocator.textContent()) ?? "";
-                return /navigate|snapshot|screenshot|导航|快照|截图/i.test(
-                  stepsText,
-                );
-              }, "Expanded step timeline did not show persisted tool steps.");
               for (const step of detail.steps) {
                 check(
                   step.origin === local.origin &&
@@ -2919,30 +3010,13 @@ export default defineSuite({
                   `Persisted subagent step ${step.seq} lacked host-verified origin or summary.`,
                 );
               }
-              const delegateMenu = await openBrowserOverflow(panel);
-              const delegateButton = delegateMenu.getByTestId(
-                "browser-delegate-btn",
-              );
-              await delegateButton.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              check(
-                (await delegateButton.count()) > 0,
-                "The Browser workbench did not expose browser-delegate-btn in the overflow menu.",
-              );
-              await page.keyboard.press("Escape");
-              await delegateMenu.waitFor({
-                state: "hidden",
-                timeout: DEFAULT_TIMEOUT,
-              });
             },
             { page },
           );
 
           await ctx.step(
             "S14-C06-S04",
-            "Human takeover fences the subagent and a UI follow-up resumes the same tab",
+            "Human takeover fences the subagent and an MCP follow-up resumes the same tab",
             async ({ check }) => {
               const before = await getSubagentDetail(ctx, runId);
               const beforeStepCount = before.run.step_count;
@@ -2951,14 +3025,12 @@ export default defineSuite({
                 before.run.status === "idle",
                 `Expected idle subagent before takeover, received ${before.run.status}.`,
               );
-              const takeover = page.getByTestId(
-                "browser-subagent-takeover-btn",
+              await api(
+                ctx,
+                "POST",
+                `/api/browser/sessions/${encodeURIComponent(subagentSessionId)}/takeover`,
+                { body: {} },
               );
-              await takeover.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await takeover.click();
               await waitForCondition(async () => {
                 const lease = (
                   await api(
@@ -2972,7 +3044,7 @@ export default defineSuite({
                   lease.status === "active" &&
                   lease.owner_kind === "human"
                 );
-              }, "Clicking the subagent takeover button did not acquire the human lease.");
+              }, "Human takeover via REST did not acquire the human lease.");
               const humanLease = (
                 await api(
                   ctx,
@@ -2996,15 +3068,6 @@ export default defineSuite({
                 afterTakeover.run.status !== "running",
                 "Subagent kept running after human takeover.",
               );
-              await waitForCondition(async () => {
-                const value = await page
-                  .getByTestId("browser-subagent-status")
-                  .getAttribute("data-status");
-                return (
-                  value === afterTakeover.run.status ||
-                  value === "waiting_human"
-                );
-              }, "Subagent strip did not reflect the human-protected state.");
               const fenced = await mcpTool(
                 ctx,
                 restrictedToken,
@@ -3016,22 +3079,12 @@ export default defineSuite({
                   toolError(fenced)?.code === "policy_denied",
                 `Restricted subagent kept acting after human takeover: ${toolFailureText(fenced)}`,
               );
-              const waitingBanner = panel.getByTestId("browser-waiting-banner");
-              if (await waitingBanner.isVisible().catch(() => false)) {
-                await waitingBanner
-                  .getByRole("button", {
-                    name: "Done, resume Agent",
-                    exact: true,
-                  })
-                  .click();
-              } else {
-                await api(
-                  ctx,
-                  "POST",
-                  `/api/browser/sessions/${encodeURIComponent(subagentSessionId)}/release-control`,
-                  { body: {} },
-                );
-              }
+              await api(
+                ctx,
+                "POST",
+                `/api/browser/sessions/${encodeURIComponent(subagentSessionId)}/release-control`,
+                { body: {} },
+              );
               await waitForCondition(async () => {
                 const lease = (
                   await api(
@@ -3042,24 +3095,19 @@ export default defineSuite({
                 ).lease;
                 return lease === null || lease.status !== "active";
               }, "Returning control did not release the human lease.");
-              const followupInput = page.getByTestId(
-                "browser-subagent-followup-input",
+              const resumed = await mcpTool(
+                ctx,
+                token,
+                "browser_subagent_message",
+                {
+                  run_id: runId,
+                  message: "Summarize the current fixture page in one line",
+                },
               );
-              await followupInput.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await followupInput.fill(
-                "Summarize the current fixture page in one line",
+              check(
+                resumed.isError !== true,
+                `browser_subagent_message failed: ${toolFailureText(resumed)}`,
               );
-              const followupSend = page.getByTestId(
-                "browser-subagent-followup-send",
-              );
-              await followupSend.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await followupSend.click();
               let after = null;
               await waitForCondition(async () => {
                 after = await getSubagentDetail(ctx, runId);
@@ -3068,7 +3116,7 @@ export default defineSuite({
                   after.run.status === "idle" &&
                   after.run.session_id === beforeSessionId
                 );
-              }, "UI follow-up did not wake the subagent on the same tab.");
+              }, "MCP follow-up did not wake the subagent on the same tab.");
               check(
                 after.run.step_count >= beforeStepCount + 2,
                 `Follow-up added ${after.run.step_count - beforeStepCount} steps; expected snapshot and screenshot.`,
@@ -3096,27 +3144,25 @@ export default defineSuite({
                     after.run.step_count,
                 `browser_subagent_status did not reflect the resumed run: ${toolFailureText(mcpStatus)}`,
               );
-              await waitForCondition(
-                async () =>
-                  (await page
-                    .getByTestId("browser-subagent-status")
-                    .getAttribute("data-status")) === "idle",
-                "Subagent strip did not return to idle after follow-up.",
-              );
             },
             { page },
           );
 
           await ctx.step(
             "S14-C06-S05",
-            "Stopping the subagent from the workbench persists cancelled state and keeps evidence",
+            "Stopping the subagent through MCP persists cancelled state and keeps evidence",
             async ({ check }) => {
-              const stopButton = page.getByTestId("browser-subagent-stop-btn");
-              await stopButton.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await stopButton.click();
+              const stoppedTool = await mcpTool(
+                ctx,
+                token,
+                "browser_subagent_stop",
+                { run_id: runId },
+              );
+              check(
+                stoppedTool.isError !== true &&
+                  stoppedTool.structuredContent?.run?.status === "cancelled",
+                `browser_subagent_stop failed: ${toolFailureText(stoppedTool)}`,
+              );
               let stopped = null;
               await waitForCondition(async () => {
                 stopped = await getSubagentDetail(ctx, runId);
@@ -3127,24 +3173,6 @@ export default defineSuite({
                   stopped.run.session_id === subagentSessionId &&
                   stopped.steps.length === stopped.run.step_count,
                 `Cancelled subagent lost its session or step evidence: ${JSON.stringify(stopped.run)}`,
-              );
-              await waitForCondition(
-                async () =>
-                  (await page
-                    .getByTestId("browser-subagent-status")
-                    .getAttribute("data-status")) === "cancelled",
-                "Subagent strip did not show the terminal cancelled status.",
-              );
-              const mcpStopped = await mcpTool(
-                ctx,
-                token,
-                "browser_subagent_stop",
-                { run_id: runId },
-              );
-              check(
-                mcpStopped.isError !== true &&
-                  mcpStopped.structuredContent?.run?.status === "cancelled",
-                `browser_subagent_stop diverged from the cancelled workbench state: ${toolFailureText(mcpStopped)}`,
               );
             },
             { page },
@@ -3223,7 +3251,7 @@ export default defineSuite({
               });
               await link.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
               await link.click();
-              const panel = page.locator('section[aria-label="Browser panel"]');
+              const panel = page.locator(ACTIVE_BROWSER_PANEL);
               await panel.waitFor({
                 state: "visible",
                 timeout: LONG_TIMEOUT,
@@ -3246,8 +3274,10 @@ export default defineSuite({
                 (await tabs.count()) === 1,
                 `Expected one Browser tab after the link click, received ${await tabs.count()}.`,
               );
-              await panel
-                .getByRole("tab", { name: "Braid Browser Test", exact: true })
+              await page
+                .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                .filter({ hasText: "Braid Browser Test" })
+                .first()
                 .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
               const live = (await sessionsForSpace(ctx, space.space_id)).filter(
                 (item) => item.status !== "closed",
@@ -3304,12 +3334,10 @@ export default defineSuite({
                 "The second link did not navigate the same browser session to page two.",
               );
               await waitForAddress(page, `${local.origin}/page2`);
-              const panel = page.locator('section[aria-label="Browser panel"]');
-              await panel
-                .getByRole("tab", {
-                  name: "Braid Browser Page Two",
-                  exact: true,
-                })
+              await page
+                .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                .filter({ hasText: "Braid Browser Page Two" })
+                .first()
                 .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
               const tabs = page.locator(
                 '[data-workbench-tab-kind="browser"] [role="tab"]',
@@ -3348,6 +3376,214 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C07-S03",
+            "Antigravity toolbar, site popover, page annotation and screenshot sheet work on the linked page",
+            async ({ check }) => {
+              const panel = page.locator(ACTIVE_BROWSER_PANEL);
+              await waitForBrowserSession(page);
+              await navigateViaAddressBar(page, `${local.origin}/`);
+              await waitForSession(
+                ctx,
+                sessionId,
+                (session) =>
+                  session.url === `${local.origin}/` &&
+                  session.title === "Braid Browser Test",
+                "The active Browser session did not return to the first local page.",
+              );
+              await waitForAddress(page, `${local.origin}/`);
+              for (const testId of [
+                "browser-downloads-btn",
+                "browser-page-annotation",
+                "browser-screenshot-btn",
+                "browser-open-external-btn",
+                "browser-overflow-btn",
+              ]) {
+                const control = panel.getByTestId(testId);
+                await control.waitFor({
+                  state: "visible",
+                  timeout: DEFAULT_TIMEOUT,
+                });
+                check(
+                  await control.isVisible(),
+                  `The Antigravity browser toolbar is missing ${testId}.`,
+                );
+              }
+              check(
+                (await panel
+                  .getByTestId("browser-page-annotation-icon")
+                  .count()) >= 1,
+                "The page annotation button lost its custom circle+cursor icon.",
+              );
+              for (const testId of [
+                "browser-subagent-strip",
+                "browser-subagent-host-facts",
+                "browser-delegate-btn",
+              ]) {
+                check(
+                  (await page.getByTestId(testId).count()) === 0,
+                  `Removed browser UI still rendered ${testId}.`,
+                );
+              }
+
+              await panel.getByTestId("browser-site-controls").click();
+              const sitePopover = panel.getByTestId("browser-site-popover");
+              await sitePopover.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              check(
+                (
+                  (await panel
+                    .getByTestId("browser-site-isolation-badge")
+                    .textContent()) ?? ""
+                ).includes("隔离"),
+                "The site popover did not show the Space isolation badge.",
+              );
+              check(
+                await panel
+                  .getByTestId("browser-site-zoom-percent")
+                  .isVisible(),
+                "The site popover did not show zoom controls.",
+              );
+              await page.keyboard.press("Escape");
+              await sitePopover.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
+
+              const annotationButton = panel.getByTestId(
+                "browser-page-annotation",
+              );
+              await annotationButton.click();
+              check(
+                (await annotationButton.getAttribute("aria-pressed")) ===
+                  "true",
+                "The page annotation button did not enter annotation mode.",
+              );
+              const canvas = panel.locator(
+                'canvas[aria-label="Browser viewport"]',
+              );
+              const box = await canvas.boundingBox();
+              if (!box) {
+                throw new Error("The Browser canvas had no bounding box.");
+              }
+              const point = {
+                x: box.x + Math.max(24, box.width * 0.15),
+                y: box.y + Math.max(24, box.height * 0.15),
+              };
+              await page.mouse.move(point.x, point.y);
+              await waitForCondition(
+                async () =>
+                  (await panel
+                    .getByTestId("browser-grab-hover-highlight")
+                    .count()) > 0,
+                "Page annotation hover did not render the blue hover highlight.",
+                15_000,
+              );
+              await page.mouse.click(point.x, point.y);
+              const actions = panel.getByTestId(
+                "browser-page-annotation-actions",
+              );
+              await actions.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await panel.getByTestId("annotate-comment").click();
+              const commentDialog = panel.getByTestId(
+                "browser-page-annotation-comment",
+              );
+              await commentDialog.waitFor({
+                state: "visible",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              await commentDialog
+                .getByRole("textbox", { name: "Comment on element" })
+                .fill("Make the heading clearer");
+              await panel.getByTestId("annotate-save-comment").click();
+              const saved = panel.getByTestId("browser-page-annotation-saved");
+              await saved.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              check(
+                ((await saved.textContent()) ?? "").includes(
+                  "Make the heading clearer",
+                ),
+                "The saved annotation note did not render the comment.",
+              );
+              check(
+                (await annotationButton.getAttribute("aria-pressed")) ===
+                  "false",
+                "Annotation mode did not exit after saving a comment.",
+              );
+              await saved.getByTestId("remove-annotation").click();
+              await waitForCondition(
+                async () =>
+                  (await panel
+                    .getByTestId("browser-page-annotation-saved")
+                    .count()) === 0,
+                "Removing the annotation did not clear the saved note.",
+              );
+
+              await annotationButton.click();
+              await page.mouse.move(point.x, point.y);
+              await page.mouse.click(point.x, point.y);
+              await actions.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const addToChat = panel.getByTestId("annotate-add-chat");
+              check(
+                await addToChat.isEnabled(),
+                "Add to Chat was disabled in a thread-bound Browser tab.",
+              );
+              await addToChat.click();
+              await waitForCondition(
+                async () =>
+                  (
+                    (await panel
+                      .getByTestId("browser-feedback-badge")
+                      .textContent()) ?? ""
+                  ).includes("Attached to thread"),
+                "Add to Chat did not report attaching context to the thread.",
+                15_000,
+              );
+              const composer = page.getByRole("textbox", { name: "Message" });
+              await waitForCondition(
+                async () =>
+                  ((await composer.textContent()) ?? "").includes(
+                    "## Element context",
+                  ),
+                "Add to Chat did not insert element context into the thread composer.",
+              );
+
+              await panel.getByTestId("browser-screenshot-btn").click();
+              const sheet = panel.getByTestId("browser-screenshot-sheet");
+              await sheet.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await panel
+                .getByTestId("browser-screenshot-preview")
+                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+              check(
+                (
+                  (await panel
+                    .getByTestId("browser-screenshot-meta")
+                    .textContent()) ?? ""
+                ).includes("×"),
+                "The screenshot sheet did not render its dimensions.",
+              );
+              await page.keyboard.press("Escape");
+              await sheet.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
+            },
+            { page },
+          );
+
+          await ctx.step(
+            "S14-C07-S04",
             "A blocked URL stays in the right panel with a dismissible failure card",
             async ({ check }) => {
               const link = page.getByRole("link", {
@@ -3355,7 +3591,7 @@ export default defineSuite({
                 exact: true,
               });
               await link.click();
-              const panel = page.locator('section[aria-label="Browser panel"]');
+              const panel = page.locator(ACTIVE_BROWSER_PANEL);
               const card = panel.getByTestId("browser-link-error");
               await card.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
               const text = (await card.textContent()) ?? "";

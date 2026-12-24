@@ -275,7 +275,7 @@ export type ThreadWorkspaceProps = {
   /** Thread-scoped browser approval or waiting notice shown above the timeline. */
   browserAttention?: BrowserAttention | null;
   /** Opens the built-in browser focused on one browser session. */
-  onOpenBrowserSession?: (sessionId: string) => void;
+  onOpenBrowserSession?: (sessionId: string, agent?: boolean) => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
   projectName?: string;
   /**
@@ -1762,7 +1762,10 @@ export function ThreadWorkspace({
                         size="sm"
                         variant="outline"
                         onClick={() =>
-                          onOpenBrowserSession(browserAttention.sessionId)
+                          onOpenBrowserSession(
+                            browserAttention.sessionId,
+                            browserAttention.kind === "waiting_human",
+                          )
                         }
                       >
                         {t("Open browser")}

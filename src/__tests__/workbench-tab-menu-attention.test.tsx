@@ -23,25 +23,59 @@ vi.mock("../features/browser", async () => {
   const { createElement } = await import("react");
   return {
     BrowserPanel: ({
-      focusSessionId,
-      onActiveSessionChange,
+      sessionId,
+      openUrlRequest,
+      onSessionResolved,
     }: {
-      focusSessionId?: string | null;
-      onActiveSessionChange?: (sessionId: string | null) => void;
+      sessionId?: string | null;
+      openUrlRequest?: { id: number; url: string; tabId?: string } | null;
+      onSessionResolved?: (session: {
+        session_id: string;
+        space_id: string;
+        thread_id: string | null;
+        target_id: string | null;
+        url: string;
+        title: string;
+        favicon_url: string | null;
+        muted: boolean;
+        loading: boolean;
+        status: "active";
+        last_snapshot_id: string | null;
+        created_at: number;
+        updated_at: number;
+      }) => void;
     }) =>
       createElement(
         "div",
         {
           "data-testid": "browser-panel-stub",
-          "data-focus-session-id": focusSessionId ?? "",
+          "data-session-id": sessionId ?? "",
+          "data-session-pending": sessionId === null ? "true" : "false",
+          "data-open-url": openUrlRequest?.url ?? "",
+          "data-open-request-id": openUrlRequest?.id ?? "",
         },
         createElement(
           "button",
           {
             type: "button",
-            onClick: () => onActiveSessionChange?.("session-from-first-thread"),
+            onClick: () =>
+              onSessionResolved?.({
+                session_id: "session-from-first-thread",
+                space_id: "space-1",
+                thread_id: "thread-1",
+                target_id: null,
+                url: "https://one.example.com",
+                title: "Resolved Page",
+                favicon_url: null,
+                muted: false,
+                loading: false,
+                status: "active",
+                last_snapshot_id: null,
+                created_at: 1,
+                updated_at: 1,
+              }),
           },
-          "simulate active session",
+          "resolve pending session",
         ),
       ),
   };
@@ -242,6 +276,50 @@ describe("generic workbench tab menu", () => {
   });
 });
 
+describe("pending browser link requests", () => {
+  it("keeps each pending session link request on its own dynamic tab", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    const alpha = thread({
+      thread_id: "thread-1",
+      title: "Alpha",
+      project_id: p.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([p]);
+    client.http.listThreads.mockResolvedValue([alpha]);
+    seedThread(client, alpha, {
+      turns: [
+        persistedTurn({
+          assistant_message:
+            "Read [first](https://one.example.org/a) and [second](https://two.example.org/b).",
+        }),
+      ],
+    });
+    renderApp(client);
+    await openThread("Alpha");
+    const stubs = () =>
+      Array.from(
+        document.querySelectorAll('[data-testid="browser-panel-stub"]'),
+      ) as HTMLElement[];
+
+    await user.click(await screen.findByRole("link", { name: "first" }));
+    await waitFor(() => expect(stubs()).toHaveLength(1));
+    expect(stubs()[0]).toHaveAttribute(
+      "data-open-url",
+      "https://one.example.org/a",
+    );
+
+    await user.click(screen.getByRole("link", { name: "second" }));
+    await waitFor(() => expect(stubs()).toHaveLength(2));
+    expect(stubs().map((stub) => stub.getAttribute("data-open-url"))).toEqual([
+      "https://one.example.org/a",
+      "https://two.example.org/b",
+    ]);
+  });
+});
+
 describe("thread-scoped browser attention", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -308,7 +386,7 @@ describe("thread-scoped browser attention", () => {
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
       expect(browserStub).toHaveAttribute(
-        "data-focus-session-id",
+        "data-session-id",
         "session-browser-2",
       ),
     );
@@ -349,10 +427,7 @@ describe("thread-scoped browser attention", () => {
     await user.click(screen.getByRole("button", { name: "Open browser" }));
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
-      expect(browserStub).toHaveAttribute(
-        "data-focus-session-id",
-        "session-wait",
-      ),
+      expect(browserStub).toHaveAttribute("data-session-id", "session-wait"),
     );
 
     emit({
@@ -395,7 +470,7 @@ describe("thread-scoped browser attention", () => {
     expect(screen.queryByText("Browser needs you")).toBeNull();
   });
 
-  it("resets the active browser session mirror when switching to another thread", async () => {
+  it("keeps per-thread dynamic browser tabs bound to their own resolved session", async () => {
     const user = userEvent.setup();
     const { client } = setupTwoThreads();
     renderApp(client);
@@ -403,24 +478,44 @@ describe("thread-scoped browser attention", () => {
 
     await user.click(screen.getByTestId("session-context-shortcut-browser"));
     const alphaStub = await screen.findByTestId("browser-panel-stub");
+    expect(alphaStub).toHaveAttribute("data-session-id", "");
+    expect(alphaStub).toHaveAttribute("data-session-pending", "true");
     await user.click(
       within(alphaStub).getByRole("button", {
-        name: "simulate active session",
+        name: "resolve pending session",
       }),
     );
     await waitFor(() =>
-      expect(alphaStub).toHaveAttribute(
-        "data-focus-session-id",
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
         "session-from-first-thread",
       ),
     );
+    const alphaPanel = screen.getByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(alphaPanel).getByRole("tab", { name: "Resolved Page" }),
+    ).toHaveAttribute("aria-selected", "true");
 
     await openThread("Beta");
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
     await user.click(screen.getByTestId("session-context-shortcut-browser"));
+    const betaStub = await screen.findByTestId("browser-panel-stub");
+    expect(betaStub).toHaveAttribute("data-session-id", "");
+    expect(betaStub).toHaveAttribute("data-session-pending", "true");
+    const betaPanel = screen.getByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      within(betaPanel).getByRole("tab", { name: "Browser · braid" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    await openThread("Alpha");
     await waitFor(() =>
       expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-focus-session-id",
-        "",
+        "data-session-id",
+        "session-from-first-thread",
       ),
     );
   });
@@ -484,12 +579,15 @@ describe("thread-scoped browser attention", () => {
     expect(
       panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
     ).toHaveLength(1);
+    expect(within(panel).getByTestId("browser-tab-agent")).toHaveTextContent(
+      "Agent",
+    );
+    expect(
+      within(panel).getByRole("tab", { name: /Agent page/ }),
+    ).toHaveAttribute("aria-selected", "true");
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
-      expect(browserStub).toHaveAttribute(
-        "data-focus-session-id",
-        "session-agent",
-      ),
+      expect(browserStub).toHaveAttribute("data-session-id", "session-agent"),
     );
     await waitFor(() =>
       expect(
@@ -572,12 +670,12 @@ describe("thread-scoped browser attention", () => {
       panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
     ).toHaveLength(1);
     expect(
-      within(panel).getByRole("tab", { name: /^Browser/ }),
+      within(panel).getByRole("tab", { name: /Agent page/ }),
     ).toHaveAttribute("aria-selected", "true");
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
       expect(browserStub).toHaveAttribute(
-        "data-focus-session-id",
+        "data-session-id",
         "session-agent-tool",
       ),
     );
@@ -623,7 +721,7 @@ describe("thread-scoped browser attention", () => {
     ).toHaveLength(1);
     await waitFor(() =>
       expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-focus-session-id",
+        "data-session-id",
         "session-project",
       ),
     );
@@ -642,11 +740,17 @@ describe("thread-scoped browser attention", () => {
       }),
     });
     await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-focus-session-id",
-        "session-space-project",
-      ),
+      expect(
+        panel
+          .querySelector(
+            '[data-browser-tab-active="true"] [data-testid="browser-panel-stub"]',
+          )
+          ?.getAttribute("data-session-id"),
+      ).toBe("session-space-project"),
     );
+    expect(
+      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(2);
   });
 
   it("never auto-opens the Browser tab for a plain human session update", async () => {
@@ -696,18 +800,27 @@ describe("thread-scoped browser attention", () => {
     });
     await waitFor(() =>
       expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-focus-session-id",
+        "data-session-id",
         "session-agent",
       ),
     );
 
     await user.click(
-      within(panel).getByRole("button", { name: /^Close Browser/ }),
+      within(panel).getByRole("button", { name: "Close New Tab" }),
     );
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Workbench panel" }),
       ).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        client.store
+          .getState()
+          .hosts[client.hostId]?.browser.sessions.some(
+            (item) => item.session_id === "session-agent",
+          ),
+      ).toBe(false),
     );
 
     emit({

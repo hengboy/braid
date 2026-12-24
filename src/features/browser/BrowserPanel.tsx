@@ -58,13 +58,9 @@ import {
   MAX_BROWSER_ANNOTATIONS,
   removeBrowserAnnotation,
   saveBrowserAnnotations,
-  updateBrowserAnnotation,
 } from "./annotate/annotations/annotation-model";
-import {
-  attachGrabPayloadToComposer,
-  formatGrabPayloadAsMarkdown,
-  GrabConfirmationSheet,
-} from "./annotate/grab/GrabConfirmationSheet";
+import type { BrowserPageAnnotationSelection } from "./annotate/annotations/BrowserPageAnnotationOverlay";
+import { attachGrabPayloadToComposer } from "./annotate/grab/grab-context";
 import {
   BrowserApprovalCard,
   type BrowserApprovalDecision,
@@ -72,17 +68,14 @@ import {
 import { BrowserAuditDrawer } from "./BrowserAuditDrawer";
 import { BrowserCanvas } from "./BrowserCanvas";
 import { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
+import { BrowserScreenshotSheet } from "./BrowserScreenshotSheet";
 import { BrowserStartPage } from "./BrowserStartPage";
-import {
-  BrowserDelegateForm,
-  BrowserSubagentStrip,
-} from "./BrowserSubagentStrip";
 import {
   type BrowserAiMode,
   type BrowserControlMode,
   type BrowserFindResult,
-  type BrowserTabScope,
   BrowserToolbar,
+  browserSessionLabel,
   ZOOM_PRESETS,
 } from "./BrowserToolbar";
 import {
@@ -96,15 +89,12 @@ import {
 } from "./devtools/BrowserDevToolsDock";
 import { BrowserDownloadShelf } from "./downloads/BrowserDownloadShelf";
 import { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
-import { BrowserHistoryDialog } from "./history/BrowserHistoryDialog";
 import {
   type HumanSessionCandidate,
   pickHumanBrowserSession,
 } from "./human-session";
 import { BrowserPolicyDrawer } from "./policy/BrowserPolicyDrawer";
 import { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
-import { browserSessionLabel } from "./tabs/BrowserTabStrip";
-import { BrowserActivityBanner } from "./viewport/BrowserActivityBanner";
 import {
   extractBrowserHostname,
   formatViewportDimensions,
@@ -128,6 +118,7 @@ export type BrowserPanelClient = {
 export type BrowserOpenUrlRequest = {
   id: number;
   url: string;
+  tabId?: string;
 };
 
 export type BrowserPanelProps = {
@@ -137,7 +128,17 @@ export type BrowserPanelProps = {
   projectId?: string | null;
   projectName?: string;
   threadId?: string | null;
-  /** Session tab the workbench asks to focus (e.g. a freshly delegated run). */
+  /**
+   * Dynamic workbench binding. `undefined` keeps the legacy auto-select
+   * behavior, `null` marks a pending tab that creates or resolves a session,
+   * and a string binds the panel to exactly that session id.
+   */
+  sessionId?: string | null;
+  /** Called when this panel created/replaced its bound session or resolved a pending link session. */
+  onSessionResolved?: (session: BrowserSession) => void;
+  /** Switches the workbench to another browser session instead of selecting it in-panel. */
+  onSwitchSession?: (sessionId: string) => void;
+  /** Legacy session tab the workbench asks to focus (standalone embedding). */
   focusSessionId?: string | null;
   /** Read-only desktop window bounds resolver, falling back to the platform adapter. */
   resolveMainWindowBounds?: () => Promise<BrowserWindowBounds | null>;
@@ -194,13 +195,6 @@ type SessionHistoryCache = {
   zoomPercent: number;
 };
 
-type ClosedBrowserTab = {
-  url: string;
-  title: string;
-  threadId: string | null;
-};
-
-const MAX_CLOSED_TABS = 10;
 const FEEDBACK_BADGE_TTL_MS = 1400;
 
 const DEFAULT_HISTORY: SessionHistoryCache = {
@@ -220,6 +214,9 @@ export function BrowserPanel({
   projectId = null,
   projectName,
   threadId = null,
+  sessionId,
+  onSessionResolved,
+  onSwitchSession,
   focusSessionId = null,
   resolveMainWindowBounds,
   openUrlRequest = null,
@@ -231,6 +228,7 @@ export function BrowserPanel({
 }: BrowserPanelProps) {
   const { hostId, store } = client;
   const t = useT();
+  const boundMode = sessionId !== undefined;
 
   const browserState = useSyncExternalStore(
     store.subscribe,
@@ -283,22 +281,12 @@ export function BrowserPanel({
   const [restoringMemorySessionId, setRestoringMemorySessionId] = useState<
     string | null
   >(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [closedTabs, setClosedTabs] = useState<ClosedBrowserTab[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<{
     id: string;
     message: string;
   } | null>(null);
   const [screencastActive, setScreencastActive] = useState(false);
-  const [stepsOpenRunId, setStepsOpenRunId] = useState<string | null>(null);
-  const [stepsLoadingRunId, setStepsLoadingRunId] = useState<string | null>(
-    null,
-  );
-  const [delegateOpen, setDelegateOpen] = useState(false);
-  const [stopBusy, setStopBusy] = useState(false);
-  const [delegateBusy, setDelegateBusy] = useState(false);
-  const [delegateError, setDelegateError] = useState<string | null>(null);
   const [linkOpening, setLinkOpening] = useState<string | null>(null);
   const [linkOpenError, setLinkOpenError] = useState<{
     url: string;
@@ -307,7 +295,6 @@ export function BrowserPanel({
   const [linkExternalError, setLinkExternalError] = useState<string | null>(
     null,
   );
-  const [tabScope, setTabScope] = useState<BrowserTabScope>("thread");
   const [historyBySessionId, setHistoryBySessionId] = useState<
     Record<string, SessionHistoryCache>
   >({});
@@ -359,15 +346,19 @@ export function BrowserPanel({
   const [grabHover, setGrabHover] = useState<BrowserGrabHoverResponse | null>(
     null,
   );
-  const [grabSheet, setGrabSheet] = useState<{
-    payload: BrowserGrabPayload;
-    screenshotUrl: string | null;
-    screenshotBlob: Blob | null;
-  } | null>(null);
+  const [annotationSelection, setAnnotationSelection] =
+    useState<BrowserPageAnnotationSelection | null>(null);
   const [annotations, setAnnotations] = useState<BrowserAnnotation[]>([]);
-  const [selectedAnnotationId, setSelectedAnnotationId] = useState<
-    string | null
-  >(null);
+  const [screenshotBusy, setScreenshotBusy] = useState(false);
+  const [screenshotActionBusy, setScreenshotActionBusy] = useState(false);
+  const [screenshotSheet, setScreenshotSheet] = useState<{
+    blob: Blob;
+    url: string | null;
+    width: number;
+    height: number;
+    sha: string;
+    fileName: string;
+  } | null>(null);
 
   const bootRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
@@ -383,9 +374,6 @@ export function BrowserPanel({
   const findSeqRef = useRef(0);
   const previousFindSessionRef = useRef<string | null>(null);
   const controlBusyRef = useRef(false);
-  const stopBusyRef = useRef(false);
-  const followupBusyRef = useRef(false);
-  const delegateBusyRef = useRef(false);
   const mountedRef = useRef(true);
   const consumedRequestIdsRef = useRef<Set<number>>(new Set());
   const linkOpenChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -404,29 +392,36 @@ export function BrowserPanel({
   const onActiveSessionChangeRef = useRef<
     ((sessionId: string | null) => void) | undefined
   >(undefined);
+  const onSessionResolvedRef = useRef<
+    ((session: BrowserSession) => void) | undefined
+  >(undefined);
   const activeSessionIdRef = useRef<string | null>(null);
   const focusSessionIdRef = useRef<string | null>(null);
   const appliedFocusSessionIdRef = useRef<string | null>(null);
   const lastReportedActiveSessionRef = useRef<string | null | undefined>(
     undefined,
   );
-  const closedTabsRef = useRef<ClosedBrowserTab[]>([]);
   const interactModeRef = useRef<BrowserAiMode | null>(null);
+  const annotationSelectionRef = useRef<BrowserPageAnnotationSelection | null>(
+    null,
+  );
   const annotationsRef = useRef<BrowserAnnotation[]>([]);
   const canvasViewportRef = useRef({ width: 1280, height: 720 });
   const grabHoverSeqRef = useRef(0);
-  const grabScreenshotSeqRef = useRef(0);
-  const grabScreenshotRequestRef = useRef<Promise<Blob> | null>(null);
-  const grabObjectUrlRef = useRef<string | null>(null);
+  const selectionScreenshotSeqRef = useRef(0);
+  const selectionScreenshotRequestRef = useRef<Promise<Blob> | null>(null);
+  const selectionScreenshotBlobRef = useRef<Blob | null>(null);
+  const screenshotSheetUrlRef = useRef<string | null>(null);
 
   openUrlRequestRef.current = openUrlRequest ?? null;
   onOpenUrlHandledRef.current = onOpenUrlHandled;
   onTitleChangeRef.current = onTitleChange;
   onActiveSessionChangeRef.current = onActiveSessionChange;
+  onSessionResolvedRef.current = onSessionResolved;
   activeSessionIdRef.current = activeSessionId;
   focusSessionIdRef.current = focusSessionId;
-  closedTabsRef.current = closedTabs;
   interactModeRef.current = interactMode;
+  annotationSelectionRef.current = annotationSelection;
   annotationsRef.current = annotations;
 
   const pendingOpenRequest =
@@ -447,8 +442,8 @@ export function BrowserPanel({
         window.clearTimeout(feedbackTimerRef.current);
         feedbackTimerRef.current = null;
       }
-      const objectUrl = grabObjectUrlRef.current;
-      grabObjectUrlRef.current = null;
+      const objectUrl = screenshotSheetUrlRef.current;
+      screenshotSheetUrlRef.current = null;
       if (
         objectUrl &&
         typeof URL !== "undefined" &&
@@ -575,7 +570,11 @@ export function BrowserPanel({
       const threadScopedSessions = liveSpaceSessions.filter(
         (item) => (item.thread_id ?? null) === (threadId ?? null),
       );
-      const pendingLinkRequest = openUrlRequestRef.current;
+      const rawLinkRequest = openUrlRequestRef.current;
+      const pendingLinkRequest =
+        rawLinkRequest && !consumedRequestIdsRef.current.has(rawLinkRequest.id)
+          ? rawLinkRequest
+          : null;
       const focusId = focusSessionIdRef.current;
       const focusedSession = focusId
         ? liveSpaceSessions.find((item) => item.session_id === focusId)
@@ -583,13 +582,61 @@ export function BrowserPanel({
       const focusedOutsideThread =
         focusedSession !== undefined &&
         (focusedSession.thread_id ?? null) !== (threadId ?? null);
-      if (pendingLinkRequest) {
+      if (boundMode) {
+        if (sessionId === null) {
+          if (pendingLinkRequest) {
+            // The pending link flow picks, reuses or creates the human session.
+          } else {
+            const opened = await browser.openSession({
+              space_id: space.space_id,
+              thread_id: threadId ?? null,
+              url: "about:blank",
+            });
+            if (!active) {
+              void browser.closeSession(opened.session_id).catch(() => {});
+              return;
+            }
+            store.upsertBrowserSession(hostId, opened);
+            if (active) {
+              selectSession(opened.session_id);
+              onSessionResolvedRef.current?.(opened);
+            }
+          }
+        } else {
+          const boundSession =
+            typeof sessionId === "string"
+              ? liveSpaceSessions.find(
+                  (item) =>
+                    item.session_id === sessionId && item.status !== "crashed",
+                )
+              : undefined;
+          if (boundSession) {
+            if (active) {
+              selectSession(boundSession.session_id);
+            }
+          } else {
+            const opened = await browser.openSession({
+              space_id: space.space_id,
+              thread_id: threadId ?? null,
+              url: "about:blank",
+            });
+            if (!active) {
+              void browser.closeSession(opened.session_id).catch(() => {});
+              return;
+            }
+            store.upsertBrowserSession(hostId, opened);
+            if (active) {
+              selectSession(opened.session_id);
+              onSessionResolvedRef.current?.(opened);
+            }
+          }
+        }
+      } else if (pendingLinkRequest) {
         // A pending link request chooses or creates the human session; keep
         // boot from opening an extra about:blank tab or auto-selecting one.
       } else if (focusedOutsideThread && focusedSession) {
         appliedFocusSessionIdRef.current = focusedSession.session_id;
         if (active) {
-          setTabScope("project");
           selectSession(focusedSession.session_id);
         }
       } else if (threadScopedSessions.length === 0) {
@@ -638,9 +685,15 @@ export function BrowserPanel({
         // Pending approval hydration is best-effort; live frames still arrive.
       }
     };
+    const bindingKey =
+      sessionId === undefined
+        ? "auto"
+        : sessionId === null
+          ? "pending"
+          : sessionId;
     const key = `${hostId}\u0000${projectId ?? ""}\u0000${
       browserClient !== undefined ? "injected" : "derived"
-    }\u0000${bootAttempt}`;
+    }\u0000${bindingKey}\u0000${bootAttempt}`;
     if (!bootRef.current || bootRef.current.key !== key) {
       bootRef.current = { key, promise: runBoot() };
     }
@@ -662,12 +715,14 @@ export function BrowserPanel({
     };
   }, [
     bootAttempt,
+    boundMode,
     browser,
     browserClient,
     hostId,
     projectId,
     projectName,
     selectSession,
+    sessionId,
     store,
     threadId,
   ]);
@@ -695,8 +750,26 @@ export function BrowserPanel({
     [spaceSessions, threadId],
   );
 
+  const focusSessionOutsideThread = Boolean(
+    focusSessionId &&
+      spaceSessions.some(
+        (session) =>
+          session.session_id === focusSessionId &&
+          (session.thread_id ?? null) !== (threadId ?? null),
+      ),
+  );
+  const activeSessionOutsideThread = Boolean(
+    activeSessionId &&
+      spaceSessions.some(
+        (session) =>
+          session.session_id === activeSessionId &&
+          (session.thread_id ?? null) !== (threadId ?? null),
+      ),
+  );
   const visibleSessions =
-    tabScope === "project" ? spaceSessions : threadSessions;
+    focusSessionOutsideThread || activeSessionOutsideThread
+      ? spaceSessions
+      : threadSessions;
 
   const agentSessionIds = useMemo(() => {
     const ids = new Set<string>();
@@ -713,110 +786,39 @@ export function BrowserPanel({
     return ids;
   }, [browserState.leasesBySessionId, browserState.subagentsById]);
 
-  const activeSession =
-    visibleSessions.find((session) => session.session_id === activeSessionId) ??
-    (linkFlowGuardingSelection
-      ? null
-      : (visibleSessions.find(
-          (session) => session.session_id === focusSessionId,
-        ) ??
-        visibleSessions[0] ??
-        null));
+  const switchableSessions = useMemo(
+    () =>
+      spaceSessions.filter(
+        (session) =>
+          (session.thread_id ?? null) === (threadId ?? null) &&
+          !agentSessionIds.has(session.session_id),
+      ),
+    [agentSessionIds, spaceSessions, threadId],
+  );
+
+  const activeSession = boundMode
+    ? activeSessionId
+      ? (spaceSessions.find(
+          (session) => session.session_id === activeSessionId,
+        ) ?? null)
+      : null
+    : (visibleSessions.find(
+        (session) => session.session_id === activeSessionId,
+      ) ??
+      (linkFlowGuardingSelection
+        ? null
+        : (visibleSessions.find(
+            (session) => session.session_id === focusSessionId,
+          ) ??
+          visibleSessions[0] ??
+          null)));
   const effectiveSessionId = activeSession?.session_id ?? null;
   const targetThreadId = threadId ?? activeSession?.thread_id ?? null;
   const activePageUrl = activeSession?.url ?? "";
 
-  useEffect(() => {
-    const loaded = loadBrowserAnnotations(activePageUrl);
-    annotationsRef.current = loaded;
-    setAnnotations(loaded);
-    setSelectedAnnotationId(null);
-  }, [activePageUrl]);
-
-  const activeTitleRaw = activeSession?.title?.trim() ?? "";
-  const activeSessionTitle =
-    activeTitleRaw &&
-    activeTitleRaw.toLowerCase() !== "about:blank" &&
-    activeTitleRaw.toLowerCase() !== "new tab"
-      ? activeTitleRaw
-      : projectName
-        ? `Browser · ${projectName}`
-        : "Browser";
-
-  useEffect(() => {
-    if (!activeSession) {
-      return;
-    }
-    onTitleChangeRef.current?.(activeSessionTitle);
-  }, [activeSession, activeSessionTitle]);
-
-  useEffect(() => {
-    if (linkFlowGuardingSelection) {
-      return;
-    }
-    if (
-      visibleSessions.length > 0 &&
-      (!activeSessionId ||
-        !visibleSessions.some(
-          (session) => session.session_id === activeSessionId,
-        ))
-    ) {
-      const focusedSessionId =
-        focusSessionId &&
-        visibleSessions.some((session) => session.session_id === focusSessionId)
-          ? focusSessionId
-          : null;
-      selectSession(focusedSessionId ?? visibleSessions[0]?.session_id ?? null);
-    }
-  }, [
-    activeSessionId,
-    focusSessionId,
-    linkFlowGuardingSelection,
-    selectSession,
-    visibleSessions,
-  ]);
-
-  const focusSessionAvailable = Boolean(
-    focusSessionId &&
-      spaceSessions.some((session) => session.session_id === focusSessionId),
-  );
-  useEffect(() => {
-    if (!focusSessionId) {
-      appliedFocusSessionIdRef.current = null;
-    }
-  }, [focusSessionId]);
-  useEffect(() => {
-    if (!focusSessionId || !focusSessionAvailable) {
-      return;
-    }
-    if (linkFlowGuardingSelection) {
-      return;
-    }
-    if (appliedFocusSessionIdRef.current === focusSessionId) {
-      return;
-    }
-    appliedFocusSessionIdRef.current = focusSessionId;
-    const focusedSession = spaceSessions.find(
-      (session) => session.session_id === focusSessionId,
-    );
-    if (
-      focusedSession &&
-      (focusedSession.thread_id ?? null) !== (threadId ?? null)
-    ) {
-      setTabScope("project");
-    }
-    selectSession(focusSessionId);
-  }, [
-    focusSessionAvailable,
-    focusSessionId,
-    linkFlowGuardingSelection,
-    selectSession,
-    spaceSessions,
-    threadId,
-  ]);
-
-  // Load the subagent runs for the current project/thread/tab scope. Failures
-  // keep the last projection so a transient host error never blanks the strip.
+  // Hydrate subagent-owned sessions quietly so quick-link filtering and
+  // agent ownership stay accurate after a fresh mount (the status UI is gone,
+  // but backend browser subagent runs still own their exclusive sessions).
   useEffect(() => {
     if (!browser) {
       return;
@@ -839,7 +841,7 @@ export function BrowserPanel({
           }
         }
       } catch {
-        // Keep the last subagent projection visible.
+        // Subagent projection is best-effort; leases still gate ownership.
       }
     };
     void load();
@@ -848,37 +850,95 @@ export function BrowserPanel({
     };
   }, [browser, effectiveSessionId, hostId, projectId, store, threadId]);
 
-  const subagentRuns = useMemo(
-    () => Object.values(browserState.subagentsById),
-    [browserState.subagentsById],
-  );
+  useEffect(() => {
+    const loaded = loadBrowserAnnotations(activePageUrl);
+    annotationsRef.current = loaded;
+    setAnnotations(loaded);
+    selectionScreenshotSeqRef.current += 1;
+    selectionScreenshotRequestRef.current = null;
+    selectionScreenshotBlobRef.current = null;
+    annotationSelectionRef.current = null;
+    setAnnotationSelection(null);
+  }, [activePageUrl]);
 
-  const activeSubagentRun = useMemo(() => {
-    const sorted = [...subagentRuns].sort(
-      (left, right) => right.updated_at - left.updated_at,
-    );
-    if (effectiveSessionId) {
-      const sessionRun = sorted.find(
-        (run) => run.session_id === effectiveSessionId,
-      );
-      if (sessionRun) {
-        return sessionRun;
-      }
+  const activeTitleRaw = activeSession?.title?.trim() ?? "";
+  const activeSessionTitle =
+    activeTitleRaw &&
+    activeTitleRaw.toLowerCase() !== "about:blank" &&
+    activeTitleRaw.toLowerCase() !== "new tab"
+      ? activeTitleRaw
+      : projectName
+        ? `Browser · ${projectName}`
+        : "Browser";
+
+  useEffect(() => {
+    if (!activeSession) {
+      return;
     }
-    const relevant = sorted.filter((run) => {
-      if (projectId) {
-        return run.project_id === projectId;
-      }
-      if (threadId) {
-        return run.thread_id === threadId;
-      }
-      if (effectiveSessionId) {
-        return run.session_id === effectiveSessionId;
-      }
-      return true;
-    });
-    return relevant[0] ?? null;
-  }, [effectiveSessionId, projectId, subagentRuns, threadId]);
+    onTitleChangeRef.current?.(activeSessionTitle);
+  }, [activeSession, activeSessionTitle]);
+
+  useEffect(() => {
+    if (boundMode) {
+      return;
+    }
+    if (linkFlowGuardingSelection) {
+      return;
+    }
+    if (
+      visibleSessions.length > 0 &&
+      (!activeSessionId ||
+        !visibleSessions.some(
+          (session) => session.session_id === activeSessionId,
+        ))
+    ) {
+      const focusedSessionId =
+        focusSessionId &&
+        visibleSessions.some((session) => session.session_id === focusSessionId)
+          ? focusSessionId
+          : null;
+      selectSession(focusedSessionId ?? visibleSessions[0]?.session_id ?? null);
+    }
+  }, [
+    activeSessionId,
+    boundMode,
+    focusSessionId,
+    linkFlowGuardingSelection,
+    selectSession,
+    visibleSessions,
+  ]);
+
+  const focusSessionAvailable = Boolean(
+    focusSessionId &&
+      spaceSessions.some((session) => session.session_id === focusSessionId),
+  );
+  useEffect(() => {
+    if (!focusSessionId) {
+      appliedFocusSessionIdRef.current = null;
+    }
+  }, [focusSessionId]);
+  useEffect(() => {
+    if (boundMode) {
+      return;
+    }
+    if (!focusSessionId || !focusSessionAvailable) {
+      return;
+    }
+    if (linkFlowGuardingSelection) {
+      return;
+    }
+    if (appliedFocusSessionIdRef.current === focusSessionId) {
+      return;
+    }
+    appliedFocusSessionIdRef.current = focusSessionId;
+    selectSession(focusSessionId);
+  }, [
+    boundMode,
+    focusSessionAvailable,
+    focusSessionId,
+    linkFlowGuardingSelection,
+    selectSession,
+  ]);
 
   // After a managed runtime download reports ready, boot again to discover it.
   const runtimeStage = browserState.runtimeProgress?.runtime;
@@ -1388,116 +1448,6 @@ export function BrowserPanel({
     }
   };
 
-  const openBlankSession = async (targetThreadId: string | null) => {
-    if (!browser || !activeSpace) {
-      return null;
-    }
-    const opened = await browser.openSession({
-      space_id: activeSpace.space_id,
-      thread_id: targetThreadId,
-      url: "about:blank",
-    });
-    store.upsertBrowserSession(hostId, opened);
-    clearLinkErrors();
-    selectSession(opened.session_id);
-    return opened;
-  };
-
-  const openNewTab = async () => {
-    if (!browser || !activeSpace) {
-      return;
-    }
-    setActionError(null);
-    try {
-      await openBlankSession(threadId ?? null);
-    } catch (error) {
-      setActionError(errorMessage(error));
-    }
-  };
-
-  const closeTab = async (sessionId: string) => {
-    if (!browser) {
-      return;
-    }
-    const closing =
-      spaceSessions.find((session) => session.session_id === sessionId) ??
-      browserState.sessions.find((session) => session.session_id === sessionId);
-    setActionError(null);
-    try {
-      await browser.closeSession(sessionId);
-      store.removeBrowserSession(hostId, sessionId);
-      if (closing && !isBlankBrowserUrl(closing.url)) {
-        const entry: ClosedBrowserTab = {
-          url: closing.url,
-          title: closing.title,
-          threadId: closing.thread_id ?? null,
-        };
-        setClosedTabs((current) =>
-          [entry, ...current].slice(0, MAX_CLOSED_TABS),
-        );
-      }
-      const remaining = visibleSessions.filter(
-        (session) => session.session_id !== sessionId,
-      );
-      if (activeSessionId === sessionId) {
-        clearLinkErrors();
-        selectSession(remaining[0]?.session_id ?? null);
-      }
-      if (remaining.length === 0 && activeSpace) {
-        await openBlankSession(threadId ?? null);
-      }
-    } catch (error) {
-      setActionError(errorMessage(error));
-    }
-  };
-
-  const reopenClosedTab = async () => {
-    const entry = closedTabsRef.current[0];
-    if (!entry || !browser || !activeSpace) {
-      return;
-    }
-    const nextStack = closedTabsRef.current.slice(1);
-    closedTabsRef.current = nextStack;
-    setClosedTabs(nextStack);
-    setActionError(null);
-    const targetThreadId = entry.threadId ?? threadId ?? null;
-    if (targetThreadId !== (threadId ?? null)) {
-      setTabScope("project");
-    }
-    try {
-      const opened = await openBlankSession(targetThreadId);
-      if (!opened) {
-        return;
-      }
-      setLoading(true);
-      try {
-        const navigated = await browser.navigate(opened.session_id, {
-          url: entry.url,
-        });
-        applyNavigationResponse(navigated.session.session_id, navigated);
-        void refreshHistory(navigated.session.session_id);
-      } finally {
-        setLoading(false);
-      }
-    } catch (error) {
-      setClosedTabs((current) => [entry, ...current].slice(0, MAX_CLOSED_TABS));
-      setActionError(errorMessage(error));
-    }
-  };
-
-  const toggleMute = async (sessionId: string, nextMuted: boolean) => {
-    if (!browser || typeof browser.setMuted !== "function") {
-      return;
-    }
-    setActionError(null);
-    try {
-      const updated = await browser.setMuted(sessionId, nextMuted);
-      store.upsertBrowserSession(hostId, updated);
-    } catch (error) {
-      setActionError(errorMessage(error));
-    }
-  };
-
   const reloadSession = (ignoreCache = false) => {
     void navigateHistory((id) => {
       if (!browser) {
@@ -1507,130 +1457,6 @@ export function BrowserPanel({
         ? browser.reload(id, { ignoreCache: true })
         : browser.reload(id);
     });
-  };
-
-  const toggleTabScope = () => {
-    if (tabScope === "thread") {
-      setTabScope("project");
-      return;
-    }
-    setTabScope("thread");
-    if (threadSessions.length === 0 && activeSpace) {
-      clearLinkErrors();
-      void openNewTab();
-    }
-  };
-
-  const toggleSubagentSteps = async (runId: string) => {
-    if (stepsOpenRunId === runId) {
-      setStepsOpenRunId(null);
-      return;
-    }
-    setStepsOpenRunId(runId);
-    if (!browser) {
-      return;
-    }
-    setStepsLoadingRunId(runId);
-    setActionError(null);
-    try {
-      const detail = await browser.getSubagentDetail(runId);
-      store.setBrowserSubagentDetail(hostId, detail.run, detail.steps);
-    } catch (error) {
-      setActionError(errorMessage(error));
-    } finally {
-      setStepsLoadingRunId((current) => (current === runId ? null : current));
-    }
-  };
-
-  const handleStopSubagent = async (runId: string) => {
-    if (!browser || stopBusyRef.current) {
-      return;
-    }
-    stopBusyRef.current = true;
-    setStopBusy(true);
-    setActionError(null);
-    try {
-      const updated = await browser.stopSubagent(runId);
-      store.upsertBrowserSubagent(hostId, updated);
-    } catch (error) {
-      setActionError(errorMessage(error));
-    } finally {
-      stopBusyRef.current = false;
-      setStopBusy(false);
-    }
-  };
-
-  const handleSendFollowup = async (runId: string, message: string) => {
-    if (!browser) {
-      const unavailable = "浏览器不可用，无法发送续跑指令";
-      setActionError(unavailable);
-      throw new Error(unavailable);
-    }
-    if (followupBusyRef.current) {
-      throw new Error("续跑指令正在发送");
-    }
-    const trimmed = message.trim();
-    if (!trimmed) {
-      return;
-    }
-    followupBusyRef.current = true;
-    setActionError(null);
-    try {
-      const updated = await browser.messageSubagent(runId, {
-        message: trimmed,
-        url: null,
-      });
-      store.upsertBrowserSubagent(hostId, updated);
-    } catch (error) {
-      const failure = errorMessage(error);
-      setActionError(failure);
-      throw error instanceof Error ? error : new Error(failure);
-    } finally {
-      followupBusyRef.current = false;
-    }
-  };
-
-  const submitDelegate = async (input: {
-    task: string;
-    url: string | null;
-  }) => {
-    if (!browser) {
-      const message = "浏览器不可用，无法启动隔离委派";
-      setDelegateError(message);
-      throw new Error(message);
-    }
-    if (delegateBusyRef.current) {
-      throw new Error("隔离委派正在启动");
-    }
-    delegateBusyRef.current = true;
-    setDelegateBusy(true);
-    setDelegateError(null);
-    try {
-      const run = await browser.startSubagent({
-        project_id: projectId ?? null,
-        space_id: activeSpace?.space_id ?? null,
-        thread_id: threadId ?? null,
-        task: input.task,
-        url: input.url ?? null,
-      });
-      store.upsertBrowserSubagent(hostId, run);
-      try {
-        const sessions = await browser.listSessions();
-        store.setBrowserSessions(hostId, sessions);
-      } catch {
-        // Session refresh is best-effort; the run is already projected.
-      }
-      selectSession(run.session_id);
-      setDelegateOpen(false);
-      setDelegateError(null);
-    } catch (error) {
-      const message = errorMessage(error);
-      setDelegateError(message);
-      throw error instanceof Error ? error : new Error(message);
-    } finally {
-      delegateBusyRef.current = false;
-      setDelegateBusy(false);
-    }
   };
 
   const decideApproval = async (
@@ -1764,12 +1590,55 @@ export function BrowserPanel({
     }
     const spaceId = activeSpace.space_id;
     const sequence = ++linkOpenSequenceRef.current;
+    const currentBoundMode = boundMode;
+    const boundSessionId = sessionId;
     setLinkOpenError(null);
     setLinkExternalError(null);
     setActionError(null);
     setLoading(true);
     setLinkOpening(url);
     try {
+      if (currentBoundMode && typeof boundSessionId === "string") {
+        let listedSessions: BrowserSession[] | null = null;
+        try {
+          listedSessions = await browser.listSessions();
+          store.setBrowserSessions(hostId, listedSessions);
+        } catch {
+          listedSessions = null;
+        }
+        const liveSessions = listedSessions ?? spaceSessions;
+        const isLive = (candidateId: string) =>
+          liveSessions.some(
+            (session) =>
+              session.session_id === candidateId &&
+              session.space_id === spaceId &&
+              session.status !== "closed" &&
+              session.status !== "crashed",
+          );
+        const activeCandidate = activeSessionIdRef.current;
+        const targetId = isLive(boundSessionId)
+          ? boundSessionId
+          : activeCandidate && isLive(activeCandidate)
+            ? activeCandidate
+            : boundSessionId;
+        reportActiveSession(targetId, true);
+        if (mountedRef.current) {
+          appliedFocusSessionIdRef.current = targetId;
+          setActiveSessionId(targetId);
+        }
+        const takeoverResponse = await browser.takeover(targetId);
+        store.setBrowserLease(hostId, targetId, takeoverResponse.lease ?? null);
+        if (mountedRef.current) {
+          setLocalHumanSessionId(targetId);
+        }
+        const navigateResponse = await browser.navigate(targetId, { url });
+        applyNavigationResponse(
+          navigateResponse.session.session_id,
+          navigateResponse,
+        );
+        void refreshHistory(targetId);
+        return;
+      }
       const allSessions = await browser.listSessions();
       store.setBrowserSessions(hostId, allSessions);
       let runs: BrowserSubagentRun[] = [];
@@ -1837,6 +1706,9 @@ export function BrowserPanel({
         navigateResponse,
       );
       void refreshHistory(human.session_id);
+      if (currentBoundMode && boundSessionId === null) {
+        onSessionResolvedRef.current?.(human);
+      }
     } catch (error) {
       if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
         setLinkOpenError({ url, message: errorMessage(error) });
@@ -2249,19 +2121,6 @@ export function BrowserPanel({
     [browser],
   );
 
-  const clearSpaceVisits = useCallback(
-    async (
-      spaceId: string,
-      sinceMs?: number | null,
-    ): Promise<BrowserVisitEntry[]> => {
-      if (!browser || typeof browser.clearVisits !== "function") {
-        return [];
-      }
-      return browser.clearVisits(spaceId, sinceMs);
-    },
-    [browser],
-  );
-
   const restoreSpaceVisits = useCallback(
     async (
       spaceId: string,
@@ -2298,64 +2157,89 @@ export function BrowserPanel({
     [activeSpaceId, deleteSpaceVisit],
   );
 
-  const handleActivateSession = (sessionId: string) => {
-    const target = spaceSessions.find(
-      (session) => session.session_id === sessionId,
-    );
-    if (target && (target.thread_id ?? null) !== (threadId ?? null)) {
-      setTabScope("project");
+  const switchToSession = (targetSessionId: string) => {
+    if (onSwitchSession) {
+      onSwitchSession(targetSessionId);
+      return;
     }
     clearLinkErrors();
-    selectSession(sessionId);
+    selectSession(targetSessionId);
   };
 
-  const handleOpenQuickLink = (sessionId: string) => {
-    handleActivateSession(sessionId);
+  const handleActivateSession = (targetSessionId: string) => {
+    switchToSession(targetSessionId);
   };
 
-  const revokeGrabScreenshotUrl = () => {
-    const url = grabObjectUrlRef.current;
-    grabObjectUrlRef.current = null;
-    if (
-      url &&
-      typeof URL !== "undefined" &&
-      typeof URL.revokeObjectURL === "function"
-    ) {
-      URL.revokeObjectURL(url);
-    }
+  const handleOpenQuickLink = (targetSessionId: string) => {
+    switchToSession(targetSessionId);
   };
 
-  const closeGrabSheet = () => {
-    grabScreenshotSeqRef.current += 1;
-    grabScreenshotRequestRef.current = null;
-    setGrabSheet(null);
-    revokeGrabScreenshotUrl();
+  const clearAnnotationSelection = () => {
+    selectionScreenshotSeqRef.current += 1;
+    selectionScreenshotRequestRef.current = null;
+    selectionScreenshotBlobRef.current = null;
+    annotationSelectionRef.current = null;
+    setAnnotationSelection(null);
+    grabHoverSeqRef.current += 1;
+    setGrabHover(null);
   };
 
   const activateInteractMode = (mode: BrowserAiMode | null) => {
     interactModeRef.current = mode;
     setInteractModeState(mode);
-    grabHoverSeqRef.current += 1;
-    setGrabHover(null);
-    if (mode !== "grab") {
-      closeGrabSheet();
-    }
-    if (mode !== "annotate") {
-      setSelectedAnnotationId(null);
-    }
+    clearAnnotationSelection();
   };
 
   const toggleInteractMode = (mode: BrowserAiMode) => {
     activateInteractMode(interactModeRef.current === mode ? null : mode);
   };
 
+  const beginSelectionScreenshot = (payload: BrowserGrabPayload) => {
+    const sequence = ++selectionScreenshotSeqRef.current;
+    selectionScreenshotBlobRef.current = null;
+    selectionScreenshotRequestRef.current = null;
+    const hash = payload.screenshot_blob_sha256 ?? null;
+    if (
+      !hash ||
+      !browser ||
+      typeof browser.fetchScreenshotBlob !== "function"
+    ) {
+      return;
+    }
+    const request = browser.fetchScreenshotBlob(hash);
+    selectionScreenshotRequestRef.current = request;
+    void request
+      .then((blob) => {
+        if (sequence !== selectionScreenshotSeqRef.current) {
+          return;
+        }
+        selectionScreenshotBlobRef.current = blob;
+        selectionScreenshotRequestRef.current = null;
+        if (mountedRef.current) {
+          setAnnotationSelection((current) => {
+            if (!current || current.payload !== payload) {
+              return current;
+            }
+            const next = { ...current, screenshotReady: true };
+            annotationSelectionRef.current = next;
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        if (sequence === selectionScreenshotSeqRef.current) {
+          selectionScreenshotRequestRef.current = null;
+        }
+      });
+  };
+
   const handleGrabHover = async (x: number, y: number) => {
     const sessionId = effectiveSessionId;
-    const mode = interactModeRef.current;
     if (
       !browser ||
       !sessionId ||
-      (mode !== "grab" && mode !== "annotate") ||
+      interactModeRef.current !== "annotate" ||
+      annotationSelectionRef.current !== null ||
       typeof browser.grabHover !== "function"
     ) {
       return;
@@ -2366,8 +2250,10 @@ export function BrowserPanel({
       if (sequence !== grabHoverSeqRef.current) {
         return;
       }
-      const currentMode = interactModeRef.current;
-      if (currentMode !== "grab" && currentMode !== "annotate") {
+      if (
+        interactModeRef.current !== "annotate" ||
+        annotationSelectionRef.current !== null
+      ) {
         return;
       }
       setGrabHover(response.found ? response : null);
@@ -2378,8 +2264,77 @@ export function BrowserPanel({
     }
   };
 
-  const appendGrabAnnotation = (payload: BrowserGrabPayload) => {
-    if (interactModeRef.current !== "annotate") {
+  const handleGrabPick = async (x: number, y: number) => {
+    const sessionId = effectiveSessionId;
+    if (
+      !browser ||
+      !sessionId ||
+      interactModeRef.current !== "annotate" ||
+      typeof browser.grabElement !== "function"
+    ) {
+      return;
+    }
+    try {
+      const response = await browser.grabElement(sessionId, {
+        x,
+        y,
+        include_screenshot: true,
+      });
+      if (interactModeRef.current !== "annotate") {
+        return;
+      }
+      if (mountedRef.current) {
+        setInspectedElement(response.payload);
+        grabHoverSeqRef.current += 1;
+        setGrabHover(null);
+        const selection: BrowserPageAnnotationSelection = {
+          payload: response.payload,
+          phase: "actions",
+          comment: "",
+          busy: false,
+          screenshotReady: false,
+        };
+        annotationSelectionRef.current = selection;
+        setAnnotationSelection(selection);
+        beginSelectionScreenshot(response.payload);
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const handlePageAnnotationComment = () => {
+    const current = annotationSelectionRef.current;
+    if (!current || current.phase === "comment") {
+      return;
+    }
+    const next: BrowserPageAnnotationSelection = {
+      ...current,
+      phase: "comment",
+      comment: current.comment ?? "",
+    };
+    annotationSelectionRef.current = next;
+    setAnnotationSelection(next);
+  };
+
+  const handlePageAnnotationCancelComment = () => {
+    const current = annotationSelectionRef.current;
+    if (!current || current.phase === "actions") {
+      return;
+    }
+    const next: BrowserPageAnnotationSelection = {
+      ...current,
+      phase: "actions",
+    };
+    annotationSelectionRef.current = next;
+    setAnnotationSelection(next);
+  };
+
+  const handlePageAnnotationSaveComment = (comment: string) => {
+    const selection = annotationSelectionRef.current;
+    if (!selection) {
       return;
     }
     if (annotationsRef.current.length >= MAX_BROWSER_ANNOTATIONS) {
@@ -2390,111 +2345,81 @@ export function BrowserPanel({
       );
       return;
     }
-    const annotation = createBrowserAnnotationFromGrab(payload, {
+    const annotation = createBrowserAnnotationFromGrab(selection.payload, {
       viewport: canvasViewportRef.current,
+      comment,
+      intent: "change",
     });
     const next = appendBrowserAnnotation(annotationsRef.current, annotation);
     annotationsRef.current = next;
     setAnnotations(next);
-    saveBrowserAnnotations(activePageUrl || payload.url, next);
-    setSelectedAnnotationId(annotation.id);
+    saveBrowserAnnotations(activePageUrl || selection.payload.url, next);
+    clearAnnotationSelection();
+    activateInteractMode(null);
+    showFeedback(t("Comment saved"));
   };
 
-  const openGrabSheet = (payload: BrowserGrabPayload) => {
-    const sequence = ++grabScreenshotSeqRef.current;
-    revokeGrabScreenshotUrl();
-    setGrabSheet({ payload, screenshotUrl: null, screenshotBlob: null });
-    const hash = payload.screenshot_blob_sha256 ?? null;
-    if (
-      !hash ||
-      !browser ||
-      typeof browser.fetchScreenshotBlob !== "function"
-    ) {
+  const handlePageAnnotationAddToChat = async () => {
+    const selection = annotationSelectionRef.current;
+    if (!selection || !targetThreadId || selection.busy) {
       return;
     }
-    const request = browser.fetchScreenshotBlob(hash);
-    grabScreenshotRequestRef.current = request;
-    void request
-      .then(async (blob) => {
-        if (sequence !== grabScreenshotSeqRef.current) {
-          return;
-        }
-        let previewUrl: string | null = null;
-        if (
-          typeof URL !== "undefined" &&
-          typeof URL.createObjectURL === "function"
+    const busySelection: BrowserPageAnnotationSelection = {
+      ...selection,
+      busy: true,
+    };
+    annotationSelectionRef.current = busySelection;
+    setAnnotationSelection(busySelection);
+    setActionError(null);
+    try {
+      let screenshotBlob = selectionScreenshotBlobRef.current;
+      const hash = selection.payload.screenshot_blob_sha256 ?? null;
+      if (!screenshotBlob && hash) {
+        const pending = selectionScreenshotRequestRef.current;
+        if (pending) {
+          try {
+            screenshotBlob = await pending;
+          } catch {
+            screenshotBlob = null;
+          }
+        } else if (
+          browser &&
+          typeof browser.fetchScreenshotBlob === "function"
         ) {
           try {
-            const objectUrl = URL.createObjectURL(blob);
-            if (objectUrl) {
-              grabObjectUrlRef.current = objectUrl;
-              previewUrl = objectUrl;
-            }
+            screenshotBlob = await browser.fetchScreenshotBlob(hash);
           } catch {
-            previewUrl = null;
+            screenshotBlob = null;
           }
         }
-        if (!previewUrl) {
-          try {
-            previewUrl = await readBlobAsDataUrl(blob);
-          } catch {
-            previewUrl = null;
-          }
-        }
-        if (sequence !== grabScreenshotSeqRef.current) {
-          return;
-        }
-        grabScreenshotRequestRef.current = null;
-        setGrabSheet((current) =>
-          current
-            ? {
-                ...current,
-                screenshotUrl: previewUrl ?? current.screenshotUrl,
-                screenshotBlob: blob,
-              }
-            : current,
-        );
-      })
-      .catch(() => {
-        if (sequence === grabScreenshotSeqRef.current) {
-          grabScreenshotRequestRef.current = null;
-        }
+      }
+      await attachGrabPayloadToComposer({
+        threadId: targetThreadId,
+        payload: selection.payload,
+        screenshotBlob,
+        onUploadAttachment,
       });
-  };
-
-  const handleGrabPick = async (x: number, y: number) => {
-    const sessionId = effectiveSessionId;
-    const mode = interactModeRef.current;
-    if (
-      !browser ||
-      !sessionId ||
-      (mode !== "grab" && mode !== "annotate") ||
-      typeof browser.grabElement !== "function"
-    ) {
-      return;
-    }
-    try {
-      const response = await browser.grabElement(sessionId, {
-        x,
-        y,
-        include_screenshot: mode === "grab",
-      });
-      if (interactModeRef.current !== mode) {
-        return;
-      }
-      if (mountedRef.current) {
-        setInspectedElement(response.payload);
-      }
-      if (mode === "grab") {
-        openGrabSheet(response.payload);
-      } else {
-        appendGrabAnnotation(response.payload);
-      }
+      clearAnnotationSelection();
+      activateInteractMode(null);
+      showFeedback(t("Attached to thread"));
     } catch (error) {
       if (mountedRef.current) {
+        const current = annotationSelectionRef.current;
+        if (current) {
+          const reset: BrowserPageAnnotationSelection = {
+            ...current,
+            busy: false,
+          };
+          annotationSelectionRef.current = reset;
+          setAnnotationSelection(reset);
+        }
         setActionError(errorMessage(error));
       }
     }
+  };
+
+  const handlePageAnnotationDismiss = () => {
+    clearAnnotationSelection();
   };
 
   const inspectElementAt = async (point: { x: number; y: number }) => {
@@ -2614,96 +2539,183 @@ export function BrowserPanel({
     saveBrowserAnnotations(activePageUrl, limited);
   };
 
-  const handleUpdateAnnotation = (
-    id: string,
-    patch: Partial<Pick<BrowserAnnotation, "intent" | "comment">>,
-  ) => {
-    persistAnnotations(
-      updateBrowserAnnotation(annotationsRef.current, id, patch),
-    );
-  };
-
   const handleDeleteAnnotation = (id: string) => {
     persistAnnotations(removeBrowserAnnotation(annotationsRef.current, id));
-    setSelectedAnnotationId((current) => (current === id ? null : current));
   };
 
-  const handleAnnotationsSent = (sentIds: string[]) => {
-    const sent = new Set(sentIds);
-    persistAnnotations(
-      annotationsRef.current.filter((annotation) => !sent.has(annotation.id)),
-    );
-    setSelectedAnnotationId(null);
-    showFeedback(t("Annotations sent to thread"));
+  const revokeScreenshotSheetUrl = () => {
+    const url = screenshotSheetUrlRef.current;
+    screenshotSheetUrlRef.current = null;
+    if (
+      url &&
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
+      URL.revokeObjectURL(url);
+    }
   };
 
-  const handleCopyGrabContext = async () => {
-    if (!grabSheet) {
+  const closeScreenshotSheet = () => {
+    revokeScreenshotSheetUrl();
+    setScreenshotSheet(null);
+    setScreenshotActionBusy(false);
+  };
+
+  const handleScreenshot = async () => {
+    if (!browser || !effectiveSessionId) {
       return;
     }
-    const markdown = formatGrabPayloadAsMarkdown(grabSheet.payload);
     if (
-      typeof navigator === "undefined" ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.writeText !== "function"
+      typeof browser.screenshot !== "function" ||
+      typeof browser.fetchScreenshotBlob !== "function"
     ) {
-      throw new Error(
-        t("Clipboard text copy is not supported in this browser."),
-      );
-    }
-    await navigator.clipboard.writeText(markdown);
-    showFeedback(t("Context copied"));
-  };
-
-  const handleCopyGrabScreenshot = async () => {
-    const blob = grabSheet?.screenshotBlob;
-    if (!blob) {
-      throw new Error(t("Could not copy image to clipboard."));
-    }
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.write !== "function" ||
-      typeof ClipboardItem === "undefined"
-    ) {
-      throw new Error(
-        t("Clipboard image copy is not supported in this browser."),
-      );
-    }
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-    showFeedback(t("Screenshot copied"));
-  };
-
-  const handleAttachGrabToThread = async () => {
-    if (!grabSheet || !targetThreadId) {
+      setActionError(t("Screenshot capture is unavailable on this host."));
       return;
     }
-    let screenshotBlob = grabSheet.screenshotBlob;
-    if (!screenshotBlob && grabSheet.payload.screenshot_blob_sha256) {
-      const pending = grabScreenshotRequestRef.current;
-      if (pending) {
+    setScreenshotBusy(true);
+    setActionError(null);
+    try {
+      const response = await browser.screenshot(effectiveSessionId, {
+        full_page: false,
+      });
+      const blob = await browser.fetchScreenshotBlob(response.blob_sha256);
+      let url: string | null = null;
+      if (
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
         try {
-          screenshotBlob = await pending;
+          url = URL.createObjectURL(blob);
         } catch {
-          screenshotBlob = null;
-        }
-      } else if (browser && typeof browser.fetchScreenshotBlob === "function") {
-        try {
-          screenshotBlob = await browser.fetchScreenshotBlob(
-            grabSheet.payload.screenshot_blob_sha256,
-          );
-        } catch {
-          screenshotBlob = null;
+          url = null;
         }
       }
+      if (!url) {
+        try {
+          url = await readBlobAsDataUrl(blob);
+        } catch {
+          url = null;
+        }
+      }
+      if (!mountedRef.current) {
+        if (
+          url &&
+          typeof URL !== "undefined" &&
+          typeof URL.revokeObjectURL === "function"
+        ) {
+          URL.revokeObjectURL(url);
+        }
+        return;
+      }
+      revokeScreenshotSheetUrl();
+      screenshotSheetUrlRef.current = url;
+      const fileName = response.blob_sha256
+        ? `browser-screenshot-${response.blob_sha256.slice(0, 8)}.png`
+        : "browser-screenshot.png";
+      setScreenshotSheet({
+        blob,
+        url,
+        width: response.width,
+        height: response.height,
+        sha: response.blob_sha256,
+        fileName,
+      });
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScreenshotBusy(false);
+      }
     }
-    await attachGrabPayloadToComposer({
-      threadId: targetThreadId,
-      payload: grabSheet.payload,
-      screenshotBlob,
-      onUploadAttachment,
-    });
-    closeGrabSheet();
+  };
+
+  const handleCopyScreenshot = async () => {
+    const sheet = screenshotSheet;
+    if (!sheet) {
+      return;
+    }
+    setScreenshotActionBusy(true);
+    setActionError(null);
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.write !== "function" ||
+        typeof ClipboardItem === "undefined"
+      ) {
+        throw new Error(
+          t("Clipboard image copy is not supported in this browser."),
+        );
+      }
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": sheet.blob }),
+      ]);
+      if (mountedRef.current) {
+        showFeedback(t("Screenshot copied"));
+        closeScreenshotSheet();
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScreenshotActionBusy(false);
+      }
+    }
+  };
+
+  const handleDownloadScreenshot = () => {
+    const sheet = screenshotSheet;
+    if (!sheet?.url) {
+      return;
+    }
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = sheet.url;
+      anchor.download = sheet.fileName;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    }
+  };
+
+  const handleAttachScreenshot = async () => {
+    const sheet = screenshotSheet;
+    if (!sheet || !targetThreadId) {
+      return;
+    }
+    setScreenshotActionBusy(true);
+    setActionError(null);
+    try {
+      if (!onUploadAttachment) {
+        throw new Error(t("attachment upload is unavailable"));
+      }
+      const file = new File([sheet.blob], sheet.fileName, {
+        type: sheet.blob.type || "image/png",
+      });
+      const attachment = await onUploadAttachment(targetThreadId, file);
+      requestComposerInsert(targetThreadId, "", [attachment]);
+      if (mountedRef.current) {
+        showFeedback(t("Attached to thread"));
+        closeScreenshotSheet();
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(error));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScreenshotActionBusy(false);
+      }
+    }
   };
 
   const handleAttachDrawToThread = async (blob: Blob) => {
@@ -2722,6 +2734,40 @@ export function BrowserPanel({
       return;
     }
     const key = event.key.toLowerCase();
+    const selection = annotationSelectionRef.current;
+    if (selection && selection.phase === "actions") {
+      const target = event.target;
+      const isEditable =
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        key === "c" &&
+        !isEditable
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        handlePageAnnotationComment();
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        key === "l" &&
+        !isEditable
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        void handlePageAnnotationAddToChat();
+        return;
+      }
+    }
     if ((event.metaKey || event.ctrlKey) && event.altKey && key === "i") {
       if (!effectiveSessionId) {
         return;
@@ -2796,24 +2842,6 @@ export function BrowserPanel({
       });
       return;
     }
-    if (!event.shiftKey && key === "y") {
-      if (!activeSpace) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      setHistoryOpen((open) => !open);
-      return;
-    }
-    if (event.shiftKey && key === "t") {
-      if (closedTabsRef.current.length === 0) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      void reopenClosedTab();
-      return;
-    }
     if (event.key === "=" || event.key === "+") {
       if (!effectiveSessionId || controlMode === "agent") {
         return;
@@ -2841,21 +2869,6 @@ export function BrowserPanel({
       void applyZoom(100);
     }
   };
-
-  const attentionSessionIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const approval of Object.values(browserState.approvalsById)) {
-      if (approval.status === "pending") {
-        ids.add(approval.session_id);
-      }
-    }
-    for (const session of spaceSessions) {
-      if (session.status === "waiting_human") {
-        ids.add(session.session_id);
-      }
-    }
-    return ids;
-  }, [browserState.approvalsById, spaceSessions]);
 
   const downloads = effectiveSessionId
     ? (browserState.downloadsBySessionId[effectiveSessionId] ?? [])
@@ -3043,24 +3056,11 @@ export function BrowserPanel({
           onNavigate={(url) => void navigate(url)}
           addressInputRef={addressInputRef}
           spaceName={activeSpace.name || projectName || "Browser"}
-          sessions={visibleSessions}
-          allSpaceSessions={spaceSessions}
+          sessions={switchableSessions}
           activeSessionId={effectiveSessionId}
           onActivateSession={handleActivateSession}
-          onCloseSession={(sessionId) => void closeTab(sessionId)}
-          onNewSession={() => void openNewTab()}
-          onToggleMute={(sessionId, nextMuted) =>
-            void toggleMute(sessionId, nextMuted)
-          }
-          tabScope={tabScope}
-          onToggleTabScope={toggleTabScope}
-          agentSessionIds={agentSessionIds}
-          attentionSessionIds={attentionSessionIds}
           onListVisits={handleOmniboxListVisits}
           onDeleteVisit={handleOmniboxDeleteVisit}
-          onOpenHistory={() => setHistoryOpen(true)}
-          canReopenClosedTab={closedTabs.length > 0}
-          onReopenClosedTab={() => void reopenClosedTab()}
           nativeWindowSupported={nativeWindowSupported}
           onOpenNativeWindow={() => void openNativeWindow()}
           downloads={downloads}
@@ -3070,12 +3070,9 @@ export function BrowserPanel({
           onToggleAudit={() => setAuditOpen((open) => !open)}
           devtoolsOpen={devtoolsOpen}
           onToggleDevTools={() => setDevtoolsOpen((open) => !open)}
+          onScreenshot={() => void handleScreenshot()}
+          screenshotBusy={screenshotBusy}
           onOpenPolicy={() => setPolicyOpen(true)}
-          delegateOpen={delegateOpen}
-          onToggleDelegate={() => {
-            setDelegateOpen((open) => !open);
-            setDelegateError(null);
-          }}
           onOpenExternal={() => void openSessionInSystemBrowser()}
           zoomPercent={activeHistory.zoomPercent}
           zoomDisabled={controlMode === "agent"}
@@ -3102,6 +3099,10 @@ export function BrowserPanel({
           onFindPrevious={handleFindPrevious}
           interactMode={interactMode}
           onToggleInteractMode={toggleInteractMode}
+          controlMode={controlMode}
+          controlBusy={controlBusy}
+          onTakeControl={() => void takeControl()}
+          onReturnControl={() => void returnControl()}
         />
       ) : null}
 
@@ -3127,47 +3128,6 @@ export function BrowserPanel({
           onPickUploadFile={pickUploadFile}
         />
       ) : null}
-
-      {activeSpace && activeSession ? (
-        <BrowserActivityBanner
-          controlMode={controlMode}
-          controlBusy={controlBusy}
-          onTakeControl={() => void takeControl()}
-          onReturnControl={() => void returnControl()}
-        />
-      ) : null}
-
-      {activeSubagentRun ? (
-        <BrowserSubagentStrip
-          key={activeSubagentRun.run_id}
-          run={activeSubagentRun}
-          steps={
-            browserState.subagentStepsByRunId[activeSubagentRun.run_id] ?? []
-          }
-          stepsOpen={stepsOpenRunId === activeSubagentRun.run_id}
-          stepsLoading={stepsLoadingRunId === activeSubagentRun.run_id}
-          busy={controlBusy || stopBusy}
-          onToggleSteps={() =>
-            void toggleSubagentSteps(activeSubagentRun.run_id)
-          }
-          onTakeover={() => void takeControl(activeSubagentRun.session_id)}
-          onStop={() => void handleStopSubagent(activeSubagentRun.run_id)}
-          onSendFollowup={(message) =>
-            handleSendFollowup(activeSubagentRun.run_id, message)
-          }
-        />
-      ) : null}
-
-      <BrowserDelegateForm
-        open={delegateOpen}
-        busy={delegateBusy}
-        error={delegateError}
-        onSubmit={submitDelegate}
-        onCancel={() => {
-          setDelegateOpen(false);
-          setDelegateError(null);
-        }}
-      />
 
       {visibleError ? (
         <div
@@ -3309,12 +3269,19 @@ export function BrowserPanel({
                   canvasViewportRef.current = { width, height };
                 }}
                 annotations={annotations}
-                selectedAnnotationId={selectedAnnotationId}
-                threadId={targetThreadId}
-                onSelectAnnotation={setSelectedAnnotationId}
-                onUpdateAnnotation={handleUpdateAnnotation}
+                annotationSelection={annotationSelection}
+                onPageAnnotationComment={handlePageAnnotationComment}
+                onPageAnnotationCancelComment={
+                  handlePageAnnotationCancelComment
+                }
+                onPageAnnotationSaveComment={handlePageAnnotationSaveComment}
+                onPageAnnotationAddToChat={() =>
+                  void handlePageAnnotationAddToChat()
+                }
+                onPageAnnotationDismiss={handlePageAnnotationDismiss}
                 onDeleteAnnotation={handleDeleteAnnotation}
-                onAnnotationsSent={handleAnnotationsSent}
+                canAddPageAnnotationToChat={Boolean(targetThreadId)}
+                pageAnnotationBusy={Boolean(annotationSelection?.busy)}
                 onExitInteractMode={() => activateInteractMode(null)}
                 onAttachDrawToThread={handleAttachDrawToThread}
                 canAttachDrawToThread={Boolean(
@@ -3356,21 +3323,6 @@ export function BrowserPanel({
                     </CardContent>
                   </Card>
                 </div>
-              ) : null}
-              {grabSheet ? (
-                <GrabConfirmationSheet
-                  payload={grabSheet.payload}
-                  screenshotUrl={grabSheet.screenshotUrl}
-                  onClose={closeGrabSheet}
-                  onCopyContext={handleCopyGrabContext}
-                  onCopyScreenshot={
-                    grabSheet.screenshotBlob
-                      ? handleCopyGrabScreenshot
-                      : undefined
-                  }
-                  onAttachToThread={handleAttachGrabToThread}
-                  canAttachToThread={Boolean(targetThreadId)}
-                />
               ) : null}
               {feedbackBadge ? (
                 <div
@@ -3563,16 +3515,6 @@ export function BrowserPanel({
           </div>
         )}
 
-        <BrowserHistoryDialog
-          open={historyOpen}
-          spaceId={activeSpaceId}
-          onClose={() => setHistoryOpen(false)}
-          onNavigate={(url) => void navigate(url)}
-          onListVisits={listSpaceVisits}
-          onDeleteVisit={deleteSpaceVisit}
-          onClearVisits={clearSpaceVisits}
-          onRestoreVisits={restoreSpaceVisits}
-        />
         <BrowserDownloadsDrawer
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}
@@ -3654,6 +3596,20 @@ export function BrowserPanel({
           prompts={pagePrompts}
           onRespond={respondPagePrompt}
         />
+        {screenshotSheet ? (
+          <BrowserScreenshotSheet
+            blobUrl={screenshotSheet.url}
+            width={screenshotSheet.width}
+            height={screenshotSheet.height}
+            fileName={screenshotSheet.fileName}
+            busy={screenshotActionBusy}
+            onClose={closeScreenshotSheet}
+            onCopy={() => void handleCopyScreenshot()}
+            onDownload={handleDownloadScreenshot}
+            onAttach={() => void handleAttachScreenshot()}
+            canAttach={Boolean(targetThreadId)}
+          />
+        ) : null}
       </div>
     </section>
   );

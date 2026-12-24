@@ -1443,7 +1443,6 @@ describe("dynamic multi-tab right workbench integration", () => {
       title: "Auth refactor",
     });
     const scope = `thread:${client.hostId}:thread-1`;
-    const browserId = `browser:${scope}`;
     client.http.listProjects.mockResolvedValue([proj]);
     client.http.listThreads.mockResolvedValue([currentThread]);
     setupFilesClient(client);
@@ -1461,21 +1460,23 @@ describe("dynamic multi-tab right workbench integration", () => {
     ).toHaveAttribute("aria-selected", "true");
 
     await waitFor(() => {
-      expect(storedScopes()[scope]).toEqual({
-        tabs: [
-          {
-            id: browserId,
-            kind: "browser",
-            title: "Browser · braid",
-            projectId: "proj-1",
-            threadId: "thread-1",
-          },
-        ],
-        activeTabId: browserId,
+      const state = storedScopes()[scope];
+      expect(state?.tabs).toHaveLength(1);
+      const tab = state?.tabs[0];
+      expect(tab).toMatchObject({
+        kind: "browser",
+        sessionId: null,
+        title: "Browser · braid",
+        projectId: "proj-1",
+        threadId: "thread-1",
       });
+      expect(tab?.id).toMatch(/^browser:pending:/);
+      expect(state?.activeTabId).toBe(tab?.id);
     });
+    const browserId = storedScopes()[scope]?.tabs[0]?.id as string;
+    expect(browserId).toMatch(/^browser:pending:/);
 
-    // Simulate reload (unmount + remount): the browser tab restores with all fields intact.
+    // Simulate reload (unmount + remount): the pending browser tab restores with all fields intact.
     firstRender.unmount();
     renderApp(client);
     await openThread("Auth refactor");
@@ -1497,6 +1498,7 @@ describe("dynamic multi-tab right workbench integration", () => {
           {
             id: browserId,
             kind: "browser",
+            sessionId: null,
             title: "Browser · braid",
             projectId: "proj-1",
             threadId: "thread-1",
@@ -1527,9 +1529,11 @@ describe("dynamic multi-tab right workbench integration", () => {
             {
               id: primaryId,
               kind: "browser",
+              sessionId: "session-1",
               title: `  ${"B".repeat(MAX_BROWSER_TAB_TITLE_LENGTH + 30)}  `,
               projectId: "proj-1",
               threadId: "thread-1",
+              agent: true,
               token: "secret-browser-token",
               cookies: [{ name: "sid", value: "leak" }],
               payload: { raw: "should-not-persist" },
@@ -1537,10 +1541,27 @@ describe("dynamic multi-tab right workbench integration", () => {
             {
               id: secondaryId,
               kind: "browser",
+              sessionId: null,
               title: "Docs",
               projectId: null,
               threadId: 12345,
+              agent: "yes",
               extra: "dirty-extra",
+            },
+            {
+              id: "browser:legacy-no-session",
+              kind: "browser",
+              title: "Legacy browser tab",
+              projectId: "proj-1",
+              threadId: "thread-1",
+            },
+            {
+              id: "browser:bad-session",
+              kind: "browser",
+              sessionId: "",
+              title: "Bad session",
+              projectId: "proj-1",
+              threadId: "thread-1",
             },
             {
               kind: "browser",
@@ -1551,6 +1572,7 @@ describe("dynamic multi-tab right workbench integration", () => {
             {
               id: "",
               kind: "browser",
+              sessionId: null,
               title: "Empty id",
               projectId: "proj-1",
               threadId: "thread-1",
@@ -1558,12 +1580,14 @@ describe("dynamic multi-tab right workbench integration", () => {
             {
               id: "browser:missing-title",
               kind: "browser",
+              sessionId: null,
               projectId: "proj-1",
               threadId: "thread-1",
             },
             {
               id: "browser:blank-title",
               kind: "browser",
+              sessionId: null,
               title: "   \t\n  ",
               projectId: "proj-1",
               threadId: "thread-1",
@@ -1571,6 +1595,7 @@ describe("dynamic multi-tab right workbench integration", () => {
             {
               id: "browser:bad-title",
               kind: "browser",
+              sessionId: null,
               title: 42,
               projectId: "proj-1",
               threadId: "thread-1",
@@ -1595,9 +1620,13 @@ describe("dynamic multi-tab right workbench integration", () => {
       name: "Workbench panel",
     });
     expect(within(restored).getAllByRole("tab")).toHaveLength(3);
+    const restoredPrimary = restored.querySelector(
+      `[data-workbench-tab-id="${primaryId}"]`,
+    ) as HTMLElement;
+    expect(restoredPrimary).toHaveTextContent(truncatedTitle);
     expect(
-      within(restored).getByRole("tab", { name: truncatedTitle }),
-    ).toBeVisible();
+      within(restoredPrimary).getByTestId("browser-tab-agent"),
+    ).toHaveTextContent("Agent");
     expect(within(restored).getByRole("tab", { name: "Docs" })).toBeVisible();
     expect(
       within(restored).getByRole("tab", { name: "Files" }),
@@ -1608,6 +1637,12 @@ describe("dynamic multi-tab right workbench integration", () => {
     expect(
       within(restored).queryByRole("tab", { name: "Empty id" }),
     ).toBeNull();
+    expect(
+      within(restored).queryByRole("tab", { name: "Legacy browser tab" }),
+    ).toBeNull();
+    expect(
+      within(restored).queryByRole("tab", { name: "Bad session" }),
+    ).toBeNull();
 
     await waitFor(() => {
       const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY) ?? "";
@@ -1617,6 +1652,10 @@ describe("dynamic multi-tab right workbench integration", () => {
       expect(raw).not.toContain("dirty-extra");
       expect(raw).not.toContain("Missing id");
       expect(raw).not.toContain("Empty id");
+      expect(raw).not.toContain("Legacy browser tab");
+      expect(raw).not.toContain("browser:legacy-no-session");
+      expect(raw).not.toContain("Bad session");
+      expect(raw).not.toContain("browser:bad-session");
       expect(raw).not.toContain("browser:missing-title");
       expect(raw).not.toContain("browser:blank-title");
       expect(raw).not.toContain("browser:bad-title");
@@ -1625,13 +1664,16 @@ describe("dynamic multi-tab right workbench integration", () => {
           {
             id: primaryId,
             kind: "browser",
+            sessionId: "session-1",
             title: truncatedTitle,
             projectId: "proj-1",
             threadId: "thread-1",
+            agent: true,
           },
           {
             id: secondaryId,
             kind: "browser",
+            sessionId: null,
             title: "Docs",
             projectId: null,
           },
