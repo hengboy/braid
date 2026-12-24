@@ -9,6 +9,10 @@ import {
   writeThreadDraft,
   writeThreadInput,
 } from "../features/thread/composer-drafts";
+import type {
+  ComposerAnnotation,
+  ComposerContext,
+} from "../lib/composer-annotations";
 
 const STORAGE_KEY = "braid.composer-drafts";
 
@@ -31,6 +35,40 @@ function extensionFixture(name = "review"): AgentExtensionEntry {
     description: "Review code for correctness.",
     source: "project",
     invocation: "/prompts:review",
+  };
+}
+
+function annotationFixture(
+  overrides: Partial<ComposerAnnotation> = {},
+): ComposerAnnotation {
+  return {
+    id: "ann-1",
+    url: "https://example.com/page",
+    title: "Example page",
+    tagName: "button",
+    selector: "#save",
+    sourceFile: "src/App.tsx",
+    reactComponents: ["App", "SaveButton"],
+    textSnippet: "Save",
+    comment: "Make it blue",
+    rect: { x: 1, y: 2, width: 30, height: 40 },
+    thumbnailDataUrl: "data:image/png;base64,AAAA",
+    attachment: attachmentFixture("att-ann"),
+    ...overrides,
+  };
+}
+
+function contextFixture(
+  overrides: Partial<ComposerContext> = {},
+): ComposerContext {
+  return {
+    id: "ctx-1",
+    url: "https://example.com/page",
+    title: "Example page",
+    formatted: '<button> "Save" · example.com',
+    thumbnailDataUrl: "data:image/png;base64,BBBB",
+    attachment: attachmentFixture("att-ctx"),
+    ...overrides,
   };
 }
 
@@ -224,5 +262,145 @@ describe("composer drafts", () => {
     );
     expect(result.current.has("thread-attachment")).toBe(false);
     expect(readThreadInput("thread-attachment")).toBeUndefined();
+  });
+
+  it("round-trips pending annotations and contexts", () => {
+    const annotations = [annotationFixture()];
+    const contexts = [contextFixture()];
+    const input = {
+      text: "",
+      attachments: [],
+      selectedExtensions: [],
+      annotations,
+      contexts,
+      providerId: "codex",
+      modelId: "codex-model-1",
+      reasoningEffort: null,
+      permissionMode: "supervised" as const,
+    };
+
+    writeThreadInput("thread-annotations", input);
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
+    expect(stored["thread-annotations"]).toEqual(input);
+    expect(readThreadInput("thread-annotations")).toEqual(input);
+
+    clearThreadDraft("thread-annotations");
+    expect(readThreadInput("thread-annotations")).toBeUndefined();
+  });
+
+  it("sanitizes malformed annotations and contexts and ignores duplicate ids", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        "thread-annotations-bad": {
+          text: "",
+          annotations: [
+            { id: "" },
+            "not an annotation",
+            {
+              id: "ann-good",
+              url: 12,
+              title: "Example",
+              tagName: "div",
+              selector: "#x",
+              sourceFile: "src/x.tsx",
+              reactComponents: ["A", "B", "C", "D", "E", "F", "G", 7],
+              textSnippet: "Hi",
+              comment: "Note",
+              rect: { x: 1, y: "bad", width: null },
+              thumbnailDataUrl: "x".repeat(500_010),
+              attachment: { attachment_id: "att-a", name: "a.png" },
+            },
+            { id: "ann-good", comment: "duplicate" },
+          ],
+          contexts: [
+            { id: "", formatted: "broken" },
+            {
+              id: "ctx-good",
+              url: "https://example.com",
+              formatted: '<div> "Hi" · example.com',
+              thumbnailDataUrl: 12,
+            },
+            { id: "ctx-good", formatted: "duplicate" },
+          ],
+        },
+      }),
+    );
+
+    const draft = readThreadInput("thread-annotations-bad");
+    expect(draft?.annotations).toHaveLength(1);
+    const annotation = draft?.annotations?.[0];
+    expect(annotation).toEqual(
+      expect.objectContaining({
+        id: "ann-good",
+        url: "",
+        title: "Example",
+        tagName: "div",
+        selector: "#x",
+        sourceFile: "src/x.tsx",
+        textSnippet: "Hi",
+        comment: "Note",
+        rect: { x: 1, y: 0, width: 0, height: 0 },
+        attachment: expect.objectContaining({
+          attachment_id: "att-a",
+          name: "a.png",
+        }),
+      }),
+    );
+    expect(annotation?.reactComponents).toEqual(["A", "B", "C", "D", "E", "F"]);
+    expect(annotation?.thumbnailDataUrl).toHaveLength(500_000);
+    expect(draft?.contexts).toEqual([
+      expect.objectContaining({
+        id: "ctx-good",
+        url: "https://example.com",
+        formatted: '<div> "Hi" · example.com',
+        thumbnailDataUrl: null,
+        attachment: null,
+      }),
+    ]);
+  });
+
+  it("marks annotation-only and context-only drafts in the sidebar id set", () => {
+    const { result } = renderHook(() => useThreadDraftIds());
+    const base = {
+      text: "",
+      attachments: [],
+      selectedExtensions: [],
+      providerId: "codex",
+      modelId: "codex-model-1",
+      reasoningEffort: null,
+      permissionMode: "supervised" as const,
+    };
+
+    act(() =>
+      writeThreadInput("thread-annotation", {
+        ...base,
+        annotations: [annotationFixture()],
+        contexts: [],
+      }),
+    );
+    expect(result.current.has("thread-annotation")).toBe(true);
+
+    act(() =>
+      writeThreadInput("thread-context", {
+        ...base,
+        annotations: [],
+        contexts: [contextFixture()],
+      }),
+    );
+    expect(result.current.has("thread-context")).toBe(true);
+
+    act(() =>
+      writeThreadInput("thread-empty-pending", {
+        ...base,
+        annotations: [],
+        contexts: [],
+      }),
+    );
+    expect(result.current.has("thread-empty-pending")).toBe(false);
+    expect(readThreadInput("thread-empty-pending")).toBeUndefined();
+
+    act(() => clearThreadDraft("thread-annotation"));
+    expect(result.current.has("thread-annotation")).toBe(false);
   });
 });

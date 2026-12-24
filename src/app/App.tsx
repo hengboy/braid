@@ -192,6 +192,7 @@ import {
   useToolWorkflowState,
   WorktreeResourcesPanel,
 } from "../features/tools";
+import type { ComposerAnnotation } from "../lib/composer-annotations";
 import {
   describeError,
   failureOf,
@@ -2577,8 +2578,11 @@ function AppContent({
     workbenchTabs,
   ]);
 
-  const openSessionLink = useCallback(
-    (url: string): boolean => {
+  const openHumanBrowserUrl = useCallback(
+    (
+      url: string,
+      edit?: { threadId: string; annotation: ComposerAnnotation },
+    ): boolean => {
       if (!canOpenBrowser || !isHttpUrl(url)) {
         return false;
       }
@@ -2624,6 +2628,7 @@ function AppContent({
           id: ++browserOpenRequestIdRef.current,
           url,
           tabId,
+          ...(edit ? { editAnnotation: edit } : {}),
         },
       }));
       return true;
@@ -2638,6 +2643,25 @@ function AppContent({
       selectedThread?.thread_id,
       workbenchTabs,
     ],
+  );
+
+  const openSessionLink = useCallback(
+    (url: string): boolean => openHumanBrowserUrl(url),
+    [openHumanBrowserUrl],
+  );
+
+  const openAnnotationEditor = useCallback(
+    (annotation: ComposerAnnotation): boolean => {
+      const threadId = selectedThread?.thread_id;
+      if (!threadId) {
+        return false;
+      }
+      return openHumanBrowserUrl(annotation.url, {
+        threadId,
+        annotation,
+      });
+    },
+    [openHumanBrowserUrl, selectedThread?.thread_id],
   );
 
   const openBrowserSession = useCallback(
@@ -4890,6 +4914,7 @@ function AppContent({
         onOpenFiles={openFiles}
         onOpenBrowser={openOrFocusBrowserTab}
         canOpenBrowser={canOpenBrowser}
+        onEditAnnotation={canOpenBrowser ? openAnnotationEditor : undefined}
         canOpenFiles={canOpenFiles}
         browserAttention={selectedThreadBrowserAttention}
         onOpenBrowserSession={openBrowserSession}

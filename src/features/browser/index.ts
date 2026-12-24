@@ -18,6 +18,7 @@ export {
   updateBrowserAnnotation,
 } from "./annotate/annotations/annotation-model";
 export type {
+  BrowserAnnotationEditTarget,
   BrowserPageAnnotationOverlayProps,
   BrowserPageAnnotationPhase,
   BrowserPageAnnotationSelection,
@@ -25,9 +26,17 @@ export type {
 export { BrowserPageAnnotationOverlay } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 export type { BrowserDrawOverlayProps } from "./annotate/draw/BrowserDrawOverlay";
 export { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
-export type { AttachGrabPayloadToComposerOptions } from "./annotate/grab/grab-context";
+export type {
+  AttachGrabAnnotationToComposerOptions,
+  AttachGrabContextToComposerOptions,
+  AttachGrabPayloadToComposerOptions,
+} from "./annotate/grab/grab-context";
 export {
+  attachGrabAnnotationToComposer,
+  attachGrabContextToComposer,
   attachGrabPayloadToComposer,
+  blobToThumbnailDataUrl,
+  formatGrabPayloadAsContextLine,
   formatGrabPayloadAsMarkdown,
 } from "./annotate/grab/grab-context";
 export type {

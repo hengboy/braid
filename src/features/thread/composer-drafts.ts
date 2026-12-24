@@ -4,6 +4,11 @@ import type {
   PermissionMode,
 } from "@braid/protocol-ts";
 import { useSyncExternalStore } from "react";
+import type {
+  ComposerAnnotation,
+  ComposerAnnotationRect,
+  ComposerContext,
+} from "@/lib/composer-annotations";
 import { browserStorage } from "@/lib/storage";
 import type { ComposerMention } from "./agentExtensions";
 
@@ -25,6 +30,19 @@ const MAX_ATTACHMENTS = 32;
 const MAX_EXTENSIONS = 64;
 const MAX_SHORT_STRING = 256;
 const MAX_MODEL_STRING = 512;
+const MAX_ANNOTATIONS = 20;
+const MAX_CONTEXTS = 20;
+const MAX_ANNOTATION_COMPONENTS = 6;
+const MAX_URL_STRING = 2048;
+const MAX_TITLE_STRING = 512;
+const MAX_TAG_STRING = 64;
+const MAX_SELECTOR_STRING = 1024;
+const MAX_TEXT_SNIPPET_STRING = 2000;
+const MAX_COMMENT_STRING = 2000;
+const MAX_SOURCE_STRING = 512;
+const MAX_COMPONENT_STRING = 256;
+const MAX_FORMATTED_STRING = 2000;
+const MAX_THUMBNAIL_STRING = 500_000;
 
 const PERMISSION_MODES: ReadonlySet<PermissionMode> = new Set([
   "supervised",
@@ -49,6 +67,8 @@ export type StoredThreadDraft = {
   attachments?: AttachmentInfo[];
   selectedExtensions?: AgentExtensionEntry[];
   selectedMentions?: ComposerMention[];
+  annotations?: ComposerAnnotation[];
+  contexts?: ComposerContext[];
   providerId?: string;
   modelId?: string;
   reasoningEffort?: string | null;
@@ -61,6 +81,8 @@ export type ThreadComposerInput = {
   attachments: AttachmentInfo[];
   selectedExtensions: AgentExtensionEntry[];
   selectedMentions?: ComposerMention[];
+  annotations?: ComposerAnnotation[];
+  contexts?: ComposerContext[];
   providerId: string;
   modelId: string;
   reasoningEffort: string | null;
@@ -227,6 +249,123 @@ function parseMentions(value: unknown): ComposerMention[] | undefined {
   return mentions;
 }
 
+function parseRect(value: unknown): ComposerAnnotationRect {
+  const raw = record(value);
+  const finite = (item: unknown): number =>
+    typeof item === "number" && Number.isFinite(item) ? item : 0;
+  return {
+    x: finite(raw?.x),
+    y: finite(raw?.y),
+    width: finite(raw?.width),
+    height: finite(raw?.height),
+  };
+}
+
+function parseComponents(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const components: string[] = [];
+  for (const item of value) {
+    if (components.length >= MAX_ANNOTATION_COMPONENTS) {
+      break;
+    }
+    const component = nonEmptyString(item, MAX_COMPONENT_STRING);
+    if (component) {
+      components.push(component);
+    }
+  }
+  return components;
+}
+
+function parseThumbnailDataUrl(value: unknown): string | null {
+  return nonEmptyString(value, MAX_THUMBNAIL_STRING) ?? null;
+}
+
+function parseAnnotation(value: unknown): ComposerAnnotation | null {
+  const raw = record(value);
+  if (!raw) {
+    return null;
+  }
+  const id = nonEmptyString(raw.id, MAX_SHORT_STRING);
+  if (!id) {
+    return null;
+  }
+  return {
+    id,
+    url: boundedString(raw.url, MAX_URL_STRING) ?? "",
+    title: boundedString(raw.title, MAX_TITLE_STRING) ?? "",
+    tagName: boundedString(raw.tagName, MAX_TAG_STRING) ?? "",
+    selector: boundedString(raw.selector, MAX_SELECTOR_STRING) ?? "",
+    sourceFile: nonEmptyString(raw.sourceFile, MAX_SOURCE_STRING) ?? null,
+    reactComponents: parseComponents(raw.reactComponents),
+    textSnippet: boundedString(raw.textSnippet, MAX_TEXT_SNIPPET_STRING) ?? "",
+    comment: boundedString(raw.comment, MAX_COMMENT_STRING) ?? "",
+    rect: parseRect(raw.rect),
+    thumbnailDataUrl: parseThumbnailDataUrl(raw.thumbnailDataUrl),
+    attachment: parseAttachment(raw.attachment),
+  };
+}
+
+function parseAnnotations(value: unknown): ComposerAnnotation[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const annotations: ComposerAnnotation[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (annotations.length >= MAX_ANNOTATIONS) {
+      break;
+    }
+    const annotation = parseAnnotation(item);
+    if (!annotation || seen.has(annotation.id)) {
+      continue;
+    }
+    seen.add(annotation.id);
+    annotations.push(annotation);
+  }
+  return annotations;
+}
+
+function parseContext(value: unknown): ComposerContext | null {
+  const raw = record(value);
+  if (!raw) {
+    return null;
+  }
+  const id = nonEmptyString(raw.id, MAX_SHORT_STRING);
+  if (!id) {
+    return null;
+  }
+  return {
+    id,
+    url: boundedString(raw.url, MAX_URL_STRING) ?? "",
+    title: boundedString(raw.title, MAX_TITLE_STRING) ?? "",
+    formatted: boundedString(raw.formatted, MAX_FORMATTED_STRING) ?? "",
+    thumbnailDataUrl: parseThumbnailDataUrl(raw.thumbnailDataUrl),
+    attachment: parseAttachment(raw.attachment),
+  };
+}
+
+function parseContexts(value: unknown): ComposerContext[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const contexts: ComposerContext[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (contexts.length >= MAX_CONTEXTS) {
+      break;
+    }
+    const context = parseContext(item);
+    if (!context || seen.has(context.id)) {
+      continue;
+    }
+    seen.add(context.id);
+    contexts.push(context);
+  }
+  return contexts;
+}
+
 function parsePermissionMode(value: unknown): PermissionMode | undefined {
   return typeof value === "string" &&
     PERMISSION_MODES.has(value as PermissionMode)
@@ -240,7 +379,9 @@ function hasDraftContent(draft: StoredThreadDraft): boolean {
     draft.text.trim() !== "" ||
     (draft.attachments?.length ?? 0) > 0 ||
     (draft.selectedExtensions?.length ?? 0) > 0 ||
-    (draft.selectedMentions?.length ?? 0) > 0
+    (draft.selectedMentions?.length ?? 0) > 0 ||
+    (draft.annotations?.length ?? 0) > 0 ||
+    (draft.contexts?.length ?? 0) > 0
   );
 }
 
@@ -268,6 +409,14 @@ function parseEntry(value: unknown): StoredThreadDraft | null {
   const selectedMentions = parseMentions(raw.selectedMentions);
   if (selectedMentions) {
     draft.selectedMentions = selectedMentions;
+  }
+  const annotations = parseAnnotations(raw.annotations);
+  if (annotations) {
+    draft.annotations = annotations;
+  }
+  const contexts = parseContexts(raw.contexts);
+  if (contexts) {
+    draft.contexts = contexts;
   }
   const providerId = nonEmptyString(raw.providerId, MAX_SHORT_STRING);
   if (providerId !== undefined) {
@@ -304,6 +453,12 @@ function normalizeInput(input: ThreadComposerInput): StoredThreadDraft {
   };
   if (input.selectedMentions !== undefined) {
     draft.selectedMentions = parseMentions(input.selectedMentions) ?? [];
+  }
+  if (input.annotations !== undefined) {
+    draft.annotations = parseAnnotations(input.annotations) ?? [];
+  }
+  if (input.contexts !== undefined) {
+    draft.contexts = parseContexts(input.contexts) ?? [];
   }
   const providerId = nonEmptyString(input.providerId, MAX_SHORT_STRING);
   if (providerId !== undefined) {

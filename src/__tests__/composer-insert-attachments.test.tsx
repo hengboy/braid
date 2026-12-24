@@ -31,8 +31,14 @@ import {
   undo,
 } from "../features/browser/annotate/draw/draw-model";
 import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
+import type {
+  ComposerAnnotation,
+  ComposerContext,
+} from "../lib/composer-annotations";
 import {
   mergeComposerAttachments,
+  requestComposerAnnotationInsert,
+  requestComposerContextInsert,
   requestComposerInsert,
   subscribeComposerInsert,
 } from "../lib/composer-insert";
@@ -261,6 +267,87 @@ describe("composer insert attachments", () => {
     expect(
       stored["thread-attach"]?.attachments?.map((item) => item.attachment_id),
     ).toEqual(["att-1", "att-2", "att-3"]);
+  });
+
+  it("merges inserted annotations and contexts into the ThreadWorkspace draft", () => {
+    const annotation: ComposerAnnotation = {
+      id: "ann-1",
+      url: "https://example.com/page",
+      title: "Example",
+      tagName: "button",
+      selector: "#save",
+      sourceFile: "src/App.tsx",
+      reactComponents: ["SaveButton"],
+      textSnippet: "Save",
+      comment: "Make it blue",
+      rect: { x: 1, y: 2, width: 30, height: 40 },
+      thumbnailDataUrl: null,
+      attachment: attachmentFixture({ attachment_id: "att-ann" }),
+    };
+    const context: ComposerContext = {
+      id: "ctx-1",
+      url: "https://example.com/page",
+      title: "Example",
+      formatted: '<button> "Save" · example.com',
+      thumbnailDataUrl: null,
+      attachment: attachmentFixture({ attachment_id: "att-ctx" }),
+    };
+    render(
+      <ThreadWorkspace
+        thread={threadFixture()}
+        turns={[]}
+        queuedTurns={[]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={() => undefined}
+        onGetBlob={async () => new Blob()}
+        reviewOpen={false}
+        onToggleReview={() => undefined}
+      />,
+    );
+
+    act(() => {
+      requestComposerInsert("thread-attach", "Keep this text", [
+        attachmentFixture(),
+      ]);
+      requestComposerAnnotationInsert("thread-attach", annotation);
+      requestComposerContextInsert("thread-attach", context);
+    });
+
+    expect(screen.getByTestId("composer-comments-header")).toHaveTextContent(
+      "1 Comment",
+    );
+    expect(
+      screen.getByText('<button> "Save" · example.com'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("composer-context-attachment"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveTextContent(
+      "Keep this text",
+    );
+
+    const stored = JSON.parse(
+      window.localStorage.getItem("braid.composer-drafts") ?? "{}",
+    ) as Record<
+      string,
+      {
+        text?: string;
+        attachments?: AttachmentInfo[];
+        annotations?: ComposerAnnotation[];
+        contexts?: ComposerContext[];
+      }
+    >;
+    expect(stored["thread-attach"]?.text).toBe("Keep this text");
+    expect(
+      stored["thread-attach"]?.attachments?.map((item) => item.attachment_id),
+    ).toEqual(["att-1"]);
+    expect(
+      stored["thread-attach"]?.annotations?.map((item) => item.id),
+    ).toEqual(["ann-1"]);
+    expect(stored["thread-attach"]?.contexts?.map((item) => item.id)).toEqual([
+      "ctx-1",
+    ]);
   });
 });
 

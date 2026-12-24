@@ -1,7 +1,18 @@
 import type { AttachmentInfo, BrowserGrabPayload } from "@braid/protocol-ts";
-import { requestComposerInsert } from "@/lib/composer-insert";
+import {
+  type ComposerAnnotation,
+  type ComposerContext,
+  formatElementContextLine,
+  formatElementContextMarkdown,
+  nextComposerItemId,
+} from "@/lib/composer-annotations";
+import {
+  requestComposerAnnotationInsert,
+  requestComposerContextInsert,
+} from "@/lib/composer-insert";
+import { grabRectToPercentRect } from "../annotations/annotation-model";
 
-export type AttachGrabPayloadToComposerOptions = {
+export type AttachGrabContextToComposerOptions = {
   threadId: string;
   payload: BrowserGrabPayload;
   screenshotBlob?: Blob | null;
@@ -12,80 +23,197 @@ export type AttachGrabPayloadToComposerOptions = {
   ) => Promise<AttachmentInfo>;
 };
 
-function roundDimension(value: number): string {
-  return Number.isFinite(value) ? String(Math.round(value)) : "0";
-}
+export type AttachGrabAnnotationToComposerOptions =
+  AttachGrabContextToComposerOptions & {
+    comment: string;
+    viewport?: { width: number; height: number } | null;
+  };
+
+export type AttachGrabPayloadToComposerOptions =
+  AttachGrabContextToComposerOptions;
+
+const THUMBNAIL_MAX_SIZE = 96;
 
 function safeFileName(payload: BrowserGrabPayload): string {
   const raw = `${payload.tag_name || "element"}-screenshot.png`;
   return raw.replace(/[^a-zA-Z0-9._-]+/g, "-");
 }
 
-/** Renders one grabbed element as a structured Markdown context block. */
-export function formatGrabPayloadAsMarkdown(
-  payload: BrowserGrabPayload,
-): string {
-  const components =
-    payload.react_components && payload.react_components.length > 0
-      ? payload.react_components.join(" > ")
-      : "-";
-  const lines: string[] = [
-    "## Element context",
-    "",
-    `- URL: ${payload.url}`,
-    `- Title: ${payload.title}`,
-    `- Tag: \`<${payload.tag_name}>\``,
-    `- Role: ${payload.role?.trim() || "-"}`,
-    `- Accessible name: ${payload.accessible_name?.trim() || "-"}`,
-    `- Selector: \`${payload.selector}\``,
-    `- Source file: ${payload.source_file?.trim() || "-"}`,
-    `- React components: ${components}`,
-    `- Element path: ${payload.element_path || "-"}`,
-    `- Bounds: x=${roundDimension(payload.rect.x)}, y=${roundDimension(payload.rect.y)}, width=${roundDimension(payload.rect.width)}, height=${roundDimension(payload.rect.height)}`,
-  ];
-  if (payload.text_snippet?.trim()) {
-    lines.push(`- Text snippet: ${payload.text_snippet.trim()}`);
+function readBlobAsDataUrl(blob: Blob): Promise<string | null> {
+  if (typeof FileReader === "undefined") {
+    return Promise.resolve(null);
   }
-  if (payload.nearby_text?.trim()) {
-    lines.push(`- Nearby text: ${payload.nearby_text.trim()}`);
-  }
-  if (payload.css_classes.length > 0) {
-    lines.push(`- CSS classes: ${payload.css_classes.join(" ")}`);
-  }
-  const styleEntries = Object.entries(payload.computed_styles ?? {});
-  if (styleEntries.length > 0) {
-    lines.push("", "### Computed styles", "```css");
-    for (const [key, value] of styleEntries) {
-      lines.push(`${key}: ${value};`);
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(typeof reader.result === "string" ? reader.result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.onabort = () => resolve(null);
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve(null);
     }
-    lines.push("```");
+  });
+}
+
+export async function blobToThumbnailDataUrl(
+  blob: Blob,
+): Promise<string | null> {
+  const raw = await readBlobAsDataUrl(blob);
+  if (!raw) {
+    return null;
   }
-  if (payload.html_snippet?.trim()) {
-    lines.push("", "### HTML snippet", "```html", payload.html_snippet, "```");
+  if (
+    typeof globalThis.createImageBitmap !== "function" ||
+    typeof document === "undefined" ||
+    typeof document.createElement !== "function"
+  ) {
+    return raw;
   }
-  return lines.join("\n");
+  try {
+    const bitmap = await globalThis.createImageBitmap(blob);
+    const maxSide = Math.max(bitmap.width, bitmap.height);
+    if (!Number.isFinite(maxSide) || maxSide <= 0) {
+      bitmap.close();
+      return raw;
+    }
+    const scale = Math.min(1, THUMBNAIL_MAX_SIZE / maxSide);
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      bitmap.close();
+      return raw;
+    }
+    context.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close();
+    const scaled = canvas.toDataURL("image/png");
+    if (
+      typeof scaled === "string" &&
+      scaled.startsWith("data:") &&
+      scaled.length < raw.length
+    ) {
+      return scaled;
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
 }
 
 /**
- * Inserts a grabbed element into the thread composer. When a screenshot blob
- * and an uploader are available the screenshot becomes a thread attachment and
- * the Markdown context is inserted alongside it; otherwise only text is sent.
+ * Renders one grabbed element as a concise Markdown context block.
+ */
+export function formatGrabPayloadAsMarkdown(
+  payload: BrowserGrabPayload,
+  options: { comment?: string | null } = {},
+): string {
+  return formatElementContextMarkdown({
+    url: payload.url,
+    title: payload.title,
+    selector: payload.selector,
+    sourceFile: payload.source_file ?? null,
+    reactComponents: Array.isArray(payload.react_components)
+      ? payload.react_components
+      : [],
+    textSnippet: payload.text_snippet,
+    comment: options.comment ?? null,
+  });
+}
+
+export function formatGrabPayloadAsContextLine(
+  payload: BrowserGrabPayload,
+): string {
+  return formatElementContextLine({
+    tagName: payload.tag_name,
+    textSnippet:
+      payload.text_snippet?.trim() || payload.accessible_name?.trim() || "",
+    url: payload.url,
+  });
+}
+
+type PreparedGrabMedia = {
+  thumbnailDataUrl: string | null;
+  attachment: AttachmentInfo | null;
+};
+
+async function prepareGrabMedia(
+  options: AttachGrabContextToComposerOptions,
+): Promise<PreparedGrabMedia> {
+  const blob = options.screenshotBlob ?? null;
+  const thumbnailDataUrl = blob ? await blobToThumbnailDataUrl(blob) : null;
+  if (blob && options.onUploadAttachment) {
+    const file = new File(
+      [blob],
+      options.screenshotFileName ?? safeFileName(options.payload),
+      {
+        type: blob.type || "image/png",
+      },
+    );
+    const attachment = await options.onUploadAttachment(options.threadId, file);
+    return { thumbnailDataUrl, attachment };
+  }
+  return { thumbnailDataUrl, attachment: null };
+}
+
+/**
+ * Inserts a grabbed element as a composer context item, pairing its screenshot
+ * thumbnail and uploaded attachment with the formatted quote line.
+ */
+export async function attachGrabContextToComposer(
+  options: AttachGrabContextToComposerOptions,
+): Promise<void> {
+  const { thumbnailDataUrl, attachment } = await prepareGrabMedia(options);
+  const context: ComposerContext = {
+    id: nextComposerItemId("context"),
+    url: options.payload.url,
+    title: options.payload.title,
+    formatted: formatGrabPayloadAsContextLine(options.payload),
+    thumbnailDataUrl,
+    attachment,
+  };
+  requestComposerContextInsert(options.threadId, context);
+}
+
+/**
+ * Inserts a grabbed element as a pending composer annotation paired with its
+ * screenshot thumbnail and uploaded attachment.
+ */
+export async function attachGrabAnnotationToComposer(
+  options: AttachGrabAnnotationToComposerOptions,
+): Promise<void> {
+  const { thumbnailDataUrl, attachment } = await prepareGrabMedia(options);
+  const annotation: ComposerAnnotation = {
+    id: nextComposerItemId("annotation"),
+    url: options.payload.url,
+    title: options.payload.title,
+    tagName: options.payload.tag_name,
+    selector: options.payload.selector,
+    sourceFile: options.payload.source_file ?? null,
+    reactComponents: Array.isArray(options.payload.react_components)
+      ? options.payload.react_components.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [],
+    textSnippet: options.payload.text_snippet.trim(),
+    comment: options.comment.trim(),
+    rect: grabRectToPercentRect(options.payload.rect, options.viewport),
+    thumbnailDataUrl,
+    attachment,
+  };
+  requestComposerAnnotationInsert(options.threadId, annotation);
+}
+
+/**
+ * Backward-compatible alias for {@link attachGrabContextToComposer}.
  */
 export async function attachGrabPayloadToComposer(
   options: AttachGrabPayloadToComposerOptions,
 ): Promise<void> {
-  const markdown = formatGrabPayloadAsMarkdown(options.payload);
-  if (options.screenshotBlob && options.onUploadAttachment) {
-    const file = new File(
-      [options.screenshotBlob],
-      options.screenshotFileName ?? safeFileName(options.payload),
-      {
-        type: options.screenshotBlob.type || "image/png",
-      },
-    );
-    const attachment = await options.onUploadAttachment(options.threadId, file);
-    requestComposerInsert(options.threadId, markdown, [attachment]);
-    return;
-  }
-  requestComposerInsert(options.threadId, markdown);
+  await attachGrabContextToComposer(options);
 }

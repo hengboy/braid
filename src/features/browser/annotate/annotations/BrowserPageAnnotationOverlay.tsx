@@ -5,7 +5,10 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import type { BrowserAnnotation } from "./annotation-model";
+import type {
+  BrowserAnnotation,
+  BrowserAnnotationRect,
+} from "./annotation-model";
 
 export type BrowserPageAnnotationPhase = "actions" | "comment";
 
@@ -17,11 +20,19 @@ export type BrowserPageAnnotationSelection = {
   screenshotReady?: boolean;
 };
 
+export type BrowserAnnotationEditTarget = {
+  id: string;
+  rect: BrowserAnnotationRect;
+  selector: string;
+  comment: string;
+};
+
 export type BrowserPageAnnotationOverlayProps = {
   annotations?: readonly BrowserAnnotation[];
   selection?: BrowserPageAnnotationSelection | null;
   selectionBoxStyle?: CSSProperties | null;
   selectionAnchorStyle?: CSSProperties | null;
+  editAnnotation?: BrowserAnnotationEditTarget | null;
   onComment?: () => void;
   onCancelComment?: () => void;
   onSaveComment?: (comment: string) => void;
@@ -29,6 +40,8 @@ export type BrowserPageAnnotationOverlayProps = {
   onDismiss?: () => void;
   onExit?: () => void;
   onDeleteAnnotation?: (id: string) => void;
+  onSaveEditComment?: (comment: string) => void;
+  onDismissEdit?: () => void;
   active?: boolean;
   canAddToChat?: boolean;
   busy?: boolean;
@@ -50,6 +63,7 @@ export function BrowserPageAnnotationOverlay({
   selection = null,
   selectionBoxStyle = null,
   selectionAnchorStyle = null,
+  editAnnotation = null,
   onComment,
   onCancelComment,
   onSaveComment,
@@ -57,19 +71,25 @@ export function BrowserPageAnnotationOverlay({
   onDismiss,
   onExit,
   onDeleteAnnotation,
+  onSaveEditComment,
+  onDismissEdit,
   active = false,
   canAddToChat = false,
   busy = false,
 }: BrowserPageAnnotationOverlayProps) {
   const t = useT();
   const [commentDraft, setCommentDraft] = useState("");
+  const [editDraft, setEditDraft] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const selectionActive = selection !== null;
   const selectionPayload = selection?.payload ?? null;
   const selectionPhase = selection?.phase ?? null;
+  const editActive = editAnnotation !== null;
 
   useEscapeDismiss(selectionActive, () => onDismiss?.());
   useEscapeDismiss(active && !selectionActive, () => onExit?.());
+  useEscapeDismiss(editActive, () => onDismissEdit?.());
 
   useEffect(() => {
     if (selectionPhase === "comment") {
@@ -83,7 +103,19 @@ export function BrowserPageAnnotationOverlay({
     setCommentDraft("");
   }, [selection?.comment, selectionPhase, selectionPayload]);
 
-  if (annotations.length === 0 && !selection) {
+  useEffect(() => {
+    if (!editAnnotation) {
+      setEditDraft("");
+      return;
+    }
+    setEditDraft(editAnnotation.comment);
+    const node = editTextareaRef.current;
+    if (node) {
+      node.focus();
+    }
+  }, [editAnnotation?.comment, editAnnotation?.id]);
+
+  if (annotations.length === 0 && !selection && !editAnnotation) {
     return null;
   }
 
@@ -146,6 +178,71 @@ export function BrowserPageAnnotationOverlay({
         );
       })}
 
+      {editAnnotation ? (
+        <>
+          <div
+            data-testid="browser-page-annotation-edit-box"
+            aria-hidden="true"
+            className="pointer-events-none absolute z-10 rounded-sm border-2 border-blue-500 border-dashed bg-blue-500/15"
+            style={{
+              left: `${editAnnotation.rect.x}%`,
+              top: `${editAnnotation.rect.y}%`,
+              width: `${editAnnotation.rect.width}%`,
+              height: `${editAnnotation.rect.height}%`,
+            }}
+          />
+          <div
+            role="dialog"
+            aria-label={t("Edit annotation")}
+            data-testid="browser-page-annotation-edit"
+            className="pointer-events-auto absolute z-40 flex w-64 max-w-[calc(100%-1rem)] flex-col gap-2 rounded-card border border-border-strong bg-surface-raised/95 p-2.5 text-xs shadow-2xl backdrop-blur"
+            style={{
+              left: `clamp(8px, ${editAnnotation.rect.x}%, calc(100% - 264px))`,
+              top: `clamp(8px, ${Math.min(100, editAnnotation.rect.y + editAnnotation.rect.height)}%, calc(100% - 196px))`,
+            }}
+          >
+            <textarea
+              ref={editTextareaRef}
+              aria-label={t("Comment on element")}
+              placeholder={t("Comment on element")}
+              value={editDraft}
+              rows={3}
+              className="min-h-16 w-full resize-y rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+              onChange={(event) => setEditDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  (event.metaKey || event.ctrlKey) &&
+                  !event.altKey &&
+                  event.key === "Enter"
+                ) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onSaveEditComment?.(editDraft);
+                }
+              }}
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                data-testid="annotate-cancel-edit-comment"
+                className="inline-flex h-6 shrink-0 items-center rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                onClick={() => onDismissEdit?.()}
+              >
+                {t("Cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="annotate-save-edit-comment"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-accent-foreground transition-colors hover:bg-accent/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                onClick={() => onSaveEditComment?.(editDraft)}
+              >
+                {t("Save comment")}
+              </button>
+            </div>
+          </div>
+        </>
+      ) : null}
+
       {selection ? (
         <>
           <div
@@ -188,7 +285,8 @@ export function BrowserPageAnnotationOverlay({
                   type="button"
                   data-testid="annotate-cancel-comment"
                   title={t("Cancel comment")}
-                  className="inline-flex h-6 shrink-0 items-center rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                  disabled={selectionBusy}
+                  className="inline-flex h-6 shrink-0 items-center rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
                   onClick={() => onCancelComment?.()}
                 >
                   {t("Cancel")}

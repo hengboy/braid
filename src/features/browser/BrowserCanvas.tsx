@@ -41,6 +41,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { BrowserAnnotation } from "./annotate/annotations/annotation-model";
 import {
+  type BrowserAnnotationEditTarget,
   BrowserPageAnnotationOverlay,
   type BrowserPageAnnotationSelection,
 } from "./annotate/annotations/BrowserPageAnnotationOverlay";
@@ -80,12 +81,15 @@ export type BrowserCanvasProps = {
   onViewportSizeChange?: (width: number, height: number) => void;
   annotations?: readonly BrowserAnnotation[];
   annotationSelection?: BrowserPageAnnotationSelection | null;
+  annotationEditTarget?: BrowserAnnotationEditTarget | null;
   onPageAnnotationComment?: () => void;
   onPageAnnotationCancelComment?: () => void;
   onPageAnnotationSaveComment?: (comment: string) => void;
   onPageAnnotationAddToChat?: () => void;
   onPageAnnotationDismiss?: () => void;
   onDeleteAnnotation?: (id: string) => void;
+  onSaveAnnotationEditComment?: (comment: string) => void;
+  onDismissAnnotationEdit?: () => void;
   canAddPageAnnotationToChat?: boolean;
   pageAnnotationBusy?: boolean;
   onExitInteractMode?: () => void;
@@ -284,12 +288,15 @@ export function BrowserCanvas({
   onViewportSizeChange,
   annotations = EMPTY_ANNOTATIONS,
   annotationSelection = null,
+  annotationEditTarget = null,
   onPageAnnotationComment,
   onPageAnnotationCancelComment,
   onPageAnnotationSaveComment,
   onPageAnnotationAddToChat,
   onPageAnnotationDismiss,
   onDeleteAnnotation,
+  onSaveAnnotationEditComment,
+  onDismissAnnotationEdit,
   canAddPageAnnotationToChat = false,
   pageAnnotationBusy = false,
   onExitInteractMode,
@@ -1301,12 +1308,14 @@ export function BrowserCanvas({
       {interactMode !== "draw" &&
       (interactMode === "annotate" ||
         annotations.length > 0 ||
-        annotationSelection) ? (
+        annotationSelection ||
+        annotationEditTarget) ? (
         <BrowserPageAnnotationOverlay
           annotations={annotations}
           selection={annotationSelection}
           selectionBoxStyle={selectionBoxStyle}
           selectionAnchorStyle={selectionAnchorStyle}
+          editAnnotation={annotationEditTarget}
           onComment={onPageAnnotationComment}
           onCancelComment={onPageAnnotationCancelComment}
           onSaveComment={onPageAnnotationSaveComment}
@@ -1314,6 +1323,8 @@ export function BrowserCanvas({
           onDismiss={onPageAnnotationDismiss}
           onExit={onExitInteractMode}
           onDeleteAnnotation={onDeleteAnnotation}
+          onSaveEditComment={onSaveAnnotationEditComment}
+          onDismissEdit={onDismissAnnotationEdit}
           active={interactMode === "annotate"}
           canAddToChat={canAddPageAnnotationToChat}
           busy={pageAnnotationBusy}

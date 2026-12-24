@@ -44,22 +44,27 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
-import { requestComposerInsert } from "@/lib/composer-insert";
+import type { ComposerAnnotation } from "@/lib/composer-annotations";
+import {
+  requestComposerAnnotationUpdate,
+  requestComposerInsert,
+} from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
 import { isBlankBrowserUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import { getPlatform, platformMode } from "@/platform";
 import {
-  appendBrowserAnnotation,
   type BrowserAnnotation,
-  createBrowserAnnotationFromGrab,
   loadBrowserAnnotations,
   MAX_BROWSER_ANNOTATIONS,
   removeBrowserAnnotation,
   saveBrowserAnnotations,
 } from "./annotate/annotations/annotation-model";
 import type { BrowserPageAnnotationSelection } from "./annotate/annotations/BrowserPageAnnotationOverlay";
-import { attachGrabPayloadToComposer } from "./annotate/grab/grab-context";
+import {
+  attachGrabAnnotationToComposer,
+  attachGrabContextToComposer,
+} from "./annotate/grab/grab-context";
 import {
   type BrowserGrabHoverStore,
   createBrowserGrabHoverStore,
@@ -122,6 +127,7 @@ export type BrowserOpenUrlRequest = {
   id: number;
   url: string;
   tabId?: string;
+  editAnnotation?: { threadId: string; annotation: ComposerAnnotation };
 };
 
 export type BrowserPanelProps = {
@@ -349,6 +355,10 @@ export function BrowserPanel({
   );
   const [annotationSelection, setAnnotationSelection] =
     useState<BrowserPageAnnotationSelection | null>(null);
+  const [annotationEditTarget, setAnnotationEditTarget] = useState<{
+    threadId: string;
+    annotation: ComposerAnnotation;
+  } | null>(null);
   const [annotations, setAnnotations] = useState<BrowserAnnotation[]>([]);
   const [screenshotBusy, setScreenshotBusy] = useState(false);
   const [screenshotActionBusy, setScreenshotActionBusy] = useState(false);
@@ -2247,7 +2257,7 @@ export function BrowserPanel({
         selectionScreenshotRequestRef.current = null;
         if (mountedRef.current) {
           setAnnotationSelection((current) => {
-            if (!current || current.payload !== payload) {
+            if (!current || current.payload !== payload || current.busy) {
               return current;
             }
             const next = { ...current, screenshotReady: true };
@@ -2341,6 +2351,7 @@ export function BrowserPanel({
       !browser ||
       !sessionId ||
       interactModeRef.current !== "annotate" ||
+      annotationSelectionRef.current?.busy ||
       typeof browser.grabElement !== "function"
     ) {
       return;
@@ -2351,7 +2362,10 @@ export function BrowserPanel({
         y,
         include_screenshot: true,
       });
-      if (interactModeRef.current !== "annotate") {
+      if (
+        interactModeRef.current !== "annotate" ||
+        annotationSelectionRef.current?.busy
+      ) {
         return;
       }
       if (mountedRef.current) {
@@ -2379,7 +2393,7 @@ export function BrowserPanel({
 
   const handlePageAnnotationComment = () => {
     const current = annotationSelectionRef.current;
-    if (!current || current.phase === "comment") {
+    if (!current || current.busy || current.phase === "comment") {
       return;
     }
     const next: BrowserPageAnnotationSelection = {
@@ -2393,7 +2407,7 @@ export function BrowserPanel({
 
   const handlePageAnnotationCancelComment = () => {
     const current = annotationSelectionRef.current;
-    if (!current || current.phase === "actions") {
+    if (!current || current.busy || current.phase === "actions") {
       return;
     }
     const next: BrowserPageAnnotationSelection = {
@@ -2404,31 +2418,76 @@ export function BrowserPanel({
     setAnnotationSelection(next);
   };
 
-  const handlePageAnnotationSaveComment = (comment: string) => {
+  const resolveSelectionScreenshotBlob = async (
+    payload: BrowserGrabPayload,
+  ): Promise<Blob | null> => {
+    let screenshotBlob = selectionScreenshotBlobRef.current;
+    const hash = payload.screenshot_blob_sha256 ?? null;
+    if (!screenshotBlob && hash) {
+      const pending = selectionScreenshotRequestRef.current;
+      if (pending) {
+        try {
+          screenshotBlob = await pending;
+        } catch {
+          screenshotBlob = null;
+        }
+      } else if (browser && typeof browser.fetchScreenshotBlob === "function") {
+        try {
+          screenshotBlob = await browser.fetchScreenshotBlob(hash);
+        } catch {
+          screenshotBlob = null;
+        }
+      }
+    }
+    return screenshotBlob;
+  };
+
+  const handlePageAnnotationSaveComment = async (comment: string) => {
     const selection = annotationSelectionRef.current;
-    if (!selection) {
+    if (!selection || selection.busy) {
       return;
     }
-    if (annotationsRef.current.length >= MAX_BROWSER_ANNOTATIONS) {
-      showFeedback(
-        t("Annotation limit reached ({max})", {
-          max: MAX_BROWSER_ANNOTATIONS,
-        }),
+    if (!targetThreadId) {
+      setActionError(t("Open a thread to add annotations"));
+      return;
+    }
+    const busySelection: BrowserPageAnnotationSelection = {
+      ...selection,
+      busy: true,
+    };
+    annotationSelectionRef.current = busySelection;
+    setAnnotationSelection(busySelection);
+    setActionError(null);
+    try {
+      const screenshotBlob = await resolveSelectionScreenshotBlob(
+        selection.payload,
       );
-      return;
+      await attachGrabAnnotationToComposer({
+        threadId: targetThreadId,
+        payload: selection.payload,
+        comment,
+        screenshotBlob,
+        viewport: canvasViewportRef.current,
+        onUploadAttachment,
+      });
+      if (annotationSelectionRef.current === busySelection) {
+        clearAnnotationSelection();
+        activateInteractMode(null);
+      }
+      showFeedback(t("Added to pending annotations"));
+    } catch (error) {
+      if (mountedRef.current) {
+        if (annotationSelectionRef.current === busySelection) {
+          const reset: BrowserPageAnnotationSelection = {
+            ...busySelection,
+            busy: false,
+          };
+          annotationSelectionRef.current = reset;
+          setAnnotationSelection(reset);
+        }
+        setActionError(errorMessage(error));
+      }
     }
-    const annotation = createBrowserAnnotationFromGrab(selection.payload, {
-      viewport: canvasViewportRef.current,
-      comment,
-      intent: "change",
-    });
-    const next = appendBrowserAnnotation(annotationsRef.current, annotation);
-    annotationsRef.current = next;
-    setAnnotations(next);
-    saveBrowserAnnotations(activePageUrl || selection.payload.url, next);
-    clearAnnotationSelection();
-    activateInteractMode(null);
-    showFeedback(t("Comment saved"));
   };
 
   const handlePageAnnotationAddToChat = async () => {
@@ -2444,42 +2503,25 @@ export function BrowserPanel({
     setAnnotationSelection(busySelection);
     setActionError(null);
     try {
-      let screenshotBlob = selectionScreenshotBlobRef.current;
-      const hash = selection.payload.screenshot_blob_sha256 ?? null;
-      if (!screenshotBlob && hash) {
-        const pending = selectionScreenshotRequestRef.current;
-        if (pending) {
-          try {
-            screenshotBlob = await pending;
-          } catch {
-            screenshotBlob = null;
-          }
-        } else if (
-          browser &&
-          typeof browser.fetchScreenshotBlob === "function"
-        ) {
-          try {
-            screenshotBlob = await browser.fetchScreenshotBlob(hash);
-          } catch {
-            screenshotBlob = null;
-          }
-        }
-      }
-      await attachGrabPayloadToComposer({
+      const screenshotBlob = await resolveSelectionScreenshotBlob(
+        selection.payload,
+      );
+      await attachGrabContextToComposer({
         threadId: targetThreadId,
         payload: selection.payload,
         screenshotBlob,
         onUploadAttachment,
       });
-      clearAnnotationSelection();
-      activateInteractMode(null);
+      if (annotationSelectionRef.current === busySelection) {
+        clearAnnotationSelection();
+        activateInteractMode(null);
+      }
       showFeedback(t("Attached to thread"));
     } catch (error) {
       if (mountedRef.current) {
-        const current = annotationSelectionRef.current;
-        if (current) {
+        if (annotationSelectionRef.current === busySelection) {
           const reset: BrowserPageAnnotationSelection = {
-            ...current,
+            ...busySelection,
             busy: false,
           };
           annotationSelectionRef.current = reset;
@@ -2491,7 +2533,28 @@ export function BrowserPanel({
   };
 
   const handlePageAnnotationDismiss = () => {
+    if (annotationSelectionRef.current?.busy) {
+      return;
+    }
     clearAnnotationSelection();
+  };
+
+  const handleSaveAnnotationEditComment = (comment: string) => {
+    const target = annotationEditTarget;
+    if (!target) {
+      return;
+    }
+    requestComposerAnnotationUpdate(
+      target.threadId,
+      target.annotation.id,
+      comment,
+    );
+    setAnnotationEditTarget(null);
+    showFeedback(t("Comment saved"));
+  };
+
+  const handleDismissAnnotationEdit = () => {
+    setAnnotationEditTarget(null);
   };
 
   const inspectElementAt = async (point: { x: number; y: number }) => {
@@ -3084,6 +3147,19 @@ export function BrowserPanel({
       consumedRequestIdsRef.current.delete(oldest);
     }
     onOpenUrlHandledRef.current?.(pendingOpenRequest.id);
+    if (pendingOpenRequest.editAnnotation) {
+      setAnnotationEditTarget(pendingOpenRequest.editAnnotation);
+      selectionScreenshotSeqRef.current += 1;
+      selectionScreenshotRequestRef.current = null;
+      selectionScreenshotBlobRef.current = null;
+      annotationSelectionRef.current = null;
+      setAnnotationSelection(null);
+      grabHoverSeqRef.current += 1;
+      grabHoverPendingRef.current = null;
+      grabHoverStore.clear();
+      interactModeRef.current = null;
+      setInteractModeState(null);
+    }
     void enqueueOpenUrl(pendingOpenRequest.url);
   }, [
     activeSpace,
@@ -3350,6 +3426,7 @@ export function BrowserPanel({
                 }}
                 annotations={annotations}
                 annotationSelection={annotationSelection}
+                annotationEditTarget={annotationEditTarget?.annotation ?? null}
                 onPageAnnotationComment={handlePageAnnotationComment}
                 onPageAnnotationCancelComment={
                   handlePageAnnotationCancelComment
@@ -3360,6 +3437,8 @@ export function BrowserPanel({
                 }
                 onPageAnnotationDismiss={handlePageAnnotationDismiss}
                 onDeleteAnnotation={handleDeleteAnnotation}
+                onSaveAnnotationEditComment={handleSaveAnnotationEditComment}
+                onDismissAnnotationEdit={handleDismissAnnotationEdit}
                 canAddPageAnnotationToChat={Boolean(targetThreadId)}
                 pageAnnotationBusy={Boolean(annotationSelection?.busy)}
                 onExitInteractMode={() => activateInteractMode(null)}

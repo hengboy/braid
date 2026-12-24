@@ -3499,29 +3499,56 @@ export default defineSuite({
                 .getByRole("textbox", { name: "Comment on element" })
                 .fill("Make the heading clearer");
               await panel.getByTestId("annotate-save-comment").click();
-              const saved = panel.getByTestId("browser-page-annotation-saved");
-              await saved.waitFor({
-                state: "visible",
-                timeout: LONG_TIMEOUT,
-              });
-              check(
-                ((await saved.textContent()) ?? "").includes(
-                  "Make the heading clearer",
-                ),
-                "The saved annotation note did not render the comment.",
+              await waitForCondition(
+                async () =>
+                  (
+                    (await panel
+                      .getByTestId("browser-feedback-badge")
+                      .textContent()) ?? ""
+                  ).includes("Added to pending annotations"),
+                "Saving a page comment did not add a pending annotation to the composer.",
+                15_000,
               );
               check(
                 (await annotationButton.getAttribute("aria-pressed")) ===
                   "false",
                 "Annotation mode did not exit after saving a comment.",
               );
-              await saved.getByTestId("remove-annotation").click();
+              const commentsToggle = page.getByTestId(
+                "composer-comments-toggle",
+              );
+              await commentsToggle.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              check(
+                ((await commentsToggle.textContent()) ?? "").includes(
+                  "1 Comment",
+                ),
+                "The composer did not show the pending comment header.",
+              );
+              await commentsToggle.click();
+              const commentRow = page.getByTestId("composer-annotation-item");
+              await commentRow.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              check(
+                ((await commentRow.first().textContent()) ?? "").includes(
+                  "Make the heading clearer",
+                ),
+                "The pending annotation row did not render the saved comment.",
+              );
+              await page
+                .getByTestId("composer-annotation-remove")
+                .first()
+                .click();
               await waitForCondition(
                 async () =>
-                  (await panel
-                    .getByTestId("browser-page-annotation-saved")
+                  (await page
+                    .getByTestId("composer-comments-toggle")
                     .count()) === 0,
-                "Removing the annotation did not clear the saved note.",
+                "Removing the pending annotation did not clear the composer header.",
               );
 
               await annotationButton.click();
@@ -3547,13 +3574,20 @@ export default defineSuite({
                 "Add to Chat did not report attaching context to the thread.",
                 15_000,
               );
-              const composer = page.getByRole("textbox", { name: "Message" });
-              await waitForCondition(
-                async () =>
-                  ((await composer.textContent()) ?? "").includes(
-                    "## Element context",
-                  ),
-                "Add to Chat did not insert element context into the thread composer.",
+              const contextLine = page.getByTestId("composer-context-quote");
+              await contextLine.first().waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              check(
+                ((await contextLine.first().textContent()) ?? "").includes("·"),
+                "Add to Chat did not render the formatted context quote line in the composer.",
+              );
+              check(
+                (await page
+                  .getByTestId("composer-context-attachment")
+                  .count()) > 0,
+                "Add to Chat did not add the element screenshot attachment to the composer.",
               );
 
               await panel.getByTestId("browser-screenshot-btn").click();

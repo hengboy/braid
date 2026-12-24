@@ -72,7 +72,11 @@ import {
 } from "../features/browser";
 import { WorkbenchPanel, type WorkbenchTab } from "../features/review";
 import { SubagentPanel } from "../features/thread/SubagentPanel";
-import { subscribeComposerInsert } from "../lib/composer-insert";
+import type { ComposerAnnotation } from "../lib/composer-annotations";
+import {
+  subscribeComposerAnnotationUpdate,
+  subscribeComposerInsert,
+} from "../lib/composer-insert";
 
 const HOST_ID = "host-browser";
 
@@ -117,6 +121,26 @@ function grabPayloadFixture(
     rect: { x: 40, y: 30, width: 200, height: 48 },
     screenshot_blob_sha256: "a".repeat(64),
     captured_at: 1,
+    ...overrides,
+  };
+}
+
+function composerAnnotationFixture(
+  overrides: Partial<ComposerAnnotation> = {},
+): ComposerAnnotation {
+  return {
+    id: "annotation-1",
+    url: "https://example.com",
+    title: "Example",
+    tagName: "button",
+    selector: "#save",
+    sourceFile: "src/SaveButton.tsx",
+    reactComponents: ["App", "SaveButton"],
+    textSnippet: "Save",
+    comment: "Original comment",
+    rect: { x: 10, y: 20, width: 30, height: 10 },
+    thumbnailDataUrl: null,
+    attachment: null,
     ...overrides,
   };
 }
@@ -4983,7 +5007,7 @@ describe("BrowserPanel", () => {
       await within(shelf).findByTestId("browser-staged-upload-staged-1"),
     ).toHaveTextContent("demo-upload.csv");
   });
-  it("annotates a page element with hover highlight, click selection, the C shortcut, saved note and removal", async () => {
+  it("adds a page element comment to pending composer annotations instead of saved notes", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       grabHover: {
@@ -4998,165 +5022,217 @@ describe("BrowserPanel", () => {
       grabPayload: grabPayloadFixture(),
     });
     const view = renderPanel(host);
-    await waitFor(() =>
-      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
-        "https://example.com",
-      ),
-    );
-    const annotationButton = screen.getByTestId("browser-page-annotation");
-    expect(
-      within(annotationButton).getByTestId("browser-page-annotation-icon"),
-    ).toBeInTheDocument();
-    fireEvent.click(annotationButton);
-    expect(annotationButton).toHaveAttribute("aria-pressed", "true");
-    expect(annotationButton).toHaveAccessibleName("Page annotation");
-
-    const canvas = screen.getByLabelText("Browser viewport");
-    fireEvent.pointerMove(canvas, { clientX: 120, clientY: 90 });
-    await waitFor(() =>
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      const annotationButton = screen.getByTestId("browser-page-annotation");
       expect(
-        view.calls.some(
+        within(annotationButton).getByTestId("browser-page-annotation-icon"),
+      ).toBeInTheDocument();
+      fireEvent.click(annotationButton);
+      expect(annotationButton).toHaveAttribute("aria-pressed", "true");
+      expect(annotationButton).toHaveAccessibleName("Page annotation");
+
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.pointerMove(canvas, { clientX: 120, clientY: 90 });
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/grab/hover",
+          ),
+        ).toBe(true),
+      );
+      const highlight = await screen.findByTestId(
+        "browser-grab-hover-highlight",
+      );
+      expect(highlight).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("browser-grab-hover-label"),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      const grabCall = await waitFor(() => {
+        const found = view.calls.find(
           (call) =>
             call.method === "POST" &&
-            call.path === "/api/browser/sessions/session-1/grab/hover",
-        ),
-      ).toBe(true),
-    );
-    const highlight = await screen.findByTestId("browser-grab-hover-highlight");
-    expect(highlight).toBeInTheDocument();
-    expect(
-      screen.queryByTestId("browser-grab-hover-label"),
-    ).not.toBeInTheDocument();
+            call.path === "/api/browser/sessions/session-1/grab",
+        );
+        expect(found).toBeDefined();
+        return found;
+      });
+      expect(grabCall?.body).toMatchObject({ include_screenshot: true });
 
-    fireEvent.click(canvas, { clientX: 120, clientY: 90 });
-    const grabCall = await waitFor(() => {
-      const found = view.calls.find(
-        (call) =>
-          call.method === "POST" &&
-          call.path === "/api/browser/sessions/session-1/grab",
+      const overlay = await screen.findByTestId(
+        "browser-page-annotation-overlay",
       );
-      expect(found).toBeDefined();
-      return found;
-    });
-    expect(grabCall?.body).toMatchObject({ include_screenshot: true });
-
-    const overlay = await screen.findByTestId(
-      "browser-page-annotation-overlay",
-    );
-    expect(
-      overlay.querySelector(
-        '[data-testid="browser-page-annotation-box"][data-selection="true"]',
-      ),
-    ).not.toBeNull();
-    const actions = screen.getByTestId("browser-page-annotation-actions");
-    expect(within(actions).getByTestId("annotate-comment")).toHaveTextContent(
-      "Comment",
-    );
-    expect(within(actions).getByTestId("annotate-add-chat")).toHaveTextContent(
-      "Add to Chat",
-    );
-    await waitFor(() =>
       expect(
-        view.calls.some(
-          (call) =>
-            call.method === "GET" &&
-            call.path.startsWith("/api/browser/screenshots/"),
+        overlay.querySelector(
+          '[data-testid="browser-page-annotation-box"][data-selection="true"]',
         ),
-      ).toBe(true),
-    );
-
-    const panel = view.container.querySelector(
-      "[data-browser-panel]",
-    ) as HTMLElement;
-    fireEvent.keyDown(panel, { key: "c" });
-    const commentDialog = await screen.findByTestId(
-      "browser-page-annotation-comment",
-    );
-    expect(commentDialog).toHaveAttribute("role", "dialog");
-    const textarea = within(commentDialog).getByRole("textbox", {
-      name: "Comment on element",
-    });
-    await user.type(textarea, "Make this button blue");
-    await user.click(
-      within(commentDialog).getByTestId("annotate-save-comment"),
-    );
-
-    const saved = await screen.findByTestId("browser-page-annotation-saved");
-    expect(
-      within(saved).getByTestId("browser-page-annotation-box"),
-    ).toBeInTheDocument();
-    expect(
-      within(saved).getByTestId("browser-page-annotation-badge"),
-    ).toHaveTextContent("1");
-    expect(
-      within(saved).getByTestId("browser-page-annotation-note"),
-    ).toHaveTextContent("Make this button blue");
-    expect(
-      await screen.findByTestId("browser-feedback-badge"),
-    ).toHaveTextContent("Comment saved");
-    expect(annotationButton).toHaveAttribute("aria-pressed", "false");
-    expect(
-      screen.queryByTestId("browser-page-annotation-actions"),
-    ).not.toBeInTheDocument();
-
-    const stored = JSON.parse(
-      window.localStorage.getItem(
-        browserAnnotationsStorageKey("https://example.com"),
-      ) ?? "[]",
-    ) as Array<{ comment?: string; selector?: string }>;
-    expect(stored).toHaveLength(1);
-    expect(stored[0]).toMatchObject({
-      selector: "#save",
-      comment: "Make this button blue",
-    });
-
-    // A second annotation saved with Cmd/Ctrl+Enter persists alongside the first.
-    fireEvent.click(annotationButton);
-    fireEvent.click(canvas, { clientX: 120, clientY: 90 });
-    await screen.findByTestId("browser-page-annotation-actions");
-    fireEvent.keyDown(panel, { key: "c" });
-    const secondDialog = await screen.findByTestId(
-      "browser-page-annotation-comment",
-    );
-    const secondTextarea = within(secondDialog).getByRole("textbox", {
-      name: "Comment on element",
-    });
-    await user.type(secondTextarea, "Round the corners");
-    fireEvent.keyDown(secondTextarea, { key: "Enter", metaKey: true });
-    await waitFor(() =>
+      ).not.toBeNull();
+      const actions = screen.getByTestId("browser-page-annotation-actions");
+      expect(within(actions).getByTestId("annotate-comment")).toHaveTextContent(
+        "Comment",
+      );
       expect(
-        screen.getAllByTestId("browser-page-annotation-saved"),
-      ).toHaveLength(2),
-    );
-    expect(
-      screen.getAllByTestId("browser-page-annotation-note")[1],
-    ).toHaveTextContent("Round the corners");
-    expect(annotationButton).toHaveAttribute("aria-pressed", "false");
+        within(actions).getByTestId("annotate-add-chat"),
+      ).toHaveTextContent("Add to Chat");
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "GET" &&
+              call.path.startsWith("/api/browser/screenshots/"),
+          ),
+        ).toBe(true),
+      );
 
-    fireEvent.click(
-      screen.getAllByTestId("remove-annotation")[0] as HTMLElement,
-    );
-    await waitFor(() =>
+      const panel = view.container.querySelector(
+        "[data-browser-panel]",
+      ) as HTMLElement;
+      fireEvent.keyDown(panel, { key: "c" });
+      const commentDialog = await screen.findByTestId(
+        "browser-page-annotation-comment",
+      );
+      expect(commentDialog).toHaveAttribute("role", "dialog");
+      const textarea = within(commentDialog).getByRole("textbox", {
+        name: "Comment on element",
+      });
+      await user.type(textarea, "Make this button blue");
+      await user.click(
+        within(commentDialog).getByTestId("annotate-save-comment"),
+      );
+
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        threadId: string;
+        text: string;
+        annotations?: ComposerAnnotation[];
+      };
+      expect(detail.threadId).toBe("thread-1");
+      expect(detail.text).toBe("");
+      expect(detail.annotations).toHaveLength(1);
+      const annotation = detail.annotations?.[0];
+      expect(annotation).toMatchObject({
+        url: "https://example.com",
+        title: "Example",
+        tagName: "button",
+        selector: "#save",
+        sourceFile: "src/SaveButton.tsx",
+        reactComponents: ["App", "SaveButton"],
+        textSnippet: "Save",
+        comment: "Make this button blue",
+        attachment: null,
+      });
+      expect(annotation?.thumbnailDataUrl).toMatch(/^data:image\/png;base64,/);
+      expect(annotation?.rect).toEqual({
+        x: expect.any(Number),
+        y: expect.any(Number),
+        width: expect.any(Number),
+        height: expect.any(Number),
+      });
       expect(
-        screen.getAllByTestId("browser-page-annotation-saved"),
-      ).toHaveLength(1),
-    );
-    expect(
-      screen.getByTestId("browser-page-annotation-note"),
-    ).toHaveTextContent("Round the corners");
-    fireEvent.click(screen.getByTestId("remove-annotation"));
-    await waitFor(() =>
+        await screen.findByTestId("browser-feedback-badge"),
+      ).toHaveTextContent("Added to pending annotations");
+      expect(annotationButton).toHaveAttribute("aria-pressed", "false");
+      expect(
+        screen.queryByTestId("browser-page-annotation-actions"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("browser-page-annotation-comment"),
+      ).not.toBeInTheDocument();
       expect(
         screen.queryByTestId("browser-page-annotation-saved"),
-      ).not.toBeInTheDocument(),
-    );
-    expect(
-      JSON.parse(
+      ).not.toBeInTheDocument();
+      expect(
         window.localStorage.getItem(
           browserAnnotationsStorageKey("https://example.com"),
-        ) ?? "[]",
-      ),
-    ).toEqual([]);
+        ),
+      ).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("dispatches a second pending annotation with Cmd/Ctrl+Enter", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({ grabPayload: grabPayloadFixture() });
+    const view = renderPanel(host);
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      const annotationButton = screen.getByTestId("browser-page-annotation");
+      const canvas = screen.getByLabelText("Browser viewport");
+      const panel = view.container.querySelector(
+        "[data-browser-panel]",
+      ) as HTMLElement;
+
+      fireEvent.click(annotationButton);
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      await screen.findByTestId("browser-page-annotation-actions");
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "GET" &&
+              call.path.startsWith("/api/browser/screenshots/"),
+          ),
+        ).toBe(true),
+      );
+      fireEvent.keyDown(panel, { key: "c" });
+      const firstDialog = await screen.findByTestId(
+        "browser-page-annotation-comment",
+      );
+      const firstTextarea = within(firstDialog).getByRole("textbox", {
+        name: "Comment on element",
+      });
+      await user.type(firstTextarea, "First comment");
+      await user.click(
+        within(firstDialog).getByTestId("annotate-save-comment"),
+      );
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+
+      fireEvent.click(annotationButton);
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      await screen.findByTestId("browser-page-annotation-actions");
+      fireEvent.keyDown(panel, { key: "c" });
+      const secondDialog = await screen.findByTestId(
+        "browser-page-annotation-comment",
+      );
+      const secondTextarea = within(secondDialog).getByRole("textbox", {
+        name: "Comment on element",
+      });
+      await user.type(secondTextarea, "Round the corners");
+      fireEvent.keyDown(secondTextarea, { key: "Enter", metaKey: true });
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(2));
+
+      const firstDetail = listener.mock.calls[0]?.[0] as {
+        annotations?: ComposerAnnotation[];
+      };
+      const secondDetail = listener.mock.calls[1]?.[0] as {
+        annotations?: ComposerAnnotation[];
+      };
+      expect(firstDetail.annotations?.[0]?.comment).toBe("First comment");
+      expect(secondDetail.annotations?.[0]?.comment).toBe("Round the corners");
+      expect(annotationButton).toHaveAttribute("aria-pressed", "false");
+      expect(
+        screen.queryByTestId("browser-page-annotation-actions"),
+      ).not.toBeInTheDocument();
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("Add to Chat attaches the selected element context to the composer with Cmd/Ctrl+L", async () => {
@@ -5194,12 +5270,30 @@ describe("BrowserPanel", () => {
         threadId: string;
         text: string;
         attachments?: unknown[];
+        annotations?: unknown[];
+        contexts?: Array<{
+          url: string;
+          title: string;
+          formatted: string;
+          thumbnailDataUrl: string | null;
+          attachment: AttachmentInfo | null;
+        }>;
       };
       expect(detail.threadId).toBe("thread-1");
-      expect(detail.text).toContain("## Element context");
-      expect(detail.text).toContain("- Selector: `#save`");
-      expect(detail.text).toContain("SaveButton");
+      expect(detail.text).toBe("");
+      expect(detail.text).not.toContain("## Element context");
       expect(detail.attachments).toBeUndefined();
+      expect(detail.annotations).toBeUndefined();
+      expect(detail.contexts).toHaveLength(1);
+      expect(detail.contexts?.[0]).toMatchObject({
+        url: "https://example.com",
+        title: "Example",
+        formatted: '<button> "Save" · example.com',
+        attachment: null,
+      });
+      expect(detail.contexts?.[0]?.thumbnailDataUrl).toMatch(
+        /^data:image\/png;base64,/,
+      );
       expect(
         await screen.findByTestId("browser-feedback-badge"),
       ).toHaveTextContent("Attached to thread");
@@ -5259,10 +5353,285 @@ describe("BrowserPanel", () => {
         threadId: string;
         text: string;
         attachments?: AttachmentInfo[];
+        contexts?: Array<{
+          formatted: string;
+          thumbnailDataUrl: string | null;
+          attachment: AttachmentInfo | null;
+        }>;
       };
-      expect(detail.attachments).toEqual([attachment]);
-      expect(detail.text).toContain("## Element context");
-      expect(detail.text).toContain("#save");
+      expect(detail.text).toBe("");
+      expect(detail.text).not.toContain("## Element context");
+      expect(detail.attachments).toBeUndefined();
+      expect(detail.contexts).toHaveLength(1);
+      expect(detail.contexts?.[0]).toMatchObject({
+        formatted: '<button> "Save" · example.com',
+        attachment,
+      });
+      expect(detail.contexts?.[0]?.thumbnailDataUrl).toMatch(
+        /^data:image\/png;base64,/,
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("ignores Escape while a comment save is busy and finishes when the upload resolves", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture(),
+      screenshotBlob: new Blob(["png"], { type: "image/png" }),
+    });
+    let resolveUpload: (attachment: AttachmentInfo) => void = () => {};
+    const uploadAttachment = vi.fn(
+      (_threadId: string, _file: File) =>
+        new Promise<AttachmentInfo>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    const view = renderPanel(host, { onUploadAttachment: uploadAttachment });
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      const annotationButton = screen.getByTestId("browser-page-annotation");
+      fireEvent.click(annotationButton);
+      fireEvent.click(screen.getByLabelText("Browser viewport"), {
+        clientX: 120,
+        clientY: 90,
+      });
+      await screen.findByTestId("browser-page-annotation-actions");
+      const panel = view.container.querySelector(
+        "[data-browser-panel]",
+      ) as HTMLElement;
+      fireEvent.keyDown(panel, { key: "c" });
+      const commentDialog = await screen.findByTestId(
+        "browser-page-annotation-comment",
+      );
+      const textarea = within(commentDialog).getByRole("textbox", {
+        name: "Comment on element",
+      });
+      await user.type(textarea, "Delayed note");
+      await user.click(
+        within(commentDialog).getByTestId("annotate-save-comment"),
+      );
+      await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(1));
+      expect(
+        within(commentDialog).getByTestId("annotate-cancel-comment"),
+      ).toBeDisabled();
+      expect(
+        within(commentDialog).getByTestId("annotate-save-comment"),
+      ).toBeDisabled();
+
+      await act(async () => {
+        fireEvent.keyDown(panel, { key: "Escape" });
+      });
+      expect(
+        screen.getByTestId("browser-page-annotation-comment"),
+      ).toBeInTheDocument();
+      expect(annotationButton).toHaveAttribute("aria-pressed", "true");
+      expect(listener).not.toHaveBeenCalled();
+
+      resolveUpload({
+        attachment_id: "att-grab",
+        thread_id: "thread-1",
+        name: "button-screenshot.png",
+        mime_type: "image/png",
+        size_bytes: 3,
+        sha256: "b".repeat(64),
+        created_at: 1,
+      });
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-page-annotation-comment"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(annotationButton).toHaveAttribute("aria-pressed", "false");
+      const detail = listener.mock.calls[0]?.[0] as {
+        annotations?: ComposerAnnotation[];
+      };
+      expect(detail.annotations).toHaveLength(1);
+      expect(detail.annotations?.[0]?.comment).toBe("Delayed note");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("ignores element picks while Add to Chat is busy", async () => {
+    const host = createHostFixture({
+      grabPayload: grabPayloadFixture(),
+      screenshotBlob: new Blob(["png"], { type: "image/png" }),
+    });
+    let resolveUpload: (attachment: AttachmentInfo) => void = () => {};
+    const uploadAttachment = vi.fn(
+      (_threadId: string, _file: File) =>
+        new Promise<AttachmentInfo>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    const view = renderPanel(host, { onUploadAttachment: uploadAttachment });
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      const annotationButton = screen.getByTestId("browser-page-annotation");
+      fireEvent.click(annotationButton);
+      const canvas = screen.getByLabelText("Browser viewport");
+      fireEvent.click(canvas, { clientX: 120, clientY: 90 });
+      const addButton = await screen.findByTestId("annotate-add-chat");
+      fireEvent.click(addButton);
+      await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(1));
+
+      const grabCalls = () =>
+        view.calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/grab",
+        ).length;
+      const before = grabCalls();
+      fireEvent.pointerDown(canvas, {
+        clientX: 200,
+        clientY: 140,
+        button: 0,
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(grabCalls()).toBe(before);
+      expect(listener).not.toHaveBeenCalled();
+
+      resolveUpload({
+        attachment_id: "att-grab",
+        thread_id: "thread-1",
+        name: "button-screenshot.png",
+        mime_type: "image/png",
+        size_bytes: 3,
+        sha256: "b".repeat(64),
+        created_at: 1,
+      });
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-page-annotation-actions"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(annotationButton).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("edits an existing composer annotation comment from the browser overlay", async () => {
+    const host = createHostFixture();
+    const annotation = composerAnnotationFixture({
+      comment: "Original comment",
+    });
+    renderPanel(host, {
+      openUrlRequest: {
+        id: 41,
+        url: "https://example.com",
+        editAnnotation: { threadId: "thread-1", annotation },
+      },
+    });
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerAnnotationUpdate(listener);
+    try {
+      const editDialog = await screen.findByTestId(
+        "browser-page-annotation-edit",
+      );
+      expect(editDialog).toHaveAttribute("role", "dialog");
+      expect(editDialog).toHaveAttribute("aria-label", "Edit annotation");
+      expect(
+        screen.getByTestId("browser-page-annotation-edit-box"),
+      ).toBeInTheDocument();
+      const textarea = within(editDialog).getByRole("textbox", {
+        name: "Comment on element",
+      });
+      expect(textarea).toHaveValue("Original comment");
+      fireEvent.change(textarea, { target: { value: "Updated comment" } });
+      fireEvent.click(
+        within(editDialog).getByTestId("annotate-save-edit-comment"),
+      );
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener.mock.calls[0]?.[0]).toEqual({
+        threadId: "thread-1",
+        annotationId: "annotation-1",
+        comment: "Updated comment",
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-page-annotation-edit"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByTestId("browser-page-annotation-edit-box"),
+      ).not.toBeInTheDocument();
+      expect(
+        await screen.findByTestId("browser-feedback-badge"),
+      ).toHaveTextContent("Comment saved");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("dismisses the annotation edit dialog with Cancel or Escape without updating", async () => {
+    const host = createHostFixture();
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerAnnotationUpdate(listener);
+    try {
+      const first = renderPanel(host, {
+        openUrlRequest: {
+          id: 42,
+          url: "https://example.com",
+          editAnnotation: {
+            threadId: "thread-1",
+            annotation: composerAnnotationFixture({ id: "annotation-cancel" }),
+          },
+        },
+      });
+      const dialog = await screen.findByTestId("browser-page-annotation-edit");
+      fireEvent.click(
+        within(dialog).getByTestId("annotate-cancel-edit-comment"),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-page-annotation-edit"),
+        ).not.toBeInTheDocument(),
+      );
+      first.unmount();
+
+      const second = renderPanel(host, {
+        openUrlRequest: {
+          id: 43,
+          url: "https://example.com",
+          editAnnotation: {
+            threadId: "thread-1",
+            annotation: composerAnnotationFixture({ id: "annotation-escape" }),
+          },
+        },
+      });
+      await screen.findByTestId("browser-page-annotation-edit");
+      const panel = second.container.querySelector(
+        "[data-browser-panel]",
+      ) as HTMLElement;
+      fireEvent.keyDown(panel, { key: "Escape" });
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-page-annotation-edit"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(
+        screen.queryByTestId("browser-page-annotation-edit-box"),
+      ).not.toBeInTheDocument();
+      expect(listener).not.toHaveBeenCalled();
     } finally {
       unsubscribe();
     }
