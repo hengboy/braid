@@ -201,7 +201,20 @@ type ClosedBrowserTab = {
 };
 
 const MAX_CLOSED_TABS = 10;
+const MAX_CONSUMED_REQUEST_IDS = 64;
 const FEEDBACK_BADGE_TTL_MS = 1400;
+
+function withoutSessionEntry<T>(
+  record: Record<string, T>,
+  sessionId: string,
+): Record<string, T> {
+  if (!(sessionId in record)) {
+    return record;
+  }
+  const next = { ...record };
+  delete next[sessionId];
+  return next;
+}
 
 const DEFAULT_HISTORY: SessionHistoryCache = {
   canGoBack: false,
@@ -1422,10 +1435,57 @@ export function BrowserPanel({
     const closing =
       spaceSessions.find((session) => session.session_id === sessionId) ??
       browserState.sessions.find((session) => session.session_id === sessionId);
+    const sessionDownloadIds = new Set(
+      (
+        store.getState().hosts[hostId]?.browser?.downloadsBySessionId?.[
+          sessionId
+        ] ?? []
+      ).map((download) => download.download_id),
+    );
     setActionError(null);
     try {
       await browser.closeSession(sessionId);
       store.removeBrowserSession(hostId, sessionId);
+      setHistoryBySessionId((current) =>
+        withoutSessionEntry(current, sessionId),
+      );
+      setNavigationErrorsBySessionId((current) =>
+        withoutSessionEntry(current, sessionId),
+      );
+      setDismissedErrorOccurredAtBySessionId((current) =>
+        withoutSessionEntry(current, sessionId),
+      );
+      setViewportPresetBySessionId((current) =>
+        withoutSessionEntry(current, sessionId),
+      );
+      setStagedUploadsBySessionId((current) =>
+        withoutSessionEntry(current, sessionId),
+      );
+      delete lastAppliedAppearanceRef.current[sessionId];
+      delete lastAppliedSavedZoomRef.current[sessionId];
+      delete historySeqRef.current[sessionId];
+      if (lastAppliedSiteKeyRef.current?.startsWith(`${sessionId}\u0000`)) {
+        lastAppliedSiteKeyRef.current = null;
+      }
+      if (sessionDownloadIds.size > 0) {
+        setLiveDownloadIds((current) => {
+          const next = current.filter(
+            (downloadId) => !sessionDownloadIds.has(downloadId),
+          );
+          return next.length === current.length ? current : next;
+        });
+        setDismissedDownloadAtById((current) => {
+          let changed = false;
+          const next = { ...current };
+          for (const downloadId of sessionDownloadIds) {
+            if (downloadId in next) {
+              delete next[downloadId];
+              changed = true;
+            }
+          }
+          return changed ? next : current;
+        });
+      }
       if (closing && !isBlankBrowserUrl(closing.url)) {
         const entry: ClosedBrowserTab = {
           url: closing.url,
@@ -2991,6 +3051,13 @@ export function BrowserPanel({
       return;
     }
     consumedRequestIdsRef.current.add(pendingOpenRequest.id);
+    while (consumedRequestIdsRef.current.size > MAX_CONSUMED_REQUEST_IDS) {
+      const oldest = consumedRequestIdsRef.current.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      consumedRequestIdsRef.current.delete(oldest);
+    }
     onOpenUrlHandledRef.current?.(pendingOpenRequest.id);
     void enqueueOpenUrl(pendingOpenRequest.url);
   }, [

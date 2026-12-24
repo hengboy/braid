@@ -114,6 +114,52 @@ function emptyGlobalState(): HostGlobalState {
   return { approvals: [], actionApprovals: [], authRequiredThreads: [] };
 }
 
+/** Resolved approval entries retained per host, dropping oldest resolutions first. */
+export const MAX_GLOBAL_APPROVAL_HISTORY = 200;
+
+/**
+ * Keeps every pending approval plus the newest resolved entries up to `limit`.
+ * Resolutions are moved to the newest position before capping, so the oldest
+ * resolved entries are dropped by resolution order.
+ */
+function capApprovalHistory<T extends { status: string }>(
+  items: T[],
+  limit: number,
+): T[] {
+  let resolved = 0;
+  for (const item of items) {
+    if (item.status !== "pending") {
+      resolved += 1;
+    }
+  }
+  if (resolved <= limit) {
+    return items;
+  }
+  let drop = resolved - limit;
+  const next: T[] = [];
+  for (const item of items) {
+    if (item.status !== "pending" && drop > 0) {
+      drop -= 1;
+      continue;
+    }
+    next.push(item);
+  }
+  return next;
+}
+
+/** Upserts one approval, moving a resolved approval to the newest position. */
+function upsertApprovalHistory<
+  T extends { approval_id: string; status: string },
+>(items: T[], incoming: T, resolved: boolean): T[] {
+  const base = resolved
+    ? items.filter((item) => item.approval_id !== incoming.approval_id)
+    : items;
+  return capApprovalHistory(
+    upsertById(base, incoming, (item) => item.approval_id),
+    MAX_GLOBAL_APPROVAL_HISTORY,
+  );
+}
+
 /**
  * Immediate connection attempts made when a registry change replaces a peer's
  * connection. The discarded client also discards its backoff schedule, so the
@@ -572,8 +618,14 @@ export class HostManager {
     snapshot: GlobalSubscribeResult,
   ): void {
     this.globals.set(hostId, {
-      approvals: [...snapshot.pending_approvals],
-      actionApprovals: [...snapshot.pending_action_approvals],
+      approvals: capApprovalHistory(
+        [...snapshot.pending_approvals],
+        MAX_GLOBAL_APPROVAL_HISTORY,
+      ),
+      actionApprovals: capApprovalHistory(
+        [...snapshot.pending_action_approvals],
+        MAX_GLOBAL_APPROVAL_HISTORY,
+      ),
       authRequiredThreads: [...snapshot.auth_required_threads],
     });
   }
@@ -794,19 +846,31 @@ export class HostManager {
     }
     switch (event.type) {
       case "approval_requested":
-      case "approval_resolved":
-        global.approvals = upsertById(
+        global.approvals = upsertApprovalHistory(
           global.approvals,
           event.approval,
-          (approval) => approval.approval_id,
+          false,
+        );
+        break;
+      case "approval_resolved":
+        global.approvals = upsertApprovalHistory(
+          global.approvals,
+          event.approval,
+          true,
         );
         break;
       case "action_approval_requested":
-      case "action_approval_resolved":
-        global.actionApprovals = upsertById(
+        global.actionApprovals = upsertApprovalHistory(
           global.actionApprovals,
           event.approval,
-          (approval) => approval.approval_id,
+          false,
+        );
+        break;
+      case "action_approval_resolved":
+        global.actionApprovals = upsertApprovalHistory(
+          global.actionApprovals,
+          event.approval,
+          true,
         );
         break;
       case "auth_required":

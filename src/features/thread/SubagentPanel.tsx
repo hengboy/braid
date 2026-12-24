@@ -1,3 +1,4 @@
+import { MAX_SUBAGENT_ITEMS_PER_RUN } from "@braid/client-runtime";
 import type {
   Approval,
   ApprovalDecision,
@@ -69,6 +70,8 @@ export type SubagentPanelProps = {
   onCommand?: (command: Record<string, unknown>) => unknown;
   /** Reads the authoritative item history and applies it to the client store. */
   onLoadHistory?: (threadId: string, subagentId: string) => Promise<unknown>;
+  /** Whether an authoritative history read already established completeness. */
+  historyComplete?: boolean;
   /** Reads a blob the host spilled a long child item into. */
   onGetBlob?: (sha256: string) => Promise<Blob>;
   /** Optional launch prompt fallback extracted from the parent launcher tool call. */
@@ -108,21 +111,32 @@ const ENDED_STATUSES: ReadonlySet<SubagentSummary["status"]> = new Set([
 /**
  * Whether the items already in the store are authoritative for the run. A
  * stream delta can arrive before the pane opens, so a partially applied list
- * still needs the history read; only a list that reaches the run's own sequence
- * and item count skips it.
+ * still needs the history read unless an authoritative history read marked the
+ * run complete. Without that marker, the highest sequence must reach the run's
+ * last sequence and the list must reach the expected row count, where expected
+ * count is `item_count` bounded by the client's per-run cap so a client-capped
+ * list is accepted while a genuinely partial list below either threshold is not.
  */
 function isFullyLoaded(
   run: SubagentSummary | undefined,
   items: SubagentItem[],
+  historyComplete: boolean,
 ): boolean {
-  if (!run || run.last_sequence <= 0 || items.length < run.item_count) {
+  if (!run || run.last_sequence <= 0) {
+    return false;
+  }
+  if (historyComplete) {
+    return true;
+  }
+  if (items.length === 0) {
     return false;
   }
   const highest = items.reduce(
     (sequence, item) => Math.max(sequence, item.sequence),
     0,
   );
-  return highest >= run.last_sequence;
+  const requiredCount = Math.min(run.item_count, MAX_SUBAGENT_ITEMS_PER_RUN);
+  return highest >= run.last_sequence && items.length >= requiredCount;
 }
 
 function readPromptFromHistoryResult(value: unknown): string | null {
@@ -322,6 +336,7 @@ export function SubagentPanel({
   embedded = false,
   onCommand,
   onLoadHistory,
+  historyComplete = false,
   onGetBlob,
   promptFallback,
   workspace,
@@ -337,7 +352,7 @@ export function SubagentPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingQuestionContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const satisfied = isFullyLoaded(run, items);
+  const satisfied = isFullyLoaded(run, items, historyComplete);
   const [loadedFor, setLoadedFor] = useState<string | null>(
     satisfied ? subagentId : null,
   );
@@ -347,6 +362,18 @@ export function SubagentPanel({
   const [draft, setDraft] = useState("");
   const [steerSending, setSteerSending] = useState(false);
   const [steerError, setSteerError] = useState<string | null>(null);
+  const previousHistoryCompleteRef = useRef(historyComplete);
+
+  // Losing authoritative completion while this run is open (for example an
+  // advanced cursor or reset snapshot) must re-run the history read instead of
+  // trusting the previously loaded list.
+  useEffect(() => {
+    const wasComplete = previousHistoryCompleteRef.current;
+    previousHistoryCompleteRef.current = historyComplete;
+    if (wasComplete && !historyComplete) {
+      setLoadedFor((current) => (current === subagentId ? null : current));
+    }
+  }, [historyComplete, subagentId]);
 
   // Fetch once per selected child unless the store already holds its complete
   // authoritative history, then reuse whatever it has.
@@ -354,7 +381,7 @@ export function SubagentPanel({
     if (loadedFor === subagentId) {
       return;
     }
-    if (isFullyLoaded(run, items)) {
+    if (isFullyLoaded(run, items, historyComplete)) {
       setLoadedFor(subagentId);
       return;
     }

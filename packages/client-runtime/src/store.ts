@@ -345,6 +345,8 @@ export type HostState = {
   backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
   /** Ordered child evidence items, keyed by subagent id. */
   subagentItemsByRun: Record<string, SubagentItem[]>;
+  /** Runs whose authoritative history read established completeness. */
+  subagentHistoryCompleteByRun: Record<string, true>;
   /** Collaborative child runs attached to a thread, newest last. */
   collabRunsByThread: Record<string, CollabRunSummary[]>;
   /** Ordered trace items of each collaborative child run, keyed by run id. */
@@ -463,11 +465,15 @@ export type BraidStoreApi = StoreApi<BraidState> & {
   ): Promise<void>;
   /** Applies a committed reorder result, keeping queue positions dense. */
   applyQueueReorder(hostId: HostId, result: QueueReorderResult): void;
-  /** Merges one authoritative child history read into its thread slice. */
+  /**
+   * Merges one authoritative child history read into its thread slice. A full
+   * read marks the run's history complete unless `complete` is false.
+   */
   applySubagentHistory(
     hostId: HostId,
     threadId: string,
     result: SubagentHistoryResult,
+    options?: { complete?: boolean },
   ): void;
   /** Merges one paginated collaborative trace read into its run slice. */
   applyCollabHistory(hostId: HostId, result: CollabRunHistoryResult): void;
@@ -602,6 +608,10 @@ export const HOT_TAIL_WINDOW_BYTES = 64 * 1024;
 export const RECENT_THREAD_CACHE_LIMIT = 12;
 /** Turns requested per older-history page. */
 export const OLDER_TURNS_PAGE_SIZE = 80;
+/** Maximum child evidence items retained per subagent run, keeping the newest tail. */
+export const MAX_SUBAGENT_ITEMS_PER_RUN = 2000;
+/** Maximum live-created thread ids remembered per host for HTTP list merges. */
+export const MAX_LIVE_CREATED_THREADS = 500;
 
 /** Keeps the newest `limit` UTF-16 code units, never splitting a surrogate pair. */
 function tailWindow(value: string, limit: number): string {
@@ -1236,6 +1246,7 @@ function emptyHostState(): HostState {
     subagentRunsByThread: {},
     backgroundTasksByThread: {},
     subagentItemsByRun: {},
+    subagentHistoryCompleteByRun: {},
     collabRunsByThread: {},
     collabItemsByRun: {},
     collabPolicyByThread: {},
@@ -1263,6 +1274,7 @@ const UNKNOWN_HOST_STATE: HostState = (() => {
   delete legacy.subagentRunsByThread;
   delete legacy.backgroundTasksByThread;
   delete legacy.subagentItemsByRun;
+  delete legacy.subagentHistoryCompleteByRun;
   return legacy as HostState;
 })();
 
@@ -1365,8 +1377,12 @@ function withoutThread(host: HostState, threadId: string): HostState {
   const archivedThreads = { ...host.archivedThreads };
   delete archivedThreads[threadId];
   const items = { ...host.subagentItemsByRun };
+  const historyComplete = {
+    ...(host.subagentHistoryCompleteByRun ?? {}),
+  };
   for (const run of host.subagentRunsByThread[threadId] ?? []) {
     delete items[run.subagent_id];
+    delete historyComplete[run.subagent_id];
   }
   const collabItems = { ...(host.collabItemsByRun ?? {}) };
   for (const run of host.collabRunsByThread?.[threadId] ?? []) {
@@ -1388,6 +1404,7 @@ function withoutThread(host: HostState, threadId: string): HostState {
     subagentRunsByThread: omit(host.subagentRunsByThread),
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
+    subagentHistoryCompleteByRun: historyComplete,
     collabRunsByThread: omit(host.collabRunsByThread ?? {}),
     collabItemsByRun: collabItems,
     collabPolicyByThread: omit(host.collabPolicyByThread ?? {}),
@@ -1436,8 +1453,12 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     return host;
   }
   const items = { ...host.subagentItemsByRun };
+  const historyComplete = {
+    ...(host.subagentHistoryCompleteByRun ?? {}),
+  };
   for (const run of host.subagentRunsByThread[threadId] ?? []) {
     delete items[run.subagent_id];
+    delete historyComplete[run.subagent_id];
   }
   const collabItems = { ...(host.collabItemsByRun ?? {}) };
   for (const run of host.collabRunsByThread?.[threadId] ?? []) {
@@ -1460,6 +1481,7 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     subagentRunsByThread: omit(host.subagentRunsByThread),
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
+    subagentHistoryCompleteByRun: historyComplete,
     collabRunsByThread: omit(host.collabRunsByThread ?? {}),
     collabItemsByRun: collabItems,
     collabPolicyByThread: omit(host.collabPolicyByThread ?? {}),
@@ -1737,6 +1759,25 @@ function mergeSubagentItems(
   );
 }
 
+function capSubagentItems(items: SubagentItem[]): SubagentItem[] {
+  return items.length > MAX_SUBAGENT_ITEMS_PER_RUN
+    ? items.slice(items.length - MAX_SUBAGENT_ITEMS_PER_RUN)
+    : items;
+}
+
+function withoutSubagentHistoryComplete(
+  host: HostState,
+  subagentId: string,
+): HostState {
+  const current = host.subagentHistoryCompleteByRun ?? {};
+  if (!(subagentId in current)) {
+    return host;
+  }
+  const next = { ...current };
+  delete next[subagentId];
+  return { ...host, subagentHistoryCompleteByRun: next };
+}
+
 function withSubagentItem(
   host: HostState,
   subagentId: string,
@@ -1765,7 +1806,7 @@ function withSubagentItem(
     ...host,
     subagentItemsByRun: {
       ...host.subagentItemsByRun,
-      [subagentId]: nextItems,
+      [subagentId]: capSubagentItems(nextItems),
     },
   };
 }
@@ -1778,20 +1819,38 @@ function withSubagentSnapshot(
   host: HostState,
   threadId: string,
   runs: SubagentSummary[],
+  reset = false,
 ): HostState {
   const key = normalizeThreadKey(threadId);
   const previous = host.subagentRunsByThread[key] ?? [];
+  const previousById = new Map(previous.map((run) => [run.subagent_id, run]));
   const keep = new Set(runs.map((run) => run.subagent_id));
   const items = { ...host.subagentItemsByRun };
+  const historyComplete = {
+    ...(host.subagentHistoryCompleteByRun ?? {}),
+  };
   for (const run of previous) {
     if (!keep.has(run.subagent_id)) {
       delete items[run.subagent_id];
+      delete historyComplete[run.subagent_id];
+    }
+  }
+  for (const run of runs) {
+    const before = previousById.get(run.subagent_id);
+    if (
+      reset ||
+      !before ||
+      before.last_sequence !== run.last_sequence ||
+      before.item_count !== run.item_count
+    ) {
+      delete historyComplete[run.subagent_id];
     }
   }
   return {
     ...host,
     subagentRunsByThread: { ...host.subagentRunsByThread, [key]: runs },
     subagentItemsByRun: items,
+    subagentHistoryCompleteByRun: historyComplete,
   };
 }
 
@@ -3072,7 +3131,13 @@ function reduceEvent(
       event.run.thread_id,
       subagentSummaryOf(event.run),
     );
-    return appendHotSubagentItem(withSummary, event.run);
+    // A reopened run or a new round needs a fresh authoritative history read,
+    // so the completion marker does not carry over.
+    const withCleared = withoutSubagentHistoryComplete(
+      withSummary,
+      event.run.subagent_id,
+    );
+    return appendHotSubagentItem(withCleared, event.run);
   }
   if (event.type === "subagent_delta") {
     return withSubagentItem(host, event.subagent_id, event.item);
@@ -3483,6 +3548,7 @@ function reduceSnapshot(
     next,
     threadId,
     snapshot.subagents ?? [],
+    reset,
   );
   const withCollabRuns = withCollabSnapshot(
     withSubagents,
@@ -3661,10 +3727,12 @@ export function createBraidStore(): BraidStoreApi {
       return;
     }
     const liveCreated: string[] = [];
+    const deletedThreads: string[] = [];
     const resyncThreads: string[] = [];
     const seenResync = new Set<string>();
     const changed = updateHost(hostId, (initialHost) => {
       liveCreated.length = 0;
+      deletedThreads.length = 0;
       resyncThreads.length = 0;
       seenResync.clear();
       let draft: HostState | null = null;
@@ -3710,6 +3778,8 @@ export function createBraidStore(): BraidStoreApi {
         const { event } = envelope;
         if (event.type === "thread_created") {
           liveCreated.push(normalizeThreadKey(event.thread.thread_id));
+        } else if (event.type === "thread_deleted") {
+          deletedThreads.push(normalizeThreadKey(event.thread_id));
         } else if (event.type === "thread_resync_required") {
           const threadId = event.thread_id;
           if (!seenResync.has(threadId)) {
@@ -3776,7 +3846,24 @@ export function createBraidStore(): BraidStoreApi {
     if (liveCreated.length > 0) {
       const created = createdLive(hostId);
       for (const threadId of liveCreated) {
+        // Re-insert so the Set order tracks recency and eviction drops the oldest.
+        created.delete(threadId);
         created.add(threadId);
+      }
+      while (created.size > MAX_LIVE_CREATED_THREADS) {
+        const oldest = created.values().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        created.delete(oldest);
+      }
+    }
+    if (deletedThreads.length > 0) {
+      const created = liveCreatedThreads.get(hostId);
+      if (created) {
+        for (const threadId of deletedThreads) {
+          created.delete(threadId);
+        }
       }
     }
     for (const threadId of resyncThreads) {
@@ -4066,7 +4153,8 @@ export function createBraidStore(): BraidStoreApi {
         withQueueOrder(host, threadId, result.queued_turns),
       );
     },
-    applySubagentHistory(hostId, threadId, result) {
+    applySubagentHistory(hostId, threadId, result, options) {
+      const complete = options?.complete !== false;
       updateHost(hostId, (host) => {
         const key = normalizeThreadKey(threadId);
         const existing = (host.subagentRunsByThread[key] ?? []).find(
@@ -4077,14 +4165,26 @@ export function createBraidStore(): BraidStoreApi {
         // read contributes evidence only and never rewrites that metadata.
         const summary = existing ?? incoming;
         const withRun = withSubagentSummary(host, threadId, summary);
-        return {
+        const withItems: HostState = {
           ...withRun,
           subagentItemsByRun: {
             ...withRun.subagentItemsByRun,
-            [result.run.subagent_id]: mergeSubagentItems(
-              withRun.subagentItemsByRun[result.run.subagent_id] ?? [],
-              result.items,
+            [result.run.subagent_id]: capSubagentItems(
+              mergeSubagentItems(
+                withRun.subagentItemsByRun[result.run.subagent_id] ?? [],
+                result.items,
+              ),
             ),
+          },
+        };
+        if (!complete) {
+          return withItems;
+        }
+        return {
+          ...withItems,
+          subagentHistoryCompleteByRun: {
+            ...(withItems.subagentHistoryCompleteByRun ?? {}),
+            [result.run.subagent_id]: true,
           },
         };
       });
@@ -4134,29 +4234,69 @@ export function createBraidStore(): BraidStoreApi {
     },
     removeBrowserSession(hostId, sessionId) {
       updateHost(hostId, (host) => {
-        if (
-          !host.browser.sessions.some((item) => item.session_id === sessionId)
-        ) {
+        const browser = host.browser;
+        const hasSession = browser.sessions.some(
+          (item) => item.session_id === sessionId,
+        );
+        const hasMapEntry =
+          sessionId in browser.leasesBySessionId ||
+          sessionId in browser.agentCursorBySessionId ||
+          sessionId in browser.promptsBySessionId ||
+          sessionId in browser.downloadsBySessionId ||
+          sessionId in browser.auditBySessionId ||
+          sessionId in browser.networkBySessionId;
+        const hasSubagent = Object.values(browser.subagentsById).some(
+          (run) => run.session_id === sessionId,
+        );
+        const hasApproval = Object.values(browser.approvalsById).some(
+          (approval) => approval.session_id === sessionId,
+        );
+        if (!hasSession && !hasMapEntry && !hasSubagent && !hasApproval) {
           return null;
         }
-        const leasesBySessionId = { ...host.browser.leasesBySessionId };
-        delete leasesBySessionId[sessionId];
-        const agentCursorBySessionId = {
-          ...host.browser.agentCursorBySessionId,
+        const omitSession = <T>(
+          record: Record<string, T>,
+        ): Record<string, T> => {
+          if (!(sessionId in record)) {
+            return record;
+          }
+          const next = { ...record };
+          delete next[sessionId];
+          return next;
         };
-        delete agentCursorBySessionId[sessionId];
-        const promptsBySessionId = { ...host.browser.promptsBySessionId };
-        delete promptsBySessionId[sessionId];
+        const subagentsById = { ...browser.subagentsById };
+        const subagentStepsByRunId = { ...browser.subagentStepsByRunId };
+        for (const run of Object.values(browser.subagentsById)) {
+          if (run.session_id !== sessionId) {
+            continue;
+          }
+          delete subagentsById[run.run_id];
+          delete subagentStepsByRunId[run.run_id];
+        }
+        const approvals = Object.entries(browser.approvalsById);
+        const keptApprovals = approvals.filter(
+          ([, approval]) => approval.session_id !== sessionId,
+        );
+        const approvalsById =
+          keptApprovals.length === approvals.length
+            ? browser.approvalsById
+            : Object.fromEntries(keptApprovals);
         return {
           ...host,
           browser: {
-            ...host.browser,
-            sessions: host.browser.sessions.filter(
+            ...browser,
+            sessions: browser.sessions.filter(
               (item) => item.session_id !== sessionId,
             ),
-            leasesBySessionId,
-            agentCursorBySessionId,
-            promptsBySessionId,
+            leasesBySessionId: omitSession(browser.leasesBySessionId),
+            agentCursorBySessionId: omitSession(browser.agentCursorBySessionId),
+            promptsBySessionId: omitSession(browser.promptsBySessionId),
+            downloadsBySessionId: omitSession(browser.downloadsBySessionId),
+            auditBySessionId: omitSession(browser.auditBySessionId),
+            networkBySessionId: omitSession(browser.networkBySessionId),
+            subagentsById,
+            subagentStepsByRunId,
+            approvalsById,
           },
         };
       });

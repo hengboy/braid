@@ -4522,6 +4522,102 @@ describe("BrowserPanel", () => {
     );
   });
 
+  it("clears per-session local state when closing a session tab", async () => {
+    const user = userEvent.setup();
+    const sessionError: BrowserNavigationError = {
+      kind: "connection_refused",
+      url: "https://docs.example.com/fail",
+      error_code: "ERR_CONNECTION_REFUSED",
+      message: "Connection refused",
+      can_proceed_unsafe: false,
+      auto_retry_eligible: false,
+      challenge_id: null,
+      occurred_at: 2001,
+    };
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          session_id: "session-1",
+          thread_id: "thread-1",
+          title: "Primary Tab",
+          url: "https://primary.example.com",
+        }),
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Docs Tab",
+          url: "https://docs.example.com/start",
+        }),
+      ],
+      navigateError: (url) =>
+        url === "https://docs.example.com/fail" ? sessionError : null,
+    });
+    const view = renderPanel(host, { focusSessionId: "session-2" });
+    const address = await screen.findByRole("textbox", { name: "Address bar" });
+    await waitFor(() =>
+      expect(address).toHaveValue("https://docs.example.com/start"),
+    );
+    await user.clear(address);
+    await user.type(address, "https://docs.example.com/fail{Enter}");
+
+    const overlay = await screen.findByTestId("browser-error-overlay");
+    await user.click(
+      within(overlay).getByRole("button", { name: "Dismiss error" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-error-overlay")).toBeNull(),
+    );
+
+    const docsTab = screen.getByRole("tab", { name: "Navigated" });
+    fireEvent.mouseDown(docsTab, { button: 1 });
+    await waitFor(() =>
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "DELETE" &&
+            call.path === "/api/browser/sessions/session-2",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "Navigated" })).toBeNull(),
+    );
+
+    act(() => {
+      view.store.upsertBrowserSession(
+        HOST_ID,
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Docs Tab",
+          url: "https://docs.example.com/clean",
+        }),
+      );
+    });
+    const revivedTab = await screen.findByRole("tab", { name: "Docs Tab" });
+    await user.click(revivedTab);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-2"),
+    );
+    expect(screen.queryByTestId("browser-error-overlay")).toBeNull();
+
+    act(() => {
+      view.store.upsertBrowserSession(
+        HOST_ID,
+        sessionFixture({
+          session_id: "session-2",
+          thread_id: "thread-1",
+          title: "Docs Tab",
+          url: "https://docs.example.com/fail",
+          last_error: sessionError,
+        }),
+      );
+    });
+    expect(await screen.findByTestId("browser-error-overlay")).toBeVisible();
+  });
+
   it("triggers Hard Reload with ignore_cache=true from context menu and Cmd+Shift+R", async () => {
     const user = userEvent.setup();
     const host = createHostFixture();

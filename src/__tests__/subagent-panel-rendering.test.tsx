@@ -1,3 +1,4 @@
+import { MAX_SUBAGENT_ITEMS_PER_RUN } from "@braid/client-runtime";
 import type { SubagentItem, SubagentSummary } from "@braid/protocol-ts";
 import {
   act,
@@ -543,6 +544,174 @@ describe("subagent panel rendering", () => {
     });
     await waitFor(() => expect(textarea).toBeEnabled());
     await waitFor(() => expect(textarea).toHaveValue(""));
+  });
+
+  it("reads history for a sparse retained tail without a completion marker", async () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ item_count: 300, last_sequence: 300 })}
+        items={[
+          item({
+            item_id: "retained-299",
+            ordinal: 298,
+            sequence: 299,
+            kind: "reasoning",
+            text: "kept older item",
+          }),
+          item({
+            item_id: "retained-300",
+            ordinal: 299,
+            sequence: 300,
+            text: "kept newest item",
+          }),
+        ]}
+        approvals={[]}
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+    await waitFor(() => expect(onLoadHistory).toHaveBeenCalledTimes(1));
+    expect(onLoadHistory).toHaveBeenCalledWith(THREAD_ID, SUBAGENT_ID);
+  });
+
+  it("treats authoritative tail-pruned history marked complete as loaded", () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    const items = Array.from({ length: 256 }, (_, index) => {
+      const sequence = 45 + index;
+      return item({
+        item_id: `kept-${sequence}`,
+        ordinal: sequence - 1,
+        sequence,
+        kind: "reasoning",
+        text: `kept item ${sequence}`,
+      });
+    });
+    const { container } = render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ item_count: 300, last_sequence: 300 })}
+        items={items}
+        approvals={[]}
+        historyComplete
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+    expect(onLoadHistory).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("kept item 45");
+  });
+
+  it("refetches when completion is cleared for an open panel after the cursor advances", async () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    const retained = [
+      item({
+        item_id: "kept-299",
+        ordinal: 298,
+        sequence: 299,
+        kind: "reasoning",
+        text: "kept older item",
+      }),
+      item({
+        item_id: "kept-300",
+        ordinal: 299,
+        sequence: 300,
+        text: "kept newest item",
+      }),
+    ];
+    const tree = (lastSequence: number, historyComplete: boolean) => (
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({
+          item_count: lastSequence,
+          last_sequence: lastSequence,
+        })}
+        items={retained}
+        approvals={[]}
+        historyComplete={historyComplete}
+        onLoadHistory={onLoadHistory}
+      />
+    );
+    const { rerender } = render(tree(300, true));
+    expect(onLoadHistory).not.toHaveBeenCalled();
+
+    rerender(tree(301, false));
+    await waitFor(() => expect(onLoadHistory).toHaveBeenCalledTimes(1));
+    expect(onLoadHistory).toHaveBeenCalledWith(THREAD_ID, SUBAGENT_ID);
+  });
+
+  it("reads history for a partial list even when its newest item reaches the run sequence", async () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ item_count: 50, last_sequence: 50 })}
+        items={[
+          item({
+            item_id: "partial-50",
+            ordinal: 49,
+            sequence: 50,
+            text: "only the newest item",
+          }),
+        ]}
+        approvals={[]}
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+    await waitFor(() => expect(onLoadHistory).toHaveBeenCalledTimes(1));
+    expect(onLoadHistory).toHaveBeenCalledWith(THREAD_ID, SUBAGENT_ID);
+  });
+
+  it("treats a client-capped tail history as loaded", () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    const items = Array.from(
+      { length: MAX_SUBAGENT_ITEMS_PER_RUN },
+      (_, index) =>
+        item({
+          item_id: `capped-${index}`,
+          ordinal: 3000 + index,
+          sequence: 3001 + index,
+          kind: "user",
+          text: `capped item ${index}`,
+        }),
+    );
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ item_count: 5000, last_sequence: 5000 })}
+        items={items}
+        approvals={[]}
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+    expect(onLoadHistory).not.toHaveBeenCalled();
+  });
+
+  it("still reads history when the newest item precedes the run sequence", async () => {
+    const onLoadHistory = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SubagentPanel
+        threadId={THREAD_ID}
+        subagentId={SUBAGENT_ID}
+        run={run({ item_count: 50, last_sequence: 50 })}
+        items={[
+          item({
+            item_id: "partial-40",
+            ordinal: 39,
+            sequence: 40,
+            text: "partial item",
+          }),
+        ]}
+        approvals={[]}
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+    await waitFor(() => expect(onLoadHistory).toHaveBeenCalledTimes(1));
+    expect(onLoadHistory).toHaveBeenCalledWith(THREAD_ID, SUBAGENT_ID);
   });
 
   it("retranslates the child-history fallback error on a language switch without reloading", async () => {

@@ -359,3 +359,43 @@ export function removeTabsToRight(
     activeTabId: stillPresent ? current.activeTabId : tabId,
   };
 }
+
+/**
+ * Bounds the in-memory scope map, keeping the active/target scope newest while
+ * dropping the oldest scopes and oldest tabs within every scope. A surviving
+ * scope always keeps an active tab id that exists in its bounded tab list.
+ */
+export function boundScopedTabs(
+  scopes: Record<string, ScopedTabState>,
+  keepKey: string,
+  maxScopes: number,
+  maxTabsPerScope: number,
+): Record<string, ScopedTabState> {
+  const entries = Object.entries(scopes);
+  const keepIndex = entries.findIndex(([key]) => key === keepKey);
+  if (keepIndex !== -1 && keepIndex !== entries.length - 1) {
+    const [kept] = entries.splice(keepIndex, 1);
+    if (kept) {
+      entries.push(kept);
+    }
+  }
+  const boundedEntries =
+    entries.length > maxScopes
+      ? entries.slice(entries.length - maxScopes)
+      : entries;
+  const bounded: Record<string, ScopedTabState> = {};
+  for (const [key, state] of boundedEntries) {
+    const tabs =
+      state.tabs.length > maxTabsPerScope
+        ? state.tabs.slice(state.tabs.length - maxTabsPerScope)
+        : state.tabs;
+    const activeTabId = tabs.some((tab) => tab.id === state.activeTabId)
+      ? state.activeTabId
+      : (tabs[tabs.length - 1]?.id ?? null);
+    bounded[key] =
+      tabs === state.tabs && activeTabId === state.activeTabId
+        ? state
+        : { tabs, activeTabId };
+  }
+  return bounded;
+}

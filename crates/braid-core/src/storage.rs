@@ -169,8 +169,16 @@ const STREAMING_EVENT_MAX_AGE_DAYS: u64 = 7;
 /// The host may override this through [`Storage::maintenance_with_event_retention_days`]; `0`
 /// disables this retention tier while leaving the streaming-noise cleanup enabled.
 pub const DEFAULT_EVENTS_RETENTION_DAYS: u64 = 30;
-/// Rows one maintenance pass may prune, bounding the single-writer transaction.
+/// Rows one batched prune call may delete, bounding its single-writer transaction. Maintenance
+/// drains up to [`MAINTENANCE_PRUNE_MAX_ROUNDS`] batches per retention tier; the direct methods
+/// remain single batch.
 const EVENT_PRUNE_LIMIT: i64 = 5_000;
+/// Batches one maintenance pass may drain per retention tier, bounding its total writer time.
+const MAINTENANCE_PRUNE_MAX_ROUNDS: usize = 4;
+/// Newest reasoning items retained per terminal subagent run.
+pub const SUBAGENT_REASONING_ITEM_CAP: i64 = 256;
+/// Reasoning rows one batched subagent-item prune may delete.
+pub const SUBAGENT_ITEM_PRUNE_LIMIT: i64 = 5_000;
 
 /// Configuration of a [`Storage`] instance.
 #[derive(Clone, Debug)]
@@ -245,6 +253,8 @@ pub struct MaintenanceReport {
     pub streaming_events_purged: u64,
     /// Number of other historical non-activity events deleted from idle threads.
     pub events_purged: u64,
+    /// Number of oldest reasoning items deleted from terminal subagent runs beyond the cap.
+    pub subagent_items_purged: u64,
 }
 
 /// A persisted checkpoint snapshot, including whether it is a turn or pre-rollback baseline.
@@ -952,10 +962,34 @@ impl Storage {
         self.wal_checkpoint_passive().await?;
         let now_ms = crate::now_ms();
         let receipts_purged = self.purge_expired_receipts(now_ms).await?;
-        let streaming_events_purged = self
-            .prune_old_streaming_events(now_ms, STREAMING_EVENT_MAX_AGE_DAYS)
-            .await?;
-        let events_purged = self.prune_old_events(now_ms, events_retention_days).await?;
+        let mut streaming_events_purged = 0u64;
+        for _ in 0..MAINTENANCE_PRUNE_MAX_ROUNDS {
+            let purged = self
+                .prune_old_streaming_events(now_ms, STREAMING_EVENT_MAX_AGE_DAYS)
+                .await?;
+            streaming_events_purged += purged;
+            if purged < EVENT_PRUNE_LIMIT as u64 {
+                break;
+            }
+        }
+        let mut events_purged = 0u64;
+        for _ in 0..MAINTENANCE_PRUNE_MAX_ROUNDS {
+            let purged = self.prune_old_events(now_ms, events_retention_days).await?;
+            events_purged += purged;
+            if purged < EVENT_PRUNE_LIMIT as u64 {
+                break;
+            }
+        }
+        let mut subagent_items_purged = 0u64;
+        for _ in 0..MAINTENANCE_PRUNE_MAX_ROUNDS {
+            let purged = self
+                .prune_old_subagent_reasoning(SUBAGENT_REASONING_ITEM_CAP)
+                .await?;
+            subagent_items_purged += purged;
+            if purged < SUBAGENT_ITEM_PRUNE_LIMIT as u64 {
+                break;
+            }
+        }
         let attachments_purged = self.purge_orphan_attachments(now_ms).await?;
         let blobs_purged = self.purge_unreferenced_blobs().await?;
         let temp_files_purged = self
@@ -969,6 +1003,7 @@ impl Storage {
             temp_files_purged,
             streaming_events_purged,
             events_purged,
+            subagent_items_purged,
         })
     }
 
@@ -1029,6 +1064,45 @@ impl Storage {
             cutoff,
         )
         .await
+    }
+
+    /// Delete the oldest reasoning items beyond `reasoning_item_cap` of terminal subagent runs.
+    ///
+    /// Only `kind = 'reasoning'` rows of `completed`, `failed` or `cancelled` runs are collectable;
+    /// active runs and `tool`, `message` and `user` items are never touched. One call deletes at
+    /// most [`SUBAGENT_ITEM_PRUNE_LIMIT`] rows. Passing a cap of `0` disables this cleanup.
+    pub async fn prune_old_subagent_reasoning(
+        &self,
+        reasoning_item_cap: i64,
+    ) -> Result<u64, CoreError> {
+        if reasoning_item_cap <= 0 {
+            return Ok(0);
+        }
+        let mut transaction = self.begin_write().await?;
+        let rows = sqlx::query(
+            "DELETE FROM proj_subagent_items WHERE item_id IN (\
+                 SELECT item_id FROM (\
+                     SELECT i.item_id AS item_id, \
+                            ROW_NUMBER() OVER (\
+                                PARTITION BY i.subagent_id \
+                                ORDER BY i.ordinal DESC, i.sequence DESC, i.item_id DESC\
+                            ) AS rank \
+                     FROM proj_subagent_items i \
+                     JOIN proj_subagents s ON s.subagent_id = i.subagent_id \
+                     WHERE i.kind = 'reasoning' \
+                       AND s.status IN ('completed', 'failed', 'cancelled')\
+                 ) \
+                 WHERE rank > ? \
+                 ORDER BY item_id \
+                 LIMIT ?\
+             ) RETURNING item_id",
+        )
+        .bind(reasoning_item_cap)
+        .bind(SUBAGENT_ITEM_PRUNE_LIMIT)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(rows.len() as u64)
     }
 
     /// Run one batched event deletion and advance the durable retention floor atomically.

@@ -291,7 +291,8 @@ impl BrowserSubagentManager {
             .await?;
         for step in &mut steps {
             if step.console_errors.is_none() {
-                step.console_errors = service.subagent_step_console_errors(&step.step_id);
+                step.console_errors =
+                    service.subagent_step_console_errors(&run.session_id, &step.step_id);
             }
         }
         Ok(BrowserSubagentDetailResponse { run, steps })
@@ -1185,7 +1186,7 @@ async fn record_step(
         duration_ms,
     };
     if let Some(errors) = &step.console_errors {
-        service.set_subagent_step_console_errors(&step.step_id, errors.clone());
+        service.set_subagent_step_console_errors(&run.session_id, &step.step_id, errors.clone());
     }
     service
         .storage()

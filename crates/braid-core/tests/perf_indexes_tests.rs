@@ -116,6 +116,53 @@ async fn insert_event_with_seq(
         .expect("insert event");
 }
 
+async fn insert_subagent_run(
+    storage: &Storage,
+    subagent_id: &str,
+    thread_id: &str,
+    status: &str,
+    item_count: i64,
+    last_sequence: i64,
+) {
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_subagents \
+             (subagent_id, thread_id, parent_turn_id, provider, model, title, prompt, status, \
+              started_at, capabilities_json, item_count, last_sequence) \
+             VALUES ({}, {}, NULL, 'opencode', 'gpt-5', 'Explore', 'Inspect', {}, 1, '{{}}', {item_count}, {last_sequence})",
+            sql_text(subagent_id),
+            sql_text(thread_id),
+            sql_text(status),
+        ))
+        .await
+        .expect("insert subagent run");
+}
+
+async fn insert_subagent_item(
+    storage: &Storage,
+    item_id: &str,
+    subagent_id: &str,
+    ordinal: i64,
+    kind: &str,
+    blob_sha256: Option<&str>,
+) {
+    let blob = blob_sha256
+        .map(sql_text)
+        .unwrap_or_else(|| "NULL".to_string());
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_subagent_items \
+             (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, blob_sha256, \
+              created_at) \
+             VALUES ({}, {}, {ordinal}, {ordinal}, {}, 'evidence', 0, {blob}, 1)",
+            sql_text(item_id),
+            sql_text(subagent_id),
+            sql_text(kind),
+        ))
+        .await
+        .expect("insert subagent item");
+}
+
 fn resync_payload(thread_id: &str) -> String {
     serde_json::to_string(&ServerEvent::ThreadResyncRequired {
         thread_id: thread_id.to_owned(),
@@ -544,4 +591,221 @@ async fn stale_cursor_replay_truncated_after_pruning_and_across_reopen() {
         .await
         .expect("replay after reopen");
     assert!(truncated_after_reopen);
+}
+
+#[tokio::test]
+async fn maintenance_drains_historical_events_across_batches() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let (project_id, workspace_id) = seed_project(&storage).await;
+    seed_thread(&storage, &project_id, &workspace_id, "bulk", "idle", 0).await;
+
+    storage
+        .execute_write(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5005) \
+             INSERT INTO events (event_id, stream_id, event_type, payload_json, created_at) \
+             SELECT 'bulk-' || x, 'thread:bulk', 'turn_completed', '{}', 1 FROM cnt",
+        )
+        .await
+        .expect("seed bulk events");
+
+    let report = storage
+        .maintenance_with_event_retention_days(30)
+        .await
+        .expect("maintenance");
+    assert_eq!(
+        report.events_purged, 5_005,
+        "one maintenance pass drains the batch limit and the next bounded round"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT COUNT(*) FROM events")
+            .await
+            .expect("event count"),
+        0,
+        "bounded rounds drain every old historical event"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_prunes_old_terminal_subagent_reasoning_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let (project_id, workspace_id) = seed_project(&storage).await;
+    seed_thread(&storage, &project_id, &workspace_id, "subagents", "idle", 0).await;
+
+    insert_subagent_run(&storage, "sa-terminal", "subagents", "completed", 303, 303).await;
+    insert_subagent_run(&storage, "sa-active", "subagents", "working", 300, 300).await;
+
+    for (subagent_id, count) in [("sa-terminal", 300), ("sa-active", 300)] {
+        storage
+            .execute_write(&format!(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {count}) \
+                 INSERT INTO proj_subagent_items \
+                 (item_id, subagent_id, ordinal, sequence, kind, text, text_truncated, \
+                  blob_sha256, created_at) \
+                 SELECT '{subagent_id}-reasoning-' || x, '{subagent_id}', x, x, 'reasoning', \
+                        'thought ' || x, 0, NULL, 1 FROM cnt",
+            ))
+            .await
+            .expect("seed reasoning items");
+    }
+    insert_subagent_item(
+        &storage,
+        "terminal-tool",
+        "sa-terminal",
+        301,
+        "tool",
+        Some("sha-tool"),
+    )
+    .await;
+    insert_subagent_item(
+        &storage,
+        "terminal-message",
+        "sa-terminal",
+        302,
+        "message",
+        None,
+    )
+    .await;
+    insert_subagent_item(&storage, "terminal-user", "sa-terminal", 303, "user", None).await;
+
+    let report = storage
+        .maintenance_with_event_retention_days(30)
+        .await
+        .expect("maintenance");
+    assert_eq!(
+        report.subagent_items_purged, 44,
+        "only the 44 oldest reasoning items of the terminal run are pruned"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_subagent_items \
+                 WHERE subagent_id = 'sa-terminal' AND kind = 'reasoning'"
+            )
+            .await
+            .expect("terminal reasoning count"),
+        256,
+        "the newest 256 reasoning items survive"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT MIN(ordinal) FROM proj_subagent_items \
+                 WHERE subagent_id = 'sa-terminal' AND kind = 'reasoning'"
+            )
+            .await
+            .expect("oldest kept ordinal"),
+        45,
+        "the oldest reasoning items are the ones deleted"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT MAX(ordinal) FROM proj_subagent_items \
+                 WHERE subagent_id = 'sa-terminal' AND kind = 'reasoning'"
+            )
+            .await
+            .expect("newest kept ordinal"),
+        300
+    );
+    for kind in ["tool", "message", "user"] {
+        assert_eq!(
+            storage
+                .read_scalar_i64(&format!(
+                    "SELECT COUNT(*) FROM proj_subagent_items \
+                     WHERE subagent_id = 'sa-terminal' AND kind = '{kind}'"
+                ))
+                .await
+                .expect("preserved item count"),
+            1,
+            "{kind} items are never pruned"
+        );
+    }
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_subagent_items \
+                 WHERE item_id = 'terminal-tool' AND blob_sha256 = 'sha-tool'"
+            )
+            .await
+            .expect("tool blob reference"),
+        1,
+        "tool blob references survive pruning"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM proj_subagent_items \
+                 WHERE subagent_id = 'sa-active' AND kind = 'reasoning'"
+            )
+            .await
+            .expect("active reasoning count"),
+        300,
+        "active runs are never pruned"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT item_count FROM proj_subagents WHERE subagent_id = 'sa-terminal'"
+            )
+            .await
+            .expect("terminal item count"),
+        303,
+        "item_count is the ordinal high-water mark and stays unchanged after pruning"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT last_sequence FROM proj_subagents WHERE subagent_id = 'sa-terminal'"
+            )
+            .await
+            .expect("terminal last sequence"),
+        303,
+        "pruning must not move the terminal run cursor"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT item_count FROM proj_subagents WHERE subagent_id = 'sa-active'"
+            )
+            .await
+            .expect("active item count"),
+        300,
+        "active run item_count stays unchanged"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT last_sequence FROM proj_subagents WHERE subagent_id = 'sa-active'"
+            )
+            .await
+            .expect("active last sequence"),
+        300,
+        "active run last_sequence stays unchanged"
+    );
+    // Tail-pruned terminal history keeps its ordinal high-water marks; the client-side
+    // history-completion marker distinguishes pruned history from a partial live list.
+    let retained = storage
+        .list_subagent_items("sa-terminal", None)
+        .await
+        .expect("list retained subagent items");
+    assert_eq!(retained.len(), 259);
+    assert!(
+        retained.windows(2).all(|pair| {
+            (pair[0].ordinal, pair[0].sequence) < (pair[1].ordinal, pair[1].sequence)
+        })
+    );
+    assert_eq!(retained.first().map(|item| item.ordinal), Some(45));
+    assert_eq!(retained.last().map(|item| item.ordinal), Some(303));
+
+    let second = storage
+        .maintenance_with_event_retention_days(30)
+        .await
+        .expect("second maintenance");
+    assert_eq!(
+        second.subagent_items_purged, 0,
+        "subagent reasoning pruning is idempotent"
+    );
 }

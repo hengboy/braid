@@ -13,7 +13,11 @@ import type {
   ThreadStatus,
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { HostManager, type HostManagerOptions } from "../src/host-manager";
+import {
+  HostManager,
+  type HostManagerOptions,
+  MAX_GLOBAL_APPROVAL_HISTORY,
+} from "../src/host-manager";
 import type { FetchLike, MakeSocket } from "../src/index";
 
 type SentFrame = {
@@ -1240,6 +1244,142 @@ describe("HostManager refresh, cleanup and cross-host routing", () => {
         .authRequiredThreads()
         .filter((item) => item.hostId === "remote-1"),
     ).toEqual([]);
+  });
+
+  it("global_approval_history_keeps_pending_and_bounds_resolved_entries", async () => {
+    const h = createHarness({ platformMode: "desktop" });
+    await h.start();
+    const socket = h.socketFor("remote-1");
+    expect(socket).toBeDefined();
+    const pending = pendingApproval("ap-pending", "t-pending");
+    const pendingAction = pendingActionApproval("act-pending", "ws-pending");
+    let seq = 0;
+    const deliver = (event: ServerEvent): void => {
+      seq += 1;
+      socket?.deliverEvent(seq, "global", event);
+    };
+    deliver({ type: "approval_requested", approval: pending });
+    deliver({
+      type: "action_approval_requested",
+      approval: pendingAction,
+      workspace_id: pendingAction.workspace_id,
+    });
+    const overflow = 20;
+    for (
+      let index = 0;
+      index < MAX_GLOBAL_APPROVAL_HISTORY + overflow;
+      index += 1
+    ) {
+      const approval = pendingApproval(`ap-${index}`, `t-${index}`);
+      deliver({ type: "approval_requested", approval });
+      deliver({
+        type: "approval_resolved",
+        approval: { ...approval, status: "approved" },
+      });
+      const action = pendingActionApproval(`act-${index}`, "ws-bounded");
+      deliver({
+        type: "action_approval_requested",
+        approval: action,
+        workspace_id: action.workspace_id,
+      });
+      deliver({
+        type: "action_approval_resolved",
+        approval: { ...action, status: "allowed_once" },
+        workspace_id: action.workspace_id,
+      });
+    }
+    await settle();
+
+    expect(h.manager.totalPendingApprovals()).toBe(2);
+    expect(h.manager.pendingApprovals()).toEqual(
+      expect.arrayContaining([{ hostId: "remote-1", approval: pending }]),
+    );
+    expect(
+      h.manager
+        .pendingActionApprovals()
+        .some((item) => item.approval.approval_id === "act-pending"),
+    ).toBe(true);
+
+    type GlobalsView = {
+      globals: Map<
+        string,
+        {
+          approvals: Approval[];
+          actionApprovals: ActionApproval[];
+        }
+      >;
+    };
+    const global = (h.manager as unknown as GlobalsView).globals.get(
+      "remote-1",
+    );
+    expect(global?.approvals).toHaveLength(MAX_GLOBAL_APPROVAL_HISTORY + 1);
+    expect(global?.actionApprovals).toHaveLength(
+      MAX_GLOBAL_APPROVAL_HISTORY + 1,
+    );
+    expect(global?.approvals.some((item) => item.approval_id === "ap-0")).toBe(
+      false,
+    );
+    expect(
+      global?.approvals.some(
+        (item) =>
+          item.approval_id ===
+          `ap-${MAX_GLOBAL_APPROVAL_HISTORY + overflow - 1}`,
+      ),
+    ).toBe(true);
+    expect(
+      global?.actionApprovals.some((item) => item.approval_id === "act-0"),
+    ).toBe(false);
+  });
+
+  it("global_approval_history_drops_oldest_resolution_not_oldest_request", async () => {
+    const h = createHarness({ platformMode: "desktop" });
+    await h.start();
+    const socket = h.socketFor("remote-1");
+    expect(socket).toBeDefined();
+    let seq = 0;
+    const deliver = (event: ServerEvent): void => {
+      seq += 1;
+      socket?.deliverEvent(seq, "global", event);
+    };
+    const ids = Array.from(
+      { length: MAX_GLOBAL_APPROVAL_HISTORY },
+      (_, index) => `ap-${index}`,
+    );
+    for (const id of ids) {
+      deliver({
+        type: "approval_requested",
+        approval: pendingApproval(id, `t-${id}`),
+      });
+    }
+    const extra = pendingApproval("ap-extra", "t-extra");
+    deliver({ type: "approval_requested", approval: extra });
+    // Resolve the newest request first so it is the oldest resolution and the
+    // one the bounded history must drop.
+    deliver({
+      type: "approval_resolved",
+      approval: { ...extra, status: "approved" },
+    });
+    for (const id of ids) {
+      deliver({
+        type: "approval_resolved",
+        approval: { ...pendingApproval(id, `t-${id}`), status: "approved" },
+      });
+    }
+    await settle();
+
+    type GlobalsView = {
+      globals: Map<string, { approvals: Approval[] }>;
+    };
+    const global = (h.manager as unknown as GlobalsView).globals.get(
+      "remote-1",
+    );
+    expect(global?.approvals).toHaveLength(MAX_GLOBAL_APPROVAL_HISTORY);
+    expect(
+      global?.approvals.some((item) => item.approval_id === "ap-extra"),
+    ).toBe(false);
+    expect(global?.approvals.some((item) => item.approval_id === "ap-0")).toBe(
+      true,
+    );
   });
 
   it("ac009_host_manager_respond_helpers_route_exact_payloads_to_the_target_host", async () => {

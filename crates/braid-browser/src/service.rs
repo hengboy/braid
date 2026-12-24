@@ -2,7 +2,7 @@
 
 use braid_core::sync::MutexRecovery;
 use braid_core::sync::RwLockRecovery;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -133,9 +133,60 @@ struct LocalServersCacheEntry {
 
 #[derive(Debug, Clone, Default)]
 struct DownloadRuntimeMeta {
+    session_id: String,
     total_bytes: Option<u64>,
     received_bytes: Option<u64>,
     guid: Option<String>,
+}
+
+/// Maximum number of subagent step console-error records kept in memory.
+const MAX_SUBAGENT_STEP_CONSOLE_ERRORS: usize = 512;
+
+struct SubagentStepConsoleErrorEntry {
+    session_id: String,
+    errors: Vec<String>,
+}
+
+#[derive(Default)]
+struct SubagentStepConsoleErrorCache {
+    entries: HashMap<String, SubagentStepConsoleErrorEntry>,
+    order: VecDeque<String>,
+}
+
+impl SubagentStepConsoleErrorCache {
+    fn insert(&mut self, session_id: &str, step_id: &str, errors: Vec<String>) {
+        if self.entries.contains_key(step_id) {
+            self.order.retain(|existing| existing != step_id);
+        }
+        self.entries.insert(
+            step_id.to_owned(),
+            SubagentStepConsoleErrorEntry {
+                session_id: session_id.to_owned(),
+                errors,
+            },
+        );
+        self.order.push_back(step_id.to_owned());
+        while self.entries.len() > MAX_SUBAGENT_STEP_CONSOLE_ERRORS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn get(&self, session_id: &str, step_id: &str) -> Option<Vec<String>> {
+        self.entries
+            .get(step_id)
+            .filter(|entry| entry.session_id == session_id)
+            .map(|entry| entry.errors.clone())
+    }
+
+    fn prune_session(&mut self, session_id: &str) {
+        self.entries
+            .retain(|_, entry| entry.session_id != session_id);
+        let entries = &self.entries;
+        self.order.retain(|step_id| entries.contains_key(step_id));
+    }
 }
 
 fn apply_download_meta(
@@ -209,7 +260,7 @@ pub struct BrowserService {
     audio_playing_sessions: std::sync::Mutex<HashSet<String>>,
     unsaved_edit_sessions: std::sync::Mutex<HashSet<String>>,
     devtools_sessions: std::sync::Mutex<HashSet<String>>,
-    subagent_step_console_errors: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    subagent_step_console_errors: std::sync::Mutex<SubagentStepConsoleErrorCache>,
 }
 
 impl BrowserService {
@@ -272,6 +323,7 @@ impl BrowserService {
                                 download_meta_events.lock_or_recover().insert(
                                     download.download_id.clone(),
                                     DownloadRuntimeMeta {
+                                        session_id: download.session_id.clone(),
                                         total_bytes: download.total_bytes,
                                         received_bytes: download.received_bytes,
                                         guid: download.guid.clone(),
@@ -397,7 +449,9 @@ impl BrowserService {
             audio_playing_sessions: std::sync::Mutex::new(HashSet::new()),
             unsaved_edit_sessions: std::sync::Mutex::new(HashSet::new()),
             devtools_sessions: std::sync::Mutex::new(HashSet::new()),
-            subagent_step_console_errors: std::sync::Mutex::new(HashMap::new()),
+            subagent_step_console_errors: std::sync::Mutex::new(
+                SubagentStepConsoleErrorCache::default(),
+            ),
         }
     }
 
@@ -1047,21 +1101,29 @@ impl BrowserService {
     }
 
     /// Remember console errors observed for one subagent step in this process.
-    pub(crate) fn set_subagent_step_console_errors(&self, step_id: &str, errors: Vec<String>) {
+    pub(crate) fn set_subagent_step_console_errors(
+        &self,
+        session_id: &str,
+        step_id: &str,
+        errors: Vec<String>,
+    ) {
         if errors.is_empty() {
             return;
         }
         self.subagent_step_console_errors
             .lock_or_recover()
-            .insert(step_id.to_owned(), errors);
+            .insert(session_id, step_id, errors);
     }
 
-    /// Recover console errors recorded for one subagent step.
-    pub(crate) fn subagent_step_console_errors(&self, step_id: &str) -> Option<Vec<String>> {
+    /// Recover console errors recorded for one subagent step of a session.
+    pub(crate) fn subagent_step_console_errors(
+        &self,
+        session_id: &str,
+        step_id: &str,
+    ) -> Option<Vec<String>> {
         self.subagent_step_console_errors
             .lock_or_recover()
-            .get(step_id)
-            .cloned()
+            .get(session_id, step_id)
     }
 
     /// Mark whether DevTools is currently attached to a session.
@@ -1237,6 +1299,12 @@ impl BrowserService {
         self.clear_session_allowlist(session_id);
         self.discarded_sessions.lock_or_recover().remove(session_id);
         self.pending_prompts.lock_or_recover().remove(session_id);
+        self.download_meta
+            .lock_or_recover()
+            .retain(|_, meta| meta.session_id != session_id);
+        self.subagent_step_console_errors
+            .lock_or_recover()
+            .prune_session(session_id);
         for set in [
             &self.audio_playing_sessions,
             &self.unsaved_edit_sessions,
@@ -3630,6 +3698,7 @@ async fn handle_download_event(
                 meta.insert(
                     download_id.clone(),
                     DownloadRuntimeMeta {
+                        session_id: session_id.clone(),
                         total_bytes,
                         received_bytes: Some(0),
                         guid: Some(guid.clone()),
@@ -3672,14 +3741,17 @@ async fn handle_download_event(
         }
         DownloadEvent::DownloadProgress {
             download_id,
+            session_id,
             guid,
             received_bytes,
             total_bytes,
-            ..
         } => {
             {
                 let mut meta = download_meta.lock_or_recover();
                 let entry = meta.entry(download_id.clone()).or_default();
+                if entry.session_id.is_empty() {
+                    entry.session_id = session_id;
+                }
                 entry.received_bytes = Some(received_bytes);
                 if total_bytes.is_some() {
                     entry.total_bytes = total_bytes;
@@ -3702,15 +3774,18 @@ async fn handle_download_event(
         }
         DownloadEvent::DownloadCompleted {
             download_id,
+            session_id,
             guid,
             sandbox_path,
             byte_size,
             total_bytes,
-            ..
         } => {
             {
                 let mut meta = download_meta.lock_or_recover();
                 let entry = meta.entry(download_id.clone()).or_default();
+                if entry.session_id.is_empty() {
+                    entry.session_id = session_id;
+                }
                 entry.received_bytes = Some(byte_size);
                 if total_bytes.is_some() {
                     entry.total_bytes = total_bytes;
@@ -3739,11 +3814,19 @@ async fn handle_download_event(
             }
         }
         DownloadEvent::DownloadCanceled {
-            download_id, guid, ..
+            download_id,
+            session_id,
+            guid,
         } => {
-            if !guid.is_empty() {
+            {
                 let mut meta = download_meta.lock_or_recover();
-                meta.entry(download_id.clone()).or_default().guid = Some(guid);
+                let entry = meta.entry(download_id.clone()).or_default();
+                if entry.session_id.is_empty() {
+                    entry.session_id = session_id;
+                }
+                if !guid.is_empty() {
+                    entry.guid = Some(guid);
+                }
             }
             if let Ok(Some(mut download)) = storage.get_browser_download(&download_id).await
                 && !matches!(
@@ -3764,4 +3847,45 @@ fn platform_supports_native_window() -> bool {
     !(cfg!(target_os = "linux")
         && std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_console_error_cache_prunes_session_and_caps_recent_entries() {
+        let mut cache = SubagentStepConsoleErrorCache::default();
+        cache.insert("session-a", "step-a", vec!["error".to_owned()]);
+        cache.insert("session-b", "step-b", vec!["error".to_owned()]);
+        assert_eq!(
+            cache.get("session-a", "step-a"),
+            Some(vec!["error".to_owned()])
+        );
+        assert_eq!(cache.get("session-b", "step-a"), None);
+
+        cache.prune_session("session-a");
+        assert_eq!(cache.get("session-a", "step-a"), None);
+        assert_eq!(
+            cache.get("session-b", "step-b"),
+            Some(vec!["error".to_owned()])
+        );
+
+        for index in 0..=MAX_SUBAGENT_STEP_CONSOLE_ERRORS {
+            cache.insert(
+                "session-b",
+                &format!("step-{index}"),
+                vec!["error".to_owned()],
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_SUBAGENT_STEP_CONSOLE_ERRORS);
+        assert_eq!(cache.order.len(), MAX_SUBAGENT_STEP_CONSOLE_ERRORS);
+        assert_eq!(cache.get("session-b", "step-b"), None);
+        assert_eq!(cache.get("session-b", "step-0"), None);
+        let newest = format!("step-{MAX_SUBAGENT_STEP_CONSOLE_ERRORS}");
+        assert_eq!(
+            cache.get("session-b", &newest),
+            Some(vec!["error".to_owned()])
+        );
+    }
 }

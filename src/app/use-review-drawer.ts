@@ -16,6 +16,7 @@ import {
   attachmentTabId,
   backgroundTaskTabId,
   blobTabId,
+  boundScopedTabs,
   collabDiffTabId,
   collabTabId,
   diffTabId,
@@ -704,9 +705,19 @@ export function useReviewDrawer(input: {
           }
           const copy = { ...previous };
           delete copy[scopeKey];
-          return copy;
+          return boundScopedTabs(
+            copy,
+            scopeKey,
+            MAX_WORKBENCH_TAB_SCOPES,
+            MAX_WORKBENCH_TABS_PER_SCOPE,
+          );
         }
-        return { ...previous, [scopeKey]: next };
+        return boundScopedTabs(
+          { ...previous, [scopeKey]: next },
+          scopeKey,
+          MAX_WORKBENCH_TAB_SCOPES,
+          MAX_WORKBENCH_TABS_PER_SCOPE,
+        );
       });
     },
     [scopeKey],
@@ -871,9 +882,19 @@ export function useReviewDrawer(input: {
           }
           const copy = { ...previous };
           delete copy[targetKey];
-          return copy;
+          return boundScopedTabs(
+            copy,
+            targetKey,
+            MAX_WORKBENCH_TAB_SCOPES,
+            MAX_WORKBENCH_TABS_PER_SCOPE,
+          );
         }
-        return { ...previous, [targetKey]: next };
+        return boundScopedTabs(
+          { ...previous, [targetKey]: next },
+          targetKey,
+          MAX_WORKBENCH_TAB_SCOPES,
+          MAX_WORKBENCH_TABS_PER_SCOPE,
+        );
       });
     },
     [hostKey, scopeKey],

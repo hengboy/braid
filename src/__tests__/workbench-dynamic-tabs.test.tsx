@@ -21,6 +21,7 @@ import type { ReviewClient } from "../features/review/DiffViewer";
 import {
   attachmentTabId,
   blobTabId,
+  boundScopedTabs,
   diffTabId,
   EMPTY_TAB_STATE,
   filesTabId,
@@ -358,6 +359,63 @@ describe("dynamic workbench tab state machine", () => {
     const solo = keepOnlyTab(trimmed, ids[0]);
     expect(solo.tabs.map((t) => t.id)).toEqual([ids[0]]);
     expect(solo.activeTabId).toBe(ids[0]);
+  });
+
+  it("bounds runtime scopes and tabs while keeping the target scope and a valid active tab", () => {
+    const scopes: Record<string, ScopedTabState> = {};
+    for (let index = 0; index < MAX_WORKBENCH_TAB_SCOPES + 2; index += 1) {
+      const key = `thread:local:scope-${index}`;
+      scopes[key] = {
+        tabs: [
+          {
+            id: fileTabId("workspace", `ws-${index}`, "a.ts"),
+            kind: "file",
+            scope: "workspace",
+            scopeId: `ws-${index}`,
+            path: "a.ts",
+            title: "a.ts",
+          },
+        ],
+        activeTabId: fileTabId("workspace", `ws-${index}`, "a.ts"),
+      };
+    }
+    const keepKey = "thread:local:scope-1";
+    const bounded = boundScopedTabs(
+      scopes,
+      keepKey,
+      MAX_WORKBENCH_TAB_SCOPES,
+      MAX_WORKBENCH_TABS_PER_SCOPE,
+    );
+    const keys = Object.keys(bounded);
+    expect(keys).toHaveLength(MAX_WORKBENCH_TAB_SCOPES);
+    expect(keys[keys.length - 1]).toBe(keepKey);
+    expect(keys).not.toContain("thread:local:scope-0");
+    expect(keys).toContain(
+      `thread:local:scope-${MAX_WORKBENCH_TAB_SCOPES + 1}`,
+    );
+
+    const manyTabs = Array.from(
+      { length: MAX_WORKBENCH_TABS_PER_SCOPE + 3 },
+      (_, index) => ({
+        id: fileTabId("workspace", "ws-1", `file-${index}.ts`),
+        kind: "file" as const,
+        scope: "workspace" as const,
+        scopeId: "ws-1",
+        path: `file-${index}.ts`,
+        title: `file-${index}.ts`,
+      }),
+    );
+    const tabBounded = boundScopedTabs(
+      {
+        [keepKey]: { tabs: manyTabs, activeTabId: manyTabs[0].id },
+      },
+      keepKey,
+      MAX_WORKBENCH_TAB_SCOPES,
+      MAX_WORKBENCH_TABS_PER_SCOPE,
+    )[keepKey];
+    expect(tabBounded?.tabs).toHaveLength(MAX_WORKBENCH_TABS_PER_SCOPE);
+    expect(tabBounded?.tabs[0]?.id).toBe(manyTabs[3].id);
+    expect(tabBounded?.activeTabId).toBe(manyTabs[manyTabs.length - 1].id);
   });
 });
 
@@ -1690,6 +1748,64 @@ describe("dynamic multi-tab right workbench integration", () => {
         tabs[totalTabs - MAX_WORKBENCH_TABS_PER_SCOPE].id,
       );
       expect(stored?.activeTabId).toBe(tabs[totalTabs - 1].id);
+    });
+  });
+
+  it("bounds open tabs in memory when opening a new tab on a full scope", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+    setupFilesClient(client);
+    seedThread(client, {}, { turns: [persistedTurn()] });
+    const scope = `thread:${client.hostId}:thread-1`;
+    const tabs = Array.from(
+      { length: MAX_WORKBENCH_TABS_PER_SCOPE },
+      (_, index) => ({
+        id: fileTabId("workspace", "ws-1", `file-${index}.ts`),
+        kind: "file" as const,
+        scope: "workspace" as const,
+        scopeId: "ws-1",
+        path: `file-${index}.ts`,
+        title: `file-${index}.ts`,
+      }),
+    );
+    localStorage.setItem(
+      WORKBENCH_TABS_STORAGE_KEY,
+      JSON.stringify({
+        [scope]: { tabs, activeTabId: tabs[tabs.length - 1].id },
+      }),
+    );
+
+    renderApp(client);
+    await openThread("Auth refactor");
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(panel).getAllByRole("tab")).toHaveLength(
+      MAX_WORKBENCH_TABS_PER_SCOPE,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Files" }));
+    await waitFor(() =>
+      expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(within(panel).getAllByRole("tab")).toHaveLength(
+      MAX_WORKBENCH_TABS_PER_SCOPE,
+    );
+    expect(within(panel).queryByRole("tab", { name: "file-0.ts" })).toBeNull();
+    expect(
+      within(panel).getByRole("tab", { name: "file-1.ts" }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      const stored = storedScopes()[scope];
+      expect(stored?.tabs).toHaveLength(MAX_WORKBENCH_TABS_PER_SCOPE);
+      expect(stored?.tabs[0]?.id).toBe(tabs[1]?.id);
+      expect(stored?.activeTabId).toBe(filesTabId("workspace", "ws-1"));
     });
   });
 

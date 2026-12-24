@@ -4,6 +4,15 @@ import type {
   Activity,
   Approval,
   BackgroundTaskSummary,
+  BrowserAction,
+  BrowserApproval,
+  BrowserDownload,
+  BrowserHostFacts,
+  BrowserPagePrompt,
+  BrowserSession,
+  BrowserSubagentRun,
+  BrowserSubagentStep,
+  ControlLease,
   EventEnvelope,
   FileSearchResponse,
   HostDescriptor,
@@ -44,6 +53,8 @@ import { parseShortcut, serializeShortcut } from "../src/shortcuts";
 import {
   type BraidStoreApi,
   createBraidStore,
+  MAX_LIVE_CREATED_THREADS,
+  MAX_SUBAGENT_ITEMS_PER_RUN,
   OLDER_TURNS_PAGE_SIZE,
   RECENT_THREAD_CACHE_LIMIT,
 } from "../src/store";
@@ -1386,6 +1397,27 @@ describe("client runtime", () => {
     expect(hostState(store)?.threads.map((t) => t.thread_id)).toEqual([
       "t-fresh",
     ]);
+  });
+
+  it("store_bounds_live_created_thread_markers_to_newest_cap", () => {
+    const store = createBraidStore();
+    const envelopes: EventEnvelope[] = [];
+    for (let index = 1; index <= MAX_LIVE_CREATED_THREADS + 1; index += 1) {
+      envelopes.push(
+        envelope(0, `t-${index}`, {
+          type: "thread_created",
+          thread: thread(`t-${index}`),
+        }),
+      );
+    }
+    store.applyEvents("hostA", envelopes);
+    setThreads(store, "hostA", "p1", [thread("t-http")]);
+    const threadIds =
+      hostState(store)?.threads.map((item) => item.thread_id) ?? [];
+    expect(threadIds).not.toContain("t-1");
+    expect(threadIds).toContain("t-2");
+    expect(threadIds).toContain(`t-${MAX_LIVE_CREATED_THREADS + 1}`);
+    expect(threadIds).toContain("t-http");
   });
 
   it("store_reduces_tool_progress_activity_and_checkpoint", () => {
@@ -5523,12 +5555,14 @@ type SubagentStoreApi = BraidStoreApi & {
     hostId: string,
     threadId: string,
     result: SubagentHistoryResult,
+    options?: { complete?: boolean },
   ) => void;
 };
 
 type SubagentHostState = {
   subagentRunsByThread?: Record<string, SubagentSummary[]>;
   subagentItemsByRun?: Record<string, SubagentItem[]>;
+  subagentHistoryCompleteByRun?: Record<string, true>;
   turnsByThread: Record<string, Turn[]>;
   queuedTurns: Record<string, Turn[]>;
   approvalsByThread: Record<string, Approval[]>;
@@ -5548,13 +5582,14 @@ function applySubagentHistory(
   hostId: string,
   threadId: string,
   result: SubagentHistoryResult,
+  options?: { complete?: boolean },
 ): void {
   const extended = store as SubagentStoreApi;
   expect(
     typeof extended.applySubagentHistory,
     "store.applySubagentHistory",
   ).toBe("function");
-  extended.applySubagentHistory?.(hostId, threadId, result);
+  extended.applySubagentHistory?.(hostId, threadId, result, options);
 }
 
 /** Parent slices a child history read must never disturb. */
@@ -5728,6 +5763,7 @@ describe("subagent projection and history", () => {
     expect(
       projected.subagentItemsByRun?.["sa-1"]?.map((item) => item.ordinal),
     ).toEqual([1, 2, 3]);
+    expect(projected.subagentHistoryCompleteByRun?.["sa-1"]).toBe(true);
 
     // The reconnect snapshot already carried sequence 2; its replay must not
     // append a second copy of the same text item.
@@ -5768,6 +5804,223 @@ describe("subagent projection and history", () => {
         (item) => item.sequence,
       ),
     ).toEqual([1, 2, 3, 4]);
+  });
+
+  it("subagent_item_cap_trims_oldest_and_keeps_newest_tail", () => {
+    const store = createBraidStore();
+    const overflow = MAX_SUBAGENT_ITEMS_PER_RUN + 5;
+    const items = Array.from({ length: overflow }, (_, index) =>
+      subagentItem(index + 1, {
+        kind: index % 3 === 0 ? "tool" : "message",
+      }),
+    );
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({ item_count: overflow, last_sequence: overflow }),
+      items,
+    });
+    const capped =
+      asSubagentHost(store, "hostA").subagentItemsByRun?.["sa-1"] ?? [];
+    expect(capped).toHaveLength(MAX_SUBAGENT_ITEMS_PER_RUN);
+    expect(capped[0]?.sequence).toBe(6);
+    expect(capped.at(-1)?.sequence).toBe(overflow);
+
+    store.applyEvent(
+      "hostA",
+      subagentEvent(10, "thread-1", {
+        type: "subagent_delta",
+        thread_id: "thread-1",
+        subagent_id: "sa-1",
+        item: subagentItem(overflow + 1),
+      }),
+    );
+    const after =
+      asSubagentHost(store, "hostA").subagentItemsByRun?.["sa-1"] ?? [];
+    expect(after).toHaveLength(MAX_SUBAGENT_ITEMS_PER_RUN);
+    expect(after[0]?.sequence).toBe(7);
+    expect(after.at(-1)?.sequence).toBe(overflow + 1);
+  });
+
+  it("subagent_history_completion_marker_survives_reruns_until_a_new_round_or_run_removal", () => {
+    const store = createBraidStore();
+    const snapshot = (subagents: SubagentSummary[]) =>
+      store.applySnapshot("hostA", "thread-1", {
+        thread: thread("thread-1"),
+        turns: [turn("turn-1", "thread-1")],
+        queued_turns: [],
+        approvals: [],
+        action_approvals: [],
+        attachments: [],
+        committed_seq: 1,
+        hot: null,
+        subagents,
+      });
+    snapshot([
+      subagentSummary({ subagent_id: "sa-1", item_count: 1, last_sequence: 1 }),
+      subagentSummary({ subagent_id: "sa-2", item_count: 1, last_sequence: 1 }),
+    ]);
+    const complete = () =>
+      asSubagentHost(store, "hostA").subagentHistoryCompleteByRun;
+
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({
+        subagent_id: "sa-1",
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      items: [subagentItem(1)],
+    });
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({
+        subagent_id: "sa-2",
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      items: [subagentItem(1)],
+    });
+    expect(complete()).toEqual({ "sa-1": true, "sa-2": true });
+
+    // Re-applying the same run's history keeps the marker stable.
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({
+        subagent_id: "sa-1",
+        item_count: 2,
+        last_sequence: 2,
+      }),
+      items: [subagentItem(1), subagentItem(2)],
+    });
+    expect(complete()).toEqual({ "sa-1": true, "sa-2": true });
+
+    // A live reopen/new round clears only that run's completion marker.
+    store.applyEvent(
+      "hostA",
+      subagentEvent(5, "thread-1", {
+        type: "subagent_started",
+        run: subagentRun({
+          subagent_id: "sa-1",
+          item_count: 1,
+          last_sequence: 1,
+        }),
+      }),
+    );
+    expect(complete()).toEqual({ "sa-2": true });
+
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({
+        subagent_id: "sa-1",
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      items: [subagentItem(1)],
+    });
+    expect(complete()).toEqual({ "sa-1": true, "sa-2": true });
+
+    // A snapshot that drops a run also drops its marker while keeping the
+    // marker of the run it still lists with the same cursor.
+    snapshot([
+      subagentSummary({ subagent_id: "sa-1", item_count: 1, last_sequence: 1 }),
+    ]);
+    expect(complete()).toEqual({ "sa-1": true });
+
+    // Deleting the thread clears the remaining marker.
+    store.applyEvent(
+      "hostA",
+      envelope(9, "thread-1", {
+        type: "thread_deleted",
+        thread_id: "thread-1",
+      } as unknown as ServerEvent),
+    );
+    expect(complete()).toEqual({});
+  });
+
+  it("subagent_history_completion_marker_is_cleared_by_cursor_advance_reset_and_incomplete_reads", () => {
+    const store = createBraidStore();
+    const snapshot = (
+      subagents: SubagentSummary[],
+      extra: Partial<ThreadSubscribeResult> = {},
+      options?: { reset?: boolean },
+    ) =>
+      store.applySnapshot(
+        "hostA",
+        "thread-1",
+        {
+          thread: thread("thread-1"),
+          turns: [turn("turn-1", "thread-1")],
+          queued_turns: [],
+          approvals: [],
+          action_approvals: [],
+          attachments: [],
+          committed_seq: 1,
+          hot: null,
+          subagents,
+          ...extra,
+        },
+        options,
+      );
+    const complete = () =>
+      asSubagentHost(store, "hostA").subagentHistoryCompleteByRun;
+    const currentRun = (overrides: Partial<SubagentSummary> = {}) =>
+      subagentSummary({
+        subagent_id: "sa-1",
+        item_count: 1,
+        last_sequence: 1,
+        ...overrides,
+      });
+
+    snapshot([currentRun()]);
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 1, last_sequence: 1 }),
+      items: [subagentItem(1)],
+    });
+    expect(complete()).toEqual({ "sa-1": true });
+
+    // A snapshot with the same run cursor preserves the marker.
+    snapshot([currentRun()]);
+    expect(complete()).toEqual({ "sa-1": true });
+
+    // A snapshot whose run cursor advanced clears it.
+    snapshot([currentRun({ item_count: 2, last_sequence: 2 })]);
+    expect(complete()).toEqual({});
+
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 2, last_sequence: 2 }),
+      items: [subagentItem(1), subagentItem(2)],
+    });
+    expect(complete()).toEqual({ "sa-1": true });
+
+    // An explicit reset clears the marker even with an unchanged cursor.
+    snapshot(
+      [currentRun({ item_count: 2, last_sequence: 2 })],
+      {},
+      {
+        reset: true,
+      },
+    );
+    expect(complete()).toEqual({});
+
+    applySubagentHistory(store, "hostA", "thread-1", {
+      run: subagentRun({ item_count: 2, last_sequence: 2 }),
+      items: [subagentItem(1), subagentItem(2)],
+    });
+    expect(complete()).toEqual({ "sa-1": true });
+
+    // A replay-truncated snapshot clears it the same way.
+    snapshot([currentRun({ item_count: 2, last_sequence: 2 })], {
+      replay_truncated: true,
+    });
+    expect(complete()).toEqual({});
+
+    // An incomplete history read does not mark the run complete.
+    applySubagentHistory(
+      store,
+      "hostA",
+      "thread-1",
+      {
+        run: subagentRun({ item_count: 2, last_sequence: 2 }),
+        items: [subagentItem(1)],
+      },
+      { complete: false },
+    );
+    expect(complete()).toEqual({});
   });
 
   it("subagent_reconnect_with_a_bounded_snapshot_and_replay_converges", () => {
@@ -5898,6 +6151,276 @@ describe("subagent projection and history", () => {
       result: { run: result.run, items: [] },
     });
     await expect(second).resolves.toEqual({ run: result.run, items: [] });
+  });
+});
+
+describe("browser session cache cleanup", () => {
+  function hostFacts(): BrowserHostFacts {
+    return {
+      facts: [],
+      final_url: null,
+      origin: null,
+      navigation_hops: [],
+      blocked_redirect_count: 0,
+      uploads_cleared: false,
+      masked: false,
+      download_path: null,
+      screenshot_blob_sha256: null,
+    };
+  }
+
+  function browserSession(sessionId: string): BrowserSession {
+    return {
+      session_id: sessionId,
+      space_id: "space-1",
+      thread_id: null,
+      target_id: null,
+      url: "https://example.test",
+      title: sessionId,
+      favicon_url: null,
+      muted: false,
+      loading: false,
+      discarded: null,
+      status: "active",
+      last_snapshot_id: null,
+      last_error: null,
+      created_at: 1,
+      updated_at: 1,
+    };
+  }
+
+  function browserLease(sessionId: string): ControlLease {
+    return {
+      session_id: sessionId,
+      lease_id: `lease-${sessionId}`,
+      owner_kind: "agent",
+      owner_id: "agent-1",
+      fencing_token: 1,
+      status: "active",
+      acquired_at: 1,
+      expires_at: 2,
+      updated_at: 1,
+    };
+  }
+
+  function browserPrompt(sessionId: string): BrowserPagePrompt {
+    return {
+      prompt_id: `prompt-${sessionId}`,
+      session_id: sessionId,
+      kind: "alert",
+      message: "hello",
+      default_value: null,
+      origin: null,
+      permission: null,
+      created_at: 1,
+    };
+  }
+
+  function browserDownload(sessionId: string): BrowserDownload {
+    return {
+      download_id: `download-${sessionId}`,
+      session_id: sessionId,
+      url: "https://example.test/file",
+      redirect_origin: null,
+      filename: "file.txt",
+      mime: "text/plain",
+      size_bytes: 1,
+      total_bytes: null,
+      received_bytes: null,
+      guid: null,
+      sandbox_path: "/tmp/file.txt",
+      status: "completed",
+      approval_id: null,
+      created_at: 1,
+      updated_at: 1,
+    };
+  }
+
+  function browserAction(sessionId: string): BrowserAction {
+    return {
+      action_id: `action-${sessionId}`,
+      session_id: sessionId,
+      turn_id: null,
+      actor: "agent",
+      tool: "snapshot",
+      origin: "https://example.test",
+      action_kind: "snapshot",
+      input_digest: "digest",
+      result_status: "ok",
+      host_facts: hostFacts(),
+      approval_id: null,
+      trace_id: "trace-1",
+      started_at: 1,
+      finished_at: 2,
+    };
+  }
+
+  function browserApproval(sessionId: string): BrowserApproval {
+    return {
+      approval_id: `approval-${sessionId}`,
+      session_id: sessionId,
+      thread_id: null,
+      turn_id: null,
+      action_kind: "download_file",
+      target_origin: "https://example.test",
+      payload_summary: null,
+      status: "pending",
+      decided_by: null,
+      created_at: 1,
+      decided_at: null,
+    };
+  }
+
+  function browserSubagentRun(sessionId: string): BrowserSubagentRun {
+    return {
+      run_id: `run-${sessionId}`,
+      space_id: "space-1",
+      session_id: sessionId,
+      project_id: null,
+      thread_id: null,
+      parent_turn_id: null,
+      actor: "agent",
+      task: "inspect",
+      status: "running",
+      fencing_token: null,
+      isolated_tools_only: true,
+      step_count: 1,
+      final_url: "https://example.test",
+      untrusted_summary: null,
+      host_facts: {
+        visited_origins: [],
+        blocked_origins: [],
+        denied_approvals: 0,
+        masked_pages: 0,
+        uploads_cleared: 0,
+        action_count: 0,
+        final_url: "https://example.test",
+        screenshot_blob_sha256s: [],
+      },
+      screenshot_blob_sha256s: [],
+      error: null,
+      created_at: 1,
+      updated_at: 1,
+      finished_at: null,
+    };
+  }
+
+  function browserSubagentStep(sessionId: string): BrowserSubagentStep {
+    return {
+      step_id: `step-${sessionId}`,
+      run_id: `run-${sessionId}`,
+      seq: 1,
+      tool: "snapshot",
+      origin: "https://example.test",
+      status: "ok",
+      summary: "snapshot",
+      console_errors: null,
+      screenshot_blob_sha256: null,
+      host_facts: hostFacts(),
+      created_at: 1,
+      duration_ms: 1,
+    };
+  }
+
+  it("remove_browser_session_cleans_session_scoped_caches_subagents_steps_and_approvals", () => {
+    const store = createBraidStore();
+    for (const sessionId of ["s1", "s2"]) {
+      store.upsertBrowserSession("hostA", browserSession(sessionId));
+      store.setBrowserLease("hostA", sessionId, browserLease(sessionId));
+      store.setBrowserAgentCursor("hostA", sessionId, {
+        x: 1,
+        y: 2,
+        action_kind: null,
+        label: null,
+        timestamp_ms: 1,
+      });
+      store.setBrowserPrompts("hostA", sessionId, [browserPrompt(sessionId)]);
+      store.setBrowserDownloads("hostA", sessionId, [
+        browserDownload(sessionId),
+      ]);
+      store.setBrowserAudit("hostA", sessionId, [browserAction(sessionId)]);
+      store.setBrowserNetwork("hostA", sessionId, {
+        entries: [],
+        console: [],
+      });
+      store.setBrowserApproval("hostA", browserApproval(sessionId));
+      store.upsertBrowserSubagent("hostA", browserSubagentRun(sessionId));
+      store.upsertBrowserSubagentStep(
+        "hostA",
+        `run-${sessionId}`,
+        browserSubagentStep(sessionId),
+      );
+    }
+
+    store.removeBrowserSession("hostA", "s1");
+    const browser = hostState(store)?.browser;
+    expect(browser?.sessions.map((item) => item.session_id)).toEqual(["s2"]);
+    expect(browser?.leasesBySessionId).not.toHaveProperty("s1");
+    expect(browser?.leasesBySessionId).toHaveProperty("s2");
+    expect(browser?.agentCursorBySessionId).not.toHaveProperty("s1");
+    expect(browser?.agentCursorBySessionId).toHaveProperty("s2");
+    expect(browser?.promptsBySessionId).not.toHaveProperty("s1");
+    expect(browser?.promptsBySessionId).toHaveProperty("s2");
+    expect(browser?.downloadsBySessionId).not.toHaveProperty("s1");
+    expect(browser?.downloadsBySessionId).toHaveProperty("s2");
+    expect(browser?.auditBySessionId).not.toHaveProperty("s1");
+    expect(browser?.auditBySessionId).toHaveProperty("s2");
+    expect(browser?.networkBySessionId).not.toHaveProperty("s1");
+    expect(browser?.networkBySessionId).toHaveProperty("s2");
+    expect(Object.keys(browser?.subagentsById ?? {})).toEqual(["run-s2"]);
+    expect(Object.keys(browser?.subagentStepsByRunId ?? {})).toEqual([
+      "run-s2",
+    ]);
+    expect(Object.keys(browser?.approvalsById ?? {})).toEqual(["approval-s2"]);
+
+    store.removeBrowserSession("hostA", "s1");
+    expect(
+      hostState(store)?.browser.sessions.map((item) => item.session_id),
+    ).toEqual(["s2"]);
+    expect(hostState(store)?.browser.approvalsById).toHaveProperty(
+      "approval-s2",
+    );
+  });
+
+  it("remove_browser_session_prunes_stale_caches_when_session_row_is_absent", () => {
+    const store = createBraidStore();
+    const sessionId = "stale";
+    store.setBrowserLease("hostA", sessionId, browserLease(sessionId));
+    store.setBrowserAgentCursor("hostA", sessionId, {
+      x: 1,
+      y: 2,
+      action_kind: null,
+      label: null,
+      timestamp_ms: 1,
+    });
+    store.setBrowserPrompts("hostA", sessionId, [browserPrompt(sessionId)]);
+    store.setBrowserDownloads("hostA", sessionId, [browserDownload(sessionId)]);
+    store.setBrowserAudit("hostA", sessionId, [browserAction(sessionId)]);
+    store.setBrowserNetwork("hostA", sessionId, { entries: [], console: [] });
+    store.setBrowserApproval("hostA", browserApproval(sessionId));
+    store.upsertBrowserSubagent("hostA", browserSubagentRun(sessionId));
+    store.upsertBrowserSubagentStep(
+      "hostA",
+      `run-${sessionId}`,
+      browserSubagentStep(sessionId),
+    );
+
+    store.removeBrowserSession("hostA", sessionId);
+    const browser = hostState(store)?.browser;
+    expect(browser?.sessions).toEqual([]);
+    expect(browser?.leasesBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.agentCursorBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.promptsBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.downloadsBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.auditBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.networkBySessionId).not.toHaveProperty(sessionId);
+    expect(browser?.subagentsById).toEqual({});
+    expect(browser?.subagentStepsByRunId).toEqual({});
+    expect(browser?.approvalsById).toEqual({});
+
+    const before = hostState(store);
+    store.removeBrowserSession("hostA", sessionId);
+    expect(hostState(store)).toBe(before);
   });
 });
 
@@ -6781,6 +7304,41 @@ describe("WP-3 paginated windows and the visited-thread cache", () => {
     );
     expect(host()?.turnsByThread.t2).toBe(cached);
     expect(host()?.turnsByThread.t3).toBeUndefined();
+  });
+
+  it("recent_thread_cache_eviction_clears_subagent_history_complete_markers", () => {
+    const store = createBraidStore();
+    store.applySnapshot(
+      "hostA",
+      "t0",
+      snapshotWithTurns("t0", [turn("turn-t0", "t0", 1)], {
+        subagents: [subagentSummary({ subagent_id: "sa-t0", thread_id: "t0" })],
+      }),
+    );
+    applySubagentHistory(store, "hostA", "t0", {
+      run: subagentRun({
+        subagent_id: "sa-t0",
+        thread_id: "t0",
+        item_count: 1,
+        last_sequence: 1,
+      }),
+      items: [subagentItem(1)],
+    });
+    expect(asSubagentHost(store, "hostA").subagentHistoryCompleteByRun).toEqual(
+      { "sa-t0": true },
+    );
+
+    for (let index = 1; index <= RECENT_THREAD_CACHE_LIMIT; index += 1) {
+      const id = `t${index}`;
+      store.applySnapshot(
+        "hostA",
+        id,
+        snapshotWithTurns(id, [turn(`turn-${id}`, id, 1)]),
+      );
+    }
+    const host = asSubagentHost(store, "hostA");
+    expect(host.subagentRunsByThread?.t0).toBeUndefined();
+    expect(host.subagentHistoryCompleteByRun).toEqual({});
   });
 });
 

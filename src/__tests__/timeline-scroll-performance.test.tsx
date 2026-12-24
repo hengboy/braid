@@ -7,7 +7,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as turnSegments from "@/features/thread/turn-segments";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
 
 class IntersectionObserverStub implements IntersectionObserver {
@@ -203,6 +204,74 @@ describe("timeline scroll performance", () => {
     } finally {
       geometry.restore();
       stub.restore();
+    }
+  });
+
+  it("reuses persisted turn segments across rerenders and hot text deltas", async () => {
+    const buildSpy = vi.spyOn(turnSegments, "buildPersistedTurnSegments");
+    try {
+      const turns = [
+        turnFixture({
+          turn_id: "turn-1",
+          assistant_message: "persisted reply one",
+          user_message: { text: "first prompt", attachments: [] },
+        }),
+        turnFixture({
+          turn_id: "turn-2",
+          ordinal: 2,
+          created_at: 2,
+          assistant_message: "persisted reply two",
+          user_message: { text: "second prompt", attachments: [] },
+        }),
+      ];
+      const hot = {
+        turn_id: "live-turn",
+        delta_seq: 1,
+        base_seq: 0,
+        text: "first delta",
+        reasoning: "",
+        active_tools: [],
+        approx_bytes: 11,
+        overflow_blob_sha256: null,
+        overflow_truncated: false,
+      };
+      const view = render(<VirtualTimeline turns={turns} hot={hot} />);
+      expect(await screen.findByText("persisted reply one")).toBeTruthy();
+      expect(screen.getByText("persisted reply two")).toBeTruthy();
+      const initialCalls = buildSpy.mock.calls.length;
+      expect(initialCalls).toBeGreaterThanOrEqual(2);
+
+      // A streaming text delta and a scroll-to-bottom request re-render the
+      // timeline without changing committed turns: cached segments must hold.
+      view.rerender(
+        <VirtualTimeline
+          turns={turns}
+          hot={{ ...hot, delta_seq: 2, text: "second delta" }}
+          scrollToBottomRequest={1}
+        />,
+      );
+      expect(await screen.findByText("second delta")).toBeTruthy();
+      expect(buildSpy.mock.calls).toHaveLength(initialCalls);
+
+      // Changing committed turns invalidates the per-turn cache.
+      view.rerender(
+        <VirtualTimeline
+          turns={[
+            ...turns,
+            turnFixture({
+              turn_id: "turn-3",
+              ordinal: 3,
+              created_at: 3,
+              assistant_message: "persisted reply three",
+              user_message: { text: "third prompt", attachments: [] },
+            }),
+          ]}
+        />,
+      );
+      expect(await screen.findByText("persisted reply three")).toBeTruthy();
+      expect(buildSpy.mock.calls.length).toBeGreaterThan(initialCalls);
+    } finally {
+      buildSpy.mockRestore();
     }
   });
 

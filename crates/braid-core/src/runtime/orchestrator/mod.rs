@@ -377,11 +377,21 @@ async fn run_maintenance_loop(
         if *stop.borrow() {
             break;
         }
-        if let Err(error) = storage
+        match storage
             .maintenance_with_event_retention_days(events_retention_days)
             .await
         {
-            tracing::warn!(%error, "background storage maintenance failed");
+            Ok(report) => tracing::info!(
+                receipts_purged = report.receipts_purged,
+                attachments_purged = report.attachments_purged,
+                blobs_purged = report.blobs_purged,
+                temp_files_purged = report.temp_files_purged,
+                streaming_events_purged = report.streaming_events_purged,
+                events_purged = report.events_purged,
+                subagent_items_purged = report.subagent_items_purged,
+                "background storage maintenance completed"
+            ),
+            Err(error) => tracing::warn!(%error, "background storage maintenance failed"),
         }
         if let Err(error) = outbox
             .enqueue("gc_checkpoints", Some("periodic"), json!({}), 3)

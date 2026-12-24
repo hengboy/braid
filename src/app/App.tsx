@@ -834,7 +834,9 @@ const EMPTY_COLLAB_ROLES: CollabRoleProfile[] = [];
 const EMPTY_COLLAB_POLICY_BY_THREAD: Record<string, CollabPolicy> = {};
 const EMPTY_COLLAB_RUNS_BY_THREAD: Record<string, CollabRunSummary[]> = {};
 const EMPTY_BACKGROUND_TASKS: BackgroundTaskSummary[] = [];
+const EMPTY_BACKGROUND_RUNNING_THREAD_IDS: ReadonlySet<string> = new Set();
 const EMPTY_SUBAGENT_ITEMS: Record<string, SubagentItem[]> = {};
+const EMPTY_SUBAGENT_HISTORY_COMPLETE: Record<string, true> = {};
 const EMPTY_WORKSPACES_BY_PROJECT: Record<string, Workspace[]> = {};
 const EMPTY_TURNS_BY_THREAD: Record<string, Turn[]> = {};
 const EMPTY_HAS_OLDER_TURNS: Record<string, boolean> = {};
@@ -890,13 +892,52 @@ function sameSubagentItemsByRun(
   return true;
 }
 
+/** Compares scoped subagent completion markers by membership only. */
+function sameSubagentHistoryCompleteByRun(
+  left: Record<string, true>,
+  right: Record<string, true>,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  for (const key of leftKeys) {
+    if (right[key] !== true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Compares two thread-id sets by membership, not identity. */
+function sameStringSets(
+  left: ReadonlySet<string>,
+  right: ReadonlySet<string>,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left.size !== right.size) {
+    return false;
+  }
+  for (const value of left) {
+    if (!right.has(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Per-host sidebar slices aggregated for grouped multi-host rendering. */
 type HostSidebarSlice = {
   projects: Project[];
   threads: Thread[];
   archivedThreads: Record<string, Thread>;
   workspacesByProject: Record<string, Workspace[]>;
-  backgroundTasksByThread: Record<string, BackgroundTaskSummary[]>;
+  backgroundRunningThreadIds: ReadonlySet<string>;
   collabRunsByThread: Record<string, CollabRunSummary[]>;
 };
 
@@ -905,7 +946,7 @@ const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
   threads: EMPTY_THREADS,
   archivedThreads: EMPTY_ARCHIVED_THREADS,
   workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
-  backgroundTasksByThread: EMPTY_BACKGROUND_BY_THREAD,
+  backgroundRunningThreadIds: EMPTY_BACKGROUND_RUNNING_THREAD_IDS,
   collabRunsByThread: EMPTY_COLLAB_RUNS_BY_THREAD,
 };
 
@@ -933,8 +974,9 @@ function selectHostSidebarSlices(
           archivedThreads: host.archivedThreads ?? EMPTY_ARCHIVED_THREADS,
           workspacesByProject:
             host.workspacesByProject ?? EMPTY_WORKSPACES_BY_PROJECT,
-          backgroundTasksByThread:
+          backgroundRunningThreadIds: runningBackgroundThreadIds(
             host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
+          ),
           collabRunsByThread:
             host.collabRunsByThread ?? EMPTY_COLLAB_RUNS_BY_THREAD,
         }
@@ -964,9 +1006,11 @@ function sameHostSidebarSlices(
       leftSlice.threads !== rightSlice.threads ||
       leftSlice.archivedThreads !== rightSlice.archivedThreads ||
       leftSlice.workspacesByProject !== rightSlice.workspacesByProject ||
-      leftSlice.backgroundTasksByThread !==
-        rightSlice.backgroundTasksByThread ||
-      leftSlice.collabRunsByThread !== rightSlice.collabRunsByThread
+      leftSlice.collabRunsByThread !== rightSlice.collabRunsByThread ||
+      !sameStringSets(
+        leftSlice.backgroundRunningThreadIds,
+        rightSlice.backgroundRunningThreadIds,
+      )
     ) {
       return false;
     }
@@ -1169,11 +1213,16 @@ function AppContent({
     (state) =>
       state.hosts[hostId]?.subagentRunsByThread ?? EMPTY_SUBAGENTS_BY_THREAD,
   );
-  const backgroundTasksByThread = useBraidSlice(
+  // Running-task membership only: progress updates for unrelated threads
+  // produce an equal set, so they never re-render the root workbench.
+  const backgroundRunningThreadIds = useBraidSlice(
     store,
     (state) =>
-      state.hosts[hostId]?.backgroundTasksByThread ??
-      EMPTY_BACKGROUND_BY_THREAD,
+      runningBackgroundThreadIds(
+        state.hosts[hostId]?.backgroundTasksByThread ??
+          EMPTY_BACKGROUND_BY_THREAD,
+      ),
+    sameStringSets,
   );
   const collabRunsByThread = useBraidSlice(
     store,
@@ -1210,18 +1259,6 @@ function AppContent({
   );
   const { marksByHost, markSeen } = useThreadCompletion(completionHosts);
   const hostCompletionMarks = marksByHost[hostId];
-  // A finished turn whose background tasks are still running keeps its card's
-  // running mark instead of Done until the last task ends; the host status and
-  // sidebar group stay untouched.
-  const backgroundRunningThreadIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const [threadId, tasks] of Object.entries(backgroundTasksByThread)) {
-      if (tasks.some((task) => task.status === "running")) {
-        ids.add(threadId);
-      }
-    }
-    return ids;
-  }, [backgroundTasksByThread]);
   // Conversations with browser-local unsent text keep a Draft card mark.
   const draftThreadIds = useThreadDraftIds();
   // One failure hint per thread for the sidebar peek, reduced from the latest
@@ -1778,15 +1815,46 @@ function AppContent({
     },
     sameSubagentItemsByRun,
   );
+  // Only the selected thread's completion markers reach the workbench root,
+  // with membership comparison so unrelated threads never re-render it.
+  const subagentHistoryCompleteByRun = useBraidSlice(
+    store,
+    (state) => {
+      if (!selectedThreadId) {
+        return EMPTY_SUBAGENT_HISTORY_COMPLETE;
+      }
+      const host = state.hosts[hostId];
+      const runs = host?.subagentRunsByThread?.[selectedThreadId];
+      const allComplete = host?.subagentHistoryCompleteByRun;
+      if (!runs || !allComplete) {
+        return EMPTY_SUBAGENT_HISTORY_COMPLETE;
+      }
+      const scoped: Record<string, true> = {};
+      let hasComplete = false;
+      for (const run of runs) {
+        if (allComplete[run.subagent_id] === true) {
+          scoped[run.subagent_id] = true;
+          hasComplete = true;
+        }
+      }
+      return hasComplete ? scoped : EMPTY_SUBAGENT_HISTORY_COMPLETE;
+    },
+    sameSubagentHistoryCompleteByRun,
+  );
   const collabRuns: CollabRunSummary[] = selectedThreadId
     ? (collabRunsByThread[selectedThreadId] ?? EMPTY_COLLAB_RUNS)
     : EMPTY_COLLAB_RUNS;
   const collabPolicy: CollabPolicy | null = selectedThreadId
     ? (collabPolicyByThread[selectedThreadId] ?? null)
     : null;
-  const backgroundTasks: BackgroundTaskSummary[] = selectedThreadId
-    ? (backgroundTasksByThread[selectedThreadId] ?? EMPTY_BACKGROUND_TASKS)
-    : EMPTY_BACKGROUND_TASKS;
+  // Only the selected thread's background task array reaches the workbench
+  // root, so another thread's progress updates never re-render it.
+  const backgroundTasks = useBraidSlice(store, (state) =>
+    selectedThreadId
+      ? (state.hosts[hostId]?.backgroundTasksByThread?.[selectedThreadId] ??
+        EMPTY_BACKGROUND_TASKS)
+      : EMPTY_BACKGROUND_TASKS,
+  );
   const collabRoleParams: CollabRoleListParams = {
     project_id: selectedThread?.project_id ?? null,
     thread_id: selectedThread?.thread_id ?? null,
@@ -2059,7 +2127,7 @@ function AppContent({
           : marksByHost[groupHostId],
         backgroundRunningThreadIds: isActive
           ? backgroundRunningThreadIds
-          : runningBackgroundThreadIds(slice.backgroundTasksByThread),
+          : slice.backgroundRunningThreadIds,
         draftThreadIds,
       };
     };
@@ -4527,6 +4595,7 @@ function AppContent({
         onLoadAgentExtensions={loadAgentExtensions}
         subagents={subagents}
         subagentItemsByRun={subagentItemsByRun}
+        subagentHistoryCompleteByRun={subagentHistoryCompleteByRun}
         onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
@@ -4816,6 +4885,9 @@ function AppContent({
                 approvals={approvals}
                 onCommand={runCommand}
                 onLoadHistory={loadSubagentHistory}
+                historyComplete={
+                  subagentHistoryCompleteByRun[tab.subagentId] === true
+                }
                 onGetBlob={(sha256) => client.http.getBlob(sha256)}
                 workspace={workspace}
                 onGetWorkspaceFile={

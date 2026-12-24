@@ -83,6 +83,28 @@ import {
 } from "./useSessionChanges";
 import { VirtualTimeline, type VirtualTimelineProps } from "./VirtualTimeline";
 
+/** Maximum remembered unsent composer inputs across conversations. */
+const MAX_COMPOSER_INPUTS = 24;
+/** Maximum retained resolved approvals for the active thread's timeline. */
+const MAX_RESOLVED_APPROVALS = 200;
+
+/** Stores one composer input and evicts the least recently written thread. */
+function rememberComposerInputEntry(
+  map: Map<string, ComposerInputState>,
+  threadId: string,
+  input: ComposerInputState,
+): void {
+  map.delete(threadId);
+  map.set(threadId, input);
+  while (map.size > MAX_COMPOSER_INPUTS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    map.delete(oldest);
+  }
+}
+
 /** Whether the composer holds something the operator would notice losing. */
 function hasComposerContent(input: ComposerInputState): boolean {
   return (
@@ -228,6 +250,8 @@ export type ThreadWorkspaceProps = {
   subagents?: SubagentSummary[];
   /** Ordered child evidence already read for each run. */
   subagentItemsByRun?: Record<string, SubagentItem[]>;
+  /** Runs whose authoritative child history read already completed. */
+  subagentHistoryCompleteByRun?: Record<string, true>;
   /** Collaborative child runs attached to this thread. */
   collabRuns?: CollabRunSummary[];
   /** Ordered trace items already read for each collaborative run. */
@@ -549,6 +573,7 @@ export function ThreadWorkspace({
   activities,
   subagents = [],
   subagentItemsByRun = {},
+  subagentHistoryCompleteByRun = {},
   onLoadSubagentHistory,
   collabRuns = [],
   collabItemsByRun = {},
@@ -804,7 +829,7 @@ export function ThreadWorkspace({
         draftComposerInputRef.current = input;
         return;
       }
-      composerInputsRef.current.set(threadId, input);
+      rememberComposerInputEntry(composerInputsRef.current, threadId, input);
       writeThreadInput(threadId, input);
     },
     [threadId],
@@ -854,7 +879,11 @@ export function ThreadWorkspace({
     if (threadId === null || threadId === transfer.sourceThreadId) {
       return;
     }
-    composerInputsRef.current.set(threadId, transfer.input);
+    rememberComposerInputEntry(
+      composerInputsRef.current,
+      threadId,
+      transfer.input,
+    );
     if (transfer.sourceThreadId === null) {
       draftComposerInputRef.current = undefined;
     } else {
@@ -902,9 +931,13 @@ export function ThreadWorkspace({
         current.map((approval) => [approval.approval_id, approval] as const),
       );
       for (const approval of resolutions) {
+        byId.delete(approval.approval_id);
         byId.set(approval.approval_id, approval);
       }
-      return [...byId.values()];
+      const merged = [...byId.values()];
+      return merged.length > MAX_RESOLVED_APPROVALS
+        ? merged.slice(merged.length - MAX_RESOLVED_APPROVALS)
+        : merged;
     });
   }, [approvals]);
 
@@ -1003,7 +1036,7 @@ export function ThreadWorkspace({
         permissionMode: base?.permissionMode ?? resolvedDefaults.permissionMode,
       };
       latestComposerInputRef.current = next;
-      composerInputsRef.current.set(threadId, next);
+      rememberComposerInputEntry(composerInputsRef.current, threadId, next);
       writeThreadInput(threadId, next);
       setComposerEpoch((value) => value + 1);
     });
@@ -1820,6 +1853,9 @@ export function ThreadWorkspace({
                   onClose={() => setOpenSubagentId(null)}
                   onCommand={onCommand}
                   onLoadHistory={onLoadSubagentHistory}
+                  historyComplete={
+                    subagentHistoryCompleteByRun[openSubagentId] === true
+                  }
                   onGetBlob={onGetBlob}
                   workspace={workspace}
                   projectRootPath={projectRootPath}

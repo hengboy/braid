@@ -990,6 +990,30 @@ export function VirtualTimeline({
       t,
     });
   }, [hot, hotRow, runningTurn, subagents, threadId, t, language]);
+  // Persisted turn segments depend only on the memoized history rows, the
+  // subagent list and the translator, so scroll range changes, rerenders and
+  // live hot text deltas reuse the built segments instead of rebuilding every
+  // visible turn. Rolled-back turns and any missing key fall back to a direct
+  // build, and the live hot row keeps using `memoizedHotSegments`.
+  const persistedSegmentsByTurnId = useMemo(() => {
+    const segmentsByTurn = new Map<string, RenderSegment[]>();
+    for (const row of historyRows) {
+      if (row.type !== "turn") {
+        continue;
+      }
+      segmentsByTurn.set(
+        row.turn.turn_id,
+        buildPersistedTurnSegments({
+          turn: row.turn,
+          activities: row.activities,
+          pendingQuestions: row.pendingQuestions,
+          subagents,
+          t,
+        }),
+      );
+    }
+    return segmentsByTurn;
+  }, [historyRows, subagents, t, language]);
   const watchedAttachmentIds = useMemo(
     () => new Set(turns.flatMap((turn) => turn.user_message.attachments)),
     [turns],
@@ -1420,13 +1444,14 @@ export function VirtualTimeline({
       );
     const segments = isLiveTurn
       ? []
-      : buildPersistedTurnSegments({
+      : (persistedSegmentsByTurnId.get(turn.turn_id) ??
+        buildPersistedTurnSegments({
           turn,
           activities: row.activities,
           pendingQuestions: row.pendingQuestions,
           subagents,
           t,
-        });
+        }));
     const otherActivities = row.activities.filter(
       (activity) => activity.kind !== "user_question",
     );

@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "dev.braid.app",
   "build": {
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173"
   },

@@ -21,6 +21,7 @@ export {
   type BlobTab,
   backgroundTaskTabId,
   blobTabId,
+  boundScopedTabs,
   type CollabDiffTab,
   type CollabTab,
   collabDiffTabId,

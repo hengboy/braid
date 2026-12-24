@@ -31,11 +31,12 @@ use braid_protocol::browser::{
     BrowserIdentityRequest, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPagePrompt,
     BrowserPolicy, BrowserProfileScope, BrowserPromptKind, BrowserPromptRespondRequest,
     BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserUserAgentMode, BrowserViewportRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, HostToClient, LoadBrowserExtensionRequest, NavigateBrowserRequest,
-    OpenBrowserSessionRequest, PolicyDecision, SaveBrowserPasswordRequest,
-    StartBrowserSubagentRequest, ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSubagentAction,
+    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUserAgentMode,
+    BrowserViewportRequest, BrowserZoomRequest, CreateBrowserSpaceRequest, HostToClient,
+    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    SaveBrowserPasswordRequest, StartBrowserSubagentRequest, ToggleBrowserExtensionRequest,
+    UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use serde_json::json;
@@ -2607,6 +2608,209 @@ async fn safe_download_lifecycle_started_progress_completed_and_cancel() {
     .await
     .expect("cancelled download broadcast");
     assert_eq!(cancel_broadcast.status, BrowserDownloadStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn close_session_prunes_download_runtime_meta_for_its_session_only() {
+    let (_dir, service, engine, _storage, bus) = service_rig_with_bus().await;
+    let mut rx = bus.subscribe_raw();
+    let session = open_session(&service).await;
+    let other = open_session(&service).await;
+
+    let _ = engine
+        .events_tx
+        .send(EngineEvent::DownloadEvent(DownloadEvent::DownloadStarted {
+            download_id: "dl-closed".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-closed".to_owned(),
+            url: "https://app.example.com/closed.pdf".to_owned(),
+            filename: "closed.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            sandbox_path: String::new(),
+            total_bytes: Some(2048),
+        }));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-closed"
+                && download.status == BrowserDownloadStatus::Downloading
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("closed-session download started");
+
+    let _ = engine.events_tx.send(EngineEvent::DownloadEvent(
+        DownloadEvent::DownloadProgress {
+            download_id: "dl-closed".to_owned(),
+            session_id: session.session_id.clone(),
+            guid: "guid-closed".to_owned(),
+            received_bytes: 1024,
+            total_bytes: Some(2048),
+        },
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-closed"
+                && download.received_bytes == Some(1024)
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("closed-session download progress");
+
+    let _ = engine
+        .events_tx
+        .send(EngineEvent::DownloadEvent(DownloadEvent::DownloadStarted {
+            download_id: "dl-live".to_owned(),
+            session_id: other.session_id.clone(),
+            guid: "guid-live".to_owned(),
+            url: "https://app.example.com/live.pdf".to_owned(),
+            filename: "live.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            sandbox_path: String::new(),
+            total_bytes: Some(4096),
+        }));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-live"
+                && download.status == BrowserDownloadStatus::Downloading
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("live-session download started");
+    let _ = engine.events_tx.send(EngineEvent::DownloadEvent(
+        DownloadEvent::DownloadProgress {
+            download_id: "dl-live".to_owned(),
+            session_id: other.session_id.clone(),
+            guid: "guid-live".to_owned(),
+            received_bytes: 777,
+            total_bytes: Some(4096),
+        },
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(env) = rx.recv().await
+                && let ServerEvent::BrowserDownloadUpdated { download } = env.event
+                && download.download_id == "dl-live"
+                && download.received_bytes == Some(777)
+            {
+                return download;
+            }
+        }
+    })
+    .await
+    .expect("live-session download progress");
+
+    let before = service
+        .get_download("dl-closed")
+        .await
+        .expect("closed-session download before close")
+        .download;
+    assert_eq!(before.received_bytes, Some(1024));
+
+    service
+        .close_session(&session.session_id)
+        .await
+        .expect("close session");
+
+    let after = service
+        .get_download("dl-closed")
+        .await
+        .expect("closed-session download after close")
+        .download;
+    assert_eq!(
+        after.received_bytes, None,
+        "runtime progress metadata of a closed session must be pruned"
+    );
+    assert_eq!(after.total_bytes, None);
+    assert_eq!(after.guid, None);
+    assert_eq!(after.size_bytes, 1024);
+
+    let live = service
+        .get_download("dl-live")
+        .await
+        .expect("live-session download")
+        .download;
+    assert_eq!(
+        live.received_bytes,
+        Some(777),
+        "runtime metadata of another live session must remain"
+    );
+}
+
+#[tokio::test]
+async fn close_session_prunes_subagent_step_console_errors() {
+    let (_dir, service, engine, _storage) = service_rig().await;
+    let base = open_session(&service).await;
+    *engine.console_errors_on_act.lock_or_recover() =
+        vec!["TypeError: cannot read properties of undefined".to_owned()];
+
+    let run = service
+        .start_subagent(
+            &StartBrowserSubagentRequest {
+                project_id: None,
+                space_id: Some(base.space_id.clone()),
+                thread_id: None,
+                parent_turn_id: None,
+                task: "Click the save button".to_owned(),
+                url: None,
+                max_steps: Some(1),
+                steps: Some(vec![BrowserSubagentAction {
+                    kind: BrowserActionKind::Click,
+                    node_ref: Some("e1".to_owned()),
+                    x: Some(20.0),
+                    y: Some(30.0),
+                    ..Default::default()
+                }]),
+                actions: None,
+            },
+            "test-agent",
+        )
+        .await
+        .expect("scripted subagent starts");
+
+    let before = service
+        .get_subagent(&run.run_id)
+        .await
+        .expect("subagent detail before close");
+    assert_eq!(before.steps.len(), 1);
+    assert!(
+        before.steps[0]
+            .console_errors
+            .as_ref()
+            .is_some_and(|errors| errors
+                .iter()
+                .any(|error| error.contains("TypeError: cannot read properties of undefined"))),
+        "recorded step must expose console errors while session is live"
+    );
+
+    service
+        .close_session(&run.session_id)
+        .await
+        .expect("close subagent session");
+
+    let after = service
+        .get_subagent(&run.run_id)
+        .await
+        .expect("subagent detail after close");
+    assert_eq!(after.steps.len(), 1);
+    assert_eq!(
+        after.steps[0].console_errors, None,
+        "closed session must prune cached console errors"
+    );
 }
 
 #[tokio::test]

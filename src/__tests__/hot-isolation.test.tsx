@@ -1,6 +1,7 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  backgroundTaskSummary,
   createFakeClient,
   hostDescriptor,
   hotSnapshot,
@@ -92,5 +93,109 @@ describe("live hot delta isolation", () => {
     await settle();
     expect(renderCounts.composer).toBe(composerRenders);
     await waitFor(() => expect(renderCounts.composer).toBe(composerRenders));
+  });
+
+  it("ignores background task progress for another thread without losing its sidebar running marker", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    seedThread(
+      client,
+      { thread_id: "thread-live", title: "Live thread", status: "working" },
+      {
+        turns: [
+          turn({
+            thread_id: "thread-live",
+            status: "running",
+            finished_at: null,
+            started_at: Date.now(),
+          }),
+        ],
+        hot: hotSnapshot({ turn_id: "turn-1", delta_seq: 1, active_tools: [] }),
+      },
+    );
+    seedThread(client, {
+      thread_id: "thread-bg",
+      title: "Background thread",
+      status: "idle",
+    });
+    client.http.listThreads.mockResolvedValue([
+      thread({
+        thread_id: "thread-live",
+        title: "Live thread",
+        status: "working",
+      }),
+      thread({
+        thread_id: "thread-bg",
+        title: "Background thread",
+        status: "idle",
+      }),
+    ]);
+
+    renderApp(client);
+    await openThread("Live thread");
+    await screen.findByPlaceholderText(
+      "Ask anything, @ for skills and commands",
+    );
+    await settle();
+
+    const backgroundCard = () =>
+      document.querySelector('[data-thread-card][data-thread-id="thread-bg"]');
+    await waitFor(() => expect(backgroundCard()).not.toBeNull());
+    expect(backgroundCard()?.querySelector("[data-running-marker]")).toBeNull();
+
+    act(() => {
+      client.emit({
+        seq: 101,
+        stream_id: "thread:thread-bg",
+        event: {
+          type: "background_task_updated",
+          task: backgroundTaskSummary({
+            task_id: "bg-1",
+            thread_id: "thread-bg",
+            status: "running",
+            updated_at: 1_000,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(
+        backgroundCard()?.querySelector("[data-running-marker]"),
+      ).not.toBeNull(),
+    );
+    await settle();
+
+    const composerRenders = renderCounts.composer;
+    act(() => {
+      client.emit({
+        seq: 102,
+        stream_id: "thread:thread-bg",
+        event: {
+          type: "background_task_updated",
+          task: backgroundTaskSummary({
+            task_id: "bg-1",
+            thread_id: "thread-bg",
+            status: "running",
+            output_preview: "step 2",
+            updated_at: 2_000,
+          }),
+        },
+      });
+    });
+    await waitFor(() => {
+      const tasks =
+        client.store.getState().hosts[client.hostId]?.backgroundTasksByThread[
+          "thread-bg"
+        ] ?? [];
+      expect(tasks.find((task) => task.task_id === "bg-1")?.updated_at).toBe(
+        2_000,
+      );
+    });
+    await settle();
+
+    expect(renderCounts.composer).toBe(composerRenders);
+    expect(
+      backgroundCard()?.querySelector("[data-running-marker]"),
+    ).not.toBeNull();
   });
 });
