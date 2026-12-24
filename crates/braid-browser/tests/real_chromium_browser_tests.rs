@@ -9,10 +9,10 @@ use braid_browser::{
 };
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
-    BrowserActRequest, BrowserActionKind, BrowserAppearanceMode, BrowserApprovalRespondRequest,
-    BrowserDisplayMode, BrowserFindRequest, BrowserPolicy, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserViewportRequest, BrowserWaitRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserActRequest, BrowserActionKind, BrowserAppearanceMode, BrowserDisplayMode,
+    BrowserFindRequest, BrowserPolicy, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
+    BrowserViewportRequest, BrowserWaitRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
+    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -275,12 +275,12 @@ async fn redirect_fixture_servers() -> (u16, u16) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_chromium_single_hop_redirect_is_blocked() {
+async fn real_chromium_single_hop_redirect_is_allowed() {
     let Some(rig) = start_service().await else {
         eprintln!("skipping real Chromium test: no local Chrome/Chromium executable");
         return;
     };
-    let (main_port, _secret_port) = redirect_fixture_servers().await;
+    let (main_port, secret_port) = redirect_fixture_servers().await;
     let session = open_allowed_session(&rig.service, main_port).await;
     let direct = rig
         .service
@@ -291,21 +291,26 @@ async fn real_chromium_single_hop_redirect_is_blocked() {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .expect("single redirect into another loopback port must be allowed");
     assert!(
-        direct.is_err(),
-        "single redirect into an unallowed loopback port must be blocked, got {direct:?}"
+        direct
+            .session
+            .url
+            .contains(&format!("127.0.0.1:{secret_port}/secret")),
+        "single redirect should land on the target, got {}",
+        direct.session.url
     );
     rig.service.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_chromium_redirect_chain_is_blocked() {
+async fn real_chromium_redirect_chain_is_allowed() {
     let Some(rig) = start_service().await else {
         eprintln!("skipping real Chromium test: no local Chrome/Chromium executable");
         return;
     };
-    let (main_port, _secret_port) = redirect_fixture_servers().await;
+    let (main_port, secret_port) = redirect_fixture_servers().await;
     let session = open_allowed_session(&rig.service, main_port).await;
     let chain = rig
         .service
@@ -316,21 +321,26 @@ async fn real_chromium_redirect_chain_is_blocked() {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .expect("redirect chain into another loopback port must be allowed");
     assert!(
-        chain.is_err(),
-        "redirect chain into an unallowed loopback port must be blocked, got {chain:?}"
+        chain
+            .session
+            .url
+            .contains(&format!("127.0.0.1:{secret_port}/secret")),
+        "redirect chain should land on the target, got {}",
+        chain.session.url
     );
     rig.service.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_chromium_head_unavailable_redirect_is_blocked() {
+async fn real_chromium_head_unavailable_redirect_is_allowed() {
     let Some(rig) = start_service().await else {
         eprintln!("skipping real Chromium test: no local Chrome/Chromium executable");
         return;
     };
-    let (main_port, _secret_port) = redirect_fixture_servers().await;
+    let (main_port, secret_port) = redirect_fixture_servers().await;
     let session = open_allowed_session(&rig.service, main_port).await;
     let nohead = rig
         .service
@@ -341,10 +351,15 @@ async fn real_chromium_head_unavailable_redirect_is_blocked() {
             },
             "test-agent",
         )
-        .await;
+        .await
+        .expect("GET redirect when HEAD probe is unavailable must be allowed");
     assert!(
-        nohead.is_err(),
-        "GET redirect when HEAD probe is unavailable must be blocked, got {nohead:?}"
+        nohead
+            .session
+            .url
+            .contains(&format!("127.0.0.1:{secret_port}/secret")),
+        "GET redirect should land on the target, got {}",
+        nohead.session.url
     );
     rig.service.shutdown().await;
 }
@@ -825,46 +840,17 @@ async fn real_chromium_upload_download_sandbox_roundtrip() {
         .expect("lease")
         .lease
         .expect("lease present");
-    let service_for_responder = Arc::clone(&rig.service);
-    let session_id = session.session_id.clone();
     let staged_id = staged.staged_file_id.clone();
     let submit_request = BrowserUploadSubmitRequest {
         staged_file_ids: vec![staged_id],
         fencing_token: lease.fencing_token,
     };
-    let submit = rig
+    let submitted = rig
         .service
-        .submit_upload(&session.session_id, &submit_request);
-    let responder = async move {
-        for _ in 0..300 {
-            let pending = service_for_responder
-                .approvals()
-                .await
-                .expect("approvals")
-                .approvals;
-            if let Some(approval) = pending
-                .into_iter()
-                .find(|approval| approval.session_id == session_id)
-            {
-                service_for_responder
-                    .respond_approval(
-                        &approval.approval_id,
-                        &BrowserApprovalRespondRequest {
-                            approved: true,
-                            decided_by: Some("test-human".to_owned()),
-                        },
-                    )
-                    .await
-                    .expect("approval response");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("upload approval was never requested");
-    };
-    let (submitted, ()) = tokio::join!(submit, responder);
-    let submitted = submitted.expect("upload submit");
-    assert!(submitted.approval_id.is_some());
+        .submit_upload(&session.session_id, &submit_request)
+        .await
+        .expect("upload submit without approval");
+    assert!(submitted.approval_id.is_none());
     assert!(
         wait_for_text(&rig.service, &session.session_id, "upload.txt", 5_000).await,
         "file input must receive the staged upload"
@@ -904,8 +890,7 @@ async fn real_chromium_upload_download_sandbox_roundtrip() {
         "hello-download"
     );
 
-    let blocked = rig
-        .service
+    rig.service
         .navigate_agent(
             &session.session_id,
             &NavigateBrowserRequest {
@@ -913,11 +898,26 @@ async fn real_chromium_upload_download_sandbox_roundtrip() {
             },
             "test-agent",
         )
-        .await;
-    assert!(
-        blocked.is_err(),
-        "high-risk executable download must be hard-blocked, got {blocked:?}"
-    );
+        .await
+        .expect("executable download navigation must be allowed");
+    let mut executable = None;
+    for _ in 0..200 {
+        let downloads = rig
+            .service
+            .list_downloads(&session.session_id, 20)
+            .await
+            .expect("downloads")
+            .downloads;
+        if let Some(download) = downloads.into_iter().find(|download| {
+            download.filename == "evil.exe"
+                && download.status == braid_protocol::browser::BrowserDownloadStatus::Completed
+        }) {
+            executable = Some(download);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    executable.expect("executable download should complete");
     rig.service.shutdown().await;
 }
 
@@ -1089,7 +1089,7 @@ async fn real_chromium_restart_preserves_space_sessions_and_visits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_chromium_js_meta_and_head_get_mismatch_redirects_are_blocked() {
+async fn real_chromium_js_meta_and_head_get_mismatch_redirects_are_allowed() {
     let Some(rig) = start_service().await else {
         eprintln!("skipping real Chromium test: no local Chrome/Chromium executable");
         return;
@@ -1160,17 +1160,15 @@ async fn real_chromium_js_meta_and_head_get_mismatch_redirects_are_blocked() {
     assert!(
         after_head
             .url
-            .starts_with(&format!("http://127.0.0.1:{main_port}")),
-        "blocked navigation must keep the allowed session URL, got {}",
+            .starts_with(&format!("http://127.0.0.1:{secret_port}/")),
+        "HEAD-OK/GET redirect should follow to the target, got {}",
         after_head.url
     );
     assert!(
-        !after_head.url.contains(&format!(":{secret_port}/"))
-            && !serde_json::to_string(&after_head)
-                .unwrap_or_default()
-                .contains("TOPSECRET"),
-        "HEAD-OK/GET-redirect bypass leaked secret page: url={} snapshot={after_head:?}",
-        after_head.url
+        serde_json::to_string(&after_head)
+            .unwrap_or_default()
+            .contains("TOPSECRET"),
+        "HEAD-OK/GET redirect should load the target page: {after_head:?}"
     );
 
     for path in ["/js", "/meta"] {
@@ -1199,28 +1197,26 @@ async fn real_chromium_js_meta_and_head_get_mismatch_redirects_are_blocked() {
         assert!(
             snapshot
                 .url
-                .starts_with(&format!("http://127.0.0.1:{main_port}")),
-            "{path} snapshot must keep the allowed session URL, got {}",
+                .starts_with(&format!("http://127.0.0.1:{secret_port}/")),
+            "{path} redirect should follow to the target, got {}",
             snapshot.url
         );
         assert!(
-            !snapshot.url.contains(&format!(":{secret_port}/"))
-                && !serde_json::to_string(&snapshot)
-                    .unwrap_or_default()
-                    .contains("TOPSECRET"),
-            "{path} redirect bypass leaked secret page: url={} snapshot={snapshot:?}",
-            snapshot.url
+            serde_json::to_string(&snapshot)
+                .unwrap_or_default()
+                .contains("TOPSECRET"),
+            "{path} redirect should load the target page: {snapshot:?}"
         );
         let session_after = rig
             .service
             .get_session(&session.session_id)
             .await
-            .expect("session after blocked redirect");
+            .expect("session after redirect");
         assert!(
             session_after
                 .url
-                .starts_with(&format!("http://127.0.0.1:{main_port}")),
-            "{path} persisted session URL must stay on the allowed origin, got {}",
+                .starts_with(&format!("http://127.0.0.1:{secret_port}/")),
+            "{path} persisted session URL should track the target, got {}",
             session_after.url
         );
     }
