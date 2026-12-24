@@ -3266,13 +3266,29 @@ impl Actor {
         }
         // A task whose lifecycle a provider job owns is not closed by a tool completion frame: the
         // provider reports its terminal status itself. A task already cancelled stays cancelled.
+        // A service detached by shell backgrounding (`nohup ... &`, `cmd &`) keeps running after
+        // the foreground shell returns: the shell exit only reports that the launch was accepted.
         let provider_managed = self.is_provider_managed_background_task(&task.task_id);
         let preserve_provider_status = provider_managed && terminal;
-        if task.status != BackgroundTaskStatus::Cancelled && !preserve_provider_status {
+        let shell_detached_service = task.class == BackgroundTaskClass::Service
+            && task
+                .command
+                .as_deref()
+                .is_some_and(background_tasks::command_is_shell_backgrounded);
+        let preserve_detached_running = terminal
+            && shell_detached_service
+            && matches!(
+                status,
+                BackgroundTaskStatus::Running | BackgroundTaskStatus::Completed
+            );
+        if task.status != BackgroundTaskStatus::Cancelled
+            && !preserve_provider_status
+            && !preserve_detached_running
+        {
             task.status = status;
         }
         task.updated_at = now;
-        if terminal && !preserve_provider_status {
+        if terminal && !preserve_provider_status && !preserve_detached_running {
             task.finished_at = Some(task.finished_at.unwrap_or(now));
             task.returned_to_session = true;
             task.exit_code = progress.exit_code.or(task.exit_code);

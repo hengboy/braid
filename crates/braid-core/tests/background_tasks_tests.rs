@@ -1456,6 +1456,20 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
                 metadata: None,
             },
             NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-fixture".to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({
+                    "command": "nohup node /tmp/fixture.mjs > /tmp/fixture.log 2>&1 & sleep 1; cat /tmp/ports.json"
+                }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-fixture".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("{\"mainPort\":62427}".to_owned()),
+                exit_code: Some(0),
+                metadata: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
                 tool_call_id: "call-dev".to_owned(),
                 name: "Bash".to_owned(),
                 input: json!({ "command": "pnpm dev" }),
@@ -1527,7 +1541,7 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
         "the turn must complete"
     );
     let tasks = rig.tasks().await;
-    assert_eq!(tasks.len(), 4, "read-only commands are not projected");
+    assert_eq!(tasks.len(), 5, "read-only commands are not projected");
     let http = tasks
         .iter()
         .find(|task| task.task_id == "call-http")
@@ -1538,9 +1552,25 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
     assert_eq!(http.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     assert_eq!(http.service_url, None);
     assert!(!http.service_ready);
+    assert_eq!(http.status, BackgroundTaskStatus::Running);
+    assert_eq!(http.finished_at, None);
     assert_eq!(
         http.command.as_deref(),
         Some("nohup python3 -m http.server 8080 &")
+    );
+    let fixture = tasks
+        .iter()
+        .find(|task| task.task_id == "call-fixture")
+        .expect("detached node fixture service task");
+    assert_eq!(fixture.kind, BackgroundTaskKind::LocalService);
+    assert_eq!(fixture.title, "Service · node");
+    assert_eq!(fixture.class, BackgroundTaskClass::Service);
+    assert_eq!(fixture.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
+    assert_eq!(fixture.status, BackgroundTaskStatus::Running);
+    assert_eq!(fixture.finished_at, None);
+    assert_eq!(
+        fixture.command.as_deref(),
+        Some("nohup node /tmp/fixture.mjs > /tmp/fixture.log 2>&1 & sleep 1; cat /tmp/ports.json")
     );
     let dev = tasks
         .iter()

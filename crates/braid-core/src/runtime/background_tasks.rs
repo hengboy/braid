@@ -136,6 +136,79 @@ pub fn command_is_service(command: &str) -> bool {
         .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service)
 }
 
+/// Whether shell text detaches a child process with `&`, `nohup ... &` or a wrapper script.
+///
+/// The host relies on this for foreground shell calls that start local services with shell
+/// backgrounding syntax, which have no provider `run_in_background` field.
+pub fn command_is_shell_backgrounded(command: &str) -> bool {
+    command_is_shell_backgrounded_at(command, 0)
+}
+
+fn command_is_shell_backgrounded_at(command: &str, depth: usize) -> bool {
+    if depth >= 4 {
+        return shell_words(command)
+            .iter()
+            .any(|word| is_background_operator(word));
+    }
+    let mut remaining = command.trim().to_owned();
+    while let Some(rest) = leading_cd_remainder(&remaining) {
+        remaining = rest;
+    }
+    let words = strip_leading_env(shell_words(&remaining));
+    if words.iter().any(|word| is_background_operator(word)) {
+        return true;
+    }
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let executable = executable_name(first);
+    if matches!(executable.as_str(), "bash" | "sh" | "zsh")
+        && let Some(flag) = words.get(1)
+        && flag.starts_with('-')
+        && !flag.starts_with("--")
+        && flag.contains('c')
+    {
+        let script = words[2..].join(" ");
+        if !script.is_empty() {
+            return command_is_shell_backgrounded_at(&script, depth + 1);
+        }
+    }
+    false
+}
+
+fn is_background_operator(word: &str) -> bool {
+    if matches!(word, "&&" | "&>" | ">&" | "&>>") {
+        return false;
+    }
+    word == "&"
+        || (word.len() > 1 && word.ends_with('&') && !word.ends_with("&&") && !word.ends_with(">&"))
+}
+
+/// Recognize a script-based local server launched through shell backgrounding, such as
+/// `nohup node /tmp/fixture.mjs &` or `python3 app.py &`.
+fn script_service(executable: &str, args: &[String]) -> Option<&'static str> {
+    let script = args.iter().find(|arg| {
+        !arg.starts_with('-') && !matches!(arg.as_str(), ">" | ">>" | "<" | "2>" | "2>>")
+    })?;
+    let extension = std::path::Path::new(script)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match executable {
+        "node" | "bun" | "deno" | "tsx" | "ts-node"
+            if matches!(
+                extension.as_str(),
+                "js" | "mjs" | "cjs" | "ts" | "mts" | "cts"
+            ) =>
+        {
+            Some("Service · node")
+        }
+        "python" | "python3" if extension == "py" => Some("Service · python"),
+        "ruby" if extension == "rb" => Some("Service · ruby"),
+        _ => None,
+    }
+}
+
 /// Wake policy of a task derived from its command text.
 pub fn wake_policy_for_command(command: Option<&str>) -> BackgroundTaskWakePolicy {
     match command {
@@ -148,8 +221,26 @@ fn classify_facts(facts: &CommandFacts) -> Option<TaskCandidate> {
     let core = core_words(&facts.command);
     let first_word = core.first()?;
     let executable = executable_name(first_word);
+    let shell_backgrounded = command_is_shell_backgrounded(&facts.command);
     match specific_class(first_word, &executable, &core[1..]) {
         Some((kind, title)) => Some(task_candidate(kind, title, None, facts)),
+        None if shell_backgrounded => {
+            if let Some(title) = script_service(&executable, &core[1..]) {
+                Some(task_candidate(
+                    BackgroundTaskKind::LocalService,
+                    title,
+                    None,
+                    facts,
+                ))
+            } else {
+                Some(task_candidate(
+                    BackgroundTaskKind::ProviderJob,
+                    &shell_title(&executable),
+                    Some("Background"),
+                    facts,
+                ))
+            }
+        }
         None if facts.run_in_background => Some(task_candidate(
             BackgroundTaskKind::ProviderJob,
             &shell_title(&executable),
@@ -288,7 +379,7 @@ pub fn command_facts(input: &Value) -> Option<CommandFacts> {
     let run_in_background = bool_field(
         input,
         &["run_in_background", "runInBackground", "background"],
-    );
+    ) || command_is_shell_backgrounded(&command);
     Some(CommandFacts {
         command,
         cwd,
@@ -588,6 +679,16 @@ fn core_words_at(command: &str, depth: usize) -> Vec<String> {
         remaining = rest;
     }
     let mut words = strip_leading_env(shell_words(&remaining));
+    if let Some(index) = words.iter().position(|word| is_background_operator(word)) {
+        let detached_word = words[index].clone();
+        words.truncate(index);
+        if detached_word.len() > 1 {
+            let prefix = detached_word.trim_end_matches('&');
+            if !prefix.is_empty() {
+                words.push(prefix.to_owned());
+            }
+        }
+    }
     while words.last().is_some_and(|word| word == "&" || word == ";") {
         words.pop();
     }
@@ -1199,6 +1300,38 @@ mod tests {
         }
         assert!(classify("docker ps").is_none());
         assert!(classify("docker compose down").is_none());
+    }
+
+    #[test]
+    fn shell_backgrounded_temporary_services_are_tracked() {
+        let fixture = classify(
+            "nohup node /tmp/fixture.mjs > /tmp/fixture.log 2>&1 & sleep 1; cat /tmp/ports.json",
+        )
+        .expect("detached node service must classify");
+        assert_eq!(fixture.kind, BackgroundTaskKind::LocalService);
+        assert_eq!(fixture.class, BackgroundTaskClass::Service);
+        assert_eq!(fixture.title, "Service · node");
+        assert_eq!(
+            fixture.command.as_deref(),
+            Some(
+                "nohup node /tmp/fixture.mjs > /tmp/fixture.log 2>&1 & sleep 1; cat /tmp/ports.json"
+            )
+        );
+        let python = classify("python3 app.py >/dev/null 2>&1 &").expect("detached python service");
+        assert_eq!(python.kind, BackgroundTaskKind::LocalService);
+        assert_eq!(python.title, "Service · python");
+        let wrapped = classify("bash -lc 'cd /tmp && nohup node fixture.mjs &'")
+            .expect("nested detached node service");
+        assert_eq!(wrapped.kind, BackgroundTaskKind::LocalService);
+        assert_eq!(wrapped.title, "Service · node");
+        let attached = classify("nohup sleep 600 &").expect("detached non-service command");
+        assert_eq!(attached.kind, BackgroundTaskKind::ProviderJob);
+        assert_eq!(attached.badge.as_deref(), Some("Background"));
+        assert_eq!(attached.title, "Shell · sleep");
+        assert!(classify("node fixture.mjs").is_none());
+        assert!(classify("node fixture.mjs > /tmp/log 2>&1").is_none());
+        assert!(classify("node fixture.mjs && echo done").is_none());
+        assert!(classify("bash -lc 'node fixture.mjs && echo done'").is_none());
     }
 
     #[test]
