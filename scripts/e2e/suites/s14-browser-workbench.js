@@ -758,47 +758,6 @@ async function mcpTool(ctx, token, name, args) {
   return result;
 }
 
-function startPendingMcpTool(ctx, token, name, args, timeoutMs = 90_000) {
-  const host = ctx.sandbox.primaryHost;
-  nextMcpId += 1;
-  const id = nextMcpId;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const raw = (async () => {
-    const response = await fetch(`${host.baseUrl}/mcp`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }),
-    });
-    const text = await response.text();
-    if (response.status !== 200) {
-      throw new Error(`MCP ${name} answered HTTP ${response.status}: ${text}`);
-    }
-    const body = JSON.parse(text);
-    if (body?.error) {
-      throw new Error(`MCP ${name} error: ${JSON.stringify(body.error)}`);
-    }
-    return body?.result;
-  })().finally(() => clearTimeout(timer));
-  raw.catch(() => undefined);
-  return {
-    promise: raw,
-    cancel() {
-      controller.abort();
-    },
-  };
-}
-
 function runStdioMcp(ctx, token, projectId, requests) {
   const host = ctx.sandbox.primaryHost;
   const input = `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`;
@@ -841,7 +800,7 @@ export default defineSuite({
   id: "S14",
   title: "Standalone browser workbench",
   description:
-    "Project-isolated browser spaces, real Chromium navigation and screencast rendering, fencing-token takeover, three-layer policy approvals, isolated browser subagent delegation and the MCP protocol surface.",
+    "Project-isolated browser spaces, real Chromium navigation and screencast rendering, fencing-token takeover, permissive URL navigation compatibility, isolated browser subagent delegation and the MCP protocol surface.",
   feature: "src/features/browser",
   profile: "pure-browser",
   cases: [
@@ -1737,8 +1696,7 @@ export default defineSuite({
     }),
     defineCase({
       id: "S14-C04",
-      title:
-        "Three-layer policy, inline approvals, drawers and Escape layering",
+      title: "Permissive URL navigation, redacted drawers and Escape layering",
       tags: ["core", "security"],
       timeout: 360_000,
       async run(ctx) {
@@ -1851,53 +1809,60 @@ export default defineSuite({
           }
           await ctx.step(
             "S14-C04-S02",
-            "browser_navigate hard-blocks file, cloud metadata, unallowed loopback ports and private networks",
+            "browser_navigate accepts file and previously blocked loopback URLs without policy approval",
             async ({ check }) => {
               await waitForBrowserSession(page);
               await waitForStreamOpen(page);
               sessionId = await currentSessionId(page);
-              const beforeUrl = (await getSession(ctx, sessionId)).url;
               const blockedPort = local.port === 65534 ? 65533 : 65534;
-              const blocked = [
+              const accepted = [
                 {
                   url: "file:///etc/passwd",
-                  pattern: /hard-blocked/i,
-                },
-                {
-                  url: "http://169.254.169.254/latest/meta-data/",
-                  pattern: /cloud metadata/i,
+                  expected: "file:///etc/passwd",
                 },
                 {
                   url: `http://127.0.0.1:${blockedPort}/`,
-                  pattern: /loopback port is not explicitly allowed/i,
-                },
-                {
-                  url: "http://10.200.0.5/",
-                  pattern: /private network is not explicitly allowed/i,
+                  expected: `127.0.0.1:${blockedPort}`,
                 },
               ];
-              for (const entry of blocked) {
+              for (const entry of accepted) {
                 const result = await mcpTool(ctx, token, "browser_navigate", {
                   session_id: sessionId,
                   url: entry.url,
                 });
                 check(
-                  result.isError === true,
-                  `browser_navigate accepted hard-blocked URL ${entry.url}.`,
+                  result.isError !== true,
+                  `browser_navigate rejected permissive URL ${entry.url}: ${toolFailureText(result)}`,
                 );
-                const error = toolError(result);
+                const session = result.structuredContent?.session ?? {};
                 check(
-                  error?.code === "policy_denied",
-                  `Expected policy_denied for ${entry.url}, received ${JSON.stringify(error)}`,
+                  typeof session.url === "string" &&
+                    session.url.includes(entry.expected),
+                  `Navigation did not accept ${entry.url}: ${JSON.stringify(session)}`,
                 );
                 check(
-                  entry.pattern.test(error?.message ?? ""),
-                  `Hard-block reason for ${entry.url} was unclear: ${error?.message}`,
+                  toolError(result)?.code !== "policy_denied",
+                  `Navigation still returned policy_denied for ${entry.url}.`,
                 );
               }
+              const recovered = await mcpTool(ctx, token, "browser_navigate", {
+                session_id: sessionId,
+                url: `${local.origin}/`,
+              });
               check(
-                (await getSession(ctx, sessionId)).url === beforeUrl,
-                "A hard-blocked navigation still changed the session URL.",
+                recovered.isError !== true,
+                `Recovery navigation failed: ${toolFailureText(recovered)}`,
+              );
+              await waitForSession(
+                ctx,
+                sessionId,
+                (session) => session.url === `${local.origin}/`,
+                "Permissive navigation did not recover to the local fixture.",
+              );
+              const approvals = await api(ctx, "GET", "/api/browser/approvals");
+              check(
+                (approvals?.approvals ?? []).length === 0,
+                "Permissive navigation unexpectedly created browser approvals.",
               );
             },
             { page },
@@ -1905,7 +1870,7 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C04-S03",
-            "An ask-policy navigation shows the inline approval card and both Deny and Approve drive real state",
+            "Legacy ask policy fields stay compatible and navigation completes without an approval card",
             async ({ check }) => {
               const freshSpace = await getSpace(ctx, space.space_id);
               await patchSpacePolicy(ctx, space.space_id, {
@@ -1918,106 +1883,44 @@ export default defineSuite({
                 ],
                 default_execute: "ask",
               });
-              let firstApprovalId = null;
-              const pendingDeny = startPendingMcpTool(
-                ctx,
-                token,
-                "browser_navigate",
-                { session_id: sessionId, url: `${local.origin}/` },
+              const updatedSpace = await getSpace(ctx, space.space_id);
+              check(
+                updatedSpace.policy?.default_execute === "ask",
+                "Legacy ask policy field was not preserved for compatibility.",
               );
-              try {
-                const card = page.locator("[data-browser-approval-id]").first();
-                await card.waitFor({
-                  state: "visible",
-                  timeout: LONG_TIMEOUT,
-                });
-                firstApprovalId = await card.getAttribute(
-                  "data-browser-approval-id",
-                );
-                check(
-                  Boolean(firstApprovalId),
-                  "The inline approval card carried no approval id.",
-                );
-                const cardText = (await card.textContent()) ?? "";
-                check(
-                  cardText.includes("浏览器操作审批") &&
-                    cardText.includes("请求人工协助") &&
-                    cardText.includes(local.origin),
-                  `Approval card omitted expected details: ${cardText.slice(0, 200)}`,
-                );
-                await card
-                  .getByRole("button", { name: "拒绝", exact: true })
-                  .click();
-                await page
-                  .locator("[data-browser-approval-id]")
-                  .waitFor({ state: "hidden", timeout: LONG_TIMEOUT });
-                const deniedResult = await pendingDeny.promise;
-                check(
-                  deniedResult?.isError === true &&
-                    toolError(deniedResult)?.code === "approval_required",
-                  `Denied navigation did not fail with approval_required: ${toolFailureText(deniedResult)}`,
-                );
-                const status = await mcpTool(
-                  ctx,
-                  token,
-                  "browser_approval_status",
-                  { approval_id: firstApprovalId },
-                );
-                check(
-                  status.isError !== true &&
-                    status.structuredContent?.approval?.status === "denied",
-                  "The denied approval did not persist its denied status.",
-                );
-              } finally {
-                pendingDeny.cancel();
-              }
-
-              const pendingApprove = startPendingMcpTool(
-                ctx,
-                token,
-                "browser_navigate",
-                { session_id: sessionId, url: `${local.origin}/` },
+              const result = await mcpTool(ctx, token, "browser_navigate", {
+                session_id: sessionId,
+                url: `${local.origin}/`,
+              });
+              check(
+                result.isError !== true,
+                `Permissive navigation failed: ${toolFailureText(result)}`,
               );
-              try {
-                const card = page.locator("[data-browser-approval-id]").first();
-                await card.waitFor({
-                  state: "visible",
-                  timeout: LONG_TIMEOUT,
-                });
-                const secondApprovalId = await card.getAttribute(
-                  "data-browser-approval-id",
-                );
-                check(
-                  Boolean(secondApprovalId) &&
-                    secondApprovalId !== firstApprovalId,
-                  "The second ask-policy request reused the previous approval id.",
-                );
-                await card
-                  .getByRole("button", { name: "仅本次允许", exact: true })
-                  .click();
-                await page
-                  .locator("[data-browser-approval-id]")
-                  .waitFor({ state: "hidden", timeout: LONG_TIMEOUT });
-                const approvedResult = await pendingApprove.promise;
-                check(
-                  approvedResult?.isError !== true,
-                  `Approved navigation failed: ${toolFailureText(approvedResult)}`,
-                );
-                check(
-                  approvedResult.structuredContent?.session?.url ===
-                    `${local.origin}/`,
-                  "Approved navigation did not return the final session URL.",
-                );
-                await waitForSession(
-                  ctx,
-                  sessionId,
-                  (session) => session.url === `${local.origin}/`,
-                  "Approved navigation did not commit the local URL.",
-                );
-                await waitForAddress(page, `${local.origin}/`);
-              } finally {
-                pendingApprove.cancel();
-              }
+              check(
+                result.structuredContent?.session?.url === `${local.origin}/`,
+                "Permissive navigation did not return the final session URL.",
+              );
+              await waitForSession(
+                ctx,
+                sessionId,
+                (session) => session.url === `${local.origin}/`,
+                "Permissive navigation did not commit the local URL.",
+              );
+              await waitForAddress(page, `${local.origin}/`);
+              check(
+                (await page.locator("[data-browser-approval-id]").count()) ===
+                  0,
+                "An approval card rendered after policy removal.",
+              );
+              const approvals = await api(ctx, "GET", "/api/browser/approvals");
+              check(
+                !(approvals?.approvals ?? []).some(
+                  (approval) =>
+                    approval.session_id === sessionId &&
+                    approval.status === "pending",
+                ),
+                "A pending approval was created for permissive navigation.",
+              );
             },
             { page },
           );
@@ -3656,7 +3559,7 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C07-S04",
-            "A blocked URL stays in the right panel with a dismissible failure card",
+            "A failed local URL stays in the same Browser tab with a dismissible error overlay",
             async ({ check }) => {
               const link = page.getByRole("link", {
                 name: "Blocked Port",
@@ -3664,47 +3567,60 @@ export default defineSuite({
               });
               await link.click();
               const panel = page.locator(ACTIVE_BROWSER_PANEL);
-              const card = panel.getByTestId("browser-link-error");
-              await card.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              const text = (await card.textContent()) ?? "";
-              check(
-                text.includes("页面加载失败"),
-                "Failure card did not show the load failure title.",
-              );
+              const overlay = panel.getByTestId("browser-error-overlay");
+              await overlay.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const text = (await overlay.textContent()) ?? "";
               check(
                 text.includes("127.0.0.1:9/blocked"),
-                "Failure card did not name the blocked URL.",
+                "Error overlay did not name the failing URL.",
               );
+              const errorCode =
+                (await overlay
+                  .getByTestId("browser-error-code")
+                  .textContent()) ?? "";
               check(
-                await card.getByRole("button", { name: "重试" }).isVisible(),
-                "Failure card is missing the retry action.",
-              );
-              check(
-                await card
-                  .getByRole("button", { name: "用系统浏览器打开" })
-                  .isVisible(),
-                "Failure card is missing the system-browser action.",
+                errorCode.trim().length > 0,
+                "Error overlay did not render an error code.",
               );
               check(
                 page.url() === workbenchUrl,
-                "Failure card navigation left the workbench page.",
+                "Failed navigation left the workbench page.",
               );
-              await delay(300);
-              check(
-                await card.isVisible(),
-                "Failure card was dismissed automatically after focus effects settled.",
-              );
-              await card.getByRole("button", { name: "关闭" }).click();
-              await card.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
               check(
                 (await currentSessionId(page)) === sessionId,
-                "Closing the failure card changed the active human session.",
+                "Failed link navigation switched away from the human session.",
               );
               check(
                 (await page
                   .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
                   .count()) === 1,
-                "Failure recovery created extra Browser tabs.",
+                "Failed link navigation created extra Browser tabs.",
+              );
+              await delay(300);
+              check(
+                await overlay.isVisible(),
+                "Error overlay was dismissed automatically after focus effects settled.",
+              );
+              const dismiss = overlay.getByRole("button", {
+                name: /关闭错误提示|Dismiss error/,
+              });
+              await dismiss.click();
+              await overlay.waitFor({
+                state: "hidden",
+                timeout: DEFAULT_TIMEOUT,
+              });
+              check(
+                (await currentSessionId(page)) === sessionId,
+                "Dismissing the error overlay changed the active human session.",
+              );
+              check(
+                (await page
+                  .locator('[data-workbench-tab-kind="browser"] [role="tab"]')
+                  .count()) === 1,
+                "Error recovery created extra Browser tabs.",
               );
             },
             { page },
