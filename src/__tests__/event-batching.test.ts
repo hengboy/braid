@@ -1,10 +1,20 @@
 import { createBraidStore } from "@braid/client-runtime";
 import type { EventEnvelope } from "@braid/protocol-ts";
+import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createEventBatcher,
   EVENT_BATCH_WINDOW_MS,
+  shouldAcceptHostFrame,
 } from "../app/event-batcher";
+import {
+  createFakeClient,
+  hostDescriptor,
+  openThread,
+  project,
+  renderApp,
+  thread,
+} from "./support/app-flow-harness";
 
 function textDelta(deltaSeq: number, text: string): EventEnvelope {
   return {
@@ -172,5 +182,101 @@ describe("event batcher", () => {
     expect(hot?.text).toBe(frames.map((_, index) => `${index + 1},`).join(""));
     batcher.dispose();
     unsubscribe();
+  });
+});
+
+describe("shouldAcceptHostFrame", () => {
+  it("accepts the active thread's frames", () => {
+    expect(shouldAcceptHostFrame("thread:t1", "t1")).toBe(true);
+  });
+
+  it("rejects frames from an inactive thread", () => {
+    expect(shouldAcceptHostFrame("thread:t2", "t1")).toBe(false);
+  });
+
+  it("rejects thread frames while the workbench shows a draft", () => {
+    expect(shouldAcceptHostFrame("thread:t1", null)).toBe(false);
+  });
+
+  it("accepts host and workspace streams regardless of the active thread", () => {
+    expect(shouldAcceptHostFrame("host:local", null)).toBe(true);
+    expect(shouldAcceptHostFrame("workspace:ws-1", "t1")).toBe(true);
+    expect(shouldAcceptHostFrame("host:local", "t1")).toBe(true);
+  });
+
+  it("tolerates an already prefixed active thread id", () => {
+    expect(shouldAcceptHostFrame("thread:t1", "thread:t1")).toBe(true);
+    expect(shouldAcceptHostFrame("thread:t2", "thread:t1")).toBe(false);
+  });
+
+  it("keeps a transient workspace summary on another thread stream", () => {
+    const workspaceUpdated = {
+      type: "workspace_updated",
+      workspace: { workspace_id: "ws-1" },
+    } as unknown as EventEnvelope["event"];
+    expect(shouldAcceptHostFrame("thread:other", "t1", workspaceUpdated)).toBe(
+      true,
+    );
+    expect(shouldAcceptHostFrame("thread:other", null, workspaceUpdated)).toBe(
+      true,
+    );
+  });
+
+  it("keeps background task and thread summaries from another thread", () => {
+    const backgroundUpdated = {
+      type: "background_task_updated",
+      task: { task_id: "task-1" },
+    } as unknown as EventEnvelope["event"];
+    const threadUpdated = {
+      type: "thread_updated",
+      thread: { thread_id: "other" },
+    } as unknown as EventEnvelope["event"];
+    expect(shouldAcceptHostFrame("thread:other", "t1", backgroundUpdated)).toBe(
+      true,
+    );
+    expect(shouldAcceptHostFrame("thread:other", null, threadUpdated)).toBe(
+      true,
+    );
+  });
+
+  it("still drops non-summary frames from another thread or draft", () => {
+    const turnCompleted = {
+      type: "turn_completed",
+      turn: { turn_id: "turn-1" },
+    } as unknown as EventEnvelope["event"];
+    expect(
+      shouldAcceptHostFrame("thread:other", "t1", textDelta(2, "x").event),
+    ).toBe(false);
+    expect(
+      shouldAcceptHostFrame("thread:other", null, textDelta(2, "x").event),
+    ).toBe(false);
+    expect(shouldAcceptHostFrame("thread:other", "t1", turnCompleted)).toBe(
+      false,
+    );
+    expect(shouldAcceptHostFrame("thread:other", null, turnCompleted)).toBe(
+      false,
+    );
+  });
+});
+
+describe("workbench active thread registration", () => {
+  it("clears the active thread on a draft and tracks a selected thread", async () => {
+    localStorage.clear();
+    const client = createFakeClient();
+    const setActiveThread = vi.fn();
+    Object.assign(client, { setActiveThread });
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([thread()]);
+
+    const mounted = renderApp(client);
+    await waitFor(() => {
+      expect(setActiveThread).toHaveBeenCalledWith(null);
+    });
+
+    setActiveThread.mockClear();
+    await openThread("Auth refactor");
+    expect(setActiveThread).toHaveBeenCalledWith("thread-1");
+    mounted.unmount();
   });
 });

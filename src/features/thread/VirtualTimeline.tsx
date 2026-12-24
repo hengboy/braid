@@ -991,15 +991,20 @@ export function VirtualTimeline({
       t,
     });
   }, [hot, hotRow, runningTurn, subagents, threadId, t, language]);
-  const watchedAttachmentIds = new Set(
-    turns.flatMap((turn) => turn.user_message.attachments),
+  const watchedAttachmentIds = useMemo(
+    () => new Set(turns.flatMap((turn) => turn.user_message.attachments)),
+    [turns],
   );
-  const knownAttachments = new Map(
-    attachments
-      .filter((attachment) =>
-        watchedAttachmentIds.has(attachment.attachment_id),
-      )
-      .map((attachment) => [attachment.attachment_id, attachment] as const),
+  const knownAttachments = useMemo(
+    () =>
+      new Map(
+        attachments
+          .filter((attachment) =>
+            watchedAttachmentIds.has(attachment.attachment_id),
+          )
+          .map((attachment) => [attachment.attachment_id, attachment] as const),
+      ),
+    [attachments, watchedAttachmentIds],
   );
 
   // Measurements belong to the row they were taken from, so switching to
