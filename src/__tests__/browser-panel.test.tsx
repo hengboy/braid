@@ -6036,7 +6036,7 @@ describe("BrowserPanel", () => {
     expect(element).toHaveTextContent('<button id="save">Save</button>');
   });
 
-  it("opens the Space policy drawer from the site popover, edits policy and saves it", async () => {
+  it("opens the spaces drawer from the site popover, removes the policy editor and creates a space", async () => {
     const user = userEvent.setup();
     const host = createHostFixture();
     const view = renderPanel(host);
@@ -6053,60 +6053,29 @@ describe("BrowserPanel", () => {
     );
     const drawer = await screen.findByTestId("browser-policy-drawer");
     expect(drawer).toHaveTextContent("Braid Project Space");
+    expect(
+      within(drawer).queryByTestId("browser-policy-editor"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(drawer).queryByLabelText("Allow script evaluation"),
+    ).not.toBeInTheDocument();
 
-    fireEvent.change(
-      within(drawer).getByTestId("browser-policy-default_execute"),
-      { target: { value: "allow" } },
-    );
-    await user.click(
-      within(drawer).getByRole("checkbox", {
-        name: "Allow script evaluation",
-      }),
-    );
     await user.type(
-      within(drawer).getByLabelText("Add allowed origin"),
-      "https://trusted.example",
+      within(drawer).getByLabelText("New Space name"),
+      "Second Space",
     );
     await user.click(
-      within(drawer).getByRole("button", {
-        name: "Add Allowed origins",
-      }),
-    );
-    await user.click(
-      within(drawer).getByRole("button", { name: "Save policy" }),
+      within(drawer).getByRole("button", { name: "Create isolated Space" }),
     );
 
     await waitFor(() =>
       expect(
         view.calls.some(
           (call) =>
-            call.method === "PATCH" &&
-            call.path === "/api/browser/spaces/space-1/policy",
+            call.method === "POST" && call.path === "/api/browser/spaces",
         ),
       ).toBe(true),
     );
-    const patchCall = view.calls.find(
-      (call) =>
-        call.method === "PATCH" &&
-        call.path === "/api/browser/spaces/space-1/policy",
-    );
-    expect(
-      (patchCall?.body as { policy?: BrowserPolicy })?.policy,
-    ).toMatchObject({
-      default_execute: "allow",
-      allow_script_evaluation: true,
-      allowed_origins: ["https://trusted.example"],
-    });
-    await waitFor(() =>
-      expect(
-        view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
-          .default_execute,
-      ).toBe("allow"),
-    );
-    expect(
-      view.store.getState().hosts[HOST_ID]?.browser.spaces[0]?.policy
-        .allow_script_evaluation,
-    ).toBe(true);
 
     await user.keyboard("{Escape}");
     await waitFor(() =>

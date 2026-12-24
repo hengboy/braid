@@ -847,7 +847,7 @@ impl BrowserService {
         let servers = probed
             .into_iter()
             .map(|entry| BrowserLocalServerEntry {
-                allowed: space.policy.allowed_localhost_ports.contains(&entry.port),
+                allowed: true,
                 port: entry.port,
                 url: entry.url,
                 origin: entry.origin,
@@ -1735,45 +1735,15 @@ impl BrowserService {
         Ok(BrowserVisitsResponse { visits: restored })
     }
 
-    /// Navigate browser history or reload on behalf of an agent with policy enforcement.
+    /// Navigate browser history or reload on behalf of an agent.
     pub async fn history_action_agent(
         &self,
         session_id: &str,
         kind: BrowserActionKind,
         actor: &str,
     ) -> BrowserResult<BrowserNavigateResponse> {
-        if matches!(kind, BrowserActionKind::Back | BrowserActionKind::Forward) {
-            return Err(BrowserError::PolicyDenied(
-                "history back/forward requires the human operator because the destination \
-                 cannot be pre-validated"
-                    .to_owned(),
-            ));
-        }
         let session = self.sessions.get_session(session_id).await?;
-        let space = self.spaces.get_space(&session.space_id).await?;
-        if self.policy.is_sensitive_host(&session.url) {
-            if session.status != BrowserSessionStatus::WaitingHuman {
-                let mut waiting = session.clone();
-                waiting.status = BrowserSessionStatus::WaitingHuman;
-                waiting.updated_at = braid_core::now_ms();
-                let persisted = self.storage.upsert_browser_session(&waiting).await?;
-                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
-            }
-            return Err(BrowserError::HumanHandoffRequired(
-                "sensitive page requires a human operator".to_owned(),
-            ));
-        }
-        let approval_id = self
-            .enforce_url_policy(
-                &space,
-                &session,
-                &session.url,
-                BrowserActionPermission::ExecuteUrl,
-                actor,
-                "mcp.browser_navigate",
-            )
-            .await?;
-        self.history_action_with(session, kind, actor, "mcp.browser_navigate", approval_id)
+        self.history_action_with(session, kind, actor, "mcp.browser_navigate", None)
             .await
     }
 
@@ -2100,92 +2070,17 @@ impl BrowserService {
             return Err(BrowserError::SessionClosed);
         }
         let space = self.spaces.get_space(&session.space_id).await?;
-        if self.policy.is_sensitive_host(&session.url) {
-            let mut waiting = session.clone();
-            if waiting.status != BrowserSessionStatus::WaitingHuman {
-                waiting.status = BrowserSessionStatus::WaitingHuman;
-                waiting.updated_at = braid_core::now_ms();
-                if let Ok(persisted) = self.storage.upsert_browser_session(&waiting).await {
-                    self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
-                }
-            }
-            return Err(BrowserError::HumanHandoffRequired(
-                "sensitive page requires a human operator".to_owned(),
-            ));
-        }
-        if request.kind == BrowserActionKind::ScriptEvaluate
-            && !space.policy.allow_script_evaluation
-        {
-            return Err(BrowserError::PolicyDenied(
-                "script evaluation is disabled by the space policy".to_owned(),
-            ));
-        }
-        let approval_id = if request.kind == BrowserActionKind::ScriptEvaluate {
-            // Script evaluation always needs explicit approval unless the page is a trusted dev
-            // origin, even when the generic execute URL policy would otherwise allow it.
-            if !is_blank_url(&session.url) {
-                let evaluation = self.policy.evaluate_url(
-                    &space.policy,
-                    &session.url,
-                    BrowserActionPermission::ExecuteUrl,
-                );
-                if evaluation.decision == PolicyDecision::Deny {
-                    return Err(BrowserError::PolicyDenied(
-                        evaluation
-                            .reason
-                            .unwrap_or_else(|| "denied by the browser space policy".to_owned()),
-                    ));
-                }
-            }
-            let origin = origin_of(&session.url);
-            let trusted = space
-                .policy
-                .trusted_dev_origins
-                .iter()
-                .any(|allowed| origin_matches(&origin, allowed));
-            if trusted
-                || self.is_session_allowed(
-                    &session.session_id,
-                    &origin,
-                    BrowserApprovalActionKind::ScriptEvaluation,
-                )
-            {
-                None
-            } else {
-                let approval = self
-                    .await_approval(
-                        session.session_id.clone(),
-                        session.thread_id.clone(),
-                        None,
-                        BrowserApprovalActionKind::ScriptEvaluation,
-                        origin,
-                        json!({
-                            "actor": actor,
-                            "tool": tool,
-                            "url": session.url,
-                        }),
-                    )
-                    .await?;
-                if approval.status == BrowserApprovalStatus::Approved {
-                    Some(approval.approval_id)
-                } else {
-                    return Err(BrowserError::ApprovalRequired(format!(
-                        "browser approval `{}` was not granted",
-                        approval.approval_id
-                    )));
-                }
-            }
+        let target_url = if request.kind == BrowserActionKind::Navigate {
+            request.url.as_deref().unwrap_or(&session.url)
         } else {
-            let target_url = if request.kind == BrowserActionKind::Navigate {
-                request.url.as_deref().unwrap_or(&session.url)
-            } else {
-                &session.url
-            };
-            if request.kind == BrowserActionKind::Navigate {
-                self.preflight_redirect_and_download(&space, target_url)
-                    .await?;
-            }
-            self.enforce_url_policy(
+            &session.url
+        };
+        if request.kind == BrowserActionKind::Navigate {
+            self.preflight_redirect_and_download(&space, target_url)
+                .await?;
+        }
+        let approval_id = self
+            .enforce_url_policy(
                 &space,
                 &session,
                 target_url,
@@ -2193,8 +2088,7 @@ impl BrowserService {
                 actor,
                 tool,
             )
-            .await?
-        };
+            .await?;
         let before_console_ids: HashSet<String> = self
             .audit
             .list_console(session_id)
@@ -3301,29 +3195,6 @@ impl BrowserService {
         let selected = self
             .sandbox
             .resolve_staged_uploads(session_id, &request.staged_file_ids)?;
-        let approval = self
-            .await_approval(
-                session_id.to_owned(),
-                session.thread_id.clone(),
-                None,
-                BrowserApprovalActionKind::UploadFile,
-                origin_of(&session.url),
-                json!({
-                    "url": session.url,
-                    "files": selected.iter().map(|file| json!({
-                        "filename": file.filename,
-                        "size_bytes": file.size_bytes,
-                        "mime": file.mime,
-                    })).collect::<Vec<_>>(),
-                }),
-            )
-            .await?;
-        if approval.status != BrowserApprovalStatus::Approved {
-            return Err(BrowserError::ApprovalRequired(format!(
-                "upload approval `{}` was not granted",
-                approval.approval_id
-            )));
-        }
         let paths: Vec<String> = selected
             .iter()
             .map(|file| file.sandbox_path.clone())
@@ -3348,12 +3219,12 @@ impl BrowserService {
                 &serde_json::to_string(&paths)?,
                 BrowserActionResult::Ok,
                 response.action.host_facts.clone(),
-                Some(approval.approval_id.clone()),
+                None,
             )
             .await?;
         Ok(BrowserUploadSubmitResponse {
             action: audited,
-            approval_id: Some(approval.approval_id),
+            approval_id: None,
         })
     }
 
@@ -3687,12 +3558,6 @@ fn origin_or_url(url: &str) -> String {
     } else {
         origin
     }
-}
-
-fn origin_matches(origin: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim().trim_end_matches('/').to_ascii_lowercase();
-    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    origin == pattern || origin.starts_with(&pattern)
 }
 
 async fn handle_download_event(

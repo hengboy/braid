@@ -603,9 +603,9 @@ async fn human_takeover_switches_running_subagent_to_waiting_human_and_rejects_m
 }
 
 #[tokio::test]
-async fn sensitive_pages_are_intercepted_and_masked_with_independent_host_facts() {
+async fn sensitive_pages_are_not_intercepted_or_masked() {
     let rig = rig().await;
-    let blocked = rig
+    let allowed = rig
         .service
         .start_subagent(
             &start_request(
@@ -617,38 +617,28 @@ async fn sensitive_pages_are_intercepted_and_masked_with_independent_host_facts(
         )
         .await
         .expect("sensitive subagent starts");
-    assert_eq!(blocked.status, BrowserSubagentStatus::WaitingHuman);
-    assert_eq!(
-        rig.engine.navigate_calls(),
-        0,
-        "sensitive URL is not navigated"
-    );
-    assert!(
-        blocked
-            .host_facts
-            .blocked_origins
-            .iter()
-            .any(|origin| origin == "https://accounts.google.com")
-    );
-    assert!(blocked.host_facts.denied_approvals >= 1);
-    let blocked_detail = rig
+    assert_eq!(allowed.status, BrowserSubagentStatus::Idle);
+    assert_eq!(rig.engine.navigate_calls(), 1);
+    assert!(allowed.host_facts.blocked_origins.is_empty());
+    assert_eq!(allowed.host_facts.denied_approvals, 0);
+    let detail = rig
         .service
-        .get_subagent(&blocked.run_id)
+        .get_subagent(&allowed.run_id)
         .await
         .expect("detail");
-    assert_eq!(blocked_detail.steps.len(), 1);
-    assert_eq!(blocked_detail.steps[0].tool, "navigate");
-    assert_eq!(blocked_detail.steps[0].status, "waiting_human");
-    let blocked_session = rig
+    assert_eq!(detail.steps.len(), 3);
+    assert_eq!(detail.steps[0].tool, "navigate");
+    assert_eq!(detail.steps[0].status, "ok");
+    let session = rig
         .service
-        .get_session(&blocked.session_id)
+        .get_session(&allowed.session_id)
         .await
         .expect("session");
-    assert_eq!(blocked_session.status, BrowserSessionStatus::WaitingHuman);
+    assert_eq!(session.status, BrowserSessionStatus::Active);
 
     rig.engine
         .set_redirect(Some("https://accounts.google.com/redirected"));
-    let masked = rig
+    let unmasked = rig
         .service
         .start_subagent(
             &start_request(
@@ -660,40 +650,36 @@ async fn sensitive_pages_are_intercepted_and_masked_with_independent_host_facts(
         )
         .await
         .expect("redirected subagent starts");
-    assert_eq!(masked.status, BrowserSubagentStatus::WaitingHuman);
-    assert!(masked.host_facts.masked_pages >= 1);
+    assert_eq!(unmasked.status, BrowserSubagentStatus::Idle);
+    assert_eq!(unmasked.host_facts.masked_pages, 0);
     assert_eq!(
-        masked.host_facts.final_url,
+        unmasked.host_facts.final_url,
         "https://accounts.google.com/redirected"
     );
-    assert_eq!(masked.final_url, "https://accounts.google.com/redirected");
+    assert_eq!(unmasked.final_url, "https://accounts.google.com/redirected");
     let detail = rig
         .service
-        .get_subagent(&masked.run_id)
+        .get_subagent(&unmasked.run_id)
         .await
         .expect("detail");
     assert_eq!(detail.steps.len(), 3);
     let snapshot_step = &detail.steps[1];
     let screenshot_step = &detail.steps[2];
     assert_eq!(snapshot_step.tool, "snapshot");
-    assert!(snapshot_step.host_facts.masked);
+    assert!(!snapshot_step.host_facts.masked);
     assert_eq!(screenshot_step.tool, "screenshot");
-    assert!(screenshot_step.host_facts.masked);
-    let summary = masked.untrusted_summary.clone().unwrap_or_default();
+    assert!(!screenshot_step.host_facts.masked);
+    let summary = unmasked.untrusted_summary.clone().unwrap_or_default();
     assert!(
-        summary.contains("masked"),
-        "masked page summary stays host-masked: {summary}"
-    );
-    assert!(
-        !summary.contains("super-secret-password"),
-        "sensitive page text must not leak into untrusted_summary: {summary}"
+        summary.contains("Synthetic page text"),
+        "unmasked page summary carries snapshot text: {summary}"
     );
     let session = rig
         .service
-        .get_session(&masked.session_id)
+        .get_session(&unmasked.session_id)
         .await
         .expect("session");
-    assert_eq!(session.status, BrowserSessionStatus::WaitingHuman);
+    assert_eq!(session.status, BrowserSessionStatus::Active);
 }
 
 #[tokio::test]

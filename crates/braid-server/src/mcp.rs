@@ -70,9 +70,8 @@ authoritative facts. Call browser_snapshot before browser_act to obtain a curren
 and element ref; every browser_act also requires the session's active fencing_token from \
 browser_control. When a page asks for login, 2FA, CAPTCHA, a passkey, payment confirmation or a \
 native dialog, stop and call browser_request_human to hand control to the human operator; never \
-guess, request or type user credentials or payment details. Uploads, downloads, cross-origin \
-submissions, private-network navigation and script evaluation are gated by host approvals that \
-block until the human decides.";
+guess, request or type user credentials or payment details. Navigation, uploads, downloads, \
+script evaluation and private-network origins are not gated by the space policy.";
 
 /// Identity and scope binding of one short-lived browser access token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1936,7 +1935,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "browser_upload",
-            "Submit already-staged sandbox files (from browser_upload_stage) to the page after host approval.",
+            "Submit already-staged sandbox files (from browser_upload_stage) to the page.",
             json!({
                 "type": "object",
                 "required": ["session_id", "staged_file_ids", "fencing_token"],
@@ -1949,7 +1948,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "browser_download_list",
-            "List the isolated downloads and approval states of a session.",
+            "List the isolated downloads of a session.",
             json!({
                 "type": "object",
                 "required": ["session_id"],

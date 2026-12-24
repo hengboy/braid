@@ -872,8 +872,8 @@ export function BrowserToolbar({
                 <button
                   type="button"
                   role="menuitem"
-                  aria-label={t("Space policy & isolation")}
-                  title={t("Space policy & isolation")}
+                  aria-label={t("Browser spaces & isolation")}
+                  title={t("Browser spaces & isolation")}
                   data-testid="browser-space-policy-menu-item"
                   className={menuItemClass}
                   onClick={() => {
@@ -886,7 +886,7 @@ export function BrowserToolbar({
                     className="size-3.5 shrink-0"
                   />
                   <span className="truncate">
-                    {t("Space policy & isolation")}
+                    {t("Browser spaces & isolation")}
                   </span>
                 </button>
               ) : null}
@@ -1221,8 +1221,8 @@ export function BrowserToolbar({
               <button
                 type="button"
                 data-testid="browser-space-policy-menu-item"
-                aria-label={t("Space policy & isolation")}
-                title={t("Space policy & isolation")}
+                aria-label={t("Browser spaces & isolation")}
+                title={t("Browser spaces & isolation")}
                 className={cn(
                   menuItemClass,
                   "border-t border-border pt-2 text-foreground",
@@ -1237,7 +1237,7 @@ export function BrowserToolbar({
                   className="size-3.5 shrink-0 text-success"
                 />
                 <span className="truncate">
-                  {t("Space policy & isolation")}
+                  {t("Browser spaces & isolation")}
                 </span>
               </button>
             ) : null}

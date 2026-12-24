@@ -2717,47 +2717,6 @@ async fn viewport_appearance_download_cancel_rest_routes_and_upload_stage_mcp_lo
         .as_u64()
         .expect("fencing_token");
 
-    // Approve the pending upload approval concurrently when browser_upload waits on it.
-    let router_for_approval = rig.router.clone();
-    let approval_task = tokio::spawn(async move {
-        for _ in 0..40 {
-            let list_req = Request::builder()
-                .method("GET")
-                .uri("/api/browser/approvals")
-                .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
-                .body(Body::empty())
-                .expect("approvals req");
-            let response = router_for_approval
-                .clone()
-                .oneshot(list_req)
-                .await
-                .expect("approvals response");
-            let bytes = to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .expect("bytes");
-            let payload: Value = serde_json::from_slice(&bytes).expect("json");
-            if let Some(approval_id) = payload["approvals"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|item| item["approval_id"].as_str())
-            {
-                let approve_req = Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/browser/approvals/{approval_id}/respond"))
-                    .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({ "approved": true, "decided_by": "human" }).to_string(),
-                    ))
-                    .expect("approve req");
-                let _ = router_for_approval.clone().oneshot(approve_req).await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("upload approval never appeared");
-    });
-
     let (status, upload_body) = send(
         &rig,
         RequestSpec::post(
@@ -2779,14 +2738,9 @@ async fn viewport_appearance_download_cancel_rest_routes_and_upload_stage_mcp_lo
         .bearer(&controller_token),
     )
     .await;
-    approval_task.await.expect("approval resolved");
     assert_eq!(status, StatusCode::OK, "mcp upload submit: {upload_body}");
     assert_eq!(upload_body["result"]["isError"], json!(false));
-    assert!(
-        upload_body["result"]["structuredContent"]["approval_id"]
-            .as_str()
-            .is_some()
-    );
+    assert!(upload_body["result"]["structuredContent"]["approval_id"].is_null());
 
     // Restricted browser_subagent token must still be denied browser_upload_stage.
     let (status, subagent_token_body) = send(
