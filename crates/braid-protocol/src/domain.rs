@@ -1313,6 +1313,24 @@ pub struct WorkspaceFinishResult {
     pub cancelled_approval_ids: Vec<String>,
 }
 
+/// The commit an explicit workspace commit created.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspaceCommitResult {
+    pub workspace: Workspace,
+    pub commit_sha: String,
+}
+
+/// The branch an explicit workspace push published.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct WorkspacePushResult {
+    pub workspace: Workspace,
+    pub branch: String,
+}
+
 /// The checkout a reopen request restored and what it had to reconstruct.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]

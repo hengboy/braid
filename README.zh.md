@@ -472,9 +472,10 @@ cargo tauri build                                # 需要 Tauri CLI
   会话跳转的宿主切换都会落到 No Project 草稿，不会自动选中历史会话；显式点击会话行仍会打开该会话。
 - **草稿撰写器。** Host、Project 与 Branch 显示在初始草稿与零轮次空会话中；草稿会自动命名目标项目
   主检出当前所在的分支，宿主在列出工作区时从 Git 刷新该分支。有内容或运行中的会话详情会隐藏
-  Host、Project 与 Branch 控件，改为在会话上下文卡片中显示所绑定的检出：显示分支名和基线
-  （`<分支> ← <基线>`）并配合行尾状态图标区分主检出、隔离工作树、已清理、已归档或无分支；
-  `Changes` 总计、文件数与 `+/−` 用紧凑状态图标表示未提交、已提交、已推送或冲突，而非徽章或状态文字；
+  Host、Project 与 Branch 控件；会话上下文卡片只显示检出实时的 `Changes` 总计、文件数与 `+/−`，
+  并用紧凑状态图标表示未提交、已提交、已推送或冲突，而非徽章或状态文字，不再显示分支行或
+  Push Repository 区域。Review 的差异标签页提供 Commit 与 Push 操作：提交信息为空时 Commit 会自动
+  生成提交信息；左侧会话悬浮详情仅在存在源分支时显示当前分支的源分支（`From <base>`）；
   从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该
   会话自身的 `project_id`。`braid.preferences` 持久化由 `resolveComposerDefaults` 解析的、经过校验的
   `composerDefaults` 组：已记录的 provider、模型或推理强度仅在宿主仍提供时保留，否则回退到第一个就绪
@@ -493,7 +494,7 @@ cargo tauri build                                # 需要 Tauri CLI
   持久化到 `braid.preferences.sidebar.collapsedProjects` 并在切换宿主时重置。点击已折叠的表头会
   将该项设为下一次 New Thread 的目标并展开，点击已展开的表头仅收起，任何表头点击都不会打开会话。
   分组内的活跃卡片省略重复的项目标题行，而跨项目的 Pinned、Working 与 Archived 保留完整三行卡片；每张卡片的
-  悬浮详情卡都会显示分支（包含 No Project），并将模型与推理强度分开两行显示。Archived 默认收起，
+  悬浮详情卡都会显示分支（包含 No Project）、存在时的源分支，并将模型与推理强度分开两行显示。Archived 默认收起，
   展开后先显示 10 行，每次 **Show more** 再显示 25 行，并在折叠后保留已展开的行数。
 - **固定归档区与全局进行中分组。** Archived
   分组位于滚动区之外，固定在页脚操作行正上方，左侧为计数，右侧的尾部折叠箭头是侧边栏唯一的展开

@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     CheckpointSnapshot, CollabWorktreeMergeRequest, GitWorkspacePort, PortError,
+    WorkspaceCommitOutcome, WorkspaceCommitRequest, WorkspacePushOutcome, WorkspacePushRequest,
     WorktreeBootstrapOutcome, WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome,
     WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome,
     WorktreeRenameRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
@@ -1900,7 +1901,7 @@ async fn commit_submodule_gitlink_updates(
 }
 
 /// Whether the checkout's index differs from its `HEAD` commit.
-fn index_has_changes(dir: &Path) -> Result<bool, GitError> {
+pub(crate) fn index_has_changes(dir: &Path) -> Result<bool, GitError> {
     let diff = args(&["diff", "--cached", "--quiet"]);
     let output = git_capture(dir, &diff)?;
     match output.status.code() {
@@ -1983,6 +1984,20 @@ impl GitWorkspacePort for GitWorkspace {
         request: WorktreeFinishRequest,
     ) -> Result<WorktreeFinishOutcome, PortError> {
         Ok(self.finish_worktree_inner(request).await?)
+    }
+
+    async fn commit_workspace(
+        &self,
+        request: WorkspaceCommitRequest,
+    ) -> Result<WorkspaceCommitOutcome, PortError> {
+        Ok(self.commit_workspace_inner(request).await?)
+    }
+
+    async fn push_workspace(
+        &self,
+        request: WorkspacePushRequest,
+    ) -> Result<WorkspacePushOutcome, PortError> {
+        Ok(self.push_workspace_inner(request).await?)
     }
 
     async fn create_checkpoint(

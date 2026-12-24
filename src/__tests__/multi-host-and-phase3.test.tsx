@@ -1412,19 +1412,21 @@ describe("thread workspace header and rename", () => {
     expect(await screen.findByText("Prior work summary")).toBeInTheDocument();
   });
 
-  it("review_drawer_generates_commit_message_in_dynamic_diff_tab", async () => {
+  it("review_drawer_commits_and_pushes_in_dynamic_diff_tab", async () => {
     const diffTab = {
       id: diffTabId("ws-1"),
       kind: "diff" as const,
       workspaceId: "ws-1",
       title: "Review",
     };
-    const renderDrawer = (
-      onGenerateCommitMessage: (
+    type DrawerProps = {
+      onGenerateCommitMessage?: (
         workspaceId: string,
         threadId: string,
-      ) => Promise<CommitMessageResponse | null>,
-    ) =>
+      ) => Promise<CommitMessageResponse | null>;
+      onCommand?: (command: Record<string, unknown>) => unknown;
+    };
+    const renderDrawer = (props: DrawerProps = {}) =>
       render(
         <AppProviders>
           <WorkbenchPanel
@@ -1435,38 +1437,123 @@ describe("thread workspace header and rename", () => {
             projectId="proj-1"
             threadId="thread-1"
             workspace={phase3Workspace()}
-            onGenerateCommitMessage={onGenerateCommitMessage}
+            {...props}
           />
         </AppProviders>,
       );
+
+    const onCommand = vi.fn(async (_command: Record<string, unknown>) => ({
+      ok: true,
+    }));
+    const generatedMessage = "feat: add PR stack badges\n\nExplain the change.";
     const generate = vi.fn(async () => ({
-      message: "feat: add PR stack badges",
+      message: generatedMessage,
       source: "provider_fast" as const,
     }));
 
-    const mounted = renderDrawer(generate);
-
+    const mounted = renderDrawer({
+      onGenerateCommitMessage: generate,
+      onCommand,
+    });
     expect(
       screen.queryByRole("tab", { name: /terminal/i }),
     ).not.toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole("button", { name: /generate commit message/i }),
-    );
     expect(
-      await screen.findByText("feat: add PR stack badges"),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/provider_fast/i)).toBeInTheDocument();
+      screen.queryByRole("button", { name: /generate commit message/i }),
+    ).toBeNull();
+    const input = screen.getByRole("textbox", { name: "Commit message" });
+    expect(input).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: "Commit message" }),
+      ).toHaveValue(generatedMessage),
+    );
     expect(generate).toHaveBeenCalledWith("ws-1", "thread-1");
+    expect(onCommand).toHaveBeenCalledWith({
+      method: "workspace_commit",
+      project_id: "proj-1",
+      workspace_id: "ws-1",
+      message: generatedMessage,
+    });
     mounted.unmount();
 
-    const empty = renderDrawer(vi.fn(async () => null));
-    fireEvent.click(
-      screen.getByRole("button", { name: /generate commit message/i }),
+    // Typed text skips generation and commits exactly what was typed.
+    onCommand.mockClear();
+    generate.mockClear();
+    const typed = renderDrawer({
+      onGenerateCommitMessage: generate,
+      onCommand,
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), {
+      target: { value: "fix: manual commit message" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "workspace_commit",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+        message: "fix: manual commit message",
+      }),
     );
+    expect(generate).not.toHaveBeenCalled();
+    typed.unmount();
+
+    // An empty diff reports the copy and dispatches no commit.
+    const emptyCommand = vi.fn(async (_command: Record<string, unknown>) => ({
+      ok: true,
+    }));
+    const empty = renderDrawer({
+      onGenerateCommitMessage: vi.fn(async () => null),
+      onCommand: emptyCommand,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
     expect(
       await screen.findByText(/no uncommitted changes/i),
     ).toBeInTheDocument();
+    expect(emptyCommand).not.toHaveBeenCalled();
     empty.unmount();
+
+    // Blank input with no message generator reports the copy and dispatches nothing.
+    const manualCommand = vi.fn(async (_command: Record<string, unknown>) => ({
+      ok: true,
+    }));
+    const manual = renderDrawer({ onCommand: manualCommand });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Enter a commit message.",
+    );
+    expect(manualCommand).not.toHaveBeenCalled();
+    manual.unmount();
+
+    // Push dispatches the workspace_push command.
+    const pushCommand = vi.fn(async (_command: Record<string, unknown>) => ({
+      ok: true,
+    }));
+    const pushed = renderDrawer({ onCommand: pushCommand });
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    await waitFor(() =>
+      expect(pushCommand).toHaveBeenCalledWith({
+        method: "workspace_push",
+        project_id: "proj-1",
+        workspace_id: "ws-1",
+      }),
+    );
+    pushed.unmount();
+
+    // A rejected result renders an inline alert.
+    const rejected = renderDrawer({
+      onCommand: vi.fn(async () => ({
+        ok: false,
+        error: { code: "NothingToPush", message: "nothing to push" },
+      })),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "nothing to push",
+    );
+    rejected.unmount();
   });
 });
 
@@ -1493,6 +1580,8 @@ type WiredHarness = {
   manager: AppProps["manager"];
   selectHost: ReturnType<typeof vi.fn>;
   generateCommitMessage: ReturnType<typeof vi.fn>;
+  getDiff: ReturnType<typeof vi.fn>;
+  getPushPreview: ReturnType<typeof vi.fn>;
   projectRoot: string;
   setDescriptor: (supportsPty: boolean) => void;
 };
@@ -1528,11 +1617,29 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     message: "feat: add PR stack badges",
     source: "provider_fast" as const,
   }));
+  const getDiff = vi.fn(async () => ({
+    files: [],
+    patches: [],
+    next_cursor: null,
+    has_more: false,
+  }));
+  const getPushPreview = vi.fn(async () => ({
+    branch: "braid/review",
+    ahead: 0,
+    commits: [],
+    has_more: false,
+  }));
   const http = {
     ...base.http,
     listProjects: vi.fn(async () => [project]),
     listThreads: vi.fn(async () => [first, second]),
     listWorkspaces: vi.fn(async () => [workspace]),
+    getProjectRepository: vi.fn(async () => ({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    })),
+    getDiff,
+    getPushPreview,
     generateCommitMessage,
   };
   const client: AppProps["client"] = { ...base, http };
@@ -1550,6 +1657,8 @@ function createWiredHarness(approvalThreadId: string): WiredHarness {
     manager,
     selectHost,
     generateCommitMessage,
+    getDiff,
+    getPushPreview,
     projectRoot: project.root_path,
     setDescriptor: (supportsPty: boolean) => {
       act(() => {
@@ -1607,16 +1716,61 @@ describe("real App workbench wiring", () => {
     );
 
     fireEvent.click(screen.getByTestId("session-context-changes-open"));
-    fireEvent.click(
-      await screen.findByRole("button", { name: /generate commit message/i }),
-    );
     expect(
-      await screen.findByText("feat: add PR stack badges"),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/provider_fast/i)).toBeInTheDocument();
-    expect(h.generateCommitMessage).toHaveBeenCalledWith("proj-1", {
-      workspace_id: "ws-1",
-      thread_id: "thread-1",
+      screen.queryByRole("button", { name: /generate commit message/i }),
+    ).toBeNull();
+    await waitFor(() => expect(h.getPushPreview).toHaveBeenCalledWith("ws-1"));
+    await waitFor(() => expect(h.getDiff).toHaveBeenCalled());
+    const diffCallsBeforeCommit = h.getDiff.mock.calls.length;
+    const pushCallsBeforeCommit = h.getPushPreview.mock.calls.length;
+    fireEvent.click(await screen.findByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(h.generateCommitMessage).toHaveBeenCalledWith("proj-1", {
+        workspace_id: "ws-1",
+        thread_id: "thread-1",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: "Commit message" }),
+      ).toHaveValue("feat: add PR stack badges"),
+    );
+    await waitFor(() =>
+      expect(h.client.submit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "workspace_commit",
+          project_id: "proj-1",
+          workspace_id: "ws-1",
+          message: "feat: add PR stack badges",
+        }),
+      ),
+    );
+    await waitFor(() => {
+      expect(h.getDiff.mock.calls.length).toBeGreaterThan(
+        diffCallsBeforeCommit,
+      );
+      expect(h.getPushPreview.mock.calls.length).toBeGreaterThan(
+        pushCallsBeforeCommit,
+      );
+    });
+
+    const diffCallsBeforePush = h.getDiff.mock.calls.length;
+    const pushCallsBeforePush = h.getPushPreview.mock.calls.length;
+    fireEvent.click(await screen.findByRole("button", { name: "Push" }));
+    await waitFor(() =>
+      expect(h.client.submit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "workspace_push",
+          project_id: "proj-1",
+          workspace_id: "ws-1",
+        }),
+      ),
+    );
+    await waitFor(() => {
+      expect(h.getDiff.mock.calls.length).toBeGreaterThan(diffCallsBeforePush);
+      expect(h.getPushPreview.mock.calls.length).toBeGreaterThan(
+        pushCallsBeforePush,
+      );
     });
 
     expect(

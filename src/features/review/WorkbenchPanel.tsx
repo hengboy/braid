@@ -38,9 +38,9 @@ import { AgentLogo } from "@/components/agentic/agent-logo";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import { subagentStatusMeta } from "@/components/agentic/subagent-row";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
+import { describeError, failureOf } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -181,14 +181,6 @@ export type WorkbenchPanelProps = {
   /** Browser sessions whose tab pill should show a compact attention dot. */
   browserAttentionSessionIds?: ReadonlySet<string>;
 };
-
-/** Commit-message generation progress of the active workspace scope. */
-type CommitMessageState =
-  | { status: "idle" }
-  | { status: "pending" }
-  | { status: "ready"; message: string; source: string }
-  | { status: "empty" }
-  | { status: "error"; message: string };
 
 function commitMessageFailure(error: unknown, t: Translate): string {
   return error instanceof Error && error.message
@@ -415,14 +407,34 @@ export function WorkbenchPanel({
     [threadScope],
   );
 
-  const [commitMessage, setCommitMessage] = useState<{
+  const [commitDraft, setCommitDraft] = useState<{
     scope: string;
-    state: CommitMessageState;
-  }>({ scope: threadScope, state: { status: "idle" } });
+    value: string;
+  }>({ scope: threadScope, value: "" });
+  const commitInput =
+    commitDraft.scope === threadScope ? commitDraft.value : "";
+  const [commitNotice, setCommitNotice] = useState<{
+    scope: string;
+    status: "idle" | "empty" | "error";
+    message: string;
+  }>({ scope: threadScope, status: "idle", message: "" });
   const commitState =
-    commitMessage.scope === threadScope
-      ? commitMessage.state
-      : ({ status: "idle" } as CommitMessageState);
+    commitNotice.scope === threadScope
+      ? commitNotice
+      : { scope: threadScope, status: "idle" as const, message: "" };
+  const [commitPending, setCommitPending] = useState<{
+    scope: string;
+    action: "commit" | "push" | null;
+  }>({ scope: threadScope, action: null });
+  const pendingAction =
+    commitPending.scope === threadScope ? commitPending.action : null;
+  const pendingCommit = pendingAction !== null;
+  const workspaceActive =
+    workspace !== undefined &&
+    workspace.status === "active" &&
+    (workspace.kind === "worktree" || workspace.kind === "main");
+  const commitDisabled =
+    !onCommand || !workspaceActive || pendingCommit || !threadId || !workspace;
 
   const activeTab =
     tabs.find((tab) => tab.id === activeTabId) ??
@@ -444,34 +456,118 @@ export function WorkbenchPanel({
     client.store?.setPreferences({ diff: { view: next } });
   };
 
-  const generateCommitMessage = async () => {
-    if (!onGenerateCommitMessage || !threadId || !workspace) {
+  const commitChanges = async () => {
+    if (
+      !onCommand ||
+      !threadId ||
+      !workspace ||
+      !workspaceActive ||
+      pendingCommit
+    ) {
       return;
     }
-    setCommitMessage({ scope: threadScope, state: { status: "pending" } });
+    const scope = threadScope;
+    setCommitNotice({ scope, status: "idle", message: "" });
+    setCommitPending({ scope, action: "commit" });
+    let message = commitInput.trim();
     try {
-      const result = await onGenerateCommitMessage(
-        workspace.workspace_id,
-        threadId,
-      );
-      setCommitMessage({
-        scope: threadScope,
-        state: result
-          ? {
-              status: "ready",
-              message: result.message,
-              source: result.source,
-            }
-          : { status: "empty" },
+      if (!message) {
+        if (!onGenerateCommitMessage) {
+          setCommitNotice({
+            scope,
+            status: "error",
+            message: t("Enter a commit message."),
+          });
+          return;
+        }
+        try {
+          const generated = await onGenerateCommitMessage(
+            workspace.workspace_id,
+            threadId,
+          );
+          if (!generated) {
+            setCommitNotice({ scope, status: "empty", message: "" });
+            return;
+          }
+          message = generated.message.trim();
+          if (!message) {
+            setCommitNotice({
+              scope,
+              status: "error",
+              message: t("Could not generate a commit message."),
+            });
+            return;
+          }
+          setCommitDraft({ scope, value: message });
+        } catch (error) {
+          setCommitNotice({
+            scope,
+            status: "error",
+            message: commitMessageFailure(error, t),
+          });
+          return;
+        }
+      }
+      const result = await onCommand({
+        method: "workspace_commit",
+        project_id: projectId ?? "",
+        workspace_id: workspace.workspace_id,
+        message,
       });
+      const failure = failureOf(result, t);
+      if (failure) {
+        setCommitNotice({ scope, status: "error", message: failure });
+      }
     } catch (error) {
-      setCommitMessage({
-        scope: threadScope,
-        state: {
-          status: "error",
-          message: commitMessageFailure(error, t),
-        },
+      setCommitNotice({
+        scope,
+        status: "error",
+        message: describeError(error),
       });
+    } finally {
+      setCommitPending((current) =>
+        current.scope === scope && current.action === "commit"
+          ? { scope, action: null }
+          : current,
+      );
+    }
+  };
+
+  const pushChanges = async () => {
+    if (
+      !onCommand ||
+      !threadId ||
+      !workspace ||
+      !workspaceActive ||
+      pendingCommit
+    ) {
+      return;
+    }
+    const scope = threadScope;
+    setCommitNotice({ scope, status: "idle", message: "" });
+    setCommitPending({ scope, action: "push" });
+    try {
+      const result = await onCommand({
+        method: "workspace_push",
+        project_id: projectId ?? "",
+        workspace_id: workspace.workspace_id,
+      });
+      const failure = failureOf(result, t);
+      if (failure) {
+        setCommitNotice({ scope, status: "error", message: failure });
+      }
+    } catch (error) {
+      setCommitNotice({
+        scope,
+        status: "error",
+        message: describeError(error),
+      });
+    } finally {
+      setCommitPending((current) =>
+        current.scope === scope && current.action === "push"
+          ? { scope, action: null }
+          : current,
+      );
     }
   };
 
@@ -757,36 +853,40 @@ export function WorkbenchPanel({
           threadId && workspace ? (
             <>
               <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
-                {onGenerateCommitMessage ? (
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={commitState.status === "pending"}
-                      onClick={() => void generateCommitMessage()}
-                    >
-                      {commitState.status === "pending"
-                        ? t("Generating commit message…")
-                        : t("Generate commit message")}
-                    </Button>
-                    {commitState.status === "ready" ? (
-                      <Badge
-                        tone={
-                          commitState.source === "local_fallback"
-                            ? "warning"
-                            : "info"
-                        }
-                      >
-                        {commitState.source}
-                      </Badge>
-                    ) : null}
-                  </div>
-                ) : null}
-                {commitState.status === "ready" ? (
-                  <p className="font-mono text-xs whitespace-pre-wrap text-foreground">
-                    {commitState.message}
-                  </p>
-                ) : null}
+                <div className="flex items-center gap-1.5">
+                  <textarea
+                    rows={1}
+                    aria-label={t("Commit message")}
+                    placeholder={t("Commit message")}
+                    value={commitInput}
+                    disabled={pendingCommit}
+                    onChange={(event) =>
+                      setCommitDraft({
+                        scope: threadScope,
+                        value: event.target.value,
+                      })
+                    }
+                    className="min-w-0 flex-1 resize-none rounded-md border border-border bg-surface-raised px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={commitDisabled}
+                    aria-busy={pendingAction === "commit"}
+                    onClick={() => void commitChanges()}
+                  >
+                    {t("Commit")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={commitDisabled}
+                    aria-busy={pendingAction === "push"}
+                    onClick={() => void pushChanges()}
+                  >
+                    {t("Push")}
+                  </Button>
+                </div>
                 {commitState.status === "empty" ? (
                   <p className="text-xs text-muted-foreground">
                     {t("No uncommitted changes to summarize.")}

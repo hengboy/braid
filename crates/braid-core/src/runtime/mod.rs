@@ -42,7 +42,8 @@ use braid_protocol::http::TextGenerationSource;
 use crate::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
     ForgeReadPort, GitWorkspacePort, NormalizedAgentEvent, PortError, PullRequestPort,
-    QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceWatcherPort, WorktreeCheckout,
+    QuickActionRunnerPort, QuickActionSpawnRequest, WorkspaceCommitOutcome, WorkspaceCommitRequest,
+    WorkspacePushOutcome, WorkspacePushRequest, WorkspaceWatcherPort, WorktreeCheckout,
     WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest,
     WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
@@ -142,6 +143,20 @@ impl GitWorkspacePort for UnavailablePorts {
         &self,
         _request: WorktreeFinishRequest,
     ) -> Result<WorktreeFinishOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn commit_workspace(
+        &self,
+        _request: WorkspaceCommitRequest,
+    ) -> Result<WorkspaceCommitOutcome, PortError> {
+        Err(Self::git_unavailable())
+    }
+
+    async fn push_workspace(
+        &self,
+        _request: WorkspacePushRequest,
+    ) -> Result<WorkspacePushOutcome, PortError> {
         Err(Self::git_unavailable())
     }
 

@@ -13,6 +13,7 @@ use braid_protocol::http::PullRequestState;
 mod bootstrap;
 mod branches;
 mod checkpoint;
+mod commit_push;
 mod diff;
 mod error;
 mod forge_read;

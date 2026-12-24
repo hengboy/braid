@@ -219,6 +219,8 @@ export type ThreadRowProps = {
   hostName?: string;
   /** Workspace or project branch shown on the card and in the hover detail card. */
   branchName?: string | null;
+  /** Source branch the checkout grew from, shown in the hover detail card. */
+  sourceBranchName?: string | null;
   /** Human-readable model label shown on the card and in the hover detail card. */
   modelLabel?: string;
   /** Human-readable reasoning effort shown on its own row in the hover detail card. */
@@ -295,6 +297,7 @@ export function ThreadRow({
   projectPath,
   hostName,
   branchName,
+  sourceBranchName,
   modelLabel,
   reasoningEffortLabel,
   hideProjectBadge = false,
@@ -381,6 +384,7 @@ export function ThreadRow({
       : formatRelativeActivity(thread.updated_at, nowMs, t);
   const hostLabel = hostName?.trim() || t("This host");
   const effectiveBranchRaw = branchName?.trim() || null;
+  const effectiveSourceBranch = sourceBranchName?.trim() || null;
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const queuedCount = thread.queued_count ?? 0;
   // A turn that went idle while its background tasks keep running stays
@@ -565,6 +569,19 @@ export function ThreadRow({
             <dt className="sr-only">{t("Branch")}</dt>
             <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
             <dd className="min-w-0 truncate">{effectiveBranchRaw}</dd>
+          </div>
+        ) : null}
+        {effectiveSourceBranch &&
+        effectiveSourceBranch !== effectiveBranchRaw ? (
+          <div
+            data-preview-field="base-branch"
+            className="flex items-center gap-2"
+          >
+            <dt className="sr-only">{t("Source branch")}</dt>
+            <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+            <dd className="min-w-0 truncate">
+              {t("From {branch}", { branch: effectiveSourceBranch })}
+            </dd>
           </div>
         ) : null}
         {modelLabel ? (

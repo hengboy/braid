@@ -2923,29 +2923,23 @@ describe("per-conversation composer retention", () => {
     await screen.findByRole("heading", { name: "Auth refactor" });
 
     const panel = await screen.findByTestId("session-context-panel");
-    // The push row only appears once the derived workspace is a real active
-    // checkout with a remote, so the preview read proves the row was repaired.
+    // The push preview only reads once the derived workspace is a real active
+    // checkout with a remote, so the read proves the workspace was repaired.
     await waitFor(() =>
       expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-worktree"),
     );
     expect(
       within(panel).getByTestId("session-context-changes"),
     ).toBeInTheDocument();
+    expect(within(panel).queryByTestId("session-context-push")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-push"),
-    ).toBeInTheDocument();
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("braid/isolated-auth");
-    expect(
-      within(panel)
-        .getByTestId("session-context-base-branch")
-        .textContent?.replace(/\s+/g, " ")
-        .trim(),
-    ).toBe("← feature/auth");
-    expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveAttribute("aria-label", "Isolated worktree");
+      within(panel).queryByTestId("session-context-workspace-kind"),
+    ).toBeNull();
     expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
   });
 

@@ -333,8 +333,7 @@ export default defineSuite({
     }),
     defineCase({
       id: "S08-C02",
-      title:
-        "Agent Edit Files rail filters, jumps, resizes and drafts a commit",
+      title: "Agent Edit Files rail filters, jumps, resizes and commits",
       tags: ["core", "review"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
@@ -480,40 +479,50 @@ export default defineSuite({
 
         await ctx.step(
           "S08-C02-S05",
-          "Commit message generation reports its source",
+          "The commit bar commits the typed message and keeps it visible",
           async ({ check }) => {
-            const generate = page.getByRole("button", {
-              name: "Generate commit message",
+            const input = page.getByRole("textbox", {
+              name: "Commit message",
               exact: true,
             });
-            await generate.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
-            await generate.click();
-            await page.waitForFunction(
-              () => {
-                const body = document.body?.textContent ?? "";
-                return (
-                  body.includes("provider_fast") ||
-                  body.includes("local_fallback")
-                );
-              },
-              undefined,
-              { timeout: LONG_TIMEOUT },
-            );
+            await input.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             check(
-              (await page.getByText(/provider_fast|local_fallback/).count()) ===
-                1,
-              "The generated message must name its provider or fallback source.",
+              (await page
+                .getByRole("button", { name: "Commit", exact: true })
+                .isEnabled()) &&
+                (await page
+                  .getByRole("button", { name: "Push", exact: true })
+                  .isEnabled()),
+              "The commit bar must offer enabled Commit and Push actions in an active worktree.",
             );
             check(
               (await page
-                .getByText("No uncommitted changes to summarize.", {
+                .getByRole("button", {
+                  name: "Generate commit message",
                   exact: true,
                 })
                 .count()) === 0,
-              "A workspace with changes must never read as empty.",
+              "The removed Generate commit message button must not return.",
+            );
+            const message = "test: commit from the review bar";
+            await input.fill(message);
+            await page
+              .getByRole("button", { name: "Commit", exact: true })
+              .click();
+            let subject = "";
+            const deadline = Date.now() + LONG_TIMEOUT;
+            while (Date.now() < deadline) {
+              subject = ctx.sandbox.git(["log", "-1", "--pretty=%s"], worktree);
+              if (subject === message) break;
+              await delay(200);
+            }
+            check(
+              subject === message,
+              `The Commit action must commit the typed message, saw "${subject}".`,
+            );
+            check(
+              (await input.inputValue()) === message,
+              "The committed message must stay visible in the input.",
             );
           },
           { page },

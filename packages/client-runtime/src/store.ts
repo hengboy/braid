@@ -168,8 +168,6 @@ export const CONTEXT_PANEL_ITEMS = [
   "files",
   "browser",
   "reviewChanges",
-  "push",
-  "workspace",
   "steps",
   "artifacts",
   "subagents",

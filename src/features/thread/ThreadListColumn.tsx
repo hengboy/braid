@@ -712,6 +712,7 @@ export function ThreadListColumn({
     const workspace = view.workspacesById?.[thread.workspace_id];
     const branchName =
       workspace?.branch_name?.trim() || project.default_branch?.trim() || null;
+    const sourceBranchName = workspace?.base_branch?.trim() || null;
     const modelLabel = formatThreadModelName(
       thread.provider,
       thread.model,
@@ -783,6 +784,7 @@ export function ThreadListColumn({
         projectPath={project.root_path}
         hostName={view.hostName}
         branchName={branchName}
+        sourceBranchName={sourceBranchName}
         modelLabel={modelLabel}
         reasoningEffortLabel={reasoningEffortLabel}
         hideProjectBadge={options?.hideProjectBadge ?? false}

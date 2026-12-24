@@ -547,11 +547,12 @@ Archived section above the footer.
 - **Draft composer.** Host, Project and Branch render in the initial draft and in a 0-turn empty
   thread; the draft names the target project's current main-checkout branch, refreshed from Git by
   the host's workspace listing. A populated or busy thread detail hides the Host, Project and
-  Branch controls and names the bound checkout in its session context panel instead: the bound
-  branch and base (`<branch> ← <base>`) with a trailing status icon (main checkout, isolated
-  worktree, cleaned, archived or branchless), alongside the checkout's live uncommitted `Changes`
-  totals, file count and `+/-` with a compact status icon for uncommitted, committed, pushed or
-  conflicted work rather than a badge or status word;
+  Branch controls; its session context panel shows the checkout's live uncommitted `Changes` totals,
+  file count and `+/-` with a compact status icon for uncommitted, committed, pushed or conflicted
+  work rather than a badge or status word, and does not render a branch row or a Push Repository
+  disclosure. Review's diff tab carries the Commit and Push actions; the Commit action generates a
+  commit message automatically when its message field is empty, while the left sidebar hover
+  preview shows the current branch's source branch (`From <base>`) only when one exists;
   switching Project from a 0-turn thread moves to a draft for the chosen project without changing
   that thread's own `project_id`. `braid.preferences` persists a validated `composerDefaults` group
   resolved by `resolveComposerDefaults`: a stored provider, model or effort survives only while the
@@ -577,8 +578,9 @@ Archived section above the footer.
   header also makes that project the target of the next New Thread, an expanded-header click only
   collapses it, and no header click opens a conversation. Grouped active cards omit the redundant
   project header line while cross-project Pinned, Working and Archived cards retain full three-row cards;
-  every card's hover preview card displays its branch (including No Project) and splits `Model` and
-  `Reasoning effort` onto separate rows. Archived starts collapsed; opening it shows 10 rows and
+  every card's hover preview card displays its branch (including No Project), its source branch
+  when one exists, and splits `Model` and `Reasoning effort` onto separate rows. Archived starts
+  collapsed; opening it shows 10 rows and
   reveals 25 more per **Show more**, keeping the revealed count across a collapse.
 - **Fixed Archived and global Working.** The Archived section sits outside the scroll area, fixed
   immediately above the footer action row, with its count on the left, its trailing chevron as the

@@ -1019,6 +1019,335 @@ impl Actor {
             .await
     }
 
+    /// Stage every change in a workspace checkout and commit it.
+    pub(super) async fn handle_workspace_commit_command(
+        &self,
+        command_id: String,
+        project_id: String,
+        workspace_id: String,
+        message: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
+            return;
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
+        };
+        let preflight = match self
+            .preflight_workspace_commit(&mut transaction, &project_id, &workspace_id, &message, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::project_operation_key(&project_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &workspace_id,
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result = ports
+                        .git
+                        .commit_workspace(crate::ports::WorkspaceCommitRequest {
+                            project_id: task_plan.project_id.clone(),
+                            worktree_path: PathBuf::from(&task_plan.workspace.worktree_path),
+                            message: task_plan.message.clone(),
+                        })
+                        .await;
+                    let _ = requests
+                        .send(RuntimeRequest::WorkspaceCommitReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_workspace_commit(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        message: &str,
+        now: i64,
+    ) -> Result<Preflight<WorkspaceCommitPlan>, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            )));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            )));
+        }
+        if workspace.status != WorkspaceStatus::Active
+            || !matches!(
+                workspace.kind,
+                WorkspaceKind::Worktree | WorkspaceKind::Main
+            )
+        {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active workspace can be committed",
+            )));
+        }
+        let message = message.trim();
+        if message.is_empty() {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "commit message must not be empty",
+            )));
+        }
+        if message.chars().count() > MAX_WORKSPACE_COMMIT_MESSAGE_CHARS {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                format!(
+                    "commit message must be at most {MAX_WORKSPACE_COMMIT_MESSAGE_CHARS} characters"
+                ),
+            )));
+        }
+        Ok(Preflight::External(WorkspaceCommitPlan {
+            project_id: project_id.to_owned(),
+            workspace,
+            message: message.to_owned(),
+            now,
+        }))
+    }
+
+    /// Record the outcome of an explicit commit.
+    pub(super) async fn finish_workspace_commit(
+        &self,
+        command_id: String,
+        plan: WorkspaceCommitPlan,
+        result: Result<crate::ports::WorkspaceCommitOutcome, PortError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let workspace_id = plan.workspace.workspace_id.clone();
+        let mut transaction = self.storage.begin_write().await?;
+        let outcome = match result {
+            Err(error) => Outcome::rejected_with(&workspace_id, error.code, error.message),
+            Ok(committed) => {
+                let Some(workspace) = load_workspace(&mut transaction, &workspace_id).await? else {
+                    return self
+                        .commit_command_outcome(
+                            &command_id,
+                            transaction,
+                            Outcome::rejected_with(
+                                &workspace_id,
+                                ErrorCode::NotFound,
+                                format!("workspace `{workspace_id}` does not exist"),
+                            ),
+                            plan.now,
+                        )
+                        .await;
+                };
+                let mut outcome = Outcome::accepted(&workspace_id);
+                outcome.data = serde_json::to_value(WorkspaceCommitResult {
+                    workspace,
+                    commit_sha: committed.commit_sha,
+                })?;
+                outcome
+            }
+        };
+        self.commit_command_outcome(&command_id, transaction, outcome, plan.now)
+            .await
+    }
+
+    /// Push a workspace checkout's current branch.
+    pub(super) async fn handle_workspace_push_command(
+        &self,
+        command_id: String,
+        project_id: String,
+        workspace_id: String,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    ) {
+        let now = crate::now_ms();
+        let Some(reply) = self.enter_command(&command_id, reply).await else {
+            return;
+        };
+        let Some((mut transaction, reply)) = self.begin_command_write(reply).await else {
+            return;
+        };
+        let preflight = match self
+            .preflight_workspace_push(&mut transaction, &project_id, &workspace_id, now)
+            .await
+        {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match preflight {
+            Preflight::Complete(outcome) => {
+                let response = self
+                    .commit_command_outcome(&command_id, transaction, *outcome, now)
+                    .await;
+                let _ = reply.send(response);
+            }
+            Preflight::External(plan) => {
+                if let Err(error) = transaction.rollback().await {
+                    let _ = reply.send(Err(CoreError::Storage(error)));
+                    return;
+                }
+                let keys = vec![Self::project_operation_key(&project_id)];
+                if !self.reserve_operation(&command_id, &keys) {
+                    let response = self
+                        .reject_command(
+                            &command_id,
+                            &workspace_id,
+                            ErrorCode::InvalidState,
+                            "a workspace operation is already running for this project".to_owned(),
+                            now,
+                        )
+                        .await;
+                    let _ = reply.send(response);
+                    return;
+                }
+                let ports = self.ports.clone();
+                let requests = self.requests.clone();
+                let task_command_id = command_id.clone();
+                let task_plan = plan.clone();
+                tokio::spawn(async move {
+                    let result = ports
+                        .git
+                        .push_workspace(crate::ports::WorkspacePushRequest {
+                            project_id: task_plan.project_id.clone(),
+                            worktree_path: PathBuf::from(&task_plan.workspace.worktree_path),
+                        })
+                        .await;
+                    let _ = requests
+                        .send(RuntimeRequest::WorkspacePushReady {
+                            command_id: task_command_id,
+                            plan: task_plan,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn preflight_workspace_push(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        project_id: &str,
+        workspace_id: &str,
+        now: i64,
+    ) -> Result<Preflight<WorkspacePushPlan>, CoreError> {
+        let Some(workspace) = load_workspace(transaction, workspace_id).await? else {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::NotFound,
+                format!("workspace `{workspace_id}` does not exist"),
+            )));
+        };
+        if workspace.project_id != project_id {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::ValidationFailed,
+                "workspace does not belong to the requested project",
+            )));
+        }
+        if workspace.status != WorkspaceStatus::Active
+            || !matches!(
+                workspace.kind,
+                WorkspaceKind::Worktree | WorkspaceKind::Main
+            )
+        {
+            return Ok(Preflight::complete(Outcome::rejected_with(
+                workspace_id,
+                ErrorCode::InvalidState,
+                "only an active workspace can be pushed",
+            )));
+        }
+        Ok(Preflight::External(WorkspacePushPlan {
+            project_id: project_id.to_owned(),
+            workspace,
+            now,
+        }))
+    }
+
+    /// Record the outcome of an explicit push.
+    pub(super) async fn finish_workspace_push(
+        &self,
+        command_id: String,
+        plan: WorkspacePushPlan,
+        result: Result<crate::ports::WorkspacePushOutcome, PortError>,
+    ) -> Result<CommandResponse, CoreError> {
+        let workspace_id = plan.workspace.workspace_id.clone();
+        let mut transaction = self.storage.begin_write().await?;
+        let outcome = match result {
+            Err(error) => Outcome::rejected_with(&workspace_id, error.code, error.message),
+            Ok(pushed) => {
+                let Some(workspace) = load_workspace(&mut transaction, &workspace_id).await? else {
+                    return self
+                        .commit_command_outcome(
+                            &command_id,
+                            transaction,
+                            Outcome::rejected_with(
+                                &workspace_id,
+                                ErrorCode::NotFound,
+                                format!("workspace `{workspace_id}` does not exist"),
+                            ),
+                            plan.now,
+                        )
+                        .await;
+                };
+                let mut outcome = Outcome::accepted(&workspace_id);
+                outcome.data = serde_json::to_value(WorkspacePushResult {
+                    workspace,
+                    branch: pushed.branch,
+                })?;
+                outcome
+            }
+        };
+        self.commit_command_outcome(&command_id, transaction, outcome, plan.now)
+            .await
+    }
+
     /// Release an isolated worktree after it has no live work.
     pub(super) async fn handle_workspace_clean_command(
         &self,
@@ -1958,6 +2287,26 @@ pub(super) struct WorkspaceFinishPlan {
     pub(super) target_branch: String,
     pub(super) message: String,
     pub(super) checkout_removed: bool,
+    pub(super) now: i64,
+}
+
+/// Largest commit message the workspace commit command accepts.
+const MAX_WORKSPACE_COMMIT_MESSAGE_CHARS: usize = 10_000;
+
+/// Validated inputs of one explicit workspace commit.
+#[derive(Clone)]
+pub(super) struct WorkspaceCommitPlan {
+    pub(super) project_id: String,
+    pub(super) workspace: Workspace,
+    pub(super) message: String,
+    pub(super) now: i64,
+}
+
+/// Validated inputs of one explicit workspace push.
+#[derive(Clone)]
+pub(super) struct WorkspacePushPlan {
+    pub(super) project_id: String,
+    pub(super) workspace: Workspace,
     pub(super) now: i64,
 }
 
