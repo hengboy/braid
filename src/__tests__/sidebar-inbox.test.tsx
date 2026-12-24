@@ -3272,6 +3272,9 @@ describe("project groups, sections and row interactions", () => {
       popup.querySelector('[data-preview-field="branch"]'),
     ).toHaveTextContent("feat/sidebar-card");
     expect(
+      popup.querySelector('[data-preview-field="base-branch"]'),
+    ).toHaveTextContent("From main");
+    expect(
       popup.querySelector('[data-preview-field="model"]'),
     ).toHaveTextContent("5.6 Luna");
     expect(
@@ -3295,6 +3298,61 @@ describe("project groups, sections and row interactions", () => {
         document.querySelector('[data-thread-preview-card="preview-row"]'),
       ).toBeNull(),
     );
+  });
+
+  it("omits the source branch row when the workspace has no base branch", async () => {
+    const { client } = createFakeClient();
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    client.http.listWorkspaces.mockResolvedValue([
+      {
+        workspace_id: "ws-main",
+        project_id: "proj-a",
+        kind: "main",
+        status: "active",
+        branch_name: "main",
+        worktree_path: "/work/proj-a",
+        created_at: 1,
+        updated_at: 1,
+        base_branch: null,
+      },
+    ]);
+    seedRows(client, [
+      arranged({
+        thread_id: "no-base-preview",
+        project_id: "proj-a",
+        workspace_id: "ws-main",
+        title: "No base branch",
+      }),
+    ]);
+
+    renderApp(client);
+    await waitFor(() => expect(card("no-base-preview")).not.toBeNull());
+
+    const row = card("no-base-preview");
+    const trigger = row.parentElement as HTMLElement;
+    fireEvent.mouseMove(trigger);
+    fireEvent.pointerMove(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.pointerEnter(trigger);
+
+    const popup = await waitFor(
+      () => {
+        const el = document.querySelector(
+          '[data-thread-preview-card="no-base-preview"]',
+        ) as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      },
+      { timeout: 1500 },
+    );
+
+    expect(
+      popup.querySelector('[data-preview-field="branch"]'),
+    ).toHaveTextContent("main");
+    expect(
+      popup.querySelector('[data-preview-field="base-branch"]'),
+    ).toBeNull();
   });
 
   it("shows branch and separate model and reasoning effort rows for No Project hover previews", async () => {

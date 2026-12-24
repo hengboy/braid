@@ -88,7 +88,6 @@ const backgroundTask: BackgroundTaskSummary = {
 const fullProps: Partial<SessionContextPanelProps> = {
   workspace,
   changes: { files: 1, additions: 2, deletions: 1 },
-  remoteUrl: "git@github.com:o/r.git",
   push: { state: "ready", ahead: 0, commits: [], has_more: false },
   todos: [{ text: "First step", status: "in_progress" }],
   artifacts: [{ path: "notes.md", updatedAt: 1 }],
@@ -213,8 +212,6 @@ describe("session context customize", () => {
       files: "Files",
       browser: "Browser",
       reviewChanges: "Review and changes summary",
-      push: "Push Repository",
-      workspace: "Workspace",
       steps: "Steps",
       artifacts: "Artifacts",
       subagents: "Subagents",
@@ -231,6 +228,12 @@ describe("session context customize", () => {
         .slice(1)
         .map((box) => box.closest("label")?.textContent?.trim()),
     ).toEqual(CONTEXT_PANEL_ITEMS.map((item) => itemLabels[item]));
+    expect(
+      within(dialog).queryByRole("checkbox", { name: "Push Repository" }),
+    ).toBeNull();
+    expect(
+      within(dialog).queryByRole("checkbox", { name: "Workspace" }),
+    ).toBeNull();
     expect(
       within(dialog).getByText("Display preferences are saved on this device."),
     ).toBeInTheDocument();
@@ -289,8 +292,6 @@ describe("session context customize", () => {
     });
     const panel = screen.getByTestId("session-context-panel");
     expect(within(panel).queryByTestId("session-context-changes")).toBeNull();
-    expect(within(panel).queryByTestId("session-context-push")).toBeNull();
-    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
     expect(within(panel).queryByTestId("session-context-tasks")).toBeNull();
     expect(within(panel).queryByTestId("session-context-artifacts")).toBeNull();
     expect(

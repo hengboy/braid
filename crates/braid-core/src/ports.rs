@@ -1062,6 +1062,40 @@ pub struct WorktreeFinishOutcome {
     pub merged_commit_sha: String,
 }
 
+/// A request to commit a workspace's full working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceCommitRequest {
+    /// Project whose repository owns the checkout.
+    pub project_id: String,
+    /// Directory of the checkout to commit.
+    pub worktree_path: PathBuf,
+    /// Commit subject supplied by the operator.
+    pub message: String,
+}
+
+/// Result of committing a workspace's working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceCommitOutcome {
+    /// Full `HEAD` commit sha created by the commit.
+    pub commit_sha: String,
+}
+
+/// A request to push a workspace's current branch to its remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePushRequest {
+    /// Project whose repository owns the checkout.
+    pub project_id: String,
+    /// Directory of the checkout to push.
+    pub worktree_path: PathBuf,
+}
+
+/// Result of pushing a workspace branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePushOutcome {
+    /// Branch that was pushed.
+    pub branch: String,
+}
+
 /// Git operations the runtime drives for isolated worktrees and checkpoints.
 ///
 /// Implementations own the repository lock, the temporary index and the `refs/braid/*` namespace,
@@ -1153,6 +1187,28 @@ pub trait GitWorkspacePort: Send + Sync {
         &self,
         request: WorktreeFinishRequest,
     ) -> Result<WorktreeFinishOutcome, PortError>;
+
+    /// Stage every change in a workspace checkout and commit it without merging.
+    async fn commit_workspace(
+        &self,
+        _request: WorkspaceCommitRequest,
+    ) -> Result<WorkspaceCommitOutcome, PortError> {
+        Err(PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not support committing workspaces",
+        ))
+    }
+
+    /// Push a workspace's current branch to its configured upstream or `origin`.
+    async fn push_workspace(
+        &self,
+        _request: WorkspacePushRequest,
+    ) -> Result<WorkspacePushOutcome, PortError> {
+        Err(PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not support pushing workspaces",
+        ))
+    }
 
     /// Capture a checkpoint snapshot without touching the user's real Git index.
     async fn create_checkpoint(

@@ -225,6 +225,15 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
+    WorkspaceCommit {
+        project_id: String,
+        workspace_id: String,
+        message: String,
+    },
+    WorkspacePush {
+        project_id: String,
+        workspace_id: String,
+    },
     WorkspaceReopen {
         project_id: String,
         workspace_id: String,
@@ -414,6 +423,8 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "workspace_merge",
     "workspace_clean",
     "workspace_finish",
+    "workspace_commit",
+    "workspace_push",
     "workspace_reopen",
     "workspace_setup_skip",
     "workspace_setup_retry",
@@ -509,6 +520,15 @@ enum KnownCommand {
         force: bool,
     },
     WorkspaceFinish {
+        project_id: String,
+        workspace_id: String,
+    },
+    WorkspaceCommit {
+        project_id: String,
+        workspace_id: String,
+        message: String,
+    },
+    WorkspacePush {
         project_id: String,
         workspace_id: String,
     },
@@ -719,6 +739,22 @@ impl From<KnownCommand> for Command {
                 project_id,
                 workspace_id,
             } => Self::WorkspaceFinish {
+                project_id,
+                workspace_id,
+            },
+            KnownCommand::WorkspaceCommit {
+                project_id,
+                workspace_id,
+                message,
+            } => Self::WorkspaceCommit {
+                project_id,
+                workspace_id,
+                message,
+            },
+            KnownCommand::WorkspacePush {
+                project_id,
+                workspace_id,
+            } => Self::WorkspacePush {
                 project_id,
                 workspace_id,
             },

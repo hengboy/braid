@@ -32,8 +32,8 @@ use braid_protocol::{
     PtySessionsResponse, QueueReorderResult, QuickActionCommand, QuickActionRunResult,
     QuickActionSummary, QuickActionTrustStatus, QuickActionsResponse, RestoreMode,
     ThreadCreateParams, ThreadSubscribeResult, TrustWarning, UpdateProjectRequest, Workspace,
-    WorkspaceCleanResult, WorkspaceFinishResult, WorkspaceMergeResult, WorkspaceMode,
-    WorkspaceReopenResult, WorkspacesResponse,
+    WorkspaceCleanResult, WorkspaceCommitResult, WorkspaceFinishResult, WorkspaceMergeResult,
+    WorkspaceMode, WorkspacePushResult, WorkspaceReopenResult, WorkspacesResponse,
 };
 use braid_protocol::{
     CommitMessageRequest, CommitMessageResponse, CreateRemoteHostRequest, DiagnosticsBundle,
@@ -848,6 +848,32 @@ fn workspace_merge_and_clean_results_round_trip_identity_fields() {
     assert_eq!(value["cancelled_approval_ids"], json!(["ap-1", "ap-2"]));
 }
 
+#[test]
+fn workspace_commit_and_push_results_round_trip_identity_fields() {
+    let committed: WorkspaceCommitResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-1", "status": "active" },
+        "commit_sha": "abc123",
+        "future": true
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&committed).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-1"));
+    assert_eq!(value["commit_sha"], json!("abc123"));
+    assert!(value.get("future").is_none());
+
+    let pushed: WorkspacePushResult = serde_json::from_value(json!({
+        "workspace": { "workspace_id": "ws-2" },
+        "branch": "feature/x"
+    }))
+    .unwrap();
+    let value = serde_json::to_value(&pushed).unwrap();
+    assert_eq!(value["workspace"]["workspace_id"], json!("ws-2"));
+    assert_eq!(value["branch"], json!("feature/x"));
+
+    let defaulted: WorkspaceCommitResult = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(defaulted.commit_sha, "");
+}
+
 // ---- Checkpoints and rollback ---------------------------------------------
 
 #[test]
@@ -1411,6 +1437,8 @@ fn additive_commands_are_recognized_instead_of_falling_back_to_unknown() {
         "workspace_merge",
         "workspace_clean",
         "workspace_finish",
+        "workspace_commit",
+        "workspace_push",
         "workspace_reopen",
         "checkpoint_restore",
         "checkpoint_undo_restore",

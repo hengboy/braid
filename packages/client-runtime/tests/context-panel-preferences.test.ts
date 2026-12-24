@@ -24,8 +24,6 @@ describe("persisted context panel preferences", () => {
       "files",
       "browser",
       "reviewChanges",
-      "push",
-      "workspace",
       "steps",
       "artifacts",
       "subagents",
@@ -202,12 +200,13 @@ describe("persisted context panel preferences", () => {
           "reviewChanges",
           "bogus",
           "push",
+          "workspace",
           "review-custom",
         ],
       },
     });
     expect(createBraidStore().getState().preferences.contextPanel).toEqual({
-      hidden: ["reviewChanges", "push", "steps"],
+      hidden: ["reviewChanges", "steps"],
     });
 
     window.localStorage.clear();

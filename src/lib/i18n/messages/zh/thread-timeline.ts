@@ -161,6 +161,7 @@ export const zhThreadTimeline: Record<string, string> = {
   "Show tail": "显示输出",
   "Sign in to {provider} on the host, then retry the message.":
     "请在主机上登录 {provider}，然后重试消息。",
+  "Source branch": "源分支",
   "Steer subagent": "引导子代理",
   Steps: "步骤",
   "Steps may be out of date.": "步骤状态可能不是最新",

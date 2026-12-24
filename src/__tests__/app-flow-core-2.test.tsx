@@ -942,7 +942,7 @@ describe("Braid workbench app flow — part 2", () => {
     expect(dispatched(client, "thread_create")).toHaveLength(0);
   });
 
-  it("populated thread header keeps the project name left-aligned and leaves branch and worktree to the context panel", async () => {
+  it("populated thread header keeps the project name left-aligned and omits removed context sections", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listProjects.mockResolvedValue([project()]);
@@ -975,21 +975,18 @@ describe("Braid workbench app flow — part 2", () => {
       projectName.compareDocumentPosition(heading) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    // The top bar carries no decoration, so the checkout is named by the
-    // session context panel instead.
+    // The top bar carries no decoration and the context panel no longer
+    // renders the removed branch, workspace-kind or push sections.
     const panel = screen.getByTestId("session-context-panel");
+    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("braid/isolated");
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
     expect(
-      within(panel)
-        .getByTestId("session-context-base-branch")
-        .textContent?.replace(/\s+/g, " ")
-        .trim(),
-    ).toBe("← main");
-    expect(
-      within(panel).getByTestId("session-context-workspace-kind"),
-    ).toHaveAttribute("aria-label", "Isolated worktree");
+      within(panel).queryByTestId("session-context-workspace-kind"),
+    ).toBeNull();
+    expect(within(panel).queryByTestId("session-context-push")).toBeNull();
     expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
   });
 

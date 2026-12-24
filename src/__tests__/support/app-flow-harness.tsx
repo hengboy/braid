@@ -88,6 +88,8 @@ const RESULT_DTO_METHODS = [
   "queued_turn_promote_to_steer",
   "workspace_merge",
   "workspace_clean",
+  "workspace_commit",
+  "workspace_push",
   "checkpoint_restore",
   "checkpoint_undo_restore",
   "quick_action_run",
@@ -355,6 +357,26 @@ function bareResult(method: string, command: AnyRecord): AnyRecord {
           status: "cleaned",
         }),
         cancelled_approval_ids: [],
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_commit": {
+      const result = {
+        workspace: workspaceFixture({
+          project_id: projectId,
+          workspace_id: workspaceId,
+        }),
+        commit_sha: "a".repeat(40),
+      };
+      return result as unknown as AnyRecord;
+    }
+    case "workspace_push": {
+      const result = {
+        workspace: workspaceFixture({
+          project_id: projectId,
+          workspace_id: workspaceId,
+        }),
+        branch: "braid/review",
       };
       return result as unknown as AnyRecord;
     }

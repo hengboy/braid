@@ -131,9 +131,26 @@ describe("session context panel", () => {
     expect(within(panel).queryByTestId("host-readiness-dot")).toBeNull();
   });
 
-  it("names an isolated worktree by its branch, base and status icon", async () => {
+  it("never renders the removed branch, workspace-kind or Push Repository sections", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.getProjectRepository.mockResolvedValue({
+      is_repository: true,
+      remote_url: "git@github.com:o/r.git",
+    });
+    const now = Date.now();
+    client.http.getPushPreview.mockResolvedValue({
+      branch: "braid/isolated-3916a3",
+      ahead: 5,
+      commits: [
+        {
+          sha: "a1b2c3d",
+          subject: "feat(thread): one line card",
+          committed_at: now - 2 * 60_000,
+        },
+      ],
+      has_more: true,
+    });
     client.http.listWorkspaces.mockResolvedValue([
       workspaceFixture({
         kind: "worktree",
@@ -147,234 +164,35 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    const branch = within(panel).getByTestId("session-context-branch");
-    expect(branch).toHaveTextContent("braid/isolated-3916a3");
-    expect(branch).toHaveClass("flex-1", "min-w-0");
-    const base = within(panel).getByTestId("session-context-base-branch");
-    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← main");
-    expect(base).toHaveAttribute("aria-label", "From main");
-    expect(base).toHaveClass("shrink-0", "max-w-[55%]");
-    const kind = within(panel).getByTestId("session-context-workspace-kind");
-    expect(kind).toHaveAttribute("aria-label", "Isolated worktree");
-    expect(kind).toHaveAttribute(
-      "title",
-      "braid/isolated-3916a3 ← main · Isolated worktree · /worktrees/braid/braid-isolated-3916a3",
-    );
-    expect(kind).toHaveClass("text-accent");
-    const icon = kind.querySelector(".lucide-git-fork");
-    expect(icon).not.toBeNull();
-    expect(icon).toHaveAttribute("aria-hidden", "true");
-    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
-  });
-
-  it("names a main checkout by its branch and status icon", async () => {
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.listWorkspaces.mockResolvedValue([
-      workspaceFixture({
-        kind: "main",
-        branch_name: "feature/current",
-        worktree_path: "/work/braid",
-        base_branch: null,
-      }),
-    ]);
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    const panel = contextPanel();
-    expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("feature/current");
-    const kind = within(panel).getByTestId("session-context-workspace-kind");
-    expect(kind).toHaveAttribute("aria-label", "Main checkout");
-    expect(kind).toHaveAttribute("title", "feature/current · Main checkout");
-    expect(kind).toHaveClass("text-muted-foreground");
-    expect(kind.querySelector(".lucide-folder")).not.toBeNull();
-    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
-    expect(
-      within(panel).queryByTestId("session-context-base-branch"),
-    ).toBeNull();
-  });
-
-  it("folds the origin URL and the commits to push into one disclosure", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.getProjectRepository.mockResolvedValue({
-      is_repository: true,
-      remote_url: "git@github.com:o/r.git",
-    });
-    const now = Date.now();
-    client.http.getPushPreview.mockResolvedValue({
-      branch: "braid/review",
-      ahead: 5,
-      commits: [
-        {
-          sha: "a1b2c3d",
-          subject: "feat(thread): one line card",
-          committed_at: now - 2 * 60_000,
-        },
-        {
-          sha: "9f8e7d6",
-          subject: "feat(git): read the origin remote",
-          committed_at: now - 60 * 60_000,
-        },
-        {
-          sha: "3c2b1a0",
-          subject: "merge(runtime): reconcile worktrees",
-          committed_at: now - 3 * 60 * 60_000,
-        },
-      ],
-      has_more: true,
-    });
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    const panel = contextPanel();
     await waitFor(() =>
       expect(client.http.getPushPreview).toHaveBeenCalledWith("ws-1"),
     );
     expect(
-      within(panel).queryByTestId("session-context-push-ahead"),
-    ).toBeNull();
-    expect(
-      within(panel).queryByTestId("session-context-push-panel"),
-    ).toBeNull();
-
-    await user.click(within(panel).getByTestId("session-context-push-toggle"));
-
-    const url = within(panel).getByTestId("session-context-push-url");
-    expect(url).toHaveTextContent("git@github.com:o/r.git");
-    expect(url).toHaveAttribute("title", "git@github.com:o/r.git");
-    expect(
-      within(panel).getByRole("button", { name: "Copy remote URL" }),
+      within(panel).getByTestId("session-context-changes"),
     ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        within(panel).getByText("To push · 5 commits"),
-      ).toBeInTheDocument(),
-    );
-    const commits = within(panel).getByTestId("session-context-push-commits");
-    expect(within(commits).getByText("a1b2c3d")).toBeInTheDocument();
-    expect(
-      within(commits).getByText("feat(thread): one line card"),
-    ).toBeInTheDocument();
-    expect(within(commits).getByText("2m")).toBeInTheDocument();
-    expect(within(panel).getByText("+2 more")).toBeInTheDocument();
-
-    await user.click(within(panel).getByTestId("session-context-push-toggle"));
-    expect(
-      within(panel).queryByTestId("session-context-push-panel"),
-    ).toBeNull();
+    for (const testId of [
+      "session-context-workspace",
+      "session-context-branch",
+      "session-context-base-branch",
+      "session-context-workspace-kind",
+      "session-context-push",
+      "session-context-push-toggle",
+      "session-context-push-panel",
+      "session-context-push-url",
+      "session-context-push-commits",
+    ]) {
+      expect(within(panel).queryByTestId(testId), testId).toBeNull();
+    }
+    expect(within(panel).queryByText("Push Repository")).toBeNull();
   });
 
-  it("shows an up-to-date push preview without a commit list", async () => {
-    const user = userEvent.setup();
+  it("omits the removed sections for a cleaned workspace and issues no push call", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.getProjectRepository.mockResolvedValue({
       is_repository: true,
       remote_url: "git@github.com:o/r.git",
     });
-    client.http.getPushPreview.mockResolvedValue({
-      branch: "braid/review",
-      ahead: 0,
-      commits: [],
-      has_more: false,
-    });
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    const panel = contextPanel();
-    await waitFor(() =>
-      expect(
-        within(panel).getByTestId("session-context-push-toggle"),
-      ).toBeInTheDocument(),
-    );
-
-    await user.click(within(panel).getByTestId("session-context-push-toggle"));
-
-    await waitFor(() =>
-      expect(
-        within(panel).getByText("Everything up to date."),
-      ).toBeInTheDocument(),
-    );
-    expect(
-      within(panel).queryByTestId("session-context-push-commits"),
-    ).toBeNull();
-  });
-
-  it("reports a failed push preview and keeps the row expandable", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.getProjectRepository.mockResolvedValue({
-      is_repository: true,
-      remote_url: "git@github.com:o/r.git",
-    });
-    client.http.getPushPreview.mockRejectedValue(new Error("git failed"));
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    const panel = contextPanel();
-    await waitFor(() =>
-      expect(
-        within(panel).getByTestId("session-context-push-toggle"),
-      ).toBeInTheDocument(),
-    );
-
-    await user.click(within(panel).getByTestId("session-context-push-toggle"));
-
-    await waitFor(() =>
-      expect(
-        within(panel).getByText("Could not read the push preview."),
-      ).toBeInTheDocument(),
-    );
-    expect(
-      within(panel).queryByTestId("session-context-push-commits"),
-    ).toBeNull();
-  });
-
-  it("hides the Push Repository row when the project has no origin", async () => {
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    expect(
-      within(contextPanel()).queryByTestId("session-context-push"),
-    ).toBeNull();
-    expect(client.http.getPushPreview).not.toHaveBeenCalled();
-  });
-
-  it("hides the Push Repository row for a cleaned workspace and issues no push call", async () => {
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.getProjectRepository.mockResolvedValue({
-      is_repository: true,
-      remote_url: "git@github.com:o/r.git",
-    });
-    client.http.listWorkspaces.mockResolvedValue([
-      workspaceFixture({ status: "cleaned" }),
-    ]);
-    seedOpenThread(client, { turns: [usageTurn()] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    expect(
-      within(contextPanel()).queryByTestId("session-context-push"),
-    ).toBeNull();
-    expect(client.http.getPushPreview).not.toHaveBeenCalled();
-  });
-
-  it("keeps a cleaned checkout's branch, base and status icon", async () => {
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
       workspaceFixture({ status: "cleaned", base_branch: "main" }),
     ]);
@@ -383,21 +201,19 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
+    expect(within(panel).queryByTestId("session-context-push")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("braid/review");
-    const base = within(panel).getByTestId("session-context-base-branch");
-    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← main");
-    expect(base).toHaveAttribute("aria-label", "From main");
-    const kind = within(panel).getByTestId("session-context-workspace-kind");
-    expect(kind).toHaveAttribute("aria-label", "Cleaned");
-    expect(kind).toHaveAttribute("title", "braid/review ← main · Cleaned");
-    expect(kind).toHaveClass("text-warning");
-    expect(kind.querySelector(".lucide-eraser")).not.toBeNull();
-    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-workspace-kind"),
+    ).toBeNull();
+    expect(client.http.getPushPreview).not.toHaveBeenCalled();
   });
 
-  it("keeps an archived checkout's branch, base and status icon", async () => {
+  it("omits the removed sections for archived checkouts", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -413,24 +229,17 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
+    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("feature/archive-me");
-    const base = within(panel).getByTestId("session-context-base-branch");
-    expect(base.textContent?.replace(/\s+/g, " ").trim()).toBe("← release/1.3");
-    expect(base).toHaveAttribute("aria-label", "From release/1.3");
-    const kind = within(panel).getByTestId("session-context-workspace-kind");
-    expect(kind).toHaveAttribute("aria-label", "Archived");
-    expect(kind).toHaveAttribute(
-      "title",
-      "feature/archive-me ← release/1.3 · Archived",
-    );
-    expect(kind).toHaveClass("text-warning");
-    expect(kind.querySelector(".lucide-archive")).not.toBeNull();
-    expect(within(panel).queryByTestId("session-context-worktree")).toBeNull();
+      within(panel).queryByTestId("session-context-base-branch"),
+    ).toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-workspace-kind"),
+    ).toBeNull();
   });
 
-  it("labels a branchless main checkout as No branch", async () => {
+  it("omits the branch row for a branchless main checkout", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     client.http.listWorkspaces.mockResolvedValue([
@@ -446,17 +255,14 @@ describe("session context panel", () => {
     await openThread("Auth refactor");
 
     const panel = contextPanel();
-    const branch = within(panel).getByTestId("session-context-branch");
-    expect(branch).toHaveTextContent("No branch");
-    expect(branch).toHaveClass("italic", "text-muted-foreground");
+    expect(within(panel).queryByTestId("session-context-workspace")).toBeNull();
+    expect(within(panel).queryByTestId("session-context-branch")).toBeNull();
     expect(
       within(panel).queryByTestId("session-context-base-branch"),
     ).toBeNull();
-    const kind = within(panel).getByTestId("session-context-workspace-kind");
-    expect(kind).toHaveAttribute("aria-label", "No branch");
-    expect(kind).toHaveAttribute("title", "No branch · Main checkout");
-    expect(kind).toHaveClass("text-muted-foreground");
-    expect(kind.querySelector(".lucide-circle-slash")).not.toBeNull();
+    expect(
+      within(panel).queryByTestId("session-context-workspace-kind"),
+    ).toBeNull();
   });
 
   it("lays running subagents out directly and folds finished ones behind History", async () => {
@@ -1949,7 +1755,7 @@ describe("session context panel", () => {
     );
   });
 
-  it("updates the branch and re-reads Changes when the worktree is renamed", async () => {
+  it("re-reads Changes when the worktree is updated", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(
       client.hostId,
@@ -1998,10 +1804,6 @@ describe("session context panel", () => {
         within(panel).getByTestId("session-context-changes-additions"),
       ).toHaveTextContent("+2"),
     );
-    expect(
-      within(panel).getByTestId("session-context-branch"),
-    ).toHaveTextContent("other/abc123");
-
     const before = client.http.getDiff.mock.calls.length;
     act(() => {
       client.emit({
@@ -2019,11 +1821,6 @@ describe("session context panel", () => {
       });
     });
 
-    await waitFor(() =>
-      expect(
-        within(panel).getByTestId("session-context-branch"),
-      ).toHaveTextContent("fix/sidebar-sync"),
-    );
     await waitFor(() =>
       expect(client.http.getDiff.mock.calls.length).toBeGreaterThan(before),
     );

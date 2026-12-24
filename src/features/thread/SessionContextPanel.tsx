@@ -11,19 +11,13 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import {
-  Archive,
   ChevronDown,
   ChevronRight,
-  CircleSlash,
   CloudUpload,
-  Eraser,
   FileDiff,
   FileText,
-  Folder,
   FolderTree,
-  GitBranch,
   GitCommitHorizontal,
-  GitFork,
   Globe,
   Laptop,
   ListTodo,
@@ -37,7 +31,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
-import { CopyButton } from "@/components/agentic/copy-button";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import {
   backgroundTaskDuration,
@@ -53,7 +46,7 @@ import {
   isHostServiceTask,
 } from "@/lib/background-tasks";
 import { isRejectedCommandResult } from "@/lib/errors";
-import { type Translate, useT } from "@/lib/i18n";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import { collabRunActive, collabStatusMeta } from "./collab-runs";
@@ -84,11 +77,9 @@ export type SessionContextPanelProps = {
   onRetryChanges?: () => void;
   /** Opens or focuses the checkout's diff tab in the right-hand workbench. */
   onOpenChanges?: () => void;
-  /** Origin remote URL of the project; absent hides the Push Repository row. */
-  remoteUrl?: string | null;
   /**
-   * Commits the checkout would push to its origin; absent hides the Push
-   * Repository row.
+   * Commits the checkout would push to its origin; a ready preview with nothing
+   * ahead marks a clean checkout as Pushed on the Changes row.
    */
   push?: SessionPushPreview | null;
   /**
@@ -162,8 +153,6 @@ const CONTEXT_PANEL_ITEM_LABELS: Record<ContextPanelItem, string> = {
   files: "Files",
   browser: "Browser",
   reviewChanges: "Review and changes summary",
-  push: "Push Repository",
-  workspace: "Workspace",
   steps: "Steps",
   artifacts: "Artifacts",
   subagents: "Subagents",
@@ -204,94 +193,6 @@ const CHANGE_STATUS: Record<
     tone: "text-accent",
   },
 };
-
-/** Semantics of the bound checkout's workspace kind icon. */
-type WorkspaceStatusKey =
-  | "main"
-  | "worktree"
-  | "cleaned"
-  | "archived"
-  | "nobranch";
-
-/** Icon, label source key and tone of the compact Workspace row icon. */
-const WORKSPACE_STATUS: Record<
-  WorkspaceStatusKey,
-  { label: string; icon: LucideIcon; tone: string }
-> = {
-  main: {
-    label: "Main checkout",
-    icon: Folder,
-    tone: "text-muted-foreground",
-  },
-  worktree: {
-    label: "Isolated worktree",
-    icon: GitFork,
-    tone: "text-accent",
-  },
-  cleaned: { label: "Cleaned", icon: Eraser, tone: "text-warning" },
-  archived: { label: "Archived", icon: Archive, tone: "text-warning" },
-  nobranch: {
-    label: "No branch",
-    icon: CircleSlash,
-    tone: "text-muted-foreground",
-  },
-};
-
-/** Derives the Workspace row mode, or `null` when no checkout is shown. */
-function workspaceStatusKey(
-  workspace: Workspace,
-  branch: string,
-): WorkspaceStatusKey | null {
-  if (workspace.kind === "unknown") {
-    return null;
-  }
-  if (!branch) {
-    return "nobranch";
-  }
-  if (workspace.status === "cleaned") {
-    return "cleaned";
-  }
-  if (workspace.status === "archived") {
-    return "archived";
-  }
-  if (workspace.kind === "worktree") {
-    return "worktree";
-  }
-  if (workspace.kind === "main") {
-    return "main";
-  }
-  return null;
-}
-
-/** Full hover detail of the Workspace row. */
-function workspaceBranchTitle(
-  workspace: Workspace,
-  mode: WorkspaceStatusKey,
-  branch: string,
-  base: string,
-  worktreePath: string,
-  t: Translate,
-): string {
-  if (mode === "nobranch") {
-    const underlying: WorkspaceStatusKey =
-      workspace.status === "cleaned"
-        ? "cleaned"
-        : workspace.status === "archived"
-          ? "archived"
-          : workspace.kind === "worktree"
-            ? "worktree"
-            : "main";
-    return `${t("No branch")} · ${t(WORKSPACE_STATUS[underlying].label)}`;
-  }
-  const label = t(WORKSPACE_STATUS[mode].label);
-  const shownBase = base ? ` ← ${base}` : "";
-  if (mode === "worktree") {
-    return `${branch}${shownBase} · ${label}${
-      worktreePath ? ` · ${worktreePath}` : ""
-    }`;
-  }
-  return `${branch}${shownBase} · ${label}`;
-}
 
 /** Optional trimmed progress note of a running child. */
 function runningProgress(run: SubagentSummary): string | null {
@@ -407,19 +308,15 @@ function artifactPathParts(path: string): { name: string; directory: string } {
  * with a compact status icon that reads `Conflict` once a merge on that
  * checkout was rejected, `Uncommitted` while the worktree has changes,
  * `Committed` once they are in but still ahead of the origin, and `Pushed`
- * when nothing is left to push, folds the project's origin URL and the commits
- * the checkout would push behind a `Push Repository` disclosure, names the
- * bound checkout by its branch and, for worktree, cleaned or archived
- * checkouts, its base branch alongside a compact workspace kind icon, keeps
- * the conversation's current todo list in a read-only `Tasks` section (confirmed
- * steps, a progress count and bar, hidden until the planning tool first writes
- * one, bounded in height once long), lists the markdown files its write tools
- * produced behind a collapsed `Artifacts (N)` disclosure that opens one in the
- * right-hand file tab, and surfaces the child runs: running ones stay listed
- * while every finished run folds into a collapsed `History (N)` disclosure. The
- * card never scrolls the conversation and never owns `data-primary-scroll`;
- * only its expanded history, commit list, task list and artifact list are
- * bounded.
+ * when nothing is left to push, keeps the conversation's current todo list in
+ * a read-only `Tasks` section (confirmed steps, a progress count and bar,
+ * hidden until the planning tool first writes one, bounded in height once
+ * long), lists the markdown files its write tools produced behind a collapsed
+ * `Artifacts (N)` disclosure that opens one in the right-hand file tab, and
+ * surfaces the child runs: running ones stay listed while every finished run
+ * folds into a collapsed `History (N)` disclosure. The card never scrolls the
+ * conversation and never owns `data-primary-scroll`; only its expanded
+ * history, task list and artifact list are bounded.
  */
 export function SessionContextPanel({
   hostName,
@@ -429,7 +326,6 @@ export function SessionContextPanel({
   changesStatus = "ready",
   onRetryChanges,
   onOpenChanges,
-  remoteUrl,
   push,
   todos,
   stepsLoading = false,
@@ -455,7 +351,6 @@ export function SessionContextPanel({
 }: SessionContextPanelProps) {
   const t = useT();
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [pushOpen, setPushOpen] = useState(false);
   const [localHiddenItems, setLocalHiddenItems] = useState<ContextPanelItem[]>(
     [],
   );
@@ -472,7 +367,6 @@ export function SessionContextPanel({
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   /** Tasks whose stop was sent and whose status the host has not updated yet. */
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
-  const remote = remoteUrl?.trim() ?? "";
   const running = subagents.filter((run) => run.status === "running");
   const collabActiveCount = collabRuns.filter(collabRunActive).length;
   const collabMaxConcurrency = collabPolicy?.max_concurrency ?? 4;
@@ -587,33 +481,6 @@ export function SessionContextPanel({
   const statusDetail = mergeConflict
     ? t("Merge conflict on {branch}", { branch: mergeConflict.target_branch })
     : `${t(changeStatus.label)} · ${fileCountLabel}`;
-  const workspaceBranch = workspace?.branch_name?.trim() ?? "";
-  const workspaceBaseName = workspace?.base_branch?.trim() ?? "";
-  const workspaceMode = workspace
-    ? workspaceStatusKey(workspace, workspaceBranch)
-    : null;
-  const workspaceStatus = workspaceMode
-    ? WORKSPACE_STATUS[workspaceMode]
-    : null;
-  const workspaceBase =
-    workspaceMode === "worktree" ||
-    workspaceMode === "cleaned" ||
-    workspaceMode === "archived"
-      ? workspaceBaseName
-      : "";
-  const worktreePath = workspace?.worktree_path?.trim() ?? "";
-  const workspaceTitle =
-    workspace && workspaceMode
-      ? workspaceBranchTitle(
-          workspace,
-          workspaceMode,
-          workspaceBranch,
-          workspaceBase,
-          worktreePath,
-          t,
-        )
-      : null;
-  const WorkspaceStatusIcon = workspaceStatus?.icon;
   const taskSteps = useMemo<ToolTodoItem[]>(
     () =>
       stepsStale
@@ -937,172 +804,6 @@ export function SessionContextPanel({
                 {t("Retry")}
               </button>
             ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {remote && push && !hiddenSet.has("push") ? (
-        <div
-          className="border-t border-border"
-          data-testid="session-context-push"
-        >
-          <button
-            type="button"
-            aria-expanded={pushOpen}
-            data-testid="session-context-push-toggle"
-            onClick={() => setPushOpen((open) => !open)}
-            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
-            <GitFork
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-            <span className="min-w-0 truncate text-xs text-foreground">
-              {t("Push Repository")}
-            </span>
-            <ChevronRight
-              aria-hidden="true"
-              className={cn(
-                "ml-auto size-3 shrink-0 text-muted-foreground transition-transform",
-                pushOpen && "rotate-90",
-              )}
-            />
-          </button>
-          {pushOpen ? (
-            <div
-              data-testid="session-context-push-panel"
-              className="mx-2 mb-2 mt-0.5 overflow-hidden rounded-[9px] border border-border bg-surface"
-            >
-              <div className="flex min-w-0 items-center gap-1.5 px-2.5 pt-2 pb-1.5">
-                <span
-                  data-testid="session-context-push-url"
-                  title={remote}
-                  className="min-w-0 truncate font-mono text-[0.7rem] text-foreground"
-                >
-                  {remote}
-                </span>
-                <CopyButton
-                  text={remote}
-                  label={t("Copy remote URL")}
-                  iconOnly
-                  className="ml-auto shrink-0"
-                />
-              </div>
-              {push.state === "loading" ? (
-                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  {t("Reading commits…")}
-                </p>
-              ) : push.state === "error" ? (
-                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  {t("Could not read the push preview.")}
-                </p>
-              ) : push.ahead === 0 ? (
-                <p className="px-2.5 pb-2 text-[0.7rem] text-muted-foreground">
-                  {t("Everything up to date.")}
-                </p>
-              ) : (
-                <>
-                  <p className="px-2.5 pb-1 text-[0.625rem] tracking-wide text-muted-foreground uppercase">
-                    {t("To push · {count} commits", { count: push.ahead })}
-                  </p>
-                  <ul
-                    aria-label={t("Commits to push")}
-                    data-testid="session-context-push-commits"
-                    className="max-h-[148px] overflow-y-auto overscroll-y-none pb-1.5"
-                  >
-                    {push.commits.map((commit) => (
-                      <li
-                        key={commit.sha}
-                        className="flex min-w-0 items-center gap-1.5 px-2.5 py-1"
-                      >
-                        <span className="shrink-0 font-mono text-[0.65rem] text-muted-foreground">
-                          {commit.sha}
-                        </span>
-                        <span
-                          title={commit.subject}
-                          className="min-w-0 flex-1 truncate text-[0.7rem] text-foreground"
-                        >
-                          {commit.subject}
-                        </span>
-                        <span className="shrink-0 text-[0.65rem] text-muted-foreground tabular-nums">
-                          {formatRelativeActivity(
-                            commit.committed_at,
-                            Date.now(),
-                            t,
-                          )}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                  {push.has_more && push.ahead > push.commits.length ? (
-                    <p className="px-2.5 pb-1.5 text-[0.65rem] text-muted-foreground">
-                      {t("+{count} more", {
-                        count: push.ahead - push.commits.length,
-                      })}
-                    </p>
-                  ) : null}
-                </>
-              )}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {workspace &&
-      workspaceMode &&
-      workspaceStatus &&
-      WorkspaceStatusIcon &&
-      workspaceTitle &&
-      !hiddenSet.has("workspace") ? (
-        <div
-          className="border-t border-border"
-          data-testid="session-context-workspace"
-        >
-          <div
-            title={workspaceTitle}
-            className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs"
-          >
-            <GitBranch
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-            {workspaceMode === "nobranch" ? (
-              <span
-                data-testid="session-context-branch"
-                className="truncate text-[0.7rem] italic text-muted-foreground"
-              >
-                {t("No branch")}
-              </span>
-            ) : (
-              <span
-                data-testid="session-context-branch"
-                className="min-w-0 flex-1 truncate font-mono text-[0.7rem] text-foreground"
-              >
-                {workspaceBranch}
-              </span>
-            )}
-            {workspaceBase ? (
-              <span
-                role="img"
-                data-testid="session-context-base-branch"
-                aria-label={t("From {branch}", { branch: workspaceBase })}
-                className="min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[0.7rem] text-muted-foreground"
-              >
-                <span aria-hidden="true">←</span> {workspaceBase}
-              </span>
-            ) : null}
-            <span
-              role="img"
-              aria-label={t(workspaceStatus.label)}
-              title={workspaceTitle}
-              data-testid="session-context-workspace-kind"
-              className={cn(
-                "ml-auto inline-grid size-3.5 shrink-0 place-items-center",
-                workspaceStatus.tone,
-              )}
-            >
-              <WorkspaceStatusIcon aria-hidden="true" className="size-3.5" />
-            </span>
           </div>
         </div>
       ) : null}

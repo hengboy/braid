@@ -13,6 +13,7 @@ import {
   checkpointKeys,
   collabKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
+  diffKeys,
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
@@ -3249,6 +3250,29 @@ function AppContent({
   };
 
   const refreshWorkspaceProjection = (command: Record<string, unknown>) => {
+    if (
+      command.method === "workspace_commit" ||
+      command.method === "workspace_push"
+    ) {
+      const projectId =
+        typeof command.project_id === "string" ? command.project_id.trim() : "";
+      const workspaceId =
+        typeof command.workspace_id === "string"
+          ? command.workspace_id.trim()
+          : "";
+      if (projectId && workspaceId) {
+        // Commit and push change live Git state outside the watched worktree
+        // Git directory, so refresh the diff and push preview without waiting
+        // for a watcher event.
+        void queryClient.invalidateQueries({
+          queryKey: diffKeys.list(client.hostId, projectId, workspaceId)
+            .queryKey,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: [client.hostId, "workspace", workspaceId, "push"],
+        });
+      }
+    }
     if (
       command.method !== "workspace_clean" &&
       command.method !== "workspace_merge" &&

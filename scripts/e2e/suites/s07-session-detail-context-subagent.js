@@ -439,7 +439,7 @@ export default defineSuite({
     }),
     defineCase({
       id: "S07-C02",
-      title: "Session context panel reports host, changes, steps and push",
+      title: "Session context panel reports host, changes and steps",
       tags: ["core", "session-detail"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
@@ -530,7 +530,7 @@ export default defineSuite({
 
         await ctx.step(
           "S07-C02-S02",
-          "The card reports host status, changes, branch and checkout kind",
+          "The card reports host status and changes without removed sections",
           async ({ check }) => {
             const status = page.locator(
               '[data-testid="session-context-host-status"]',
@@ -588,28 +588,20 @@ export default defineSuite({
                 .count()) === 1,
               "Uncommitted work must show the Pencil status icon.",
             );
+            const removedSections = [
+              "session-context-workspace",
+              "session-context-branch",
+              "session-context-base-branch",
+              "session-context-workspace-kind",
+              "session-context-push",
+            ];
+            let removedCount = 0;
+            for (const testId of removedSections) {
+              removedCount += await page.getByTestId(testId).count();
+            }
             check(
-              (await page
-                .getByTestId("session-context-branch")
-                .textContent()) === branchName,
-              `An isolated checkout must name its branch, saw ${branchName}.`,
-            );
-            const baseBranch = page.getByTestId("session-context-base-branch");
-            check(
-              await baseBranch.isVisible(),
-              "An isolated checkout must show its base branch.",
-            );
-            check(
-              ((await baseBranch.textContent()) ?? "")
-                .replace(/\s+/g, " ")
-                .trim() === "← main",
-              "An isolated checkout must name the branch it grew from.",
-            );
-            check(
-              (await page
-                .getByTestId("session-context-workspace-kind")
-                .getAttribute("aria-label")) === "Isolated worktree",
-              "An isolated checkout must report the Isolated worktree status.",
+              removedCount === 0,
+              "The context panel must not render the removed branch, workspace-kind or Push Repository sections.",
             );
           },
           { page },
@@ -671,46 +663,31 @@ export default defineSuite({
 
         await ctx.step(
           "S07-C02-S04",
-          "Push Repository lists the commits the checkout would push",
+          "The sidebar hover preview names the worktree's source branch",
           async ({ check }) => {
             await page
-              .getByTestId("session-context-push-toggle")
-              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            await page.getByTestId("session-context-push-toggle").click();
-            const panel = page.locator(
-              '[data-testid="session-context-push-panel"]',
+              .locator(`[data-thread-card][data-thread-id="${threadId}"]`)
+              .hover();
+            const preview = page.locator(
+              `[data-thread-preview-card="${threadId}"]`,
             );
-            await panel.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await preview.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             check(
-              (
-                (await page
-                  .getByTestId("session-context-push-url")
-                  .textContent()) ?? ""
-              ).includes("e2e-repo"),
-              "The panel must name the origin remote.",
+              ((await preview
+                .locator('[data-preview-field="branch"]')
+                .textContent()) ?? "") === branchName,
+              `The hover preview must name the worktree branch, saw ${branchName}.`,
             );
-            const commits = page.locator(
-              '[data-testid="session-context-push-commits"]',
-            );
-            await page.waitForFunction(
-              () =>
-                document
-                  .querySelector('[data-testid="session-context-push-commits"]')
-                  ?.textContent?.includes("docs: ahead commit") === true,
-              undefined,
-              { timeout: DEFAULT_TIMEOUT },
+            const baseBranch = preview.locator(
+              '[data-preview-field="base-branch"]',
             );
             check(
-              ((await panel.textContent()) ?? "").includes(
-                "To push · 1 commits",
-              ),
-              "The panel must report the pending commit count.",
+              await baseBranch.isVisible(),
+              "The hover preview must show the worktree's source branch.",
             );
             check(
-              ((await commits.textContent()) ?? "").includes(
-                "docs: ahead commit",
-              ),
-              "The commit list must name the local commit.",
+              ((await baseBranch.textContent()) ?? "").trim() === "From main",
+              "The hover preview must name the branch the worktree grew from.",
             );
             check(existsSync(worktreePath), "The worktree must stay on disk.");
           },

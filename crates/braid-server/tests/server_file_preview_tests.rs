@@ -19,7 +19,11 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
-use braid_protocol::domain::{InteractionMode, PermissionMode, WorkspaceMode};
+use braid_protocol::domain::{
+    InteractionMode, PermissionMode, WorkspaceCommitResult, WorkspaceKind, WorkspaceMode,
+    WorkspacePushResult, WorkspaceStatus,
+};
+use braid_protocol::error::ErrorCode;
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
 use serde_json::{Value, json};
@@ -1317,6 +1321,214 @@ async fn push_route_reports_the_commits_ahead_of_origin() {
     let cleaned = push_get_on(&rig.state, &rig.workspace_id).await;
     assert_eq!(cleaned.status, StatusCode::CONFLICT);
     assert_eq!(cleaned.json["code"].as_str(), Some("invalid_state"));
+}
+
+// REQ-007 / AC-011: the commit and push commands drive the real orchestrator runtime and Git
+// adapter against a temporary repository with a local bare origin, so no network is involved.
+struct CommitPushRig {
+    _data_dir: TempDir,
+    _repo_dir: TempDir,
+    runtime: RuntimeHandle,
+    project_id: String,
+    workspace_id: String,
+    workspace_root: PathBuf,
+    home: PathBuf,
+    bare_origin: PathBuf,
+}
+
+async fn new_commit_push_rig() -> CommitPushRig {
+    let data_dir = TempDir::new().expect("temp data dir");
+    let repo_dir = TempDir::new().expect("temp repo parent");
+    let repo_root = repo_dir.path().join("workspace");
+    let home = repo_dir.path().join("home");
+    let bare_origin = repo_dir.path().join("origin.git");
+    std::fs::create_dir_all(&repo_root).expect("create repo root");
+    std::fs::create_dir_all(&home).expect("create git home");
+    std::fs::create_dir_all(&bare_origin).expect("create bare origin dir");
+    git_ok(&repo_root, &home, &["init", "-q", "-b", "main"]);
+    git_ok(&repo_root, &home, &["config", "commit.gpgsign", "false"]);
+    git_ok(&repo_root, &home, &["config", "user.name", "Braid Test"]);
+    git_ok(
+        &repo_root,
+        &home,
+        &["config", "user.email", "test@braid.local"],
+    );
+    std::fs::write(repo_root.join("README.md"), "base\n").expect("write base file");
+    git_ok(&repo_root, &home, &["add", "-A"]);
+    git_ok(&repo_root, &home, &["commit", "-q", "-m", "base commit"]);
+    git_ok(&bare_origin, &home, &["init", "--bare", "-q", "-b", "main"]);
+    let bare_text = bare_origin.to_str().expect("utf8 bare origin").to_owned();
+    git_ok(&repo_root, &home, &["remote", "add", "origin", &bare_text]);
+
+    let storage = Storage::open(StorageConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .expect("storage opens");
+    let blobs = BlobStore::new(data_dir.path().join("blobs"));
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![Arc::new(
+        MockProvider::new("codex", Default::default()),
+    )]));
+    let ports = RuntimePorts {
+        git: Arc::new(GitWorkspace::new(GitWorkspaceConfig {
+            worktrees_root: data_dir.path().join("worktrees"),
+            previous_worktrees_roots: Vec::new(),
+        })),
+        ..RuntimePorts::default()
+    };
+    let runtime = Runtime::spawn_with_ports(
+        storage.clone(),
+        providers,
+        blobs,
+        RuntimeConfig {
+            trust_store_path: data_dir.path().join("trusted_actions.json"),
+            ..RuntimeConfig::default()
+        },
+        ports,
+    )
+    .await
+    .expect("runtime spawns");
+    let project = storage
+        .create_project(
+            "Commit Push Rig",
+            repo_root.to_str().expect("utf8 root"),
+            "main",
+        )
+        .await
+        .expect("project created");
+    let (_, workspace_id) =
+        create_thread(&storage, &runtime, &project.project_id, "main-thread").await;
+    let workspace = storage
+        .get_workspace(&workspace_id)
+        .await
+        .expect("read workspace")
+        .expect("workspace exists");
+    assert_eq!(
+        workspace.kind,
+        WorkspaceKind::Main,
+        "the main thread must live in the main workspace"
+    );
+    assert_eq!(workspace.status, WorkspaceStatus::Active);
+    let workspace_root =
+        std::fs::canonicalize(&workspace.worktree_path).expect("canonical workspace root");
+    CommitPushRig {
+        _data_dir: data_dir,
+        _repo_dir: repo_dir,
+        runtime,
+        project_id: project.project_id,
+        workspace_id,
+        workspace_root,
+        home,
+        bare_origin,
+    }
+}
+
+#[tokio::test]
+async fn workspace_commit_and_push_commands_run_through_the_runtime() {
+    let rig = new_commit_push_rig().await;
+    std::fs::write(rig.workspace_root.join("README.md"), "changed\n").expect("modify tracked file");
+    std::fs::write(rig.workspace_root.join("new.txt"), "untracked\n")
+        .expect("write untracked file");
+    let head_before = git_stdout(&rig.workspace_root, &rig.home, &["rev-parse", "HEAD"]);
+
+    let rejected = rig
+        .runtime
+        .submit(CommandEnvelope {
+            command_id: format!("commit-empty-{}", now_ms()),
+            command: Command::WorkspaceCommit {
+                project_id: rig.project_id.clone(),
+                workspace_id: rig.workspace_id.clone(),
+                message: "   ".to_owned(),
+            },
+        })
+        .await
+        .expect("runtime responds");
+    assert_eq!(rejected.status, CommandStatus::Rejected);
+    assert_eq!(
+        rejected
+            .error
+            .expect("a rejection carries an error body")
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        git_stdout(&rig.workspace_root, &rig.home, &["rev-parse", "HEAD"]),
+        head_before,
+        "an empty message must not move HEAD"
+    );
+
+    let message = "test: commit via runtime";
+    let committed = rig
+        .runtime
+        .submit(CommandEnvelope {
+            command_id: format!("commit-valid-{}", now_ms()),
+            command: Command::WorkspaceCommit {
+                project_id: rig.project_id.clone(),
+                workspace_id: rig.workspace_id.clone(),
+                message: message.to_owned(),
+            },
+        })
+        .await
+        .expect("runtime responds");
+    assert_eq!(committed.status, CommandStatus::Accepted, "{committed:?}");
+    let result: WorkspaceCommitResult =
+        serde_json::from_value(committed.data).expect("commit result DTO");
+    assert_eq!(result.workspace.workspace_id, rig.workspace_id);
+    let head_after = git_stdout(&rig.workspace_root, &rig.home, &["rev-parse", "HEAD"]);
+    assert_eq!(result.commit_sha, head_after);
+    assert_ne!(head_after, head_before);
+    assert_eq!(
+        git_stdout(
+            &rig.workspace_root,
+            &rig.home,
+            &["log", "-1", "--format=%s"]
+        ),
+        message
+    );
+    assert!(
+        git_stdout(&rig.workspace_root, &rig.home, &["status", "--porcelain"]).is_empty(),
+        "the commit must stage tracked and untracked changes"
+    );
+
+    let pushed = rig
+        .runtime
+        .submit(CommandEnvelope {
+            command_id: format!("push-{}", now_ms()),
+            command: Command::WorkspacePush {
+                project_id: rig.project_id.clone(),
+                workspace_id: rig.workspace_id.clone(),
+            },
+        })
+        .await
+        .expect("runtime responds");
+    assert_eq!(pushed.status, CommandStatus::Accepted, "{pushed:?}");
+    let result: WorkspacePushResult = serde_json::from_value(pushed.data).expect("push result DTO");
+    assert_eq!(result.workspace.workspace_id, rig.workspace_id);
+    assert_eq!(result.branch, "main");
+    assert_eq!(
+        git_stdout(
+            &rig.bare_origin,
+            &rig.home,
+            &["rev-parse", "refs/heads/main"]
+        ),
+        head_after,
+        "the local bare origin received the pushed branch"
+    );
+    assert_eq!(
+        git_stdout(
+            &rig.workspace_root,
+            &rig.home,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        ),
+        "origin/main"
+    );
+    rig.runtime.shutdown().await;
 }
 
 struct SearchResponse {

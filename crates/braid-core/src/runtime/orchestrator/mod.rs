@@ -25,10 +25,10 @@ use braid_protocol::domain::{
     QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
     SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
     ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
-    TurnOrigin, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceFinishResult,
-    WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspaceReopenResult, WorkspaceSetupGate,
-    WorkspaceStatus, WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStartup,
-    WorktreeSetupStatus,
+    TurnOrigin, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceCommitResult,
+    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspacePushResult,
+    WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus, WorktreeSetupAction,
+    WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
@@ -1047,6 +1047,20 @@ enum RuntimeRequest {
         result: workspaces::WorkspaceFinishExecution,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
+    /// Complete an explicit workspace commit after its Git call.
+    WorkspaceCommitReady {
+        command_id: String,
+        plan: workspaces::WorkspaceCommitPlan,
+        result: Result<crate::ports::WorkspaceCommitOutcome, PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
+    /// Complete an explicit workspace push after its Git call.
+    WorkspacePushReady {
+        command_id: String,
+        plan: workspaces::WorkspacePushPlan,
+        result: Result<crate::ports::WorkspacePushOutcome, PortError>,
+        reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
+    },
     /// Complete a checkpoint restore after Git and provider work.
     CheckpointRestoreReady {
         command_id: String,
@@ -1679,6 +1693,32 @@ impl Actor {
                             )
                             .await;
                         }
+                        Command::WorkspaceCommit {
+                            project_id,
+                            workspace_id,
+                            message,
+                        } => {
+                            self.handle_workspace_commit_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                message,
+                                reply,
+                            )
+                            .await;
+                        }
+                        Command::WorkspacePush {
+                            project_id,
+                            workspace_id,
+                        } => {
+                            self.handle_workspace_push_command(
+                                command_id,
+                                project_id,
+                                workspace_id,
+                                reply,
+                            )
+                            .await;
+                        }
                         Command::CheckpointRestore {
                             thread_id,
                             target_turn_id,
@@ -1954,6 +1994,30 @@ impl Actor {
                 } => {
                     let response = self
                         .finish_workspace_finish(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspaceCommitReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_commit(command_id.clone(), plan, result)
+                        .await;
+                    self.release_operation(&command_id);
+                    let _ = reply.send(response);
+                }
+                RuntimeRequest::WorkspacePushReady {
+                    command_id,
+                    plan,
+                    result,
+                    reply,
+                } => {
+                    let response = self
+                        .finish_workspace_push(command_id.clone(), plan, result)
                         .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
@@ -2508,6 +2572,8 @@ impl Actor {
             | Command::WorkspaceMerge { .. }
             | Command::WorkspaceClean { .. }
             | Command::WorkspaceFinish { .. }
+            | Command::WorkspaceCommit { .. }
+            | Command::WorkspacePush { .. }
             | Command::WorkspaceReopen { .. }
             | Command::WorkspaceSetupRetry { .. }
             | Command::CheckpointRestore { .. }

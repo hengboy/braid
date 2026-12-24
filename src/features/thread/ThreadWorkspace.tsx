@@ -234,11 +234,11 @@ export type ThreadWorkspaceProps = {
    * omitted renders zero totals on a reported Git checkout.
    */
   changesSource?: SessionChangesSource;
-  /** Project origin remote URL shown in the session card; absent hides it. */
+  /** Project origin remote URL; enables the session card's push preview read. */
   remoteUrl?: string | null;
   /**
    * Read-only source of the checkout's commits to push for the session card;
-   * omitted keeps the Push Repository row hidden.
+   * omitted keeps the Changes row from reading a Pushed state.
    */
   pushSource?: PushPreviewSource;
   /** Current branch of the draft's target project before a thread binds one. */
@@ -1959,7 +1959,6 @@ export function ThreadWorkspace({
                 changesStatus={changesStatus}
                 onRetryChanges={retrySessionChanges}
                 onOpenChanges={openChangesFromPanel}
-                remoteUrl={hiddenSpace ? null : remoteUrl}
                 push={hiddenSpace ? null : sessionPush}
                 todos={sessionTodos}
                 artifacts={hiddenSpace ? undefined : sessionArtifacts}

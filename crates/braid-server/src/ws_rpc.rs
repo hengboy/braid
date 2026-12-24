@@ -256,6 +256,8 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "workspace_merge",
     "workspace_clean",
     "workspace_finish",
+    "workspace_commit",
+    "workspace_push",
     "workspace_reopen",
     "workspace_dismiss_merge_conflict",
     "checkpoint_restore",

@@ -547,6 +547,11 @@ setup_gate?: WorkspaceSetupGate, };
 export type WorkspaceCleanResult = { workspace: Workspace, cancelled_approval_ids: Array<string>, };
 
 /**
+ * The commit an explicit workspace commit created.
+ */
+export type WorkspaceCommitResult = { workspace: Workspace, commit_sha: string, };
+
+/**
  * The commit-and-merge a finish request produced and the cleaned workspace it left behind.
  */
 export type WorkspaceFinishResult = { workspace: Workspace, target_branch: string, committed: boolean, commit_sha?: string | null, merged_commit_sha: string, cancelled_approval_ids: Array<string>, };
@@ -565,6 +570,11 @@ export type WorkspaceMergeResult = { workspace: Workspace, target_branch: string
  * How a new thread selects its workspace checkout.
  */
 export type WorkspaceMode = "auto" | "main" | "worktree" | "unknown";
+
+/**
+ * The branch an explicit workspace push published.
+ */
+export type WorkspacePushResult = { workspace: Workspace, branch: string, };
 
 /**
  * The checkout a reopen request restored and what it had to reconstruct.

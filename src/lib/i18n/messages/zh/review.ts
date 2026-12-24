@@ -66,6 +66,10 @@ export const zhReview: Record<string, string> = {
   "Expand all directories": "展开所有目录",
 
   "Could not generate a commit message.": "无法生成提交信息。",
+  Commit: "提交",
+  Push: "推送",
+  "Commit message": "提交信息",
+  "Enter a commit message.": "请输入提交信息。",
   "Workbench panel": "工作台面板",
   Dismiss: "忽略",
   "Workbench header": "工作台标题栏",
