@@ -1076,6 +1076,11 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
 
     let headless = ChromiumEngine::build_launch_args(&profile, BrowserDisplayMode::Headless);
     assert!(headless.iter().any(|arg| arg == "--headless=new"));
+    assert!(
+        headless
+            .iter()
+            .any(|arg| arg == "--force-device-scale-factor=2")
+    );
     assert!(!headless.iter().any(|arg| arg == "--app"));
 
     let engine = ChromiumEngine::new(ChromiumEngineConfig::default());

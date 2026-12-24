@@ -449,9 +449,15 @@ describe("BrowserSessionStream", () => {
     expect(sockets[1]?.url).toBe("ws://127.0.0.1:9000/ws/browser/session%202");
     expect(stream.getStatus()).toBe("connecting");
 
-    stream.startScreencast({ maxWidth: 1600, maxHeight: 1000, maxFps: 30 });
+    stream.startScreencast({
+      maxWidth: 1600,
+      maxHeight: 1000,
+      maxFps: 30,
+      dprX100: 200,
+    });
     stream.sendInput({ kind: "click", x: 10, y: 20, button: "left" });
     stream.openNativeWindow({ x: 100, y: 50, width: 900, height: 700 });
+    stream.resize(800, 600, 200);
     expect(socket?.sent).toEqual([]);
 
     socket?.open();
@@ -469,6 +475,7 @@ describe("BrowserSessionStream", () => {
       max_width: 1600,
       max_height: 1000,
       max_fps: 30,
+      dpr_x100: 200,
     });
     expect(frames[2]).toMatchObject({
       type: "input",
@@ -479,6 +486,16 @@ describe("BrowserSessionStream", () => {
       type: "open_native_window",
       session_id: "session-1",
       main_window_bounds: { x: 100, y: 50, width: 900, height: 700 },
+    });
+    expect(frames[4]).toMatchObject({
+      type: "input",
+      session_id: "session-1",
+      event: {
+        kind: "resize",
+        width: 800,
+        height: 600,
+        dpr_x100: 200,
+      },
     });
 
     stream.close();

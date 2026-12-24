@@ -2330,11 +2330,15 @@ impl BrowserService {
                 text: Some(text.clone()),
                 ..BrowserActRequest::default()
             },
-            BrowserInputEvent::Resize { width, height } => {
+            BrowserInputEvent::Resize {
+                width,
+                height,
+                dpr_x100,
+            } => {
                 let width = (*width).clamp(160, 4096);
                 let height = (*height).clamp(160, 4096);
                 self.sessions
-                    .set_viewport(session_id, width, height, None, false)
+                    .set_viewport(session_id, width, height, *dpr_x100, false)
                     .await?;
                 return Ok(None);
             }

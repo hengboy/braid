@@ -491,14 +491,16 @@ export function BrowserCanvas({
       }
       lastSentSizeRef.current = key;
       lastSentStreamRef.current = currentStream;
+      const dprX100 = Math.round(dpr * 100);
+      if (!emulatedViewportRef.current) {
+        currentStream.resize(cssW, cssH, dprX100);
+      }
       currentStream.startScreencast({
         maxWidth: Math.round(cssW * dpr),
         maxHeight: Math.round(cssH * dpr),
         maxFps: 30,
+        dprX100,
       });
-      if (!emulatedViewportRef.current) {
-        currentStream.resize(cssW, cssH);
-      }
     };
 
     const syncSize = (force = false) => {
@@ -528,20 +530,7 @@ export function BrowserCanvas({
 
     syncSizeRef.current = syncSize;
     syncSize();
-    const observer =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => {
-            if (debounceTimer !== null) {
-              window.clearTimeout(debounceTimer);
-            }
-            debounceTimer = window.setTimeout(() => {
-              debounceTimer = null;
-              syncSize();
-            }, 80);
-          })
-        : null;
-    observer?.observe(container);
-    const onWindowResize = () => {
+    const scheduleSync = () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
@@ -550,12 +539,41 @@ export function BrowserCanvas({
         syncSize();
       }, 80);
     };
+    let resolutionQuery: MediaQueryList | null = null;
+    function watchResolution() {
+      resolutionQuery?.removeEventListener("change", onResolutionChange);
+      const currentDpr =
+        typeof window !== "undefined" &&
+        Number.isFinite(window.devicePixelRatio)
+          ? Math.max(1, window.devicePixelRatio)
+          : 1;
+      if (typeof window.matchMedia === "function") {
+        resolutionQuery = window.matchMedia(`(resolution: ${currentDpr}dppx)`);
+        resolutionQuery.addEventListener?.("change", onResolutionChange);
+      }
+    }
+    function onResolutionChange() {
+      watchResolution();
+      scheduleSync();
+    }
+    watchResolution();
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            scheduleSync();
+          })
+        : null;
+    observer?.observe(container);
+    const onWindowResize = () => {
+      scheduleSync();
+    };
     window.addEventListener("resize", onWindowResize);
     return () => {
       if (syncSizeRef.current === syncSize) {
         syncSizeRef.current = null;
       }
       observer?.disconnect();
+      resolutionQuery?.removeEventListener("change", onResolutionChange);
       window.removeEventListener("resize", onWindowResize);
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);

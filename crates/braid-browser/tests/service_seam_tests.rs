@@ -1322,6 +1322,7 @@ async fn input_resize_updates_viewport_clamped_without_audit_noise() {
             &BrowserInputEvent::Resize {
                 width: 1440,
                 height: 900,
+                dpr_x100: Some(200),
             },
             "human",
         )
@@ -1335,6 +1336,7 @@ async fn input_resize_updates_viewport_clamped_without_audit_noise() {
             &BrowserInputEvent::Resize {
                 width: 0,
                 height: 99999,
+                dpr_x100: None,
             },
             "human",
         )
@@ -1346,7 +1348,7 @@ async fn input_resize_updates_viewport_clamped_without_audit_noise() {
     assert_eq!(
         calls,
         vec![
-            (session.session_id.clone(), 1440, 900, None, false),
+            (session.session_id.clone(), 1440, 900, Some(200), false),
             (session.session_id.clone(), 160, 4096, None, false),
         ]
     );

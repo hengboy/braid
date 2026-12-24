@@ -242,7 +242,7 @@ export type BrowserIdentityRequest = { user_agent_mode: BrowserUserAgentMode, pr
 /**
  * Pointer or keyboard input forwarded to a browser session window.
  */
-export type BrowserInputEvent = { "kind": "click", x: number, y: number, button?: string | null, } | { "kind": "dbl_click", x: number, y: number, } | { "kind": "move", x: number, y: number, } | { "kind": "scroll", x: number, y: number, delta_x: number, delta_y: number, } | { "kind": "key", key: string, modifiers: Array<string>, } | { "kind": "paste", text: string, } | { "kind": "resize", width: number, height: number, } | { "kind": "unknown" };
+export type BrowserInputEvent = { "kind": "click", x: number, y: number, button?: string | null, } | { "kind": "dbl_click", x: number, y: number, } | { "kind": "move", x: number, y: number, } | { "kind": "scroll", x: number, y: number, delta_x: number, delta_y: number, } | { "kind": "key", key: string, modifiers: Array<string>, } | { "kind": "paste", text: string, } | { "kind": "resize", width: number, height: number, dpr_x100?: number | null, } | { "kind": "unknown" };
 
 /**
  * Current control lease of one browser session.

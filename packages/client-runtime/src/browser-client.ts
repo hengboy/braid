@@ -667,12 +667,13 @@ export class BrowserSessionStream {
     this.control({ type: "input", session_id: this.sessionId, event });
   }
 
-  /** Reports the viewport CSS dimensions to the host. */
-  resize(width: number, height: number): void {
+  /** Reports the viewport CSS dimensions and device pixel ratio to the host. */
+  resize(width: number, height: number, dprX100?: number): void {
     this.sendInput({
       kind: "resize",
       width: Math.max(1, Math.round(width)),
       height: Math.max(1, Math.round(height)),
+      dpr_x100: dprX100 ?? null,
     });
   }
 

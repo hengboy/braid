@@ -621,6 +621,9 @@ impl ChromiumEngine {
         ];
         if display_mode == BrowserDisplayMode::Headless {
             args.push("--headless=new".to_owned());
+            // Headless Chrome's compositor defaults to 1x even under device emulation,
+            // so force a 2x surface to keep screencast frames crisp on HiDPI displays.
+            args.push("--force-device-scale-factor=2".to_owned());
         }
         args
     }
@@ -3765,30 +3768,8 @@ impl BrowserEngine for ChromiumEngine {
                 )
                 .await;
         }
-        // Always apply device metrics override so the emulated viewport matches the client
-        // panel dimensions regardless of whether DPR is 1x or Retina.
-        let dpr_scale = f64::from(config.dpr_x100) / 100.0;
-        let _ = space
-            .client
-            .send_command(
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": config.max_width,
-                    "height": config.max_height,
-                    "deviceScaleFactor": dpr_scale,
-                    "mobile": false,
-                }),
-                Some(&session.cdp_session_id),
-            )
-            .await;
-        let (capture_width, capture_height) = (
-            (f64::from(config.max_width) * dpr_scale)
-                .round()
-                .clamp(1.0, f64::from(u32::MAX)) as u32,
-            (f64::from(config.max_height) * dpr_scale)
-                .round()
-                .clamp(1.0, f64::from(u32::MAX)) as u32,
-        );
+        // The emulated viewport is owned by `set_viewport`/`resize` so starting a
+        // screencast never clobbers a preset's viewport or mobile emulation.
         let every_nth_frame = (60 / config.max_fps).max(1);
         let result = space
             .client
@@ -3797,8 +3778,8 @@ impl BrowserEngine for ChromiumEngine {
                 json!({
                     "format": "jpeg",
                     "quality": config.quality,
-                    "maxWidth": capture_width,
-                    "maxHeight": capture_height,
+                    "maxWidth": config.max_width,
+                    "maxHeight": config.max_height,
                     "everyNthFrame": every_nth_frame,
                 }),
                 Some(&session.cdp_session_id),

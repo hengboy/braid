@@ -942,6 +942,10 @@ pub enum BrowserInputEvent {
     Resize {
         width: u32,
         height: u32,
+        // Device pixel ratio in hundredths (`200` = 2x Retina); omitted means `100`.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        dpr_x100: Option<u32>,
     },
     /// Forward-compatibility fallback for input kinds introduced by a newer client.
     #[default]
