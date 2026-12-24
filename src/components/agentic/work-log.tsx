@@ -18,7 +18,6 @@ import { memo, useMemo, useState, useSyncExternalStore } from "react";
 import { type Translate, translate, useI18n, useT } from "../../lib/i18n";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
-import { Spinner } from "../ui/spinner";
 import { BlobOutput } from "./blob-output";
 import { ExpandableFileDiffRow } from "./changed-files-summary";
 import { normalizeWorkspacePath, useWorkspaceRoot } from "./file-preview";
@@ -743,9 +742,6 @@ export function ToolCategoryIcon({
   category: ToolCallCategory;
   status: ToolCallProgress["status"];
 }) {
-  if (status === "running") {
-    return <Spinner size="md" className="text-accent" />;
-  }
   const iconClass = cn(
     "size-3.5 shrink-0",
     status === "failed" ? "text-danger/85" : "text-muted-foreground/75",
@@ -1227,9 +1223,7 @@ export const ToolGroupRow = memo(function ToolGroupRow({
         className="flex min-h-6 w-full items-center gap-1.5 rounded-md py-0.5 text-left text-sm leading-relaxed text-muted-foreground select-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/70"
       >
         <span className="flex w-6 shrink-0 items-center justify-center">
-          {hasRunning ? (
-            <Spinner size="md" className="text-accent" />
-          ) : isEditGroup ? (
+          {isEditGroup ? (
             <FilePenLine
               aria-hidden="true"
               className="size-4 text-warning/90"

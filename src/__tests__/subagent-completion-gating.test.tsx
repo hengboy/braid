@@ -416,7 +416,7 @@ describe("subagent completion gating", () => {
     expect(screen.getByText("Completed analysis")).toBeVisible();
   });
 
-  it("uses the shared spinning status ring for a running delegation row", () => {
+  it("omits status loading icons from a running delegation row while keeping the breathing verb and status text", () => {
     const { container } = render(
       <SubagentDelegationRow
         run={makeRun({ status: "running", finished_at: null })}
@@ -426,20 +426,15 @@ describe("subagent completion gating", () => {
       '[data-subagent-delegation="sa-1"]',
     ) as HTMLElement | null;
     expect(row).not.toBeNull();
-    expect(
-      row?.querySelector(
-        '[data-subagent-status] [data-status-ring="running"][data-running-marker]',
-      ),
-    ).not.toBeNull();
+    expect(row?.querySelector("[data-subagent-status]")).toBeNull();
+    expect(row?.querySelector("[data-status-ring]")).toBeNull();
+    expect(row?.querySelector("[data-running-marker]")).toBeNull();
+    const shimmer = row?.querySelector(".braid-thinking-shimmer");
+    expect(shimmer).not.toBeNull();
+    expect(shimmer?.textContent).toBe("Delegating review");
     expect(row?.querySelector(".animate-pulse")).toBeNull();
-    const marker = row?.querySelector(
-      "[data-subagent-status]",
-    ) as HTMLElement | null;
-    expect(marker).not.toBeNull();
-    expect(marker).toHaveAttribute("aria-hidden", "true");
-    expect(marker).not.toHaveAttribute("role");
-    expect(marker).not.toHaveAttribute("aria-label");
     expect(row?.textContent).toContain("Running");
+    expect(row?.textContent).not.toContain("Done");
   });
 
   it("keeps the default SubagentStatusDot accessible label for session context rows", () => {

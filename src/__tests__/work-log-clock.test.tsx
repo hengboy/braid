@@ -143,6 +143,49 @@ describe("shared work-log clock", () => {
     expect(summary()?.textContent).toContain("已工作");
   });
 
+  it("renders a running tool-group header with shimmer and a static icon, no status ring", async () => {
+    const { ToolGroupRow } = await import("../components/agentic/work-log");
+    const Row = ToolGroupRow as ComponentType<{
+      tools: ToolCallProgress[];
+      live?: boolean;
+    }>;
+    const { container } = render(
+      <Row live tools={[runningTool("call-group-static")]} />,
+    );
+    const header = container.querySelector("[data-work-log-summary]");
+    expect(header?.querySelector(".braid-thinking-shimmer")).not.toBeNull();
+    expect(header?.querySelector(".lucide-wrench")).not.toBeNull();
+    expect(header?.querySelector("[data-status-ring]")).toBeNull();
+    expect(header?.querySelector(".braid-status-ring")).toBeNull();
+  });
+
+  it("renders a static category icon for running tool rows with no loading ring", async () => {
+    const { ToolGroupRow } = await import("../components/agentic/work-log");
+    const { container } = render(
+      <ToolGroupRow
+        live
+        defaultExpanded
+        tools={[runningTool("call-row-static")]}
+      />,
+    );
+    const entry = container.querySelector(
+      '[data-tool-call-id="call-row-static"]',
+    );
+    expect(entry?.querySelector(".lucide-terminal")).not.toBeNull();
+    expect(entry?.querySelector("[data-status-ring]")).toBeNull();
+    expect(container.querySelector('[data-status-ring="loading"]')).toBeNull();
+  });
+
+  it("keeps the static category icon for a running ToolCategoryIcon", async () => {
+    const { ToolCategoryIcon } = await import("../components/agentic/work-log");
+    const { container } = render(
+      <ToolCategoryIcon category="file_read" status="running" />,
+    );
+    expect(container.querySelector(".lucide-eye")).not.toBeNull();
+    expect(container.querySelector("[data-status-ring]")).toBeNull();
+    expect(container.querySelector(".braid-status-ring")).toBeNull();
+  });
+
   it("uses one module-level Intl formatter for message timestamps", async () => {
     const { formatMessageTime } = await import(
       "../components/agentic/message-bubble"

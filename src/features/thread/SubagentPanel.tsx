@@ -26,7 +26,6 @@ import { PendingQuestionPanel } from "@/components/agentic/pending-question-pane
 import { readQuestionnaire } from "@/components/agentic/questionnaire-card";
 import {
   formatElapsed,
-  SubagentStatusDot,
   subagentStatusMeta,
 } from "@/components/agentic/subagent-row";
 import { ThoughtRow } from "@/components/agentic/thought-row";
@@ -686,7 +685,6 @@ export function SubagentPanel({
               {run.model}
             </span>
           ) : null}
-          {run ? <SubagentStatusDot run={run} decorative /> : null}
           {run ? (
             <Badge tone={subagentStatusMeta(run.status).tone}>
               {t(subagentStatusMeta(run.status).label)}

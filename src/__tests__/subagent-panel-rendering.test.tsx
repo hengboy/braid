@@ -289,7 +289,7 @@ describe("subagent panel rendering", () => {
     expect(model).not.toHaveClass("truncate");
   });
 
-  it("marks an in-flight run with the shared spinning status ring", () => {
+  it("omits status loading icons from the header while keeping the Running badge", () => {
     const loadedItems = [item({ text: "Reading routes" })];
     const { container, rerender } = render(
       <SubagentPanel
@@ -307,21 +307,9 @@ describe("subagent panel rendering", () => {
         onGetBlob={vi.fn()}
       />,
     );
-    expect(
-      container.querySelector("[data-subagent-status] [data-running-marker]"),
-    ).not.toBeNull();
-    expect(
-      container.querySelector(
-        '[data-subagent-status] [data-status-ring="running"]',
-      ),
-    ).not.toBeNull();
-    const headerMarker = container.querySelector(
-      "[data-subagent-status]",
-    ) as HTMLElement | null;
-    expect(headerMarker).not.toBeNull();
-    expect(headerMarker).toHaveAttribute("aria-hidden", "true");
-    expect(headerMarker).not.toHaveAttribute("role");
-    expect(headerMarker).not.toHaveAttribute("aria-label");
+    expect(container.querySelector("[data-subagent-status]")).toBeNull();
+    expect(container.querySelector("[data-status-ring]")).toBeNull();
+    expect(container.querySelector("[data-running-marker]")).toBeNull();
     expect(container.textContent).toContain("Running");
 
     rerender(
@@ -340,8 +328,10 @@ describe("subagent panel rendering", () => {
         onGetBlob={vi.fn()}
       />,
     );
+    expect(container.querySelector("[data-subagent-status]")).toBeNull();
+    expect(container.querySelector("[data-status-ring]")).toBeNull();
     expect(container.querySelector("[data-running-marker]")).toBeNull();
-    expect(container.querySelector("[data-subagent-status]")).not.toBeNull();
+    expect(container.textContent).toContain("Completed");
   });
 
   it("aligns child conversation layout with main thread: prompt bubble, follow-up user bubble, edit diff, and pending question flow", async () => {

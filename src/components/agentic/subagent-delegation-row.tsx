@@ -4,7 +4,7 @@ import { useState } from "react";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { MarkdownText } from "./markdown-text";
-import { SubagentStatusDot, subagentStatusMeta } from "./subagent-row";
+import { subagentStatusMeta } from "./subagent-row";
 
 function inferDelegationRole(
   title: string,
@@ -180,7 +180,6 @@ export function SubagentDelegationRow({
               statusClassName,
             )}
           >
-            <SubagentStatusDot run={run} decorative />
             <span>{statusText}</span>
           </span>
           {onOpenSubagent ? (
