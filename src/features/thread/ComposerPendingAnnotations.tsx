@@ -1,5 +1,6 @@
 import { ImageOff, MessageSquareText, Pencil, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { ImageLightbox } from "@/components/agentic/image-lightbox";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import {
   type ComposerAnnotation,
@@ -56,6 +57,10 @@ export function ComposerPendingAnnotations({
 }: ComposerPendingAnnotationsProps) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
+  const [lightbox, setLightbox] = useState<{
+    src: string;
+    alt: string;
+  } | null>(null);
 
   useEffect(() => {
     if (annotations.length === 0) {
@@ -121,19 +126,35 @@ export function ComposerPendingAnnotations({
                     {group.annotations.map((annotation) => {
                       const elementText =
                         annotation.textSnippet || annotation.selector;
+                      const thumbnailSrc = annotation.thumbnailDataUrl;
                       return (
                         <div
                           key={annotation.id}
                           data-testid="composer-annotation-item"
                           className="flex items-start gap-2 rounded-lg border border-border bg-surface-muted/60 p-2"
                         >
-                          {annotation.thumbnailDataUrl ? (
-                            <img
-                              src={annotation.thumbnailDataUrl}
-                              alt={elementText}
-                              data-testid="composer-annotation-thumb"
-                              className="size-12 shrink-0 rounded-md border border-border object-cover"
-                            />
+                          {thumbnailSrc ? (
+                            <button
+                              type="button"
+                              aria-label={t("Open image {name}", {
+                                name: elementText,
+                              })}
+                              data-testid="composer-annotation-thumb-button"
+                              className="shrink-0 cursor-zoom-in rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                              onClick={() =>
+                                setLightbox({
+                                  src: thumbnailSrc,
+                                  alt: elementText,
+                                })
+                              }
+                            >
+                              <img
+                                src={thumbnailSrc}
+                                alt={elementText}
+                                data-testid="composer-annotation-thumb"
+                                className="block size-12 shrink-0 rounded-md border border-border object-cover"
+                              />
+                            </button>
                           ) : (
                             <div className="flex size-12 shrink-0 flex-col items-center justify-center gap-0.5 rounded-md border border-border bg-surface-muted px-1 text-center text-[9px] leading-tight text-muted-foreground">
                               <ImageOff
@@ -194,6 +215,11 @@ export function ComposerPendingAnnotations({
           </div>
         </div>
       ) : null}
+      <ImageLightbox
+        src={lightbox?.src ?? null}
+        alt={lightbox?.alt}
+        onClose={() => setLightbox(null)}
+      />
     </div>
   );
 }

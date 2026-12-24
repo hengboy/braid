@@ -152,6 +152,50 @@ describe("composer pending annotations", () => {
     expect(screen.queryByTestId("composer-comments-header")).toBeNull();
   });
 
+  it("opens an annotation thumbnail in a lightbox without closing the list", async () => {
+    const user = userEvent.setup();
+    const annotation = annotationFixture();
+    renderComposer({
+      initialInput: {
+        text: "",
+        attachments: [],
+        selectedExtensions: [],
+        annotations: [annotation],
+        contexts: [],
+      },
+    });
+
+    await user.click(screen.getByTestId("composer-comments-toggle"));
+    const thumb = screen.getByTestId("composer-annotation-thumb");
+    expect(
+      screen.getByRole("button", { name: "Open image Save" }),
+    ).toContainElement(thumb);
+
+    await user.click(thumb);
+    const lightbox = screen.getByRole("dialog", { name: "Image: Save" });
+    expect(within(lightbox).getByRole("img")).toHaveAttribute(
+      "src",
+      annotation.thumbnailDataUrl ?? "",
+    );
+    await user.click(within(lightbox).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Image: Save" })).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "Pending annotations" }),
+    ).toBeInTheDocument();
+
+    await user.click(thumb);
+    expect(
+      screen.getByRole("dialog", { name: "Image: Save" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Image: Save" })).toBeNull();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Pending annotations" }),
+    ).toBeInTheDocument();
+  });
+
   it("shows the plural count, placeholder preview and disables edit when unavailable", async () => {
     const user = userEvent.setup();
     renderComposer({
