@@ -257,7 +257,7 @@ export type UiPreferences = {
 
 const DEFAULT_SIDEBAR_COLLAPSED = false;
 
-/** One agent-opened browser session awaiting the workbench's open decision. */
+/** One agent-opened or agent-navigated browser session awaiting the workbench's open decision. */
 export type PendingBrowserAgentOpen = {
   sessionId: string;
   projectId: string | null;

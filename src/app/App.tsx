@@ -2715,7 +2715,7 @@ function AppContent({
     ],
   );
 
-  // An agent-opened session asks the workbench to focus the Browser tab once.
+  // An agent-opened or agent-navigated session asks the workbench to focus the Browser tab once.
   // Every queued entry is consumed on this pass so a background-thread or
   // mismatched-project session is dropped instead of opening on a later thread
   // switch; only the newest matching entry opens.

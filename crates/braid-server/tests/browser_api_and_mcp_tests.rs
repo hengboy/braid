@@ -2105,6 +2105,73 @@ async fn mcp_browser_act_broadcasts_agent_cursor_on_summary_stream() {
 }
 
 #[tokio::test]
+async fn mcp_navigate_existing_session_broadcasts_agent_opened_signal() {
+    let rig = rig().await;
+    let space_id = create_browser_subagent_space(&rig).await;
+    let started = format!("{BROWSER_ORIGIN}/start");
+    let (status, opened) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions",
+            json!({
+                "space_id": space_id,
+                "thread_id": "thread-agent-navigate",
+                "url": started
+            }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open session: {opened}");
+    let session_id = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    let mut global = rig
+        .bus
+        .open_global_subscription(&rig.storage)
+        .await
+        .expect("global subscription");
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+    let target = format!("{BROWSER_ORIGIN}/agent-page");
+
+    let (_, navigated) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_navigate",
+                "arguments": {
+                    "session_id": session_id,
+                    "url": target
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(navigated["result"]["isError"], json!(false), "{navigated}");
+
+    let mut surfaced = None;
+    while let Ok(envelope) = global.rx.try_recv() {
+        if let braid_protocol::domain::ServerEvent::BrowserSessionOpenedByAgent {
+            session,
+            project_id,
+        } = envelope.event
+        {
+            surfaced = Some((session.session_id, session.url, project_id));
+        }
+    }
+    assert_eq!(
+        surfaced,
+        Some((session_id, target, Some(rig.project_id.clone()),)),
+        "agent navigation of an existing session must surface it with the Space project"
+    );
+}
+
+#[tokio::test]
 async fn rest_reload_mute_and_visit_history_routes_preserve_legacy_history() {
     let rig = rig().await;
     let space_id = create_browser_subagent_space(&rig).await;

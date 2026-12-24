@@ -920,6 +920,16 @@ impl BrowserService {
         Ok(session)
     }
 
+    /// Signal that an agent navigated or surfaced an existing session so clients focus its tab.
+    pub async fn announce_agent_session(&self, session: &BrowserSession) -> BrowserResult<()> {
+        let space = self.spaces.get_space(&session.space_id).await?;
+        self.publish(ServerEvent::BrowserSessionOpenedByAgent {
+            session: session.clone(),
+            project_id: space.project_id.clone(),
+        });
+        Ok(())
+    }
+
     async fn open_session_core(
         &self,
         request: &OpenBrowserSessionRequest,
