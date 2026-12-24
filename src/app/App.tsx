@@ -2476,16 +2476,37 @@ function AppContent({
       // the workbench browser tab; otherwise the tab would open behind it.
       setToolPage(null);
       setToolNavTarget(null);
-      const tabId = openBrowserTab({
-        sessionId: null,
-        projectId: drawerProjectId,
-        threadId: selectedThread?.thread_id ?? null,
-        title: browserProjectName
-          ? `Browser · ${browserProjectName}`
-          : "Browser",
-      });
+      const threadKey = selectedThread?.thread_id ?? null;
+      const existingHumanTab =
+        activeWorkbenchTab?.kind === "browser" &&
+        activeWorkbenchTab.sessionId &&
+        !activeWorkbenchTab.agent &&
+        (activeWorkbenchTab.threadId ?? null) === threadKey
+          ? activeWorkbenchTab
+          : [...workbenchTabs]
+              .reverse()
+              .find(
+                (tab) =>
+                  tab.kind === "browser" &&
+                  Boolean(tab.sessionId) &&
+                  !tab.agent &&
+                  (tab.threadId ?? null) === threadKey,
+              );
+      const tabId = existingHumanTab
+        ? existingHumanTab.id
+        : openBrowserTab({
+            sessionId: null,
+            projectId: drawerProjectId,
+            threadId: threadKey,
+            title: browserProjectName
+              ? `Browser · ${browserProjectName}`
+              : "Browser",
+          });
       if (!tabId) {
         return false;
+      }
+      if (existingHumanTab) {
+        activateTab(existingHumanTab.id);
       }
       setBrowserOpenRequestsByTabId((current) => ({
         ...current,
@@ -2498,11 +2519,14 @@ function AppContent({
       return true;
     },
     [
+      activeWorkbenchTab,
+      activateTab,
       browserProjectName,
       canOpenBrowser,
       drawerProjectId,
       openBrowserTab,
       selectedThread?.thread_id,
+      workbenchTabs,
     ],
   );
 

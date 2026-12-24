@@ -1597,6 +1597,7 @@ export function BrowserPanel({
     setActionError(null);
     setLoading(true);
     setLinkOpening(url);
+    let resolvedHuman: BrowserSession | null = null;
     try {
       if (currentBoundMode && typeof boundSessionId === "string") {
         let listedSessions: BrowserSession[] | null = null;
@@ -1684,6 +1685,7 @@ export function BrowserPanel({
         });
         store.upsertBrowserSession(hostId, human);
       }
+      resolvedHuman = human;
       reportActiveSession(human.session_id, true);
       if (mountedRef.current) {
         appliedFocusSessionIdRef.current = human.session_id;
@@ -1706,14 +1708,18 @@ export function BrowserPanel({
         navigateResponse,
       );
       void refreshHistory(human.session_id);
-      if (currentBoundMode && boundSessionId === null) {
-        onSessionResolvedRef.current?.(human);
-      }
     } catch (error) {
       if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
         setLinkOpenError({ url, message: errorMessage(error) });
       }
     } finally {
+      if (
+        currentBoundMode &&
+        boundSessionId === null &&
+        resolvedHuman !== null
+      ) {
+        onSessionResolvedRef.current?.(resolvedHuman);
+      }
       if (mountedRef.current && linkOpenSequenceRef.current === sequence) {
         setLoading(false);
         setLinkOpening(null);
