@@ -1362,6 +1362,7 @@ function renderPanel(
     openUrlRequest?: BrowserOpenUrlRequest | null;
     onOpenUrlHandled?: (requestId: number) => void;
     onTitleChange?: (title: string) => void;
+    onFaviconChange?: (faviconUrl: string | null) => void;
     onActiveSessionChange?: (sessionId: string | null) => void;
     onUploadAttachment?: (
       threadId: string,
@@ -1414,6 +1415,7 @@ function renderPanel(
       openUrlRequest={options.openUrlRequest}
       onOpenUrlHandled={options.onOpenUrlHandled}
       onTitleChange={options.onTitleChange}
+      onFaviconChange={options.onFaviconChange}
       onActiveSessionChange={options.onActiveSessionChange}
       onUploadAttachment={options.onUploadAttachment}
     />,
@@ -1814,7 +1816,7 @@ describe("BrowserPanel", () => {
     expect(host.spaces[0]?.display_mode).toBe("headful");
   });
 
-  it("keeps the toolbar free of control pills and hides banners while idle or human-controlled", async () => {
+  it("keeps the toolbar free of the compact Agent control while idle or human-controlled", async () => {
     const host = createHostFixture();
     const view = renderPanel(host);
 
@@ -1873,11 +1875,9 @@ describe("BrowserPanel", () => {
     );
     const pill = await screen.findByTestId("browser-control-pill");
     expect(pill).toHaveAttribute("data-control-mode", "agent");
-    fireEvent.click(
-      within(pill).getByRole("button", {
-        name: "Take over and pause",
-      }),
-    );
+    expect(pill).toHaveAttribute("aria-label", "Take over and pause");
+    expect(pill.tagName).toBe("BUTTON");
+    fireEvent.click(pill);
     await waitFor(() =>
       expect(
         view.container.querySelector("[data-browser-panel]"),
@@ -1908,7 +1908,7 @@ describe("BrowserPanel", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows the compact control pill and live cursor overlay, and pauses instantly via Take over and pause", async () => {
+  it("shows the compact Agent control before Downloads and live cursor overlay, and pauses instantly via Take over and pause", async () => {
     const host = createHostFixture();
     const store = createBraidStore();
     store.setBrowserLease(
@@ -1945,11 +1945,21 @@ describe("BrowserPanel", () => {
       ),
     );
     const controlPill = await screen.findByTestId("browser-control-pill");
+    expect(controlPill.tagName).toBe("BUTTON");
     expect(controlPill).toHaveAttribute("data-control-mode", "agent");
-    expect(controlPill).toHaveTextContent("Agent in control");
-    const pauseButton = within(controlPill).getByRole("button", {
-      name: "Take over and pause",
-    });
+    expect(controlPill).toHaveAttribute("aria-label", "Take over and pause");
+    expect(controlPill).toHaveAttribute("title", "Take over and pause");
+    expect(controlPill.textContent?.trim()).toBe("Agent");
+    expect(controlPill).not.toHaveTextContent("Agent in control");
+    expect(controlPill).not.toHaveTextContent("Take over and pause");
+    expect(controlPill.className).toContain("border-accent/35");
+    expect(controlPill.className).toContain("bg-accent/10");
+    const downloadsButton = screen.getByTestId("browser-downloads-btn");
+    expect(
+      controlPill.compareDocumentPosition(downloadsButton) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const pauseButton = controlPill;
 
     const socket = view.sockets[0];
     expect(socket).toBeDefined();
@@ -1986,6 +1996,13 @@ describe("BrowserPanel", () => {
         ]?.owner_kind,
       ).toBe("human"),
     );
+    expect(
+      view.calls.some(
+        (call) =>
+          call.method === "POST" &&
+          call.path === "/api/browser/sessions/session-1/takeover",
+      ),
+    ).toBe(true);
     expect(
       view.container.querySelector("[data-browser-panel]"),
     ).toHaveAttribute("data-browser-control-mode", "human");
@@ -2159,12 +2176,26 @@ describe("BrowserPanel", () => {
     );
   });
 
-  it("shows the waiting-human control pill with Done, resume Agent button and releases control on click", async () => {
+  it("shows the compact waiting-human control with Done, resume Agent tooltip, disables while busy and releases control on click", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       sessions: [sessionFixture({ status: "waiting_human" })],
     });
-    const view = renderPanel(host);
+    let releaseReturn: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseReturn = resolve;
+    });
+    const view = renderPanel(host, {
+      wrapFetch: (inner) => async (url, init) => {
+        if (
+          init?.method === "POST" &&
+          url.endsWith("/sessions/session-1/release-control")
+        ) {
+          await gate;
+        }
+        return inner(url, init);
+      },
+    });
 
     await waitFor(() =>
       expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
@@ -2172,13 +2203,19 @@ describe("BrowserPanel", () => {
       ),
     );
     const waitingPill = await screen.findByTestId("browser-control-pill");
+    expect(waitingPill.tagName).toBe("BUTTON");
     expect(waitingPill).toHaveAttribute("data-control-mode", "waiting_human");
-    expect(waitingPill).toHaveTextContent("Waiting for human");
-    const resumeButton = within(waitingPill).getByRole("button", {
-      name: "Done, resume Agent",
-    });
+    expect(waitingPill).toHaveAttribute("aria-label", "Done, resume Agent");
+    expect(waitingPill).toHaveAttribute("title", "Done, resume Agent");
+    expect(waitingPill.textContent?.trim()).toBe("Agent");
+    expect(waitingPill).not.toHaveTextContent("Waiting for human");
+    expect(waitingPill).not.toHaveTextContent("Done, resume Agent");
+    expect(waitingPill.className).toContain("border-warning/40");
+    expect(waitingPill.className).toContain("bg-warning-surface/80");
 
-    await user.click(resumeButton);
+    await user.click(waitingPill);
+    await waitFor(() => expect(waitingPill).toBeDisabled());
+    releaseReturn();
     await waitFor(() =>
       expect(
         view.calls.some(
@@ -2188,6 +2225,7 @@ describe("BrowserPanel", () => {
         ),
       ).toBe(true),
     );
+    await waitFor(() => expect(waitingPill).not.toBeDisabled());
   });
 
   it("hydrates pending browser approvals and responds through the approval API", async () => {
@@ -2625,7 +2663,7 @@ describe("BrowserPanel", () => {
     ).toBe(false);
   });
 
-  it("keeps the compact control pill when a subagent run holds the agent lease", async () => {
+  it("keeps the compact Agent control when a subagent run holds the agent lease", async () => {
     const host = createHostFixture({
       sessions: [sessionFixture()],
       subagents: [subagentRunFixture({ status: "running" })],
@@ -2639,9 +2677,9 @@ describe("BrowserPanel", () => {
     renderPanel(host, { store });
     const pill = await screen.findByTestId("browser-control-pill");
     expect(pill).toHaveAttribute("data-control-mode", "agent");
-    expect(
-      within(pill).getByRole("button", { name: "Take over and pause" }),
-    ).toBeInTheDocument();
+    expect(pill.tagName).toBe("BUTTON");
+    expect(pill).toHaveAttribute("aria-label", "Take over and pause");
+    expect(pill).toHaveAttribute("title", "Take over and pause");
     expect(
       screen.queryByTestId("browser-subagent-strip"),
     ).not.toBeInTheDocument();
@@ -3999,6 +4037,91 @@ describe("BrowserPanel", () => {
     expect(
       screen.queryByRole("tablist", { name: "Browser tabs" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("reports the bound session favicon separately from its page title", async () => {
+    const onTitleChange = vi.fn();
+    const onFaviconChange = vi.fn();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          favicon_url: "https://example.com/favicon.ico",
+          title: "Example",
+        }),
+      ],
+    });
+    const view = renderPanel(host, {
+      sessionId: "session-1",
+      onTitleChange,
+      onFaviconChange,
+    });
+    await waitFor(() =>
+      expect(
+        view.container.querySelector("[data-browser-panel]"),
+      ).toHaveAttribute("data-browser-session-id", "session-1"),
+    );
+    await waitFor(() =>
+      expect(onFaviconChange).toHaveBeenCalledWith(
+        "https://example.com/favicon.ico",
+      ),
+    );
+    expect(onTitleChange).toHaveBeenCalledWith("Example");
+    expect(screen.queryByTestId("browser-tab-favicon")).not.toBeInTheDocument();
+  });
+
+  it("propagates a favicon-only live session update and clears the favicon", async () => {
+    const onTitleChange = vi.fn();
+    const onFaviconChange = vi.fn();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          favicon_url: "https://example.com/favicon.ico",
+          title: "Example",
+        }),
+      ],
+    });
+    const view = renderPanel(host, {
+      sessionId: "session-1",
+      onTitleChange,
+      onFaviconChange,
+    });
+    await waitFor(() =>
+      expect(onFaviconChange).toHaveBeenCalledWith(
+        "https://example.com/favicon.ico",
+      ),
+    );
+    await waitFor(() => expect(view.sockets[0]).toBeDefined());
+    const socket = view.sockets[0];
+    socket?.open();
+
+    act(() => {
+      socket?.pushJson({
+        type: "session_updated",
+        session: sessionFixture({
+          favicon_url: "https://cdn.example.com/favicon-v2.ico",
+          title: "Example",
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(onFaviconChange).toHaveBeenCalledWith(
+        "https://cdn.example.com/favicon-v2.ico",
+      ),
+    );
+    expect(
+      onTitleChange.mock.calls.every(([title]) => title === "Example"),
+    ).toBe(true);
+
+    act(() => {
+      socket?.pushJson({
+        type: "session_updated",
+        session: sessionFixture({ favicon_url: null, title: "Example" }),
+      });
+    });
+    await waitFor(() => expect(onFaviconChange).toHaveBeenLastCalledWith(null));
+    expect(
+      onTitleChange.mock.calls.every(([title]) => title === "Example"),
+    ).toBe(true);
   });
 
   it("creates and resolves an about:blank session for a pending browser tab", async () => {

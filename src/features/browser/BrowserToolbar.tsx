@@ -4,6 +4,7 @@ import type {
   BrowserVisitEntry,
 } from "@braid/protocol-ts";
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
   Camera,
@@ -15,6 +16,7 @@ import {
   Ellipsis,
   ExternalLink,
   Globe,
+  Hand,
   Lock,
   Maximize2,
   Monitor,
@@ -241,9 +243,10 @@ const SITE_VIEWPORT_SHORTCUTS: readonly ViewportPresetId[] = [
 
 /**
  * Browser chrome above the screencast canvas: one Antigravity-style primary
- * row (navigation, omnibox with a site & isolation popover, Downloads, page
- * annotation, Screenshot, open external and `...` overflow) plus a compact
- * agent control pill and the find bar while open.
+ * row (navigation, omnibox with a site & isolation popover, compact agent
+ * control while an agent drives or waits for a human, Downloads, page
+ * annotation, Screenshot, open external and `...` overflow) plus the find bar
+ * while open.
  */
 export function BrowserToolbar({
   sessionUrl,
@@ -367,8 +370,6 @@ export function BrowserToolbar({
   const activeViewportPreset = getViewportPreset(viewportPresetId);
   const viewportDimensions = formatViewportDimensions(activeViewportPreset);
   const canOpenExternal = isHttpUrl(sessionUrl ?? "");
-  const showControlPill =
-    controlMode === "agent" || controlMode === "waiting_human";
 
   const stepZoom = (direction: 1 | -1) => {
     if (zoomDisabled) {
@@ -521,6 +522,52 @@ export function BrowserToolbar({
           }}
           siteControlsOpen={siteControlsOpen}
         />
+
+        {controlMode === "agent" || controlMode === "waiting_human" ? (
+          <button
+            type="button"
+            data-testid="browser-control-pill"
+            data-control-mode={controlMode}
+            disabled={controlBusy}
+            aria-label={t(
+              controlMode === "waiting_human"
+                ? "Done, resume Agent"
+                : "Take over and pause",
+            )}
+            title={t(
+              controlMode === "waiting_human"
+                ? "Done, resume Agent"
+                : "Take over and pause",
+            )}
+            onClick={
+              controlMode === "waiting_human" ? onReturnControl : onTakeControl
+            }
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40",
+              controlMode === "waiting_human"
+                ? "border-warning/40 bg-warning-surface/80 text-warning hover:bg-warning-surface"
+                : "border-accent/35 bg-accent/10 text-accent hover:bg-accent/15",
+            )}
+          >
+            {controlMode === "waiting_human" ? (
+              <>
+                <Hand aria-hidden="true" className="size-3.5 shrink-0" />
+                <span>Agent</span>
+                <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm bg-success text-accent-foreground">
+                  <Check aria-hidden="true" className="size-2.5" />
+                </span>
+              </>
+            ) : (
+              <>
+                <Activity aria-hidden="true" className="size-3.5 shrink-0" />
+                <span>Agent</span>
+                <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm bg-accent/15 text-accent">
+                  <Pause aria-hidden="true" className="size-2.5" />
+                </span>
+              </>
+            )}
+          </button>
+        ) : null}
 
         <button
           type="button"
@@ -894,78 +941,6 @@ export function BrowserToolbar({
           ) : null}
         </div>
       </div>
-
-      {showControlPill ? (
-        controlMode === "waiting_human" ? (
-          <div
-            role="status"
-            aria-live="polite"
-            data-testid="browser-control-pill"
-            data-control-mode="waiting_human"
-            className="flex min-w-0 items-center justify-between gap-2 rounded-full border border-warning/40 bg-warning-surface/90 px-2.5 py-0.5 text-[11px] text-warning"
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="relative flex size-2 shrink-0">
-                <span
-                  aria-hidden="true"
-                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-warning opacity-75"
-                />
-                <span
-                  aria-hidden="true"
-                  className="relative inline-flex size-2 rounded-full bg-warning"
-                />
-              </span>
-              <span className="truncate font-medium">
-                {t("Waiting for human")}
-              </span>
-            </span>
-            <button
-              type="button"
-              disabled={controlBusy}
-              onClick={onReturnControl}
-              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-success px-2 text-[10px] font-medium text-accent-foreground transition-colors hover:bg-success/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Check aria-hidden="true" className="size-3" />
-              <span>{t("Done, resume Agent")}</span>
-            </button>
-          </div>
-        ) : (
-          <div
-            role="status"
-            aria-live="polite"
-            data-testid="browser-control-pill"
-            data-control-mode="agent"
-            className="flex min-w-0 items-center justify-between gap-2 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-[11px] text-accent"
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="relative flex size-2 shrink-0">
-                <span
-                  aria-hidden="true"
-                  className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-75"
-                />
-                <span
-                  aria-hidden="true"
-                  className="relative inline-flex size-2 rounded-full bg-accent"
-                />
-              </span>
-              <span className="truncate font-medium">
-                {t("Agent in control")}
-              </span>
-            </span>
-            <button
-              type="button"
-              aria-label={t("Take over and pause")}
-              title={t("Take over and pause")}
-              disabled={controlBusy}
-              onClick={onTakeControl}
-              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface-raised px-2 text-[10px] font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Pause aria-hidden="true" className="size-3" />
-              <span>{t("Take over and pause")}</span>
-            </button>
-          </div>
-        )
-      ) : null}
 
       {findOpen ? (
         <div

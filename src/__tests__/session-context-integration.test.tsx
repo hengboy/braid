@@ -19,7 +19,9 @@ import {
 
 vi.mock("../features/browser", async () => {
   const { createElement } = await import("react");
+  const { SiteFavicon } = await import("../features/browser/SiteFavicon");
   return {
+    SiteFavicon,
     BrowserPanel: () =>
       createElement("div", { "data-testid": "browser-panel-stub" }),
   };

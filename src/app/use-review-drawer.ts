@@ -29,6 +29,7 @@ import {
   filesTabId,
   fileTabId,
   keepOnlyTab,
+  normalizeBrowserTabFaviconUrl,
   normalizeTabFilePath,
   removeTab,
   removeTabsToRight,
@@ -231,6 +232,9 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
       }
       const sessionId =
         rawSessionId === null ? null : nonEmptyString(rawSessionId);
+      const faviconUrl = normalizeBrowserTabFaviconUrl(
+        typeof value.faviconUrl === "string" ? value.faviconUrl : null,
+      );
       return {
         id,
         kind: "browser",
@@ -244,6 +248,7 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
           typeof value.threadId === "string" || value.threadId === null
             ? value.threadId
             : undefined,
+        ...(faviconUrl ? { faviconUrl } : {}),
         ...(value.agent === true ? { agent: true } : {}),
       };
     }
@@ -490,6 +495,8 @@ export type ReviewDrawer = {
   resolveBrowserSession: (tabId: string, session: BrowserSession) => void;
   /** Updates one browser tab label from its bound page title. */
   setBrowserTabTitle: (tabId: string, title: string) => void;
+  /** Updates one browser tab favicon from its bound page; null clears it. */
+  setBrowserTabFavicon: (tabId: string, faviconUrl: string | null) => void;
   toggleDrawerWidth: () => void;
   closeNarrowDrawer: () => void;
 };
@@ -1116,11 +1123,15 @@ export function useReviewDrawer(input: {
           };
         }
         const nextTabs = [...current.tabs];
+        const normalizedFavicon = normalizeBrowserTabFaviconUrl(
+          session.favicon_url ?? null,
+        );
         nextTabs[index] = {
           ...target,
           sessionId,
           threadId: session.thread_id ?? target.threadId,
           title: usableTitle ?? target.title,
+          ...(normalizedFavicon ? { faviconUrl: normalizedFavicon } : {}),
         };
         return {
           tabs: nextTabs,
@@ -1150,6 +1161,34 @@ export function useReviewDrawer(input: {
           }
           changed = true;
           return { ...tab, title: normalized };
+        });
+        return changed ? { ...current, tabs: nextTabs } : current;
+      });
+    },
+    [updateCurrentScope],
+  );
+
+  const setBrowserTabFavicon = useCallback(
+    (tabId: string, faviconUrl: string | null) => {
+      const normalized = normalizeBrowserTabFaviconUrl(faviconUrl);
+      updateCurrentScope((current) => {
+        let changed = false;
+        const nextTabs = current.tabs.map((tab) => {
+          if (tab.id !== tabId || tab.kind !== "browser") {
+            return tab;
+          }
+          const currentFavicon = tab.faviconUrl ?? null;
+          if (currentFavicon === normalized) {
+            return tab;
+          }
+          changed = true;
+          const next = { ...tab };
+          if (normalized) {
+            next.faviconUrl = normalized;
+          } else {
+            delete next.faviconUrl;
+          }
+          return next;
         });
         return changed ? { ...current, tabs: nextTabs } : current;
       });
@@ -1241,6 +1280,7 @@ export function useReviewDrawer(input: {
     openBrowserTab,
     resolveBrowserSession,
     setBrowserTabTitle,
+    setBrowserTabFavicon,
     toggleDrawerWidth,
     closeNarrowDrawer: closeAllTabs,
   };

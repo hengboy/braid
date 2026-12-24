@@ -112,6 +112,8 @@ export type {
 export { BrowserSpaceAdvancedTabs } from "./policy/BrowserSpaceAdvancedTabs";
 export type { BrowserPagePromptDialogProps } from "./prompts/BrowserPagePromptDialog";
 export { BrowserPagePromptDialog } from "./prompts/BrowserPagePromptDialog";
+export type { SiteFaviconProps } from "./SiteFavicon";
+export { SiteFavicon } from "./SiteFavicon";
 export type {
   SiteAppearanceMode,
   SiteDisplayPrefs,

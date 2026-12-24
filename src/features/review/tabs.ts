@@ -105,9 +105,89 @@ export type BrowserTab = {
   projectId?: string | null;
   threadId?: string | null;
   title: string;
+  /** Safe favicon URL reported by the bound page, when available. */
+  faviconUrl?: string | null;
   /** True when the bound session was opened by a browser subagent run. */
   agent?: boolean;
 };
+
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Maximum accepted length for a browser tab favicon URL. */
+export const MAX_BROWSER_TAB_FAVICON_URL_LENGTH = 2048;
+
+/**
+ * Validates and bounds a page favicon URL, mirroring the backend
+ * `sanitize_favicon_url`: trimmed, non-empty, bounded, control-char free, and
+ * either `http(s):` or a small safe `data:image/` payload.
+ */
+export function normalizeBrowserTabFaviconUrl(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_BROWSER_TAB_FAVICON_URL_LENGTH ||
+    hasControlCharacter(trimmed)
+  ) {
+    return null;
+  }
+  const lowered = trimmed.toLowerCase();
+  if (lowered.startsWith("http://") || lowered.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:"
+        ? trimmed
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (lowered.startsWith("data:image/")) {
+    const rest = lowered.slice("data:image/".length);
+    const comma = rest.indexOf(",");
+    if (comma === -1) {
+      return null;
+    }
+    const meta = rest.slice(0, comma);
+    const mimeSubtype = (meta.split(";")[0] ?? "").trim();
+    if (
+      mimeSubtype === "png" ||
+      mimeSubtype === "x-icon" ||
+      mimeSubtype === "vnd.microsoft.icon" ||
+      mimeSubtype === "jpeg" ||
+      mimeSubtype === "jpg" ||
+      mimeSubtype === "webp" ||
+      mimeSubtype === "gif" ||
+      mimeSubtype === "avif" ||
+      mimeSubtype === "bmp"
+    ) {
+      return trimmed;
+    }
+    if (
+      mimeSubtype === "svg+xml" &&
+      !lowered.includes("<script") &&
+      !lowered.includes("javascript:") &&
+      !lowered.includes("foreignobject") &&
+      !lowered.includes("onload=") &&
+      !lowered.includes("onerror=")
+    ) {
+      return trimmed;
+    }
+  }
+  return null;
+}
 
 /** Attachment preview tab, unique per thread + attachment id. */
 export type AttachmentTab = {
@@ -323,6 +403,10 @@ function mergeTab(
           : existing.sessionId,
       agent: incoming.agent !== undefined ? incoming.agent : existing.agent,
       title: existing.title,
+      faviconUrl:
+        existing.faviconUrl !== undefined
+          ? existing.faviconUrl
+          : incoming.faviconUrl,
     };
   }
   return { ...existing, ...incoming } as WorkbenchTab;

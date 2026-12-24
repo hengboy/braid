@@ -1,6 +1,11 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { AttachmentInfo, ToolCallProgress } from "@braid/protocol-ts";
+import type {
+  AttachmentInfo,
+  BrowserSession,
+  ToolCallProgress,
+} from "@braid/protocol-ts";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -15,6 +20,8 @@ import {
   MAX_WORKBENCH_TAB_SCOPES,
   MAX_WORKBENCH_TABS_PER_SCOPE,
   MAX_WORKBENCH_TABS_STORAGE_BYTES,
+  type ReviewDrawer,
+  useReviewDrawer,
   WORKBENCH_TABS_STORAGE_KEY,
 } from "../app/use-review-drawer";
 import type { ReviewClient } from "../features/review/DiffViewer";
@@ -27,6 +34,8 @@ import {
   filesTabId,
   fileTabId,
   keepOnlyTab,
+  MAX_BROWSER_TAB_FAVICON_URL_LENGTH,
+  normalizeBrowserTabFaviconUrl,
   normalizeTabFilePath,
   removeTab,
   removeTabsToRight,
@@ -90,6 +99,27 @@ function makeAttachment(
     size_bytes: 128,
     sha256: "deadbeef".repeat(8),
     created_at: 100,
+    ...overrides,
+  };
+}
+
+function browserSessionFixture(
+  overrides: Partial<BrowserSession> = {},
+): BrowserSession {
+  return {
+    session_id: "session-1",
+    space_id: "space-1",
+    thread_id: "thread-1",
+    target_id: "target-1",
+    url: "https://docs.example.com/",
+    title: "Docs page",
+    favicon_url: "https://docs.example.com/favicon.ico",
+    muted: false,
+    loading: false,
+    status: "active",
+    last_snapshot_id: null,
+    created_at: 1,
+    updated_at: 1,
     ...overrides,
   };
 }
@@ -232,6 +262,85 @@ describe("dynamic workbench tab state machine", () => {
     });
     expect(state.tabs).toHaveLength(1);
     expect(state.tabs[0]?.title).toBe("Linked Docs");
+  });
+
+  it("normalizes safe browser tab favicon URLs and rejects unsafe payloads", () => {
+    expect(
+      normalizeBrowserTabFaviconUrl("  https://example.com/favicon.ico  "),
+    ).toBe("https://example.com/favicon.ico");
+    expect(
+      normalizeBrowserTabFaviconUrl("http://127.0.0.1:3000/icon.png"),
+    ).toBe("http://127.0.0.1:3000/icon.png");
+    expect(
+      normalizeBrowserTabFaviconUrl("data:image/png;base64,iVBORw0KGgo="),
+    ).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(
+      normalizeBrowserTabFaviconUrl(
+        "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      ),
+    ).toBe("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+    expect(normalizeBrowserTabFaviconUrl("javascript:alert(1)")).toBeNull();
+    expect(normalizeBrowserTabFaviconUrl("file:///etc/passwd")).toBeNull();
+    expect(
+      normalizeBrowserTabFaviconUrl("data:text/html,<script>1</script>"),
+    ).toBeNull();
+    expect(
+      normalizeBrowserTabFaviconUrl(
+        "data:image/svg+xml,<svg onload=alert(1)><script></script></svg>",
+      ),
+    ).toBeNull();
+    expect(
+      normalizeBrowserTabFaviconUrl(
+        `data:image/png;base64,${"A".repeat(MAX_BROWSER_TAB_FAVICON_URL_LENGTH)}`,
+      ),
+    ).toBeNull();
+    expect(
+      normalizeBrowserTabFaviconUrl("https://example.com/\u0007icon.png"),
+    ).toBeNull();
+    expect(normalizeBrowserTabFaviconUrl("   ")).toBeNull();
+    expect(normalizeBrowserTabFaviconUrl(null)).toBeNull();
+    expect(normalizeBrowserTabFaviconUrl(undefined)).toBeNull();
+  });
+
+  it("preserves a browser tab's live favicon when merging an incoming tab", () => {
+    const id = "browser:thread:local:thread-1";
+    let state = upsertTab(EMPTY_TAB_STATE, {
+      id,
+      kind: "browser",
+      sessionId: "session-1",
+      title: "Docs",
+      faviconUrl: "https://docs.example.com/favicon.ico",
+    });
+    state = upsertTab(state, {
+      id,
+      kind: "browser",
+      sessionId: "session-1",
+      title: "Docs",
+      faviconUrl: "https://other.example.com/icon.png",
+    });
+    expect(state.tabs[0]?.kind === "browser" && state.tabs[0].faviconUrl).toBe(
+      "https://docs.example.com/favicon.ico",
+    );
+
+    // An existing tab without a favicon adopts the incoming one.
+    const secondId = "browser:thread:local:thread-2";
+    state = upsertTab(state, {
+      id: secondId,
+      kind: "browser",
+      sessionId: "session-2",
+      title: "Second",
+    });
+    state = upsertTab(state, {
+      id: secondId,
+      kind: "browser",
+      sessionId: "session-2",
+      title: "Second",
+      faviconUrl: "https://second.example.com/favicon.ico",
+    });
+    const second = state.tabs.find((tab) => tab.id === secondId);
+    expect(second?.kind === "browser" && second.faviconUrl).toBe(
+      "https://second.example.com/favicon.ico",
+    );
   });
 
   it("merges file line and tool/attachment metadata when reusing existing tabs", () => {
@@ -1591,6 +1700,7 @@ describe("dynamic multi-tab right workbench integration", () => {
               title: `  ${"B".repeat(MAX_BROWSER_TAB_TITLE_LENGTH + 30)}  `,
               projectId: "proj-1",
               threadId: "thread-1",
+              faviconUrl: "  https://cdn.example.com/favicon.ico  ",
               agent: true,
               token: "secret-browser-token",
               cookies: [{ name: "sid", value: "leak" }],
@@ -1603,6 +1713,8 @@ describe("dynamic multi-tab right workbench integration", () => {
               title: "Docs",
               projectId: null,
               threadId: 12345,
+              faviconUrl: "javascript:alert(1)",
+              favicon: "https://docs.example.com/favicon.ico",
               agent: "yes",
               extra: "dirty-extra",
             },
@@ -1683,9 +1795,28 @@ describe("dynamic multi-tab right workbench integration", () => {
     ) as HTMLElement;
     expect(restoredPrimary).toHaveTextContent(truncatedTitle);
     expect(
-      within(restoredPrimary).getByTestId("browser-tab-agent"),
-    ).toHaveTextContent("Agent");
+      within(restoredPrimary).queryByTestId("browser-tab-agent"),
+    ).not.toBeInTheDocument();
+    const favicon = within(restoredPrimary).getByTestId("browser-tab-favicon");
+    expect(favicon).toHaveAttribute(
+      "src",
+      "https://cdn.example.com/favicon.ico",
+    );
+    fireEvent.error(favicon);
+    expect(
+      within(restoredPrimary).queryByTestId("browser-tab-favicon"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(restoredPrimary).getByTestId("browser-tab-favicon-fallback"),
+    ).toBeInTheDocument();
     expect(within(restored).getByRole("tab", { name: "Docs" })).toBeVisible();
+    expect(
+      within(
+        restored.querySelector(
+          `[data-workbench-tab-id="${secondaryId}"]`,
+        ) as HTMLElement,
+      ).getByTestId("browser-tab-favicon-fallback"),
+    ).toBeInTheDocument();
     expect(
       within(restored).getByRole("tab", { name: "Files" }),
     ).toHaveAttribute("aria-selected", "true");
@@ -1708,6 +1839,8 @@ describe("dynamic multi-tab right workbench integration", () => {
       expect(raw).not.toContain("leak");
       expect(raw).not.toContain("should-not-persist");
       expect(raw).not.toContain("dirty-extra");
+      expect(raw).not.toContain("javascript:alert(1)");
+      expect(raw).not.toContain('"favicon"');
       expect(raw).not.toContain("Missing id");
       expect(raw).not.toContain("Empty id");
       expect(raw).not.toContain("Legacy browser tab");
@@ -1726,6 +1859,7 @@ describe("dynamic multi-tab right workbench integration", () => {
             title: truncatedTitle,
             projectId: "proj-1",
             threadId: "thread-1",
+            faviconUrl: "https://cdn.example.com/favicon.ico",
             agent: true,
           },
           {
@@ -2149,6 +2283,230 @@ describe("dynamic multi-tab right workbench integration", () => {
     fireEvent.keyDown(document, { key: "t" });
     fireEvent.keyDown(document, { key: "q" });
     expect(within(panel).getAllByRole("tab")).toHaveLength(2);
+  });
+});
+
+describe("workbench browser tab identity", () => {
+  it("renders a site favicon, retries a changed URL after an error, and never shows an Agent badge", () => {
+    const client = { http: {} } as ReviewClient;
+    const initialTab: WorkbenchTab = {
+      id: "browser:session-1",
+      kind: "browser",
+      sessionId: "session-1",
+      title: "Docs",
+      faviconUrl: "https://docs.example.com/favicon.ico",
+      agent: true,
+    };
+    const { rerender } = render(
+      <I18nProvider language="en">
+        <WorkbenchPanel
+          open
+          tabs={[initialTab]}
+          activeTabId={initialTab.id}
+          client={client}
+        />
+      </I18nProvider>,
+    );
+    const tab = screen.getByRole("tab", { name: "Docs" });
+    expect(
+      within(tab).queryByTestId("browser-tab-agent"),
+    ).not.toBeInTheDocument();
+    const image = within(tab).getByTestId("browser-tab-favicon");
+    expect(image).toHaveAttribute(
+      "src",
+      "https://docs.example.com/favicon.ico",
+    );
+
+    fireEvent.error(image);
+    expect(
+      within(tab).queryByTestId("browser-tab-favicon"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(tab).getByTestId("browser-tab-favicon-fallback"),
+    ).toBeInTheDocument();
+
+    const nextTab: WorkbenchTab = {
+      ...initialTab,
+      faviconUrl: "https://cdn.example.com/new-icon.ico",
+    };
+    rerender(
+      <I18nProvider language="en">
+        <WorkbenchPanel
+          open
+          tabs={[nextTab]}
+          activeTabId={nextTab.id}
+          client={client}
+        />
+      </I18nProvider>,
+    );
+    const nextImage = within(
+      screen.getByRole("tab", { name: "Docs" }),
+    ).getByTestId("browser-tab-favicon");
+    expect(nextImage).toHaveAttribute(
+      "src",
+      "https://cdn.example.com/new-icon.ico",
+    );
+  });
+});
+
+describe("browser tab favicon state", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("updates, clears, resolves and persists browser tab favicons", async () => {
+    const proj = project();
+    const currentThread = thread({
+      thread_id: "thread-1",
+      project_id: proj.project_id,
+      title: "Auth refactor",
+    });
+    let latest: ReviewDrawer | null = null;
+
+    function Harness() {
+      const drawer = useReviewDrawer({
+        client: { http: {} },
+        toolPage: null,
+        selectedThread: currentThread,
+        selectedProjectId: proj.project_id,
+        workspace: null,
+        knownProjects: [proj],
+        drawerSizeForRegion: () => null,
+        drawerPanelRef: { current: null },
+      });
+      latest = drawer;
+      return null;
+    }
+
+    const hook = () => {
+      if (!latest) {
+        throw new Error("review drawer hook is not ready");
+      }
+      return latest;
+    };
+
+    const first = render(<Harness />);
+    const scope = "thread:local:thread-1";
+    let pendingId = "";
+    act(() => {
+      pendingId = hook().openBrowserTab({
+        projectId: proj.project_id,
+        threadId: "thread-1",
+        title: "Docs",
+      });
+    });
+    expect(pendingId).toMatch(/^browser:pending:/);
+    const faviconOf = (tabId = pendingId) => {
+      const tab = hook().tabs.find((candidate) => candidate.id === tabId);
+      return tab?.kind === "browser" ? (tab.faviconUrl ?? null) : null;
+    };
+
+    act(() => {
+      hook().setBrowserTabFavicon(
+        pendingId,
+        "  https://docs.example.com/favicon.ico  ",
+      );
+    });
+    expect(faviconOf()).toBe("https://docs.example.com/favicon.ico");
+    await waitFor(() =>
+      expect(
+        storedScopes()[scope]?.tabs.find((tab) => tab.id === pendingId),
+      ).toMatchObject({
+        kind: "browser",
+        faviconUrl: "https://docs.example.com/favicon.ico",
+      }),
+    );
+
+    let subagentId = "";
+    act(() => {
+      hook().openSubagent("sub-1", "Subagent");
+      subagentId = subagentTabId("thread-1", "sub-1");
+    });
+    act(() => {
+      hook().setBrowserTabFavicon(
+        subagentId,
+        "https://ignored.example.com/icon.png",
+      );
+    });
+    const subagentTab = hook().tabs.find((tab) => tab.id === subagentId);
+    expect(subagentTab && "faviconUrl" in subagentTab).toBe(false);
+    expect(faviconOf()).toBe("https://docs.example.com/favicon.ico");
+
+    act(() => {
+      hook().setBrowserTabFavicon(pendingId, null);
+    });
+    expect(faviconOf()).toBeNull();
+    const clearedTab = hook().tabs.find((tab) => tab.id === pendingId);
+    expect(clearedTab && "faviconUrl" in clearedTab).toBe(false);
+
+    act(() => {
+      hook().setBrowserTabFavicon(
+        pendingId,
+        "https://docs.example.com/favicon.ico",
+      );
+    });
+    act(() => {
+      hook().setBrowserTabFavicon(pendingId, "javascript:alert(1)");
+    });
+    expect(faviconOf()).toBeNull();
+
+    act(() => {
+      hook().resolveBrowserSession(
+        pendingId,
+        browserSessionFixture({
+          session_id: "session-1",
+          title: "Resolved Docs",
+          favicon_url: "https://resolved.example.com/icon.png",
+        }),
+      );
+    });
+    expect(faviconOf()).toBe("https://resolved.example.com/icon.png");
+
+    act(() => {
+      hook().resolveBrowserSession(
+        pendingId,
+        browserSessionFixture({
+          session_id: "session-1",
+          title: "Renamed Docs",
+          favicon_url: null,
+        }),
+      );
+    });
+    expect(faviconOf()).toBe("https://resolved.example.com/icon.png");
+
+    let secondId = "";
+    act(() => {
+      secondId = hook().openBrowserTab({ title: "Second" });
+    });
+    act(() => {
+      hook().resolveBrowserSession(
+        secondId,
+        browserSessionFixture({
+          session_id: "session-1",
+          title: "Resolved Again",
+          favicon_url: "https://other.example.com/icon.png",
+        }),
+      );
+    });
+    expect(hook().tabs.some((tab) => tab.id === secondId)).toBe(false);
+    expect(faviconOf()).toBe("https://resolved.example.com/icon.png");
+    expect(hook().tabs.find((tab) => tab.id === pendingId)?.title).toBe(
+      "Renamed Docs",
+    );
+
+    await waitFor(() =>
+      expect(
+        storedScopes()[scope]?.tabs.find((tab) => tab.id === pendingId),
+      ).toMatchObject({
+        kind: "browser",
+        title: "Renamed Docs",
+        faviconUrl: "https://resolved.example.com/icon.png",
+      }),
+    );
+
+    first.unmount();
+    render(<Harness />);
+    expect(faviconOf()).toBe("https://resolved.example.com/icon.png");
   });
 });
 

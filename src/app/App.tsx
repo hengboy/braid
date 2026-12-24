@@ -2451,6 +2451,7 @@ function AppContent({
     openBrowserTab,
     resolveBrowserSession,
     setBrowserTabTitle,
+    setBrowserTabFavicon,
     toggleDrawerWidth,
     closeNarrowDrawer,
   } = useReviewDrawer({
@@ -5113,6 +5114,7 @@ function AppContent({
         openUrlRequests={browserOpenRequestsByTabId}
         onOpenUrlHandled={handleBrowserOpenUrlHandled}
         onBrowserTitleChange={setBrowserTabTitle}
+        onBrowserFaviconChange={setBrowserTabFavicon}
         onBrowserSessionResolved={resolveBrowserSession}
         onOpenBrowserSession={openBrowserSession}
         browserAttentionSessionIds={browserAttentionSessionIds}
