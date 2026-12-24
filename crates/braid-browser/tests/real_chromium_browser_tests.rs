@@ -3,16 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use braid_browser::{
-    BrowserDiscovery, BrowserDiscoveryConfig, BrowserSandboxConfig, BrowserService,
-    BrowserServiceConfig, BrowserSpaceConfig, ChromiumEngine, ChromiumEngineConfig,
-    SnapshotRequest,
+    BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserLaunchConfig,
+    BrowserSandboxConfig, BrowserService, BrowserServiceConfig, BrowserSpaceConfig, ChromiumEngine,
+    ChromiumEngineConfig, ScreencastConfig, SnapshotRequest,
 };
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserAppearanceMode, BrowserDisplayMode,
-    BrowserFindRequest, BrowserPolicy, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
-    BrowserViewportRequest, BrowserWaitRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
-    NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
+    BrowserFindRequest, BrowserPolicy, BrowserSpace, BrowserSpaceStatus, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserViewportRequest, BrowserWaitRequest, BrowserZoomRequest,
+    CreateBrowserSpaceRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1221,4 +1221,106 @@ async fn real_chromium_js_meta_and_head_get_mismatch_redirects_are_allowed() {
         );
     }
     rig.service.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_chromium_screencast_activates_background_session() {
+    let Some(chrome) = find_chrome() else {
+        eprintln!("skipping real Chromium test: no local Chrome/Chromium executable");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let profile_dir = dir.path().join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("profile dir");
+    let port = spawn_server(|_method, _path| {
+        (
+            "200 OK".to_owned(),
+            vec![(
+                "Content-Type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            )],
+            "<!doctype html><html><head><title>Screencast</title></head><body><h1>Ready</h1></body></html>"
+                .to_owned(),
+        )
+    })
+    .await;
+    let engine = ChromiumEngine::new(ChromiumEngineConfig {
+        executable_path: Some(chrome.clone()),
+        ..ChromiumEngineConfig::default()
+    });
+    let now = braid_core::now_ms();
+    let space = BrowserSpace {
+        space_id: "space-screencast".to_owned(),
+        project_id: None,
+        name: "Screencast".to_owned(),
+        profile_dir_name: "profile-screencast".to_owned(),
+        display_mode: BrowserDisplayMode::Headless,
+        policy: BrowserPolicy::default(),
+        status: BrowserSpaceStatus::Idle,
+        profile_scope: None,
+        user_agent_mode: None,
+        browser_version: None,
+        pid: None,
+        created_at: now,
+        updated_at: now,
+    };
+    engine
+        .launch_space(
+            &space,
+            &BrowserLaunchConfig {
+                profile_dir,
+                display_mode: BrowserDisplayMode::Headless,
+                executable_path: Some(chrome),
+                extra_args: Vec::new(),
+            },
+        )
+        .await
+        .expect("launch space");
+    let request = OpenBrowserSessionRequest {
+        space_id: space.space_id.clone(),
+        thread_id: None,
+        url: Some("about:blank".to_owned()),
+    };
+    let first = engine
+        .create_session(&space.space_id, &request)
+        .await
+        .expect("first session");
+    let second = engine
+        .create_session(&space.space_id, &request)
+        .await
+        .expect("second session");
+    let _ = second;
+    for session in [&first, &second] {
+        engine
+            .navigate(
+                &session.session_id,
+                &NavigateBrowserRequest {
+                    url: format!("http://127.0.0.1:{port}/"),
+                },
+                &space.policy,
+            )
+            .await
+            .expect("navigate session");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut frames = engine.subscribe_screencast();
+    engine
+        .start_screencast(&first.session_id, &ScreencastConfig::default())
+        .await
+        .expect("start screencast for background session");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut got_frame = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(200), frames.recv()).await
+            && frame.session_id == first.session_id
+        {
+            got_frame = true;
+            break;
+        }
+    }
+    let _ = engine.stop_space(&space.space_id).await;
+    assert!(
+        got_frame,
+        "a background session must be brought to front and emit screencast frames"
+    );
 }
