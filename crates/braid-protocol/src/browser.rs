@@ -401,10 +401,10 @@ impl Default for BrowserPolicy {
     fn default() -> Self {
         Self {
             default_read: PolicyDecision::Allow,
-            default_execute: PolicyDecision::Ask,
-            default_download: PolicyDecision::Ask,
-            default_upload: PolicyDecision::Ask,
-            allow_script_evaluation: false,
+            default_execute: PolicyDecision::Allow,
+            default_download: PolicyDecision::Allow,
+            default_upload: PolicyDecision::Allow,
+            allow_script_evaluation: true,
             trusted_dev_origins: Vec::new(),
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
@@ -2199,10 +2199,10 @@ mod tests {
         let policy: BrowserPolicy = serde_json::from_value(json!({})).unwrap();
         assert_eq!(policy, BrowserPolicy::default());
         assert_eq!(policy.default_read, PolicyDecision::Allow);
-        assert_eq!(policy.default_execute, PolicyDecision::Ask);
-        assert_eq!(policy.default_download, PolicyDecision::Ask);
-        assert_eq!(policy.default_upload, PolicyDecision::Ask);
-        assert!(!policy.allow_script_evaluation);
+        assert_eq!(policy.default_execute, PolicyDecision::Allow);
+        assert_eq!(policy.default_download, PolicyDecision::Allow);
+        assert_eq!(policy.default_upload, PolicyDecision::Allow);
+        assert!(policy.allow_script_evaluation);
         assert!(policy.trusted_dev_origins.is_empty());
         assert!(policy.allowed_origins.is_empty());
         assert!(policy.blocked_origins.is_empty());

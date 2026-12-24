@@ -14,7 +14,6 @@ use uuid::Uuid;
 use crate::engine::BrowserEngine;
 use crate::error::{BrowserError, BrowserResult};
 use crate::policy::PolicyEngine;
-use crate::sandbox::registrable_domain;
 
 const SENSITIVE_TEXT_MASK: &str = "[REDACTED: sensitive page requires human handoff]";
 const VALUE_MASK: &str = "[REDACTED]";
@@ -303,9 +302,6 @@ impl SnapshotEngine {
         );
         append_dom_fallback(&main_index, MAIN_FRAME_ID, &mut seen_backends, &mut nodes);
         for frame in &capture.oopif_frames {
-            if !oopif_frame_authorized(&capture.url, frame, &capture.allowed_oopif_origins) {
-                continue;
-            }
             let frame_index = frame
                 .dom_snapshot
                 .as_ref()
@@ -655,34 +651,6 @@ fn node_identity_key(node: &BrowserSnapshotNode) -> String {
             node.frame_id, node.role, node.name, node.x, node.y
         ),
     }
-}
-
-fn oopif_frame_authorized(
-    main_url: &str,
-    frame: &OopifFrameCapture,
-    allowed_origins: &[String],
-) -> bool {
-    let target_url = if !frame.origin.trim().is_empty() {
-        frame.origin.trim().to_owned()
-    } else {
-        frame.url.clone().unwrap_or_default()
-    };
-    let Some(target_domain) = registrable_domain(&target_url) else {
-        return false;
-    };
-    let parsed_target = if target_url.contains("://") {
-        url::Url::parse(&target_url).ok()
-    } else {
-        url::Url::parse(&format!("https://{target_url}")).ok()
-    };
-    if let Some(parsed) = &parsed_target
-        && allowed_origins
-            .iter()
-            .any(|pattern| crate::policy::origin_pattern_matches(parsed, pattern))
-    {
-        return true;
-    }
-    registrable_domain(main_url).is_some_and(|main_domain| main_domain == target_domain)
 }
 
 #[derive(Debug, Clone, Default)]

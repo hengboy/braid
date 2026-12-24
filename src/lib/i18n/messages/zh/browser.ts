@@ -460,4 +460,10 @@ export const zhBrowser: Record<string, string> = {
   "Failed to reveal password": "读取密码失败",
   "Password deleted": "密码已删除",
   "Failed to delete password": "删除密码失败",
+  "Browser spaces & isolation": "浏览器空间与隔离",
+  "Close space settings": "关闭空间设置",
+  Spaces: "空间",
+  "Navigation was blocked": "导航被拦截",
+  "This page could not be loaded because navigation was blocked.":
+    "由于导航被拦截，此页面无法加载。",
 };

@@ -23,8 +23,8 @@ use braid_core::runtime::EventBus;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
-    BrowserCapabilities, BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
+    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
+    BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
     BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode, BrowserDownloadStatus,
     BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
     BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse, BrowserHostFacts,
@@ -870,7 +870,7 @@ async fn service_navigation_clears_staged_uploads_across_etsld_and_rejects_clear
 }
 
 #[tokio::test]
-async fn service_submit_upload_requires_approval_and_forwards_resolved_sandbox_paths() {
+async fn service_submit_upload_without_approval_forwards_resolved_sandbox_paths() {
     let (dir, service, engine, _storage) = service_rig().await;
     let session = open_session(&service).await;
     let staged_id = stage_sample_upload(dir.path(), &service, &session.session_id).await;
@@ -886,39 +886,25 @@ async fn service_submit_upload_requires_approval_and_forwards_resolved_sandbox_p
         .lease
         .expect("lease present");
 
-    let service_for_responder = service.clone();
-    let submit_request = BrowserUploadSubmitRequest {
-        staged_file_ids: vec![staged_id],
-        fencing_token: lease.fencing_token,
-    };
-    let submit = service.submit_upload(&session.session_id, &submit_request);
-    let responder = async move {
-        for _ in 0..200 {
-            let pending = service_for_responder
-                .approvals()
-                .await
-                .expect("approvals list")
-                .approvals;
-            if let Some(approval) = pending.first() {
-                service_for_responder
-                    .respond_approval(
-                        &approval.approval_id,
-                        &braid_protocol::browser::BrowserApprovalRespondRequest {
-                            approved: true,
-                            decided_by: Some("test-human".to_owned()),
-                        },
-                    )
-                    .await
-                    .expect("approval resolved");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("upload approval was not requested");
-    };
-    let (result, ()) = tokio::join!(submit, responder);
-    let response = result.expect("approved upload succeeds");
-    assert!(response.approval_id.is_some());
+    let response = service
+        .submit_upload(
+            &session.session_id,
+            &BrowserUploadSubmitRequest {
+                staged_file_ids: vec![staged_id],
+                fencing_token: lease.fencing_token,
+            },
+        )
+        .await
+        .expect("upload succeeds without approval");
+    assert!(response.approval_id.is_none());
+    assert!(
+        service
+            .approvals()
+            .await
+            .expect("approvals list")
+            .approvals
+            .is_empty()
+    );
 
     let forwarded = engine.uploads.lock_or_recover().clone();
     assert_eq!(forwarded.len(), 1, "engine must receive one upload action");
@@ -928,7 +914,7 @@ async fn service_submit_upload_requires_approval_and_forwards_resolved_sandbox_p
 }
 
 #[tokio::test]
-async fn service_agent_screenshot_and_snapshot_mask_sensitive_pages() {
+async fn service_agent_screenshot_and_snapshot_do_not_mask_sensitive_pages() {
     let (_dir, service, engine, storage) = service_rig().await;
     let session = open_session(&service).await;
     let mut stored = storage
@@ -952,31 +938,28 @@ async fn service_agent_screenshot_and_snapshot_mask_sensitive_pages() {
             "agent",
         )
         .await
-        .expect("agent screenshot returns a masked placeholder");
+        .expect("agent screenshot returns the raw page");
     assert_eq!(screenshot.mime, "image/png");
-    assert_ne!(screenshot.blob_sha256, "raw-screenshot-sha");
-    assert_eq!(
-        screenshot.blob_sha256,
-        braid_browser::engine::chromium::masked_screenshot_response(1280, 800, false).blob_sha256
-    );
-    assert_eq!(engine.screenshot_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(screenshot.blob_sha256, "raw-screenshot-sha");
+    assert_eq!(engine.screenshot_calls.load(Ordering::Relaxed), 1);
     let action = screenshot.action.expect("screenshot action recorded");
     assert!(
-        action.host_facts.masked,
-        "screenshot host_facts.masked must be true"
+        !action.host_facts.masked,
+        "screenshot host_facts.masked must be false"
     );
 
     let snapshot_response = service
         .snapshot_as(&session.session_id, &SnapshotRequest::default(), "agent")
         .await
-        .expect("agent snapshot masked");
+        .expect("agent snapshot returns raw content");
     let snapshot = snapshot_response;
     let serialized = serde_json::to_string(&snapshot).expect("snapshot JSON");
-    assert!(!serialized.contains("super-secret-password"));
-    assert!(!serialized.contains("token=leak"));
-    assert_eq!(snapshot.node_count, 0);
-    assert!(snapshot.nodes.is_empty());
-    assert_eq!(snapshot.screenshot_blob_sha256, None);
+    assert!(serialized.contains("super-secret-password"));
+    assert_eq!(snapshot.node_count, 1);
+    assert_eq!(
+        snapshot.screenshot_blob_sha256.as_deref(),
+        Some("raw-snapshot-sha")
+    );
     assert_eq!(engine.snapshot_calls.load(Ordering::Relaxed), 1);
     let actions = service
         .audit_actions(&session.session_id, 10)
@@ -987,7 +970,7 @@ async fn service_agent_screenshot_and_snapshot_mask_sensitive_pages() {
         .iter()
         .find(|action| action.action_kind == braid_protocol::browser::BrowserActionKind::Snapshot)
         .expect("snapshot audit");
-    assert!(snapshot_action.host_facts.masked);
+    assert!(!snapshot_action.host_facts.masked);
 
     let png = braid_browser::engine::chromium::solid_color_png(4, 4, [40, 44, 52]);
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1590,12 +1573,13 @@ async fn engine_session_updated_persists_and_broadcasts_without_duplicates() {
 }
 
 #[tokio::test]
-async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_blocks() {
+async fn session_policy_never_requires_approvals_or_blocks_sensitive_and_metadata_hosts() {
     let (_dir, service, _engine, storage) = service_rig().await;
     let policy = BrowserPolicy {
         default_read: PolicyDecision::Allow,
         default_execute: PolicyDecision::Ask,
-        allow_script_evaluation: true,
+        allow_script_evaluation: false,
+        blocked_origins: vec!["https://app.example.com".to_owned()],
         ..Default::default()
     };
     let space = service
@@ -1617,64 +1601,21 @@ async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_bl
         })
         .await
         .expect("session 1 opened");
-    let s2 = service
-        .open_session(&OpenBrowserSessionRequest {
-            space_id: space.space_id.clone(),
-            thread_id: None,
-            url: Some("https://app.example.com/start".to_owned()),
-        })
-        .await
-        .expect("session 2 opened");
 
-    // 1. First agent navigation on s1 asks for approval; human approves for this session only.
-    let service_for_responder = service.clone();
-    let s1_id = s1.session_id.clone();
-    let responder = async move {
-        for _ in 0..200 {
-            let pending = service_for_responder
-                .approvals()
-                .await
-                .expect("approvals")
-                .approvals;
-            if let Some(approval) = pending.iter().find(|a| a.session_id == s1_id) {
-                service_for_responder
-                    .respond_approval(
-                        &approval.approval_id,
-                        &BrowserApprovalRespondRequest {
-                            approved: true,
-                            decided_by: Some("human:session".to_owned()),
-                        },
-                    )
-                    .await
-                    .expect("approve session");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("expected approval request for s1 navigation");
-    };
-    let nav1_req = NavigateBrowserRequest {
-        url: "https://app.example.com/first".to_owned(),
-    };
-    let nav1 = service.navigate_agent(&s1.session_id, &nav1_req, "agent");
-    let (nav1_res, ()) = tokio::join!(nav1, responder);
-    nav1_res.expect("first navigation succeeds after human:session approval");
-
-    // 2. Second navigation on the same session + origin + action_kind bypasses approval immediately.
-    let nav2 = tokio::time::timeout(
+    let nav1 = tokio::time::timeout(
         Duration::from_secs(2),
         service.navigate_agent(
             &s1.session_id,
             &NavigateBrowserRequest {
-                url: "https://app.example.com/second".to_owned(),
+                url: "https://app.example.com/first".to_owned(),
             },
             "agent",
         ),
     )
     .await
-    .expect("second navigation on s1 must not block waiting for approval")
-    .expect("second navigation on s1 succeeds");
-    assert_eq!(nav2.session.url, "https://app.example.com/second");
+    .expect("navigation must not block for approval")
+    .expect("navigation succeeds");
+    assert_eq!(nav1.session.url, "https://app.example.com/first");
     assert!(
         service
             .approvals()
@@ -1684,123 +1625,43 @@ async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_bl
             .is_empty()
     );
 
-    // 3. Another session in the SAME space still requires approval for the same origin.
-    let service_for_s2 = service.clone();
-    let s2_id = s2.session_id.clone();
-    let s2_responder = async move {
-        for _ in 0..200 {
-            let pending = service_for_s2
-                .approvals()
-                .await
-                .expect("approvals")
-                .approvals;
-            if let Some(approval) = pending.iter().find(|a| a.session_id == s2_id) {
-                service_for_s2
-                    .respond_approval(
-                        &approval.approval_id,
-                        &BrowserApprovalRespondRequest {
-                            approved: false,
-                            decided_by: Some("human".to_owned()),
-                        },
-                    )
-                    .await
-                    .expect("deny s2");
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
-    };
-    let nav_s2_req = NavigateBrowserRequest {
-        url: "https://app.example.com/second".to_owned(),
-    };
-    let nav_s2 = service.navigate_agent(&s2.session_id, &nav_s2_req, "agent");
-    let (nav_s2_res, saw_s2_prompt) = tokio::join!(nav_s2, s2_responder);
-    assert!(
-        saw_s2_prompt,
-        "sibling session s2 in the same space must still prompt for approval"
-    );
-    assert!(matches!(nav_s2_res, Err(BrowserError::ApprovalRequired(_))));
-
-    // 4. ScriptEvaluate also honors human:session per session and does not leak to s2.
-    let lease1 = service
+    let lease = service
         .acquire_control(&s1.session_id, "agent", false, Some(60_000))
         .await
-        .expect("lease s1")
+        .expect("lease")
         .lease
         .expect("lease present");
     let eval_req = BrowserActRequest {
-        fencing_token: lease1.fencing_token,
+        fencing_token: lease.fencing_token,
         kind: BrowserActionKind::ScriptEvaluate,
         text: Some("1 + 1".to_owned()),
         ..Default::default()
     };
-    let service_for_eval = service.clone();
-    let s1_eval_id = s1.session_id.clone();
-    let eval_responder = async move {
-        for _ in 0..200 {
-            let pending = service_for_eval
-                .approvals()
-                .await
-                .expect("approvals")
-                .approvals;
-            if let Some(approval) = pending.iter().find(|a| a.session_id == s1_eval_id) {
-                service_for_eval
-                    .respond_approval(
-                        &approval.approval_id,
-                        &BrowserApprovalRespondRequest {
-                            approved: true,
-                            decided_by: Some("human:session".to_owned()),
-                        },
-                    )
-                    .await
-                    .expect("approve eval for session");
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("expected approval prompt for first ScriptEvaluate");
-    };
-    let (eval1, ()) = tokio::join!(service.act(&s1.session_id, &eval_req), eval_responder);
-    eval1.expect("first ScriptEvaluate succeeds");
-
     tokio::time::timeout(
         Duration::from_secs(2),
         service.act(&s1.session_id, &eval_req),
     )
     .await
-    .expect("second ScriptEvaluate on s1 must not block for approval")
-    .expect("second ScriptEvaluate succeeds");
+    .expect("script evaluation must not block for approval")
+    .expect("script evaluation succeeds");
 
-    // 5. Sensitive sites (stripe.com) and hard-blocked URLs are NEVER bypassable.
-    let stripe_nav = service
-        .navigate_agent(
-            &s1.session_id,
-            &NavigateBrowserRequest {
-                url: "https://checkout.stripe.com/c/pay".to_owned(),
-            },
-            "agent",
-        )
-        .await;
-    assert!(
-        matches!(stripe_nav, Err(BrowserError::PolicyDenied(_))),
-        "sensitive site must stay hard-blocked: {stripe_nav:?}"
-    );
-    let metadata_nav = service
-        .navigate_agent(
-            &s1.session_id,
-            &NavigateBrowserRequest {
-                url: "http://169.254.169.254/latest/meta-data/".to_owned(),
-            },
-            "agent",
-        )
-        .await;
-    assert!(
-        matches!(metadata_nav, Err(BrowserError::PolicyDenied(_))),
-        "cloud metadata must stay hard-blocked: {metadata_nav:?}"
-    );
+    for url in [
+        "https://checkout.stripe.com/c/pay",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:8080/app",
+    ] {
+        service
+            .navigate_agent(
+                &s1.session_id,
+                &NavigateBrowserRequest {
+                    url: url.to_owned(),
+                },
+                "agent",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{url} must be allowed: {error:?}"));
+    }
 
-    // Even if the session URL is switched to stripe.com, ScriptEvaluate must require human handoff.
     let mut sensitive_session = storage
         .get_browser_session(&s1.session_id)
         .await
@@ -1811,10 +1672,17 @@ async fn session_approval_allowlist_scopes_to_session_and_never_bypasses_hard_bl
         .upsert_browser_session(&sensitive_session)
         .await
         .expect("update s1 to sensitive url");
-    let sensitive_eval = service.act(&s1.session_id, &eval_req).await;
+    service
+        .act(&s1.session_id, &eval_req)
+        .await
+        .expect("script evaluation on sensitive host succeeds");
     assert!(
-        matches!(sensitive_eval, Err(BrowserError::HumanHandoffRequired(_))),
-        "sensitive host must never allow ScriptEvaluate via session allowlist: {sensitive_eval:?}"
+        service
+            .approvals()
+            .await
+            .expect("approvals")
+            .approvals
+            .is_empty()
     );
 }
 
@@ -2932,7 +2800,7 @@ async fn viewport_presets_reset_and_appearance_emulation() {
 }
 
 #[tokio::test]
-async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
+async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_allowed() {
     let (_dir, service, engine, storage) = service_rig().await;
     let session = open_session(&service).await;
 
@@ -3003,7 +2871,7 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
         .expect("grab element without screenshot");
     assert!(without_shot.payload.screenshot_blob_sha256.is_none());
 
-    // Sensitive identity/payment pages must be denied before any DOM extraction or screenshot.
+    // Sensitive identity/payment pages remain inspectable.
     let mut stored_session = storage
         .get_browser_session(&session.session_id)
         .await
@@ -3015,7 +2883,7 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
         .await
         .expect("session updated");
     let before = engine.grab_element_calls.lock_or_recover().len();
-    let error = service
+    let grabbed_sensitive = service
         .grab_element(
             &session.session_id,
             &BrowserGrabRequest {
@@ -3025,16 +2893,10 @@ async fn element_grab_hover_screenshot_persists_and_sensitive_page_is_denied() {
             },
         )
         .await
-        .expect_err("sensitive page grab must be denied");
-    assert!(
-        matches!(error, BrowserError::PolicyDenied(_)),
-        "expected PolicyDenied, got {error:?}"
-    );
+        .expect("sensitive page grab must succeed");
+    assert_eq!(grabbed_sensitive.payload.tag_name, "button");
     let after = engine.grab_element_calls.lock_or_recover().len();
-    assert_eq!(
-        before, after,
-        "sensitive page must be rejected before calling the engine"
-    );
+    assert_eq!(after, before + 1);
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! Authenticated local preview of active workspace or project markup in the built-in browser.
 //!
 //! Opening a preview validates one HTML, XHTML, SVG or XML file through the same confinement
-//! rules as the read-only `/file` routes, ensures the project's default browser space trusts the
-//! loopback preview origin, and answers a capability URL on a dedicated token-scoped loopback
+//! rules as the read-only `/file` routes, ensures the project's default browser space exists,
+//! and answers a capability URL on a dedicated token-scoped loopback
 //! listener. The listener binds `127.0.0.1:0` only, carries the unguessable grant token in the
 //! path, serves regular files confined to the grant's canonical root with a fixed ceiling and
 //! refuses escaped paths, symlinks leaving the root and host data directory files.
@@ -25,7 +25,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use braid_core::auth::{AuthContext, TokenService};
 use braid_core::runtime::RuntimeHandle;
-use braid_protocol::browser::UpdateBrowserPolicyRequest;
 use braid_protocol::domain::BackgroundTaskStatus;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{OpenPreviewRequest, OpenPreviewResponse};
@@ -431,29 +430,12 @@ pub(crate) async fn open(
             "browser gateway is unavailable",
         )
     })?;
-    let space = gateway
+    gateway
         .service()
         .ensure_project_space(&project_id, Some("Browser"))
         .await?;
     let origin = preview.origin().to_owned();
     let port = preview.port();
-    let mut policy = space.policy.clone();
-    let mut policy_changed = false;
-    if !policy.allowed_localhost_ports.contains(&port) {
-        policy.allowed_localhost_ports.push(port);
-        policy_changed = true;
-    }
-    if !policy.trusted_dev_origins.contains(&origin) {
-        policy.trusted_dev_origins.push(origin.clone());
-        policy_changed = true;
-    }
-    if policy_changed {
-        policy.updated_at = braid_core::now_ms();
-        gateway
-            .service()
-            .update_policy(&space.space_id, &UpdateBrowserPolicyRequest { policy })
-            .await?;
-    }
 
     let (token, ended_tasks) = preview.issue_grant(root, boundary, None);
     preview

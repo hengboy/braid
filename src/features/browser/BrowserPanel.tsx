@@ -15,7 +15,6 @@ import type {
   BrowserLeaseResponse,
   BrowserLocalServerEntry,
   BrowserNavigationError,
-  BrowserPolicy,
   BrowserPromptRespondRequest,
   BrowserSession,
   BrowserSpace,
@@ -2622,14 +2621,6 @@ export function BrowserPanel({
     );
   };
 
-  const saveSpacePolicy = async (spaceId: string, policy: BrowserPolicy) => {
-    if (!browser) {
-      throw new Error("browser unavailable");
-    }
-    const updated = await browser.updatePolicy(spaceId, policy);
-    applyUpdatedSpace(updated);
-  };
-
   const createBrowserSpace = async (
     name: string,
     targetProjectId: string | null,
@@ -3745,7 +3736,6 @@ export function BrowserPanel({
           spaces={browserState.spaces}
           activeSpaceId={activeSpaceId}
           projectId={projectId}
-          onSavePolicy={saveSpacePolicy}
           onCreateSpace={createBrowserSpace}
           onDeleteSpace={deleteBrowserSpace}
           browserClient={browser}

@@ -110,9 +110,9 @@ function describeNavigationError(
       };
     case "blocked":
       return {
-        title: t("Navigation blocked by browser policy"),
+        title: t("Navigation was blocked"),
         description: t(
-          "This origin is blocked by the current project's isolated browser space policy.",
+          "This page could not be loaded because navigation was blocked.",
         ),
         tone: "danger",
         Icon: ShieldBan,
