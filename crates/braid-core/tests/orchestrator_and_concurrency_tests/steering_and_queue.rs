@@ -262,7 +262,7 @@ async fn stopping_transition_policy_forces_queue() {
 }
 
 #[tokio::test]
-async fn queued_turn_cancel_then_completion_dequeues_in_order() {
+async fn queued_turn_delete_then_completion_dequeues_in_order() {
     let rig = Rig::new(caps(true, true, true), Some(gated())).await;
     let first = rig.send("m-1", "first").await;
     assert!(
@@ -289,7 +289,30 @@ async fn queued_turn_cancel_then_completion_dequeues_in_order() {
         )
         .await;
     assert_eq!(cancelled.status, CommandStatus::Accepted);
-    assert!(rig.status(&cancelled_id, TurnStatus::Cancelled).await);
+    assert!(
+        rig.storage
+            .get_turn(&cancelled_id)
+            .await
+            .expect("deleted lookup")
+            .is_none(),
+        "deleting a queued message must remove its turn row"
+    );
+    assert!(
+        rig.storage
+            .list_turns(&rig.tid)
+            .await
+            .expect("turns")
+            .iter()
+            .all(|turn| turn.turn_id != cancelled_id),
+        "the deleted queued message must leave no conversation record"
+    );
+    assert!(
+        committed_payloads(&rig.storage, &rig.tid, "turn_updated")
+            .await
+            .iter()
+            .all(|payload| { payload["turn"]["turn_id"].as_str() != Some(cancelled_id.as_str()) }),
+        "deleting a queued message must not publish a cancelled turn"
+    );
     rig.provider.release_start();
     assert!(rig.start_calls(2).await);
     let survivor = rig

@@ -1654,6 +1654,50 @@ impl Actor {
         }
         Ok(outcome)
     }
+    /// Remove one queued turn from its thread without leaving a conversation record behind.
+    ///
+    /// Deleting is not cancelling: the queued message never ran, so its row is deleted in place
+    /// (child approvals and waits cascade) and only the queue projection is published. No terminal
+    /// turn is created or restored in the session history.
+    pub(super) async fn plan_queued_turn_delete(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        turn_id: &str,
+        _now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let thread = load_thread(transaction, thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let turn = load_turn(transaction, turn_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        if turn.thread_id != thread_id {
+            return Ok(Outcome::rejected(
+                thread_id,
+                format!("turn `{turn_id}` does not belong to thread `{thread_id}`"),
+            ));
+        }
+        let mut outcome = Outcome::accepted(thread_id);
+        if turn.status != TurnStatus::Queued {
+            outcome.data = json!({ "turn_id": turn_id, "status": turn.status.as_str() });
+            return Ok(outcome);
+        }
+
+        sqlx::query(
+            "DELETE FROM proj_turns WHERE turn_id = ? AND thread_id = ? AND status = 'queued'",
+        )
+        .bind(turn_id)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        compact_ordinary_queue(transaction, thread_id).await?;
+        outcome
+            .events
+            .push(queue_changed_event(transaction, thread_id, thread.queue_held).await?);
+        outcome.data = json!({ "turn_id": turn_id, "status": "deleted" });
+        Ok(outcome)
+    }
     pub(super) async fn plan_queued_turn_cancel(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,

@@ -2341,7 +2341,7 @@ impl Actor {
                 .await?
             }
             Command::QueuedTurnCancel { thread_id, turn_id } => {
-                self.plan_queued_turn_cancel(&mut transaction, &thread_id, &turn_id, now)
+                self.plan_queued_turn_delete(&mut transaction, &thread_id, &turn_id, now)
                     .await?
             }
             Command::QueueResume { thread_id } => {

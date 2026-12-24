@@ -3351,7 +3351,7 @@ describe("client runtime extension", () => {
     }
   });
 
-  it("store_cancelling_a_queued_turn_leaves_the_thread_run_state_alone", () => {
+  it("store_deleting_a_queued_turn_removes_it_without_touching_thread_run_state", () => {
     const store = createBraidStore();
     store.applyEvent(
       "hostA",
@@ -3376,18 +3376,11 @@ describe("client runtime extension", () => {
         queued_turn_ids: ["turn-2"],
       }),
     );
-    // Deleting a queued message is a future message that never ran, so its
-    // cancellation must not turn the thread's live run into `interrupted`.
+    // Deleting a queued message removes it from the queue and the turn list
+    // without changing the thread's live run.
     store.applyEvent(
       "hostA",
       envelope(4, "t1", {
-        type: "turn_updated",
-        turn: turn("turn-2", "t1", 2, "cancelled"),
-      }),
-    );
-    store.applyEvent(
-      "hostA",
-      envelope(5, "t1", {
         type: "queue_changed",
         thread_id: "t1",
         queue_held: false,
@@ -3400,6 +3393,7 @@ describe("client runtime extension", () => {
       "working",
     );
     expect(state?.queuedTurns.t1).toEqual([]);
+    expect(state?.turnsByThread.t1 ?? []).toEqual([]);
   });
 
   // AC-010: diff keys encode every query parameter behind a stable prefix.

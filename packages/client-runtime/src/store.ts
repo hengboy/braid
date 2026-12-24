@@ -2018,6 +2018,21 @@ function withQueueState(
   }
   const knownThread = host.threads.find((item) => item.thread_id === threadId);
   const queuedCount = queuedTurnIds.length;
+  const queuedIdSet = new Set(queuedTurnIds);
+  const queuedById = new Map(
+    queued.map((turn) => [turn.turn_id, turn] as const),
+  );
+  // `queue_changed` is authoritative for queued ids, so a queued row dropped
+  // by the host (a deleted message) leaves no turn record behind in the store.
+  const turns = (host.turnsByThread[threadId] ?? [])
+    .filter((turn) => turn.status !== "queued" || queuedIdSet.has(turn.turn_id))
+    .map((turn) => queuedById.get(turn.turn_id) ?? turn);
+  const knownTurnIds = new Set(turns.map((turn) => turn.turn_id));
+  for (const turn of queued) {
+    if (!knownTurnIds.has(turn.turn_id)) {
+      turns.push(turn);
+    }
+  }
   return {
     ...host,
     threads: knownThread
@@ -2033,7 +2048,7 @@ function withQueueState(
     queuedTurns: { ...host.queuedTurns, [threadId]: queued },
     turnsByThread: {
       ...host.turnsByThread,
-      [threadId]: mergeTurns(host, threadId, queued),
+      [threadId]: turns,
     },
   };
 }
