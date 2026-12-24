@@ -1,6 +1,7 @@
 import type {
   Activity,
   Approval,
+  AttachmentInfo,
   SubagentSummary,
   ToolCallProgress,
   Turn,
@@ -12,6 +13,10 @@ import { describe, expect, it, vi } from "vitest";
 import { MarkdownText } from "@/components/agentic/markdown-text";
 import { MessageBubble } from "@/components/agentic/message-bubble";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
+import {
+  type ComposerAnnotation,
+  formatComposerAnnotationsAsMarkdown,
+} from "@/lib/composer-annotations";
 
 const platformHarness = vi.hoisted(() => ({
   saveTextFile: vi.fn(
@@ -88,6 +93,213 @@ function makeSubagent(
     ...overrides,
   };
 }
+
+function composerAnnotationFixture(
+  overrides: Partial<ComposerAnnotation> = {},
+): ComposerAnnotation {
+  return {
+    id: "ann-1",
+    url: "https://example.com/page",
+    title: "Example page",
+    tagName: "button",
+    selector: "#save",
+    sourceFile: "src/App.tsx",
+    reactComponents: ["SaveButton"],
+    textSnippet: "Save",
+    comment: "Make it blue",
+    rect: { x: 1, y: 2, width: 30, height: 40 },
+    thumbnailDataUrl: null,
+    attachment: null,
+    ...overrides,
+  };
+}
+
+function attachmentFixture(
+  overrides: Partial<AttachmentInfo> = {},
+): AttachmentInfo {
+  return {
+    attachment_id: "att-1",
+    thread_id: "thread-1",
+    name: "shot.txt",
+    mime_type: "text/plain",
+    size_bytes: 4,
+    sha256: "a".repeat(64),
+    created_at: 1,
+    ...overrides,
+  };
+}
+
+describe("user message composer annotations", () => {
+  it("shows a comment pill, hides annotation markdown and renders typed text with attachments", async () => {
+    const user = userEvent.setup();
+    const annotation = composerAnnotationFixture();
+    const raw = `${formatComposerAnnotationsAsMarkdown([annotation])}\n\nPlease fix the button`;
+    const { container } = render(
+      <MessageBubble
+        author="user"
+        text={raw}
+        attachments={[attachmentFixture()]}
+        getAttachment={vi.fn(async () => new Blob())}
+      />,
+    );
+
+    const pill = screen.getByTestId("message-comments-pill");
+    expect(pill).toHaveTextContent("1 Comment");
+    expect(pill).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("message-comments-detail")).toBeNull();
+    expect(container.textContent).not.toContain("Element context");
+    expect(container.textContent).not.toContain("Make it blue");
+    expect(screen.getByText("Please fix the button")).toBeInTheDocument();
+    expect(screen.getByTitle("shot.txt")).toBeInTheDocument();
+
+    await user.click(pill);
+    expect(pill).toHaveAttribute("aria-expanded", "true");
+    const detail = screen.getByTestId("message-comments-detail");
+    const item = within(detail).getByTestId("message-comments-item");
+    expect(item).toHaveTextContent("Example page");
+    expect(item).toHaveTextContent("Save");
+    expect(item).toHaveTextContent("Make it blue");
+  });
+
+  it("renders a comment-only turn without the user bubble and hides annotation screenshots", () => {
+    const annotation = composerAnnotationFixture();
+    const { container } = render(
+      <MessageBubble
+        author="user"
+        text={formatComposerAnnotationsAsMarkdown([annotation])}
+        attachments={[
+          attachmentFixture({
+            name: "annotation-shot.png",
+            mime_type: "image/png",
+          }),
+        ]}
+        getAttachment={vi.fn(async () => new Blob())}
+      />,
+    );
+
+    const article = container.querySelector('[data-message-author="user"]');
+    expect(article?.className).not.toContain("bg-surface-muted/90");
+    expect(screen.queryByTitle("annotation-shot.png")).toBeNull();
+    expect(screen.getByTestId("message-comments-pill")).toHaveTextContent(
+      "1 Comment",
+    );
+  });
+
+  it("keeps non-image attachments visible on a comment-only turn", () => {
+    const annotation = composerAnnotationFixture();
+    render(
+      <MessageBubble
+        author="user"
+        text={formatComposerAnnotationsAsMarkdown([annotation])}
+        attachments={[
+          attachmentFixture({
+            attachment_id: "att-shot",
+            name: "annotation-shot.png",
+            mime_type: "image/png",
+          }),
+          attachmentFixture({
+            attachment_id: "att-pdf",
+            name: "notes.pdf",
+            mime_type: "application/pdf",
+          }),
+        ]}
+        getAttachment={vi.fn(async () => new Blob())}
+      />,
+    );
+
+    expect(screen.queryByTitle("annotation-shot.png")).toBeNull();
+    expect(screen.getByTitle("notes.pdf")).toBeInTheDocument();
+  });
+
+  it("renders a context-only turn with styled context lines", () => {
+    const { container } = render(
+      <MessageBubble
+        author="user"
+        text={'<div> "生成图片" · www.google.com'}
+      />,
+    );
+
+    const contextLines = screen.getByTestId("message-context-lines");
+    expect(contextLines).toHaveTextContent('<div> "生成图片" · www.google.com');
+    expect(screen.queryByTestId("message-comments-pill")).toBeNull();
+    expect(container.textContent).toContain(
+      '<div> "生成图片" · www.google.com',
+    );
+  });
+
+  it("styles bare tag context lines", () => {
+    render(<MessageBubble author="user" text="<button>" />);
+    expect(screen.getByTestId("message-context-lines")).toHaveTextContent(
+      "<button>",
+    );
+  });
+
+  it("keeps a context-shaped line inside later typed text", () => {
+    const annotation = composerAnnotationFixture();
+    const raw = [
+      formatComposerAnnotationsAsMarkdown([annotation]),
+      "",
+      '<button> "Save" · example.com',
+      "",
+      "Fix this snippet:",
+      "",
+      "```html",
+      '<button> "Save" · example.com',
+      "```",
+    ].join("\n");
+    const { container } = render(<MessageBubble author="user" text={raw} />);
+
+    const contextLines = screen.getByTestId("message-context-lines");
+    expect(
+      contextLines.textContent?.match(/<button> "Save" · example\.com/g),
+    ).toHaveLength(1);
+    expect(
+      container.textContent?.match(/<button> "Save" · example\.com/g),
+    ).toHaveLength(2);
+    expect(container.textContent).toContain("Fix this snippet:");
+  });
+
+  it("pluralises comments, lists every entry and styles context lines in the remaining text", async () => {
+    const user = userEvent.setup();
+    const annotations = [
+      composerAnnotationFixture(),
+      composerAnnotationFixture({
+        id: "ann-2",
+        textSnippet: "",
+        selector: "#cancel",
+        comment: "",
+      }),
+    ];
+    const raw = `${formatComposerAnnotationsAsMarkdown(annotations)}\n\n<button> "Save" · example.com\n\nAlso check the header`;
+    const { container } = render(<MessageBubble author="user" text={raw} />);
+
+    const pill = screen.getByTestId("message-comments-pill");
+    expect(pill).toHaveTextContent("2 Comments");
+    const contextLines = screen.getByTestId("message-context-lines");
+    expect(contextLines).toHaveTextContent('<button> "Save" · example.com');
+    expect(container.textContent).toContain("Also check the header");
+
+    await user.click(pill);
+    const items = within(
+      screen.getByTestId("message-comments-detail"),
+    ).getAllByTestId("message-comments-item");
+    expect(items).toHaveLength(2);
+    expect(items[1]).toHaveTextContent("#cancel");
+    expect(items[1]).toHaveTextContent("No comment");
+  });
+
+  it("leaves a plain user message unchanged", () => {
+    const { container } = render(
+      <MessageBubble author="user" text="Plain prompt" />,
+    );
+
+    expect(screen.queryByTestId("message-comments-pill")).toBeNull();
+    expect(screen.getByText("Plain prompt")).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-message-author="user"]')?.className,
+    ).toContain("bg-surface-muted/90");
+  });
+});
 
 describe("session detail timeline redesign", () => {
   it("renders separate Brain thinking rows per reasoning item and expandable Q&A + delegation rows", async () => {

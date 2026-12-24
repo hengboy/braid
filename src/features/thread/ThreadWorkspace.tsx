@@ -43,6 +43,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import {
+  type ComposerAnnotation,
+  mergeComposerAnnotations,
+  mergeComposerContexts,
+} from "@/lib/composer-annotations";
+import {
   mergeComposerAttachments,
   subscribeComposerInsert,
 } from "@/lib/composer-insert";
@@ -110,7 +115,9 @@ function hasComposerContent(input: ComposerInputState): boolean {
   return (
     input.text.trim() !== "" ||
     input.attachments.length > 0 ||
-    input.selectedExtensions.length > 0
+    input.selectedExtensions.length > 0 ||
+    (input.annotations?.length ?? 0) > 0 ||
+    (input.contexts?.length ?? 0) > 0
   );
 }
 
@@ -135,6 +142,8 @@ function storedDraftInput(
     ...(draft.selectedMentions
       ? { selectedMentions: draft.selectedMentions }
       : {}),
+    ...(draft.annotations ? { annotations: draft.annotations } : {}),
+    ...(draft.contexts ? { contexts: draft.contexts } : {}),
     ...(draft.providerId !== undefined ? { providerId: draft.providerId } : {}),
     ...(draft.modelId !== undefined ? { modelId: draft.modelId } : {}),
     ...(draft.reasoningEffort !== undefined
@@ -439,6 +448,8 @@ export type ThreadWorkspaceProps = {
   seasonalEffects?: boolean;
   /** Persists the seasonal effect's dismissal from the composer corner control. */
   onDisableSeasonalEffects?: () => void;
+  /** Opens the built-in browser to edit one pending annotation. */
+  onEditAnnotation?: (annotation: ComposerAnnotation) => void;
   /** Whether the host's provider catalog has finished its initial probe. */
   providersSettled?: boolean;
   /** Workbench summary of the just-finished first-run agent setup. */
@@ -655,6 +666,7 @@ export function ThreadWorkspace({
   onComposerDefaultsChange,
   seasonalEffects,
   onDisableSeasonalEffects,
+  onEditAnnotation,
   providersSettled = true,
   agentSetupSummary,
   onDismissAgentSetupSummary,
@@ -1025,10 +1037,21 @@ export function ThreadWorkspace({
       const nextAttachments = request.attachments?.length
         ? mergeComposerAttachments(baseAttachments, request.attachments)
         : baseAttachments;
+      const baseAnnotations = base?.annotations ?? [];
+      const nextAnnotations = request.annotations?.length
+        ? mergeComposerAnnotations(baseAnnotations, request.annotations)
+        : baseAnnotations;
+      const baseContexts = base?.contexts ?? [];
+      const nextContexts = request.contexts?.length
+        ? mergeComposerContexts(baseContexts, request.contexts)
+        : baseContexts;
       const next: ComposerInputState = {
         text: nextText,
         attachments: nextAttachments,
         selectedExtensions: base?.selectedExtensions ?? [],
+        selectedMentions: base?.selectedMentions ?? [],
+        annotations: nextAnnotations,
+        contexts: nextContexts,
         providerId: base?.providerId ?? resolvedDefaults.providerId,
         modelId: base?.modelId ?? resolvedDefaults.modelId,
         reasoningEffort:
@@ -1338,6 +1361,7 @@ export function ThreadWorkspace({
                   onDefaultsChange={onComposerDefaultsChange}
                   initialInput={initialComposerInput}
                   onInputChange={rememberComposerInput}
+                  onEditAnnotation={onEditAnnotation}
                   seasonalEffects={seasonalEffects}
                   onDisableSeasonalEffects={onDisableSeasonalEffects}
                 />
@@ -2093,6 +2117,7 @@ export function ThreadWorkspace({
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}
+                onEditAnnotation={onEditAnnotation}
                 seasonalEffects={seasonalEffects}
                 // The floating dismissal control lives in the same band as the
                 // queue bar and the pending-question panels; withholding it while

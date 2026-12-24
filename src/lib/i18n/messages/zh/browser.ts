@@ -81,6 +81,8 @@ export const zhBrowser: Record<string, string> = {
   "Cancel comment": "取消评论",
   "Comment on element": "为元素添加评论",
   "Comment saved": "评论已保存",
+  "Added to pending annotations": "已加入待发送标注列表",
+  "Open a thread to add annotations": "打开会话后可添加标注",
   "Download PNG": "下载 PNG",
   "Attach to current session": "附加到当前会话",
   "Remove annotation": "移除批注",

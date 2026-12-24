@@ -49,6 +49,12 @@ import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
+import {
+  type ComposerAnnotation,
+  type ComposerContext,
+  formatComposerAnnotationsAsMarkdown,
+} from "@/lib/composer-annotations";
+import { subscribeComposerAnnotationUpdate } from "@/lib/composer-insert";
 import { type Translate, useT } from "@/lib/i18n";
 import { useMediaQuery } from "@/lib/media";
 import { cn } from "@/lib/utils";
@@ -72,6 +78,11 @@ import {
   type ComposerInputCaret,
   isComposingKey,
 } from "./ComposerInput";
+import {
+  ComposerPendingAnnotations,
+  ComposerPendingContextQuotes,
+  ComposerPendingContextTiles,
+} from "./ComposerPendingAnnotations";
 import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
@@ -127,6 +138,8 @@ export type ComposerInputState = {
   attachments: AttachmentInfo[];
   selectedExtensions: AgentExtensionEntry[];
   selectedMentions?: ComposerMention[];
+  annotations?: ComposerAnnotation[];
+  contexts?: ComposerContext[];
   providerId: string;
   modelId: string;
   reasoningEffort: string;
@@ -255,6 +268,8 @@ export type ComposerProps = {
   seasonalEffects?: boolean;
   /** Persists the seasonal effect's dismissal from the corner control. */
   onDisableSeasonalEffects?: () => void;
+  /** Opens the built-in browser to edit one pending annotation. */
+  onEditAnnotation?: (annotation: ComposerAnnotation) => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -592,6 +607,7 @@ export function Composer({
   focusOnMount = false,
   seasonalEffects = true,
   onDisableSeasonalEffects,
+  onEditAnnotation,
 }: ComposerProps) {
   const t = useT();
   const [providerId, setProviderId] = useState(
@@ -627,6 +643,12 @@ export function Composer({
   }>({ revision: 0, caret: null });
   const [attachments, setAttachments] = useState<AttachmentInfo[]>(
     initialInput?.attachments ?? [],
+  );
+  const [annotations, setAnnotations] = useState<ComposerAnnotation[]>(
+    initialInput?.annotations ?? [],
+  );
+  const [contexts, setContexts] = useState<ComposerContext[]>(
+    initialInput?.contexts ?? [],
   );
   const [extensionOpen, setExtensionOpen] = useState(false);
   const [extensionQuery, setExtensionQuery] = useState("");
@@ -971,13 +993,17 @@ export function Composer({
       attachments,
       selectedExtensions,
       selectedMentions,
+      annotations,
+      contexts,
       providerId,
       modelId,
       reasoningEffort: reasoning,
       permissionMode,
     });
   }, [
+    annotations,
     attachments,
+    contexts,
     modelId,
     onInputChange,
     permissionMode,
@@ -987,6 +1013,34 @@ export function Composer({
     selectedMentions,
     text,
   ]);
+
+  // An open annotation editor can revise a pending comment in place without
+  // remounting the composer or disturbing the rest of the draft.
+  useEffect(() => {
+    const threadKey = thread.thread_id;
+    if (!threadKey) {
+      return;
+    }
+    return subscribeComposerAnnotationUpdate((request) => {
+      if (request.threadId !== threadKey) {
+        return;
+      }
+      setAnnotations((current) => {
+        let changed = false;
+        const next = current.map((annotation) => {
+          if (
+            annotation.id !== request.annotationId ||
+            annotation.comment === request.comment
+          ) {
+            return annotation;
+          }
+          changed = true;
+          return { ...annotation, comment: request.comment };
+        });
+        return changed ? next : current;
+      });
+    });
+  }, [thread.thread_id]);
 
   // A provider catalog can arrive after this composer mounted, so a fresh draft adopts
   // the repaired posture unless the operator already chose one here.
@@ -1481,10 +1535,42 @@ export function Composer({
     }
   };
 
+  const removeContext = (contextId: string) => {
+    setContexts((current) =>
+      current.filter((context) => context.id !== contextId),
+    );
+  };
+
   const send = () => {
-    const message = composeExtensionMessage(text, selectedExtensions);
+    const typedMessage = composeExtensionMessage(text, selectedExtensions);
+    const annotationsMarkdown =
+      formatComposerAnnotationsAsMarkdown(annotations);
+    const contextText = contexts.map((context) => context.formatted).join("\n");
+    const message = [annotationsMarkdown, contextText, typedMessage]
+      .filter((part) => part.trim().length > 0)
+      .join("\n\n");
     if (!message || readOnly) {
       return;
+    }
+    // Attachment ids keep annotations first, then page contexts, then normal
+    // uploads, deduplicated so a shared screenshot is sent once.
+    const attachmentIds: string[] = [];
+    const seenAttachmentIds = new Set<string>();
+    const appendAttachmentId = (attachmentId: string | undefined) => {
+      if (!attachmentId || seenAttachmentIds.has(attachmentId)) {
+        return;
+      }
+      seenAttachmentIds.add(attachmentId);
+      attachmentIds.push(attachmentId);
+    };
+    for (const annotation of annotations) {
+      appendAttachmentId(annotation.attachment?.attachment_id);
+    }
+    for (const context of contexts) {
+      appendAttachmentId(context.attachment?.attachment_id);
+    }
+    for (const attachment of attachments) {
+      appendAttachmentId(attachment.attachment_id);
     }
     // A running turn always queues this follow-up behind the active one; the
     // send control itself becomes the stop control while it runs.
@@ -1495,6 +1581,8 @@ export function Composer({
     const clearDraft = () => {
       rewrite("", 0);
       setAttachments([]);
+      setAnnotations([]);
+      setContexts([]);
       setSelectedExtensions([]);
       setSelectedMentions([]);
       // The accepted submission clears the owner's copy too, even when the
@@ -1504,6 +1592,8 @@ export function Composer({
         attachments: [],
         selectedExtensions: [],
         selectedMentions: [],
+        annotations: [],
+        contexts: [],
         providerId,
         modelId,
         reasoningEffort: reasoning,
@@ -1535,7 +1625,7 @@ export function Composer({
         permissionMode: effectivePermissionMode,
         dispatchMode,
         deliveryIntent,
-        attachments: attachments.map((attachment) => attachment.attachment_id),
+        attachments: attachmentIds,
         // Only a draft selector pick carries a worktree posture; every other
         // composer keeps the plain draft shape the host already accepts. An
         // Auto worktree project the operator unchecks asks for `main` explicitly
@@ -1988,6 +2078,18 @@ export function Composer({
           >
             {t("This workspace is read-only, so new messages are disabled.")}
           </p>
+        ) : null}
+
+        {annotations.length > 0 ? (
+          <ComposerPendingAnnotations
+            annotations={annotations}
+            onEditAnnotation={onEditAnnotation}
+            onDeleteAnnotation={(annotationId) =>
+              setAnnotations((current) =>
+                current.filter((annotation) => annotation.id !== annotationId),
+              )
+            }
+          />
         ) : null}
 
         {hideContextBar ? null : (
@@ -2558,8 +2660,14 @@ export function Composer({
             )}
           </p>
         ) : null}
-        {attachments.length > 0 ? (
+        {attachments.length > 0 || contexts.length > 0 ? (
           <div className="relative flex flex-wrap items-center gap-2">
+            {contexts.length > 0 ? (
+              <ComposerPendingContextTiles
+                contexts={contexts}
+                onRemoveContext={removeContext}
+              />
+            ) : null}
             {attachments.map((attachment) => (
               <AttachmentChip
                 key={attachment.attachment_id}
@@ -2581,6 +2689,13 @@ export function Composer({
           <p className="relative text-xs text-danger" role="alert">
             {uploadError}
           </p>
+        ) : null}
+
+        {contexts.length > 0 ? (
+          <ComposerPendingContextQuotes
+            contexts={contexts}
+            onRemoveContext={removeContext}
+          />
         ) : null}
 
         <div className="relative" ref={extensionMenuRef}>

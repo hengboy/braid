@@ -3,7 +3,9 @@ import type {
   ToolCallProgress,
   TurnItem,
 } from "@braid/protocol-ts";
+import { MessageSquareText } from "lucide-react";
 import { memo, type ReactNode, useCallback, useEffect, useState } from "react";
+import { parseComposerAnnotationsFromMessage } from "../../lib/composer-annotations";
 import { useT } from "../../lib/i18n";
 import { computeTps, formatTps, formatTtft } from "../../lib/token-speed";
 import { cn } from "../../lib/utils";
@@ -91,6 +93,61 @@ export type MessageBubbleProps = {
  * always render in full, so only genuinely long pastes gain the control.
  */
 const LONG_MESSAGE_THRESHOLD = 800;
+
+/**
+ * Formatted page-context line shape: `<tag>`, `<tag> "text"`, `<tag> · host`
+ * or `<tag> "text" · host`.
+ */
+const USER_CONTEXT_LINE = /^<[a-z][a-z0-9-]*>(?: "[^\n]*")?(?: · [^\n]+)?$/;
+
+function splitUserContextLines(text: string): {
+  contextLines: string[];
+  rest: string;
+} {
+  const lines = text.split("\n");
+  let cursor = 0;
+  while (cursor < lines.length && lines[cursor].trim() === "") {
+    cursor += 1;
+  }
+  const contextLines: string[] = [];
+  while (
+    cursor < lines.length &&
+    USER_CONTEXT_LINE.test(lines[cursor].trim())
+  ) {
+    contextLines.push(lines[cursor].trim());
+    cursor += 1;
+  }
+  if (contextLines.length === 0) {
+    return { contextLines: [], rest: text };
+  }
+  const restLines = lines.slice(cursor);
+  while (restLines.length > 0 && restLines[0].trim() === "") {
+    restLines.shift();
+  }
+  while (
+    restLines.length > 0 &&
+    restLines[restLines.length - 1].trim() === ""
+  ) {
+    restLines.pop();
+  }
+  return { contextLines, rest: restLines.join("\n") };
+}
+
+function annotationPageLabel(url: string, title: string): string {
+  const trimmedTitle = title.trim();
+  if (trimmedTitle) {
+    return trimmedTitle;
+  }
+  try {
+    const host = new URL(url).hostname;
+    if (host) {
+      return host;
+    }
+  } catch {
+    // A malformed URL falls through to the raw value.
+  }
+  return url.trim();
+}
 
 /** One module-level formatter shared by every message timestamp. */
 const MESSAGE_TIME_FORMATTER =
@@ -195,6 +252,7 @@ export const MessageBubble = memo(function MessageBubble({
   const t = useT();
   const isAssistant = author === "assistant";
   const [messageExpanded, setMessageExpanded] = useState(false);
+  const [commentsExpanded, setCommentsExpanded] = useState(false);
   const timeLabel = formatMessageTime(timestamp);
   const waitingForFirstToken =
     isAssistant && streaming && startedAt != null && firstTokenAt == null;
@@ -206,9 +264,28 @@ export const MessageBubble = memo(function MessageBubble({
     generation_ms: generationMs,
     items,
   });
-  const collapsible = !isAssistant && text.length > LONG_MESSAGE_THRESHOLD;
+  const parsedUserMessage = isAssistant
+    ? null
+    : parseComposerAnnotationsFromMessage(text);
+  const parsedAnnotations = parsedUserMessage?.annotations ?? [];
+  const hasAnnotations = parsedAnnotations.length > 0;
+  const userText = hasAnnotations ? (parsedUserMessage?.rest ?? "") : text;
+  const { contextLines, rest: userBodyText } = isAssistant
+    ? { contextLines: [], rest: userText }
+    : splitUserContextLines(userText);
+  const userHasBody = userBodyText.length > 0 || contextLines.length > 0;
+  const collapsible =
+    !isAssistant && userBodyText.length > LONG_MESSAGE_THRESHOLD;
+  const annotationOnly = hasAnnotations && !userHasBody;
+  const visibleAttachments = isAssistant
+    ? []
+    : annotationOnly
+      ? (attachments ?? []).filter(
+          (attachment) => !attachment.mime_type.startsWith("image/"),
+        )
+      : (attachments ?? []);
   const showsAttachments =
-    !isAssistant && attachments && attachments.length > 0 && getAttachment;
+    !isAssistant && visibleAttachments.length > 0 && getAttachment;
   const hasWork =
     isAssistant &&
     ((tools !== undefined && tools.length > 0) || Boolean(reasoning?.trim()));
@@ -222,46 +299,30 @@ export const MessageBubble = memo(function MessageBubble({
     },
     [onOpenDiff],
   );
-
-  return (
-    <article
-      data-message-author={author}
-      className={cn(
-        "flex flex-col",
-        isAssistant
-          ? "group/assistant min-w-0 gap-2.5 px-1 py-0.5"
-          : "group/user relative ml-auto max-w-[80%] gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5",
-      )}
-    >
-      <span className="sr-only">{isAssistant ? t("Agent") : t("You")}</span>
-      {hasWork ? (
-        <WorkLog
-          tools={tools ?? EMPTY_TOOLS}
-          reasoning={reasoning}
-          getBlob={getBlob}
-          startedAt={startedAt}
-          finishedAt={finishedAt}
-          status={status}
-          onOpenDiff={onOpenDiff}
-          onOpenFile={onOpenFile}
-          onOpenToolCall={onOpenToolCall}
-          onOpenBlob={onOpenBlob}
-        />
+  const renderUserBody = (content: string, contextLineList: string[]) => (
+    <>
+      {contextLineList.length > 0 ? (
+        <div
+          className="flex flex-col gap-1"
+          data-testid="message-context-lines"
+        >
+          {contextLineList.map((line, index) => (
+            <div
+              key={`${index}-${line}`}
+              className="flex items-start gap-1.5 font-mono text-[11px] leading-snug"
+            >
+              <span aria-hidden="true" className="shrink-0 text-blue-500">
+                “
+              </span>
+              <span className="min-w-0 flex-1 break-words text-foreground">
+                {line}
+              </span>
+            </div>
+          ))}
+        </div>
       ) : null}
-      {text ? (
-        isAssistant ? (
-          <MarkdownText
-            text={text}
-            enhanceCompletionReport={enhanceCompletionReport}
-            summarizeChangedFiles={summarizeChangedFiles}
-            streaming={streaming}
-            completionMeta={completionMeta}
-            completionFooter={completionFooter}
-            onFocusChangedFiles={onFocusChangedFiles}
-            onOpenFile={onOpenFile}
-            onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
-          />
-        ) : collapsible ? (
+      {content ? (
+        collapsible ? (
           <div className="flex flex-col gap-1.5">
             <div
               className={cn(
@@ -270,7 +331,7 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             >
               <MarkdownText
-                text={text}
+                text={content}
                 className="text-sm leading-relaxed text-foreground"
               />
               {messageExpanded ? null : (
@@ -291,23 +352,151 @@ export const MessageBubble = memo(function MessageBubble({
           </div>
         ) : (
           <MarkdownText
-            text={text}
+            text={content}
             className="text-sm leading-relaxed text-foreground"
           />
         )
       ) : null}
-      {showsAttachments ? (
-        <div className="flex flex-wrap gap-2">
-          {attachments.map((attachment) => (
-            <AttachmentChip
-              key={attachment.attachment_id}
-              attachment={attachment}
-              getBlob={getAttachment}
-              onOpenAttachment={onOpenAttachment}
-            />
-          ))}
-        </div>
+    </>
+  );
+  const renderAttachmentChips = () => (
+    <div className="flex flex-wrap gap-2">
+      {visibleAttachments.map((attachment) => (
+        <AttachmentChip
+          key={attachment.attachment_id}
+          attachment={attachment}
+          getBlob={getAttachment}
+          onOpenAttachment={onOpenAttachment}
+        />
+      ))}
+    </div>
+  );
+
+  return (
+    <article
+      data-message-author={author}
+      className={cn(
+        "flex flex-col",
+        isAssistant
+          ? "group/assistant min-w-0 gap-2.5 px-1 py-0.5"
+          : hasAnnotations
+            ? "group/user relative ml-auto max-w-[80%] gap-1.5"
+            : "group/user relative ml-auto max-w-[80%] gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5",
+      )}
+    >
+      <span className="sr-only">{isAssistant ? t("Agent") : t("You")}</span>
+      {hasWork ? (
+        <WorkLog
+          tools={tools ?? EMPTY_TOOLS}
+          reasoning={reasoning}
+          getBlob={getBlob}
+          startedAt={startedAt}
+          finishedAt={finishedAt}
+          status={status}
+          onOpenDiff={onOpenDiff}
+          onOpenFile={onOpenFile}
+          onOpenToolCall={onOpenToolCall}
+          onOpenBlob={onOpenBlob}
+        />
       ) : null}
+      {isAssistant ? (
+        text ? (
+          <MarkdownText
+            text={text}
+            enhanceCompletionReport={enhanceCompletionReport}
+            summarizeChangedFiles={summarizeChangedFiles}
+            streaming={streaming}
+            completionMeta={completionMeta}
+            completionFooter={completionFooter}
+            onFocusChangedFiles={onFocusChangedFiles}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
+          />
+        ) : null
+      ) : hasAnnotations ? (
+        <>
+          <div className="flex flex-col items-end gap-1.5">
+            <button
+              type="button"
+              data-testid="message-comments-pill"
+              aria-expanded={commentsExpanded}
+              className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/50 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-500 transition-colors hover:bg-blue-500/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              onClick={() => setCommentsExpanded((current) => !current)}
+            >
+              <MessageSquareText
+                aria-hidden="true"
+                className="size-3.5 shrink-0"
+              />
+              <span>
+                {parsedAnnotations.length === 1
+                  ? t("{count} Comment", { count: parsedAnnotations.length })
+                  : t("{count} Comments", { count: parsedAnnotations.length })}
+              </span>
+            </button>
+            {commentsExpanded ? (
+              <div
+                data-testid="message-comments-detail"
+                className="w-full rounded-xl border border-border bg-surface-raised/80 p-2 text-left shadow-sm"
+              >
+                <div className="flex flex-col gap-2">
+                  {parsedAnnotations.map((annotation, index) => {
+                    const elementText =
+                      annotation.textSnippet || annotation.selector;
+                    const pageLabel = annotationPageLabel(
+                      annotation.url,
+                      annotation.title,
+                    );
+                    return (
+                      <div
+                        key={`${annotation.url}-${annotation.selector}-${index}`}
+                        data-testid="message-comments-item"
+                        className="flex flex-col gap-1 rounded-lg border border-border/70 bg-surface-muted/50 p-2"
+                      >
+                        <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                          <span
+                            aria-hidden="true"
+                            className="flex size-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-[9px] font-semibold text-blue-500"
+                          >
+                            {pageLabel.charAt(0).toUpperCase() || "?"}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {pageLabel}
+                          </span>
+                        </div>
+                        <div className="flex items-start gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            className="mt-0.5 h-4 w-0.5 shrink-0 rounded-full bg-blue-500"
+                          />
+                          <span className="min-w-0 flex-1 text-xs leading-snug text-foreground">
+                            {elementText}
+                          </span>
+                        </div>
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          {annotation.comment.trim() || t("No comment")}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+          {userHasBody ? (
+            <div className="flex flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5">
+              {renderUserBody(userBodyText, contextLines)}
+              {showsAttachments ? renderAttachmentChips() : null}
+            </div>
+          ) : showsAttachments ? (
+            renderAttachmentChips()
+          ) : null}
+        </>
+      ) : (
+        <>
+          {text ? renderUserBody(userBodyText, contextLines) : null}
+          {showsAttachments ? renderAttachmentChips() : null}
+        </>
+      )}
       {isAssistant && blobSha256 && getBlob ? (
         <BlobOutput
           sha256={blobSha256}

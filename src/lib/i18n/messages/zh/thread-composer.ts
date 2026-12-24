@@ -197,6 +197,8 @@ export const zhThreadComposer: Record<string, string> = {
   now: "刚刚",
   "previous thread": "上一个对话",
   "{count} conversations": "{count} 个对话",
+  "{count} Comment": "{count} 条评论",
+  "{count} Comments": "{count} 条评论",
   "{count} model": "{count} 个模型",
   "{count} models": "{count} 个模型",
   "{count} queued turn": "{count} 个排队轮次",
@@ -241,4 +243,8 @@ export const zhThreadComposer: Record<string, string> = {
   'Permanently delete "{title}" from Braid, its matching agent tool session and subagent sessions, and its Braid worktree? This cannot be undone.':
     "要从 Braid 中永久删除“{title}”、其对应的智能体工具会话和子代理会话，以及其 Braid 工作树吗？此操作无法撤销。",
   "Clean up now": "立即清理",
+  "Pending annotations": "待发送标注",
+  "Editing annotations is unavailable": "当前无法编辑标注",
+  "Remove context": "移除引用",
+  "No comment": "无评论",
 };
