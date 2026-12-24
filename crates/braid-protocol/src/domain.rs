@@ -1662,7 +1662,7 @@ pub enum ServerEvent {
     BrowserSessionUpdated {
         session: BrowserSession,
     },
-    /// An agent opened a new built-in browser session, distinct from a human or REST open.
+    /// An agent opened a new built-in browser session or navigated one, distinct from a human or REST open.
     BrowserSessionOpenedByAgent {
         session: BrowserSession,
         #[serde(default)]

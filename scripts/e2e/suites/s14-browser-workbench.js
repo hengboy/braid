@@ -2499,6 +2499,62 @@ export default defineSuite({
             },
             { page },
           );
+
+          await ctx.step(
+            "S14-C05-S05",
+            "MCP browser_navigate on an existing human session auto-opens and focuses its dynamic Browser tab",
+            async ({ check }) => {
+              if (!runtime.ready) return;
+              const opened = await api(ctx, "POST", "/api/browser/sessions", {
+                body: {
+                  space_id: spaceId,
+                  url: `${local.origin}/`,
+                },
+              });
+              const existingSessionId = opened?.session?.session_id;
+              check(
+                Boolean(existingSessionId) && existingSessionId !== sessionId,
+                `The fixture human session was not created: ${JSON.stringify(opened)}`,
+              );
+              const browserTabs = page.locator(
+                '[data-workbench-tab-kind="browser"] [role="tab"]',
+              );
+              check(
+                (await browserTabs.count()) === 1,
+                "A human REST session open must not add a dynamic Browser tab.",
+              );
+              const navigated = await mcpTool(ctx, token, "browser_navigate", {
+                session_id: existingSessionId,
+                url: `${local.origin}/page2`,
+              });
+              check(
+                navigated.isError !== true,
+                `browser_navigate failed on the existing session: ${toolFailureText(navigated)}`,
+              );
+              await waitForCondition(
+                async () =>
+                  (await currentSessionId(page)) === existingSessionId,
+                "The agent-navigated existing session was not focused in the Browser tab.",
+              );
+              await waitForAddress(page, `${local.origin}/page2`);
+              check(
+                (await browserTabs.count()) === 2,
+                "The agent-navigated existing session did not add exactly one dynamic Browser tab.",
+              );
+              await waitForCondition(async () => {
+                const selected = page.locator(
+                  '[data-workbench-tab-kind="browser"] [role="tab"][aria-selected="true"]',
+                );
+                return (
+                  (await selected.count()) === 1 &&
+                  ((await selected.first().textContent()) ?? "").includes(
+                    "Braid Browser Page Two",
+                  )
+                );
+              }, "The auto-opened Browser tab was not selected with the page title.");
+            },
+            { page },
+          );
         } finally {
           await local.close();
         }

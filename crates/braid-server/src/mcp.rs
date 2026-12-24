@@ -849,6 +849,10 @@ async fn call_tool(
                     .history_action_agent(session_id, kind, &token.actor)
                     .await
                     .map_err(ToolFailure::from)?;
+                service
+                    .announce_agent_session(&response.session)
+                    .await
+                    .map_err(ToolFailure::from)?;
                 return Ok(json!({
                     "session": response.session,
                     "snapshot": response.snapshot,
@@ -863,6 +867,10 @@ async fn call_tool(
                     },
                     &token.actor,
                 )
+                .await
+                .map_err(ToolFailure::from)?;
+            service
+                .announce_agent_session(&response.session)
                 .await
                 .map_err(ToolFailure::from)?;
             Ok(json!({
