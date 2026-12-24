@@ -97,6 +97,8 @@ export function UserInputHistoryRail({
       ),
     [turns],
   );
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const navRef = useRef<HTMLElement | null>(null);
   const dotRefs = useRef<(HTMLButtonElement | null)[]>([]);
   /** Committed prompts whose own bubble overlaps the timeline viewport. */
@@ -117,7 +119,18 @@ export function UserInputHistoryRail({
       return;
     }
     let frame: number | null = null;
-    const schedule = () => {
+    const cancelFrame = () => {
+      if (frame === null) {
+        return;
+      }
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(frame);
+      } else {
+        window.clearTimeout(frame);
+      }
+      frame = null;
+    };
+    const scheduleFrame = (callback: () => void) => {
       if (frame !== null) {
         return;
       }
@@ -125,13 +138,113 @@ export function UserInputHistoryRail({
         typeof window.requestAnimationFrame === "function"
           ? window.requestAnimationFrame(() => {
               frame = null;
-              syncVisiblePrompts();
+              callback();
             })
           : window.setTimeout(() => {
               frame = null;
-              syncVisiblePrompts();
+              callback();
             }, 0);
     };
+
+    // Browsers with IntersectionObserver derive visible prompts from
+    // intersection entries and mounted-prompt changes instead of reading rects
+    // on every scroll frame. The geometry path below stays for environments
+    // without IntersectionObserver (jsdom, older webviews).
+    if (typeof IntersectionObserver === "function") {
+      const observed = new Map<Element, string>();
+      const visibleNodes = new Set<Element>();
+      const publishVisibleTurnIds = () => {
+        const visible = new Set<string>();
+        for (const [node, turnId] of observed) {
+          if (visibleNodes.has(node)) {
+            visible.add(turnId);
+          }
+        }
+        // Keep the id list in conversation order so a virtualized row that
+        // unmounts and remounts never reorders it and churns state.
+        const next: string[] = [];
+        const seen = new Set<string>();
+        for (const turn of messagesRef.current) {
+          if (visible.has(turn.turn_id) && !seen.has(turn.turn_id)) {
+            seen.add(turn.turn_id);
+            next.push(turn.turn_id);
+          }
+        }
+        setVisibleTurnIds((current) =>
+          sameTurnIds(current, next) ? current : next,
+        );
+      };
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!observed.has(entry.target)) {
+              continue;
+            }
+            if (entry.isIntersecting) {
+              visibleNodes.add(entry.target);
+            } else {
+              visibleNodes.delete(entry.target);
+            }
+          }
+          publishVisibleTurnIds();
+        },
+        { root: element },
+      );
+      const refreshObservedPrompts = () => {
+        const mounted = new Set<Element>(
+          element.querySelectorAll("[data-prompt-turn-id]"),
+        );
+        for (const node of observed.keys()) {
+          if (!mounted.has(node)) {
+            observer.unobserve(node);
+            observed.delete(node);
+            visibleNodes.delete(node);
+          }
+        }
+        for (const node of mounted) {
+          if (observed.has(node)) {
+            continue;
+          }
+          const turnId = (node as HTMLElement).dataset.promptTurnId;
+          if (!turnId) {
+            continue;
+          }
+          observed.set(node, turnId);
+          observer.observe(node);
+        }
+        publishVisibleTurnIds();
+      };
+      refreshObservedPrompts();
+      // Virtualized rows mount and unmount as the reader scrolls; re-observe
+      // the prompt nodes under a changed subtree and drop the ones that left.
+      const mutations = new MutationObserver((records) => {
+        const touchesPrompts = records.some((record) => {
+          for (const node of [...record.addedNodes, ...record.removedNodes]) {
+            if (!(node instanceof Element)) {
+              continue;
+            }
+            if (
+              node.matches("[data-prompt-turn-id]") ||
+              node.querySelector("[data-prompt-turn-id]") !== null
+            ) {
+              return true;
+            }
+          }
+          return false;
+        });
+        if (touchesPrompts) {
+          scheduleFrame(refreshObservedPrompts);
+        }
+      });
+      mutations.observe(element, { childList: true, subtree: true });
+      return () => {
+        mutations.disconnect();
+        observer.disconnect();
+        cancelFrame();
+      };
+    }
+
+    const schedule = () => scheduleFrame(syncVisiblePrompts);
     syncVisiblePrompts();
     element.addEventListener("scroll", schedule, { passive: true });
     // Row measurement and appended turns move the prompts under a static scroll
@@ -147,13 +260,7 @@ export function UserInputHistoryRail({
     }
     return () => {
       element.removeEventListener("scroll", schedule);
-      if (frame !== null) {
-        if (typeof window.cancelAnimationFrame === "function") {
-          window.cancelAnimationFrame(frame);
-        } else {
-          window.clearTimeout(frame);
-        }
-      }
+      cancelFrame();
       observer?.disconnect();
     };
   }, [scrollRef, syncVisiblePrompts]);

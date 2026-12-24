@@ -404,6 +404,8 @@ export type BraidClient = {
   store: BraidStoreApi;
   submit: (command: Record<string, unknown>) => Promise<unknown>;
   subscribeThread: (threadId: string) => Promise<unknown>;
+  /** Names the thread whose frames the client should keep, or clears it for a draft. */
+  setActiveThread?: (threadId: string | null) => void;
   /** Reads one child run's history without replacing the parent subscription. */
   subagentHistory?: (
     threadId: string,
@@ -871,6 +873,23 @@ function sameCompletionHosts(
   return true;
 }
 
+/** Compares scoped subagent item slices by each run's array identity. */
+function sameSubagentItemsByRun(
+  left: Record<string, SubagentItem[]>,
+  right: Record<string, SubagentItem[]>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) {
+    return false;
+  }
+  for (const key of leftKeys) {
+    if (left[key] !== right[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Per-host sidebar slices aggregated for grouped multi-host rendering. */
 type HostSidebarSlice = {
   projects: Project[];
@@ -1155,10 +1174,6 @@ function AppContent({
     (state) =>
       state.hosts[hostId]?.backgroundTasksByThread ??
       EMPTY_BACKGROUND_BY_THREAD,
-  );
-  const subagentItemsByRun = useBraidSlice(
-    store,
-    (state) => state.hosts[hostId]?.subagentItemsByRun ?? EMPTY_SUBAGENT_ITEMS,
   );
   const collabRunsByThread = useBraidSlice(
     store,
@@ -1736,6 +1751,33 @@ function AppContent({
   const subagents: SubagentSummary[] = selectedThreadId
     ? (subagentRunsByThread[selectedThreadId] ?? EMPTY_SUBAGENTS)
     : EMPTY_SUBAGENTS;
+  // Only the selected thread's subagent item arrays reach the workbench root,
+  // so another background thread's streaming deltas cannot re-render it.
+  const subagentItemsByRun = useBraidSlice(
+    store,
+    (state) => {
+      if (!selectedThreadId) {
+        return EMPTY_SUBAGENT_ITEMS;
+      }
+      const host = state.hosts[hostId];
+      const runs = host?.subagentRunsByThread?.[selectedThreadId];
+      const allItems = host?.subagentItemsByRun;
+      if (!runs || !allItems) {
+        return EMPTY_SUBAGENT_ITEMS;
+      }
+      const scoped: Record<string, SubagentItem[]> = {};
+      let hasItems = false;
+      for (const run of runs) {
+        const items = allItems[run.subagent_id];
+        if (items !== undefined) {
+          scoped[run.subagent_id] = items;
+          hasItems = true;
+        }
+      }
+      return hasItems ? scoped : EMPTY_SUBAGENT_ITEMS;
+    },
+    sameSubagentItemsByRun,
+  );
   const collabRuns: CollabRunSummary[] = selectedThreadId
     ? (collabRunsByThread[selectedThreadId] ?? EMPTY_COLLAB_RUNS)
     : EMPTY_COLLAB_RUNS;
@@ -2616,12 +2658,14 @@ function AppContent({
 
   useEffect(() => {
     if (!selectedThreadId) {
+      client.setActiveThread?.(null);
       return;
     }
     // A cached thread renders from its retained slices at once; this touch
     // keeps it in the visited LRU while the subscription repairs it in the
     // background.
     client.store.touchThread(client.hostId, selectedThreadId);
+    client.setActiveThread?.(selectedThreadId);
     const subscribe = client.subscribeThread?.bind(client);
     if (!subscribe) {
       setSelectedThreadSync(null);

@@ -19,7 +19,7 @@ import {
   reportWorkbenchError,
   WorkbenchErrorBoundary,
 } from "./app/ErrorBoundary";
-import { createEventBatcher } from "./app/event-batcher";
+import { createEventBatcher, shouldAcceptHostFrame } from "./app/event-batcher";
 import { AppProviders } from "./app/providers";
 import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
@@ -311,6 +311,11 @@ async function bootstrap(): Promise<void> {
     const { http, rpc } = connection;
     /** Thread the workbench shows for this host, re-subscribed on reconnect. */
     let activeThreadId: string | null = null;
+    /**
+     * Inactive pooled hosts never mount App, so their clients keep accepting
+     * every frame until the workbench arms the active-thread filter.
+     */
+    let activeThreadFilterArmed = false;
 
     /**
      * Requests the host's authoritative snapshot and merges it into this
@@ -357,6 +362,10 @@ async function bootstrap(): Promise<void> {
         }
         return snapshot;
       },
+      setActiveThread: (threadId) => {
+        activeThreadId = threadId;
+        activeThreadFilterArmed = true;
+      },
       reconnect: async () => {
         const descriptor = await rpc.connect();
         store.setHostDescriptor(hostId, descriptor);
@@ -384,6 +393,12 @@ async function bootstrap(): Promise<void> {
     // events never reach the active host's thread, turn or approval views.
     const disposers: Array<() => void> = [
       rpc.onEvent((frame) => {
+        if (
+          activeThreadFilterArmed &&
+          !shouldAcceptHostFrame(frame.stream_id, activeThreadId, frame.event)
+        ) {
+          return;
+        }
         const envelope: EventEnvelope = {
           seq: frame.seq,
           stream_id: frame.stream_id,
