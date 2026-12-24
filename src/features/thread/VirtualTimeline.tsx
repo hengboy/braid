@@ -721,23 +721,6 @@ function TurnWaitNotice({ wait }: { wait: TurnWaitSummary }) {
   );
 }
 
-/** Separator shown instead of a user bubble for a provider background wake turn. */
-function BackgroundWakeNotice() {
-  const t = useT();
-  return (
-    <div
-      role="status"
-      data-background-wake="true"
-      className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs"
-    >
-      <span className="flex items-center gap-1 font-medium text-foreground">
-        <GitFork aria-hidden="true" className="size-3.5 shrink-0" />
-        {t("Background task completed · continued automatically")}
-      </span>
-    </div>
-  );
-}
-
 /** Separator shown instead of a user bubble for a host-directed service failure wake. */
 function DirectedWakeNotice() {
   const t = useT();
@@ -1524,22 +1507,22 @@ export function VirtualTimeline({
       }));
     return (
       <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
-        <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
-          {turn.origin === "background_wake" ? (
-            <BackgroundWakeNotice />
-          ) : turn.origin === "directed_wake" ? (
-            <DirectedWakeNotice />
-          ) : (
-            <MessageBubble
-              author="user"
-              text={turn.user_message.text}
-              attachments={turnAttachments}
-              getAttachment={onGetAttachment}
-              onOpenAttachment={onOpenAttachment}
-              timestamp={turn.created_at}
-            />
-          )}
-        </div>
+        {turn.origin === "background_wake" ? null : (
+          <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
+            {turn.origin === "directed_wake" ? (
+              <DirectedWakeNotice />
+            ) : (
+              <MessageBubble
+                author="user"
+                text={turn.user_message.text}
+                attachments={turnAttachments}
+                getAttachment={onGetAttachment}
+                onOpenAttachment={onOpenAttachment}
+                timestamp={turn.created_at}
+              />
+            )}
+          </div>
+        )}
         {turn.wait && ACTIVE_TURN_STATUSES.has(turn.status) ? (
           <TurnWaitNotice wait={turn.wait} />
         ) : null}

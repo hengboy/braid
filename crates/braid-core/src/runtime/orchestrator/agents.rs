@@ -1600,7 +1600,30 @@ impl Actor {
             // A missing credential outlives the turn, so the thread stays actionable instead of
             // silently draining its queue.
         } else if !current_thread.queue_held {
-            if let Some((next, thread_after)) =
+            if let Some(dispatched) = self
+                .dispatch_pending_provider_wake(&mut transaction, &thread_id, now, &mut actions)
+                .await?
+            {
+                events.push((
+                    "turn_started",
+                    ServerEvent::TurnStarted {
+                        turn: dispatched.turn.clone(),
+                    },
+                ));
+                events.push((
+                    "thread_updated",
+                    ServerEvent::ThreadUpdated {
+                        thread: dispatched.thread.clone(),
+                    },
+                ));
+                actions.push(Action::Dispatch {
+                    thread: Box::new(dispatched.thread),
+                    turn: Box::new(dispatched.turn),
+                    cwd: dispatched.cwd,
+                    handoff: None,
+                    host_restart_continuation: false,
+                });
+            } else if let Some((next, thread_after)) =
                 auto_dequeue(&mut transaction, &thread_id, now).await?
             {
                 let cwd = thread_cwd(&mut transaction, &thread_after).await?;
@@ -1929,13 +1952,13 @@ impl Actor {
         });
         Ok(())
     }
-    /// Open one new `background_wake` turn for a provider wake execution that started after its
-    /// source turn completed.
+    /// Continue the main session for a provider wake execution that started after its source turn.
     ///
     /// The source turn stays immutable. The host validates the wake against the thread's current
-    /// provider session and workspace, deduplicates by wake key, dispatches immediately when no
-    /// turn owns the thread, or queues it ahead of ordinary queued turns so the provider session
-    /// is never prompted while the wake execution is streaming.
+    /// provider session and workspace and deduplicates by wake key. A wake that arrives while
+    /// another turn owns the thread stays in memory as a pending continuation (never as a queued
+    /// turn), and a wake dispatched immediately opens one hidden preparing turn whose provider
+    /// execution is attached through `attach_wake` without a synthetic user prompt.
     pub(super) async fn agent_wake_requested(
         &self,
         source_turn: Turn,
@@ -1948,12 +1971,15 @@ impl Actor {
         if wake_key.is_empty() {
             return Ok(());
         }
+        if self.has_pending_provider_wake_key(&wake_key) {
+            return Ok(());
+        }
         let mut transaction = self.storage.begin_write().await?;
         let Some(thread) = load_thread(&mut transaction, &thread_id).await? else {
             return Ok(());
         };
-        // A repeated provider wake for the same execution is inert, whether its turn is queued,
-        // running or already finished.
+        // A repeated provider wake for the same execution is inert, whether its turn is pending,
+        // preparing, running or already finished.
         let duplicate: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
                 .bind(&wake_key)
@@ -2024,59 +2050,22 @@ impl Actor {
         }
         let turns = list_turns(&mut transaction, &thread_id).await?;
         let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
-        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
-        let message = UserMessage {
-            text: "Background task completed. Continuing automatically.".to_owned(),
-            attachments: Vec::new(),
-        };
         if active.is_some() {
-            // Position zero sorts ahead of every ordinary queued turn (their positions start at 1)
-            // so the provider's already-started wake execution is attached before new user work.
-            let mut turn = build_turn(
-                &thread_id,
-                ordinal,
-                TurnStatus::Queued,
-                Some(0),
-                None,
-                source_turn.provider.clone(),
-                source_turn.model.clone(),
-                source_turn.reasoning_effort.clone(),
-                message,
-                now,
-            );
-            turn.origin = Some(TurnOrigin::BackgroundWake);
-            turn.wake_of_turn_id = Some(source_turn.turn_id.clone());
-            insert_turn(&mut transaction, &turn).await?;
-            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
-                .bind(&wake_key)
-                .bind(&turn.turn_id)
-                .execute(&mut *transaction)
-                .await?;
-            let thread_after = load_thread(&mut transaction, &thread_id)
-                .await?
-                .ok_or(CoreError::NotFound)?;
-            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
-            let events = vec![
-                ("turn_queued", ServerEvent::TurnQueued { turn }),
-                (
-                    "thread_updated",
-                    ServerEvent::ThreadUpdated {
-                        thread: thread_after.clone(),
-                    },
-                ),
-                (
-                    "queue_changed",
-                    ServerEvent::QueueChanged {
-                        thread_id: thread_id.clone(),
-                        queue_held: thread_after.queue_held,
-                        queued_turn_ids,
-                    },
-                ),
-            ];
-            self.finalize(transaction, &thread_id, &events, None, now)
-                .await?;
+            // Keep the wake hidden in runtime memory until the active turn releases the thread;
+            // no queued turn row or queue event is ever created for an implicit continuation.
+            transaction.rollback().await?;
+            self.insert_pending_provider_wake(PendingProviderWake {
+                source_turn,
+                wake_key,
+                provider_session_id,
+            });
             return Ok(());
         }
+        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+        let message = UserMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+        };
         let mut turn = build_turn(
             &thread_id,
             ordinal,

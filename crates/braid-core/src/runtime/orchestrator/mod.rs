@@ -264,6 +264,7 @@ impl Runtime {
             background_task_updates: std::sync::Mutex::new(HashMap::new()),
             provider_managed_tasks: std::sync::Mutex::new(HashMap::new()),
             pending_background_jobs: std::sync::Mutex::new(HashMap::new()),
+            pending_provider_wakes: std::sync::Mutex::new(HashMap::new()),
             tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(HashMap::new()),
             operation_reservations: std::sync::Mutex::new(HashMap::new()),
@@ -1370,6 +1371,21 @@ struct PendingBackgroundJob {
     timer: tokio::task::AbortHandle,
 }
 
+/// One provider wake waiting for the thread's active turn to finish before it attaches.
+#[derive(Clone, Debug)]
+struct PendingProviderWake {
+    source_turn: Turn,
+    wake_key: String,
+    provider_session_id: String,
+}
+
+/// One hidden continuation turn created when a pending provider wake dispatches.
+struct DispatchedWake {
+    turn: Turn,
+    thread: Thread,
+    cwd: PathBuf,
+}
+
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
@@ -1404,6 +1420,8 @@ struct Actor {
     provider_managed_tasks: std::sync::Mutex<HashMap<String, String>>,
     /// Provider jobs waiting out the admission threshold, keyed by job id.
     pending_background_jobs: std::sync::Mutex<HashMap<String, PendingBackgroundJob>>,
+    /// Provider wakes waiting for their thread's active turn, keyed by thread id in arrival order.
+    pending_provider_wakes: std::sync::Mutex<HashMap<String, Vec<PendingProviderWake>>>,
     /// Last persisted streamed output of each tool call, keyed by thread and tool call id.
     tool_progress_updates: std::sync::Mutex<HashMap<(String, String), i64>>,
     /// Live turns consulted by streaming agent events without a SQLite read.
@@ -1418,6 +1436,111 @@ impl Actor {
         match self.service_failure_wake {
             BackgroundTaskWakePolicy::OnFailure => BackgroundTaskWakePolicy::OnFailure,
             _ => BackgroundTaskWakePolicy::NotifyOnly,
+        }
+    }
+
+    fn insert_pending_provider_wake(&self, wake: PendingProviderWake) {
+        let thread_id = wake.source_turn.thread_id.clone();
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .entry(thread_id)
+            .or_default()
+            .push(wake);
+    }
+
+    fn has_pending_provider_wake_key(&self, wake_key: &str) -> bool {
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .values()
+            .flatten()
+            .any(|wake| wake.wake_key == wake_key)
+    }
+
+    fn has_pending_provider_wake_for_thread(&self, thread_id: &str) -> bool {
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .get(thread_id)
+            .is_some_and(|wakes| !wakes.is_empty())
+    }
+
+    fn take_pending_provider_wake(&self, thread_id: &str) -> Option<PendingProviderWake> {
+        let mut pending = self.pending_provider_wakes.lock_or_recover();
+        let wake = pending.get_mut(thread_id)?.remove(0);
+        if pending.get(thread_id).is_some_and(Vec::is_empty) {
+            pending.remove(thread_id);
+        }
+        Some(wake)
+    }
+
+    fn requeue_pending_provider_wake_front(&self, wake: PendingProviderWake) {
+        let thread_id = wake.source_turn.thread_id.clone();
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .entry(thread_id)
+            .or_default()
+            .insert(0, wake);
+    }
+
+    fn take_pending_provider_wakes_for_thread(&self, thread_id: &str) -> Vec<PendingProviderWake> {
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .remove(thread_id)
+            .unwrap_or_default()
+    }
+
+    fn take_all_pending_provider_wakes(&self) -> Vec<PendingProviderWake> {
+        self.pending_provider_wakes
+            .lock_or_recover()
+            .drain()
+            .flat_map(|(_, wakes)| wakes)
+            .collect()
+    }
+
+    /// Validate the oldest pending provider wake and open its hidden continuation turn.
+    ///
+    /// Invalid wakes are cancelled back to their provider, deferred wakes stay queued in memory, and
+    /// a dispatched wake creates a preparing turn with no synthetic user message and no queue row.
+    async fn dispatch_pending_provider_wake(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        now: i64,
+        actions: &mut Vec<Action>,
+    ) -> Result<Option<DispatchedWake>, CoreError> {
+        loop {
+            let Some(wake) = self.take_pending_provider_wake(thread_id) else {
+                return Ok(None);
+            };
+            match plan_pending_wake_dispatch(transaction, &wake, now).await? {
+                PendingWakeDispatch::Dispatched(dispatched) => return Ok(Some(dispatched)),
+                PendingWakeDispatch::Cancelled { provider, wake_key } => {
+                    actions.push(Action::CancelWake { provider, wake_key })
+                }
+                PendingWakeDispatch::Deferred => {
+                    self.requeue_pending_provider_wake_front(wake);
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn cancel_provider_wakes(&self, wakes: Vec<PendingProviderWake>) {
+        for wake in wakes {
+            let providers = self.providers.clone();
+            let provider = wake.source_turn.provider;
+            let wake_key = wake.wake_key;
+            tokio::spawn(async move {
+                if let Some(adapter) = providers.get(&provider)
+                    && let Err(error) = adapter.cancel_wake(&wake_key).await
+                {
+                    tracing::debug!(
+                        %provider,
+                        %wake_key,
+                        %error,
+                        "cancelling a pending provider wake failed"
+                    );
+                }
+            });
         }
     }
 
@@ -1994,6 +2117,8 @@ impl Actor {
                         let _ = task.await;
                     }
                     self.clear_all_pending_background_jobs();
+                    let wakes = self.take_all_pending_provider_wakes();
+                    self.cancel_provider_wakes(wakes);
                     let _ = reply.send(());
                     break;
                 }
@@ -2895,16 +3020,21 @@ impl Actor {
                 self.clear_background_state_for_turn(&turn_id);
             }
         }
+        let mut cancelled_wakes = Vec::new();
         for thread_id in deleted_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
+            cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         for thread_id in archived_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
+            cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         if clear_all {
             self.clear_all_pending_background_jobs();
+            cancelled_wakes.extend(self.take_all_pending_provider_wakes());
             self.provider_managed_tasks.lock_or_recover().clear();
         }
+        self.cancel_provider_wakes(cancelled_wakes);
     }
 
     fn set_active_turn_generation(&self, turn: &Turn, generation: u64) {

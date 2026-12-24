@@ -1,4 +1,4 @@
-//! Cross-turn provider background wake: actor validation, deduplication, queue priority and
+//! Cross-turn provider background wake: actor validation, deduplication, implicit continuation and
 //! attachment through the provider adapter.
 
 use braid_core::sync::MutexRecovery;
@@ -575,6 +575,10 @@ async fn wake_request_creates_one_background_wake_turn_and_attaches() {
         turns[1].wake_of_turn_id.as_deref(),
         Some(first_turn.as_str())
     );
+    assert!(
+        turns[1].user_message.text.is_empty(),
+        "implicit wake must not synthesize a user message"
+    );
     assert_eq!(turns[1].assistant_message.as_deref(), Some("wake answer"));
     {
         let state = rig.state.lock().unwrap();
@@ -702,7 +706,7 @@ async fn on_completion_task_still_allows_a_provider_wake_turn() {
 }
 
 #[tokio::test]
-async fn wake_queued_while_active_runs_before_ordinary_queued_turns() {
+async fn wake_pending_while_active_stays_hidden_and_runs_before_ordinary_queued_turns() {
     let rig = Rig::new().await;
     let first_turn = rig.submit("first", DispatchMode::StartImmediately).await;
     assert!(rig.wait_turns(1, TurnStatus::Completed).await);
@@ -718,33 +722,65 @@ async fn wake_queued_while_active_runs_before_ordinary_queued_turns() {
     let third_turn = rig.submit("third", DispatchMode::QueueAfterActive).await;
 
     rig.emit_wake(&first_turn, "session-1:first:queued").await;
+    // Repeating the same wake key while it is pending stays inert.
+    rig.emit_wake(&first_turn, "session-1:first:queued").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let turns = rig.turns().await;
+    assert_eq!(
+        turns.len(),
+        3,
+        "implicit wake must not create a queued turn row"
+    );
     assert!(
-        rig.wait_turns(4, TurnStatus::Queued).await,
-        "wake should be queued behind the active turn"
+        turns
+            .iter()
+            .all(|turn| turn.origin != Some(TurnOrigin::BackgroundWake)),
+        "no background wake turn may exist while its thread is active"
+    );
+    let queued = rig
+        .storage
+        .list_queued_turns(&rig.thread_id)
+        .await
+        .expect("list queued turns");
+    assert_eq!(
+        queued
+            .iter()
+            .map(|turn| turn.turn_id.clone())
+            .collect::<Vec<_>>(),
+        vec![third_turn.clone()],
+        "only the ordinary user turn is visible in the queue"
+    );
+
+    rig.release.notify_waiters();
+    assert!(
+        wait_until(|| async {
+            let turns = rig.turns().await;
+            turns.len() == 4
+                && turns
+                    .iter()
+                    .all(|turn| turn.status == TurnStatus::Completed)
+        })
+        .await,
+        "all turns should complete after releasing the active turn"
     );
     let turns = rig.turns().await;
     let wake_turn = turns
         .iter()
         .find(|turn| turn.origin == Some(TurnOrigin::BackgroundWake))
-        .expect("queued wake turn");
+        .expect("dispatched implicit wake turn");
     assert_eq!(
         wake_turn.wake_of_turn_id.as_deref(),
         Some(first_turn.as_str())
     );
-    assert_eq!(wake_turn.queue_position, Some(0));
-
-    rig.release.notify_waiters();
-    assert!(
-        wait_until(|| async {
-            rig.turns()
-                .await
-                .iter()
-                .all(|turn| turn.status == TurnStatus::Completed)
-        })
-        .await,
-        "all turns should complete after releasing the active turn"
-    );
+    assert_eq!(wake_turn.queue_position, None);
+    assert!(wake_turn.user_message.text.is_empty());
     let calls = rig.state.lock().unwrap().calls.clone();
+    assert_eq!(
+        calls.iter().filter(|(kind, _)| *kind == "wake").count(),
+        1,
+        "a duplicated wake key must attach exactly once: {calls:?}"
+    );
     let wake_index = calls
         .iter()
         .position(|(kind, turn_id)| *kind == "wake" && *turn_id == wake_turn.turn_id)
@@ -755,7 +791,7 @@ async fn wake_queued_while_active_runs_before_ordinary_queued_turns() {
         .expect("third turn started");
     assert!(
         wake_index < third_index,
-        "queued wake should attach before the ordinary queued user turn: {calls:?}"
+        "pending wake should attach before the ordinary queued user turn: {calls:?}"
     );
     rig.shutdown().await;
 }
