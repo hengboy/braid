@@ -157,6 +157,8 @@ export type BrowserPanelProps = {
   onOpenUrlHandled?: (requestId: number) => void;
   /** Reports the active page title for the workbench tab label. */
   onTitleChange?: (title: string) => void;
+  /** Reports the active page favicon for the workbench tab; null clears it. */
+  onFaviconChange?: (faviconUrl: string | null) => void;
   /** Reports the active browser session id, so a remount restores it. */
   onActiveSessionChange?: (sessionId: string | null) => void;
   /** Whether this persistently mounted browser tab is currently visible. */
@@ -232,6 +234,7 @@ export function BrowserPanel({
   openUrlRequest = null,
   onOpenUrlHandled,
   onTitleChange,
+  onFaviconChange,
   onActiveSessionChange,
   visible = true,
   onUploadAttachment,
@@ -400,6 +403,9 @@ export function BrowserPanel({
   const onTitleChangeRef = useRef<((title: string) => void) | undefined>(
     undefined,
   );
+  const onFaviconChangeRef = useRef<
+    ((faviconUrl: string | null) => void) | undefined
+  >(undefined);
   const onActiveSessionChangeRef = useRef<
     ((sessionId: string | null) => void) | undefined
   >(undefined);
@@ -441,6 +447,7 @@ export function BrowserPanel({
   openUrlRequestRef.current = openUrlRequest ?? null;
   onOpenUrlHandledRef.current = onOpenUrlHandled;
   onTitleChangeRef.current = onTitleChange;
+  onFaviconChangeRef.current = onFaviconChange;
   onActiveSessionChangeRef.current = onActiveSessionChange;
   onSessionResolvedRef.current = onSessionResolved;
   activeSessionIdRef.current = activeSessionId;
@@ -910,6 +917,15 @@ export function BrowserPanel({
     }
     onTitleChangeRef.current?.(activeSessionTitle);
   }, [activeSession, activeSessionTitle]);
+
+  const activeSessionFaviconUrl = activeSession?.favicon_url ?? null;
+
+  useEffect(() => {
+    if (!activeSession) {
+      return;
+    }
+    onFaviconChangeRef.current?.(activeSessionFaviconUrl);
+  }, [activeSession, activeSessionFaviconUrl]);
 
   useEffect(() => {
     if (boundMode) {

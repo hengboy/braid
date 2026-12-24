@@ -43,7 +43,11 @@ import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { type BrowserOpenUrlRequest, BrowserPanel } from "../browser";
+import {
+  type BrowserOpenUrlRequest,
+  BrowserPanel,
+  SiteFavicon,
+} from "../browser";
 import { CollabDiffPanel, CollabRunPanel } from "../thread";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
@@ -168,6 +172,8 @@ export type WorkbenchPanelProps = {
   onOpenUrlHandled?: (requestId: number, tabId?: string) => void;
   /** Reports one browser tab's page title for its workbench tab label. */
   onBrowserTitleChange?: (tabId: string, title: string) => void;
+  /** Reports one browser tab's page favicon; null clears the stale icon. */
+  onBrowserFaviconChange?: (tabId: string, faviconUrl: string | null) => void;
   /** Binds a browser tab to the session it resolved after booting. */
   onBrowserSessionResolved?: (tabId: string, session: BrowserSession) => void;
   /** Opens or focuses the workbench tab bound to one browser session. */
@@ -297,12 +303,20 @@ function TabLeadingIcon({
       );
     case "browser":
       return (
-        <span
-          aria-hidden="true"
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-accent/85 to-accent/55 text-accent-foreground"
-        >
-          <Globe aria-hidden="true" className="size-2.5" />
-        </span>
+        <SiteFavicon
+          url={tab.faviconUrl}
+          className="size-5 rounded-md"
+          testId="browser-tab-favicon"
+          fallback={
+            <span
+              aria-hidden="true"
+              data-testid="browser-tab-favicon-fallback"
+              className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-accent/85 to-accent/55 text-accent-foreground"
+            >
+              <Globe aria-hidden="true" className="size-2.5" />
+            </span>
+          }
+        />
       );
   }
 }
@@ -364,6 +378,7 @@ export function WorkbenchPanel({
   openUrlRequests,
   onOpenUrlHandled,
   onBrowserTitleChange,
+  onBrowserFaviconChange,
   onBrowserSessionResolved,
   onOpenBrowserSession,
   browserAttentionSessionIds,
@@ -643,14 +658,6 @@ export function WorkbenchPanel({
                     backgroundTask={backgroundTask}
                   />
                   <span className="max-w-32 truncate">{label}</span>
-                  {tab.kind === "browser" && tab.agent ? (
-                    <span
-                      data-testid="browser-tab-agent"
-                      className="rounded-sm bg-accent/15 px-1 py-0.5 text-[9px] leading-none font-medium text-accent uppercase"
-                    >
-                      Agent
-                    </span>
-                  ) : null}
                   {tab.kind === "browser" &&
                   tab.sessionId &&
                   browserAttentionSessionIds?.has(tab.sessionId) ? (
@@ -1018,6 +1025,12 @@ export function WorkbenchPanel({
                     onTitleChange={
                       onBrowserTitleChange
                         ? (title) => onBrowserTitleChange(browserTab.id, title)
+                        : undefined
+                    }
+                    onFaviconChange={
+                      onBrowserFaviconChange
+                        ? (faviconUrl) =>
+                            onBrowserFaviconChange(browserTab.id, faviconUrl)
                         : undefined
                     }
                     visible={isActive}

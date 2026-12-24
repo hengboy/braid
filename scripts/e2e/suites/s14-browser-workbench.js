@@ -1544,13 +1544,44 @@ export default defineSuite({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
+            const controlMode =
+              await controlPill.getAttribute("data-control-mode");
+            const controlText = (await controlPill.textContent()) ?? "";
+            const controlTitle = await controlPill.getAttribute("title");
+            const controlLabel = await controlPill.getAttribute("aria-label");
+            const controlTagName = await controlPill.evaluate(
+              (element) => element.tagName,
+            );
+            const precedesDownloads = await controlPill.evaluate((pill) => {
+              const scope = pill.closest("[data-browser-panel]") ?? document;
+              const downloads = scope.querySelector(
+                '[data-testid="browser-downloads-btn"]',
+              );
+              return Boolean(
+                downloads &&
+                  pill.compareDocumentPosition(downloads) &
+                    Node.DOCUMENT_POSITION_FOLLOWING,
+              );
+            });
             check(
-              (await controlPill.getAttribute("data-control-mode")) ===
-                "agent" &&
-                ((await controlPill.textContent()) ?? "").includes(
-                  "Agent in control",
-                ),
-              "The compact agent control pill did not appear while the agent held control.",
+              controlMode === "agent" &&
+                controlText.includes("Agent") &&
+                !controlText.includes("Take over and pause") &&
+                !controlText.includes("Agent in control") &&
+                controlTitle === "Take over and pause" &&
+                controlLabel === "Take over and pause" &&
+                controlTagName === "BUTTON" &&
+                precedesDownloads,
+              `The compact Agent control did not render as a button before Downloads while the agent held control: ${JSON.stringify(
+                {
+                  controlMode,
+                  controlText,
+                  controlTitle,
+                  controlLabel,
+                  controlTagName,
+                  precedesDownloads,
+                },
+              )}`,
             );
           },
           { page },
@@ -1558,10 +1589,10 @@ export default defineSuite({
 
         await ctx.step(
           "S14-C03-S02",
-          "A human clicks Take over and pause on the control pill and preempts the agent lease",
+          "A human clicks Take over and pause on the compact Agent control and preempts the agent lease",
           async ({ check }) => {
             const controlPill = panel.getByTestId("browser-control-pill");
-            const pauseButton = controlPill.getByRole("button", {
+            const pauseButton = panel.getByRole("button", {
               name: "Take over and pause",
               exact: true,
             });
@@ -1569,6 +1600,13 @@ export default defineSuite({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
+            check(
+              (await pauseButton.getAttribute("data-testid")) ===
+                "browser-control-pill" &&
+                (await pauseButton.evaluate((element) => element.tagName)) ===
+                  "BUTTON",
+              "The compact Agent control itself should be the Take over and pause button.",
+            );
             await pauseButton.click();
             await waitForControlMode(page, "human");
             await controlPill.waitFor({
@@ -2966,8 +3004,8 @@ export default defineSuite({
                 "The dynamic Browser tab title did not track the subagent session page title.",
               );
               check(
-                (await page.getByTestId("browser-tab-agent").count()) >= 1,
-                "The agent-opened dynamic Browser tab lost its Agent badge.",
+                (await page.getByTestId("browser-tab-agent").count()) === 0,
+                "The agent-opened dynamic Browser tab should not render an Agent badge.",
               );
               for (const testId of [
                 "browser-subagent-strip",

@@ -37,6 +37,8 @@ export {
   filesTabId,
   fileTabId,
   keepOnlyTab,
+  MAX_BROWSER_TAB_FAVICON_URL_LENGTH,
+  normalizeBrowserTabFaviconUrl,
   normalizeTabFilePath,
   removeTab,
   removeTabsToRight,

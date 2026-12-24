@@ -21,7 +21,9 @@ import {
 
 vi.mock("../features/browser", async () => {
   const { createElement } = await import("react");
+  const { SiteFavicon } = await import("../features/browser/SiteFavicon");
   return {
+    SiteFavicon,
     BrowserPanel: ({
       sessionId,
       openUrlRequest,
@@ -425,10 +427,18 @@ describe("thread-scoped browser attention", () => {
     expect(screen.getByText("Checkout login")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Open browser" }));
-    const browserStub = await screen.findByTestId("browser-panel-stub");
+    const waitingPanel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
     await waitFor(() =>
-      expect(browserStub).toHaveAttribute("data-session-id", "session-wait"),
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-wait",
+      ),
     );
+    expect(
+      within(waitingPanel).getByTestId("browser-tab-attention"),
+    ).toBeInTheDocument();
 
     emit({
       type: "browser_session_updated",
@@ -439,6 +449,9 @@ describe("thread-scoped browser attention", () => {
       }),
     });
     expect(screen.queryByText("Browser needs you")).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByTestId("browser-tab-attention")).toBeNull(),
+    );
   });
 
   it("clears a waiting notice when the session leaves waiting_human", async () => {
@@ -579,9 +592,12 @@ describe("thread-scoped browser attention", () => {
     expect(
       panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
     ).toHaveLength(1);
-    expect(within(panel).getByTestId("browser-tab-agent")).toHaveTextContent(
-      "Agent",
-    );
+    expect(
+      within(panel).queryByTestId("browser-tab-agent"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("browser-tab-favicon-fallback"),
+    ).toBeInTheDocument();
     expect(
       within(panel).getByRole("tab", { name: /Agent page/ }),
     ).toHaveAttribute("aria-selected", "true");
