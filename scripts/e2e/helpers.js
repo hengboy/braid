@@ -353,14 +353,29 @@ export async function chooseProject(page, name) {
   );
 }
 
-/** Selects a project by clicking its sidebar folder header. */
+/** Selects a project through the composer and expands its sidebar group when present. */
 export async function selectProject(page, name) {
   const row = projectFolder(page, name);
-  await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   const selected = (await projectTriggerLabel(page)) === name;
   if (!selected) {
     await chooseProject(page, name);
   }
+  await page.waitForFunction(
+    (projectName) =>
+      document
+        .querySelector('button[aria-label="Project"]')
+        ?.textContent?.trim() === projectName,
+    name,
+    { timeout: DEFAULT_TIMEOUT },
+  );
+  // The sidebar intentionally omits projects with no conversations; an empty
+  // project is still selectable through the composer and has no folder row.
+  const project = await projectByName(page, name);
+  if (project) {
+    const rows = await projectThreads(page, project.project_id);
+    if (rows.length === 0) return;
+  }
+  await row.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   const expanded = (await row.getAttribute("aria-expanded")) === "true";
   if (!expanded) await row.click();
   await page.waitForFunction(

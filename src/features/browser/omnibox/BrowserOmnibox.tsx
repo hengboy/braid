@@ -1,5 +1,13 @@
 import type { BrowserSession, BrowserVisitEntry } from "@braid/protocol-ts";
-import { ArrowRight, Globe, Lock, Search, ShieldAlert, X } from "lucide-react";
+import {
+  ArrowRight,
+  Globe,
+  Lock,
+  Search,
+  ShieldAlert,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -204,6 +212,8 @@ export type BrowserOmniboxProps = {
   onActivateSession?: (sessionId: string) => void;
   onListVisits?: (query: string, limit: number) => Promise<BrowserVisitEntry[]>;
   onDeleteVisit?: (visitId: string) => Promise<void>;
+  onOpenSiteControls?: () => void;
+  siteControlsOpen?: boolean;
 };
 
 /**
@@ -221,6 +231,8 @@ export function BrowserOmnibox({
   onActivateSession,
   onListVisits,
   onDeleteVisit,
+  onOpenSiteControls,
+  siteControlsOpen = false,
 }: BrowserOmniboxProps) {
   const t = useT();
   const [address, setAddress] = useState(sessionUrl ?? "");
@@ -516,7 +528,28 @@ export function BrowserOmnibox({
             : "relative w-full",
         )}
       >
-        {formatted.secure ? (
+        {onOpenSiteControls ? (
+          <button
+            type="button"
+            data-testid="browser-site-controls"
+            aria-label={t("Site and isolation policy")}
+            title={t("Site and isolation policy")}
+            aria-haspopup="dialog"
+            aria-expanded={siteControlsOpen}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onOpenSiteControls();
+            }}
+            className={cn(
+              "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+              siteControlsOpen && "bg-surface-muted text-foreground",
+            )}
+          >
+            <SlidersHorizontal aria-hidden="true" className="size-3.5" />
+          </button>
+        ) : formatted.secure ? (
           <Lock
             aria-label="Secure connection"
             className="size-3.5 shrink-0 text-success"

@@ -159,6 +159,7 @@ import {
   type SidebarProjectFilterHostGroup,
 } from "../features/projects/SidebarProjectFilter";
 import { providerQuotaQueryKey } from "../features/provider-quota";
+import type { WorkbenchTab } from "../features/review";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import {
   resolveAnalysisRunner,
@@ -1672,11 +1673,9 @@ function AppContent({
   const [browserAttentionBySession, setBrowserAttentionBySession] = useState<
     Record<string, BrowserAttention>
   >({});
-  const [browserActiveByScope, setBrowserActiveByScope] = useState<
-    Record<string, string | null>
+  const [browserOpenRequestsByTabId, setBrowserOpenRequestsByTabId] = useState<
+    Record<string, BrowserOpenUrlRequest>
   >({});
-  const [browserOpenRequest, setBrowserOpenRequest] =
-    useState<BrowserOpenUrlRequest | null>(null);
   const browserOpenRequestIdRef = useRef(0);
 
   const sidebarWidth = preferences.layout?.sidebarWidth;
@@ -2448,9 +2447,9 @@ function AppContent({
     openBlob,
     openAttachment,
     canOpenBrowser,
-    openBrowser,
+    openBrowserTab,
+    resolveBrowserSession,
     setBrowserTabTitle,
-    toggleBrowserTab,
     toggleDrawerWidth,
     closeNarrowDrawer,
   } = useReviewDrawer({
@@ -2464,20 +2463,36 @@ function AppContent({
     drawerPanelRef,
   });
 
-  // The active browser session mirror is keyed by the workbench scope so a
-  // fresh Browser tab in another thread defaults to that thread instead of
-  // inheriting the previous thread's session; switching back restores its own.
-  const browserScopeKey = `${client.hostId}\u0000${selectedThreadId ?? ""}\u0000${drawerProjectId ?? ""}`;
-  const browserFocusSessionId = browserActiveByScope[browserScopeKey] ?? null;
-  const setBrowserFocusSessionId = useCallback(
-    (sessionId: string | null) => {
-      setBrowserActiveByScope((current) =>
-        current[browserScopeKey] === sessionId
-          ? current
-          : { ...current, [browserScopeKey]: sessionId },
-      );
-    },
-    [browserScopeKey],
+  // The workspace breadcrumb names the project the pane shows: the selected
+  // thread's project, or the pending New Thread target while a draft is open.
+  // The pending target is what the composer below it shows, so a startup or
+  // toolbar draft names No Project there instead of the fallback selection.
+  // The hidden No Project space is absent from `knownProjects` and carries the
+  // composer's own fixed label until the host reports its row; a real project
+  // no list knows yet stays unnamed instead of showing a raw id.
+  const headerProjectId = selectedThread?.project_id ?? newThreadProjectTarget;
+  const headerProjectName = headerProjectId
+    ? headerProjectId === NO_PROJECT_ID
+      ? (noProjectProject?.name ?? t("No Project"))
+      : knownProjects.find((project) => project.project_id === headerProjectId)
+          ?.name
+    : undefined;
+  const headerProject =
+    headerProjectId && headerProjectName
+      ? { projectId: headerProjectId, projectName: headerProjectName }
+      : null;
+  const headerProjectPath = headerProjectId
+    ? headerProjectId === NO_PROJECT_ID
+      ? noProjectProject?.root_path
+      : knownProjects.find((project) => project.project_id === headerProjectId)
+          ?.root_path
+    : undefined;
+
+  const browserProjectName = useMemo(
+    () =>
+      headerProject?.projectName ??
+      (drawerProjectId === NO_PROJECT_ID ? noProjectProject?.name : undefined),
+    [drawerProjectId, headerProject?.projectName, noProjectProject?.name],
   );
 
   const browserClient = useMemo(() => {
@@ -2490,13 +2505,77 @@ function AppContent({
       wsUrl: client.wsUrl,
     });
   }, [client.baseUrl, client.ptyToken, client.wsUrl]);
-  browserToggleRef.current = toggleBrowserTab;
 
-  // A pending link target belongs to the scope that clicked it; switching host,
-  // thread or project drops it instead of firing in another conversation.
+  const activeWorkbenchTab = useMemo(
+    () =>
+      workbenchTabs.find((tab) => tab.id === activeTabId) ??
+      (workbenchTabs.length > 0
+        ? workbenchTabs[workbenchTabs.length - 1]
+        : null),
+    [activeTabId, workbenchTabs],
+  );
+
+  // Pending link targets belong to the scope that clicked them; switching host,
+  // thread or project drops them instead of firing in another conversation.
   useEffect(() => {
-    setBrowserOpenRequest(null);
+    setBrowserOpenRequestsByTabId({});
   }, [client.hostId, selectedThreadId, drawerProjectId]);
+
+  const openNewBrowserTab = useCallback(
+    (options?: {
+      sessionId?: string | null;
+      title?: string;
+      agent?: boolean;
+      threadId?: string | null;
+    }): string | null => {
+      if (!canOpenBrowser) {
+        return null;
+      }
+      setToolPage(null);
+      setToolNavTarget(null);
+      return openBrowserTab({
+        sessionId: options?.sessionId ?? null,
+        projectId: drawerProjectId,
+        threadId: options?.threadId ?? selectedThread?.thread_id ?? null,
+        title:
+          options?.title ??
+          (browserProjectName ? `Browser · ${browserProjectName}` : "Browser"),
+        agent: options?.agent ?? false,
+      });
+    },
+    [
+      browserProjectName,
+      canOpenBrowser,
+      drawerProjectId,
+      openBrowserTab,
+      selectedThread?.thread_id,
+    ],
+  );
+
+  const openOrFocusBrowserTab = useCallback(() => {
+    if (!canOpenBrowser) {
+      return;
+    }
+    // A tool page replaces the workspace pane, so leave it before focusing
+    // the workbench browser tab; otherwise the tab would open behind it.
+    setToolPage(null);
+    setToolNavTarget(null);
+    const browserTab =
+      activeWorkbenchTab?.kind === "browser"
+        ? activeWorkbenchTab
+        : [...workbenchTabs].reverse().find((tab) => tab.kind === "browser");
+    if (browserTab) {
+      activateTab(browserTab.id);
+      return;
+    }
+    openNewBrowserTab();
+  }, [
+    activateTab,
+    activeWorkbenchTab,
+    canOpenBrowser,
+    openNewBrowserTab,
+    workbenchTabs,
+  ]);
 
   const openSessionLink = useCallback(
     (url: string): boolean => {
@@ -2507,25 +2586,107 @@ function AppContent({
       // the workbench browser tab; otherwise the tab would open behind it.
       setToolPage(null);
       setToolNavTarget(null);
-      const id = ++browserOpenRequestIdRef.current;
-      setBrowserOpenRequest({ id, url });
-      openBrowser();
+      const threadKey = selectedThread?.thread_id ?? null;
+      const existingHumanTab =
+        activeWorkbenchTab?.kind === "browser" &&
+        activeWorkbenchTab.sessionId &&
+        !activeWorkbenchTab.agent &&
+        (activeWorkbenchTab.threadId ?? null) === threadKey
+          ? activeWorkbenchTab
+          : [...workbenchTabs]
+              .reverse()
+              .find(
+                (tab) =>
+                  tab.kind === "browser" &&
+                  Boolean(tab.sessionId) &&
+                  !tab.agent &&
+                  (tab.threadId ?? null) === threadKey,
+              );
+      const tabId = existingHumanTab
+        ? existingHumanTab.id
+        : openBrowserTab({
+            sessionId: null,
+            projectId: drawerProjectId,
+            threadId: threadKey,
+            title: browserProjectName
+              ? `Browser · ${browserProjectName}`
+              : "Browser",
+          });
+      if (!tabId) {
+        return false;
+      }
+      if (existingHumanTab) {
+        activateTab(existingHumanTab.id);
+      }
+      setBrowserOpenRequestsByTabId((current) => ({
+        ...current,
+        [tabId]: {
+          id: ++browserOpenRequestIdRef.current,
+          url,
+          tabId,
+        },
+      }));
       return true;
     },
-    [canOpenBrowser, openBrowser],
+    [
+      activeWorkbenchTab,
+      activateTab,
+      browserProjectName,
+      canOpenBrowser,
+      drawerProjectId,
+      openBrowserTab,
+      selectedThread?.thread_id,
+      workbenchTabs,
+    ],
   );
 
   const openBrowserSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, agentFlag?: boolean) => {
       // A tool page replaces the workspace pane, so leave it before focusing
       // the workbench browser tab; otherwise the tab would open behind it.
       setToolPage(null);
       setToolNavTarget(null);
-      setBrowserFocusSessionId(sessionId);
-      setBrowserOpenRequest(null);
-      openBrowser();
+      const existing = workbenchTabs.find(
+        (tab) => tab.kind === "browser" && tab.sessionId === sessionId,
+      );
+      if (existing) {
+        activateTab(existing.id);
+        return;
+      }
+      const browser = client.store.getState().hosts[client.hostId]?.browser;
+      const session = browser?.sessions.find(
+        (candidate) => candidate.session_id === sessionId,
+      );
+      const space = browser?.spaces.find(
+        (candidate) => candidate.space_id === session?.space_id,
+      );
+      const lease = browser?.leasesBySessionId[sessionId] ?? null;
+      const agent =
+        agentFlag === true ||
+        Boolean(
+          browser &&
+            (Object.values(browser.subagentsById).some(
+              (run) => run.session_id === sessionId,
+            ) ||
+              (lease?.status === "active" && lease.owner_kind === "agent")),
+        );
+      openBrowserTab({
+        sessionId,
+        projectId: space?.project_id ?? drawerProjectId ?? null,
+        threadId: session?.thread_id ?? selectedThread?.thread_id ?? null,
+        title: session?.title.trim() || session?.url.trim() || "Browser",
+        agent,
+      });
     },
-    [openBrowser, setBrowserFocusSessionId],
+    [
+      activateTab,
+      client.hostId,
+      client.store,
+      drawerProjectId,
+      openBrowserTab,
+      selectedThread?.thread_id,
+      workbenchTabs,
+    ],
   );
 
   // An agent-opened session asks the workbench to focus the Browser tab once.
@@ -2573,7 +2734,7 @@ function AppContent({
       pendingBrowserAgentOpens.map((entry) => entry.sessionId),
     );
     if (targetSessionId) {
-      openBrowserSession(targetSessionId);
+      openBrowserSession(targetSessionId, true);
     }
   }, [
     client,
@@ -2598,26 +2759,169 @@ function AppContent({
       );
     }, [browserAttentionBySession, selectedThread]);
 
-  const handleBrowserOpenUrlHandled = useCallback((id: number) => {
-    setBrowserOpenRequest((current) =>
-      current && current.id === id ? null : current,
-    );
-  }, []);
+  const handleBrowserOpenUrlHandled = useCallback(
+    (id: number, tabId?: string) => {
+      setBrowserOpenRequestsByTabId((current) => {
+        if (tabId !== undefined) {
+          const request = current[tabId];
+          if (!request || request.id !== id) {
+            return current;
+          }
+          const next = { ...current };
+          delete next[tabId];
+          return next;
+        }
+        const next = { ...current };
+        let changed = false;
+        for (const [key, request] of Object.entries(next)) {
+          if (request.id === id) {
+            delete next[key];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    },
+    [],
+  );
+
+  const browserAttentionSessionIds = useMemo(
+    () => new Set(Object.keys(browserAttentionBySession)),
+    [browserAttentionBySession],
+  );
+
+  const closeBrowserSessionsForTabs = useCallback(
+    (tabsToClose: WorkbenchTab[]) => {
+      for (const tab of tabsToClose) {
+        if (tab.kind !== "browser" || !tab.sessionId) {
+          continue;
+        }
+        const sessionId = tab.sessionId;
+        if (browserClient) {
+          void browserClient.closeSession(sessionId).catch(() => {});
+        }
+        if (typeof client.store.removeBrowserSession === "function") {
+          try {
+            client.store.removeBrowserSession(client.hostId, sessionId);
+          } catch {
+            // A store without the browser projection keeps the tab close local.
+          }
+        }
+      }
+    },
+    [browserClient, client.hostId, client.store],
+  );
+
+  const clearBrowserOpenRequestsForClosedTabs = useCallback(
+    (closedTabs: WorkbenchTab[]) => {
+      if (closedTabs.length === 0) {
+        return;
+      }
+      const closedIds = new Set(closedTabs.map((tab) => tab.id));
+      setBrowserOpenRequestsByTabId((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const id of closedIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    },
+    [],
+  );
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
-      if (tabId.startsWith("browser:")) {
-        setBrowserOpenRequest(null);
+      const closingTab = workbenchTabs.find((tab) => tab.id === tabId);
+      if (closingTab) {
+        closeBrowserSessionsForTabs([closingTab]);
       }
+      setBrowserOpenRequestsByTabId((current) => {
+        if (!(tabId in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[tabId];
+        return next;
+      });
       closeTab(tabId);
     },
-    [closeTab],
+    [closeBrowserSessionsForTabs, closeTab, workbenchTabs],
+  );
+
+  const toggleBrowserTab = useCallback(() => {
+    if (!canOpenBrowser) {
+      return;
+    }
+    if (activeWorkbenchTab?.kind === "browser" && workbenchTabs.length === 1) {
+      handleCloseTab(activeWorkbenchTab.id);
+      return;
+    }
+    if (activeWorkbenchTab?.kind === "browser") {
+      setToolPage(null);
+      setToolNavTarget(null);
+      activateTab(activeWorkbenchTab.id);
+      return;
+    }
+    const browserTab = [...workbenchTabs]
+      .reverse()
+      .find((tab) => tab.kind === "browser");
+    if (browserTab) {
+      setToolPage(null);
+      setToolNavTarget(null);
+      activateTab(browserTab.id);
+      return;
+    }
+    openNewBrowserTab();
+  }, [
+    activateTab,
+    activeWorkbenchTab,
+    canOpenBrowser,
+    handleCloseTab,
+    openNewBrowserTab,
+    workbenchTabs,
+  ]);
+  browserToggleRef.current = toggleBrowserTab;
+
+  const handleCloseOtherTabs = useCallback(
+    (tabId: string) => {
+      const closing = workbenchTabs.filter((tab) => tab.id !== tabId);
+      closeBrowserSessionsForTabs(closing);
+      clearBrowserOpenRequestsForClosedTabs(closing);
+      closeOtherTabs(tabId);
+    },
+    [
+      clearBrowserOpenRequestsForClosedTabs,
+      closeBrowserSessionsForTabs,
+      closeOtherTabs,
+      workbenchTabs,
+    ],
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (tabId: string) => {
+      const index = workbenchTabs.findIndex((tab) => tab.id === tabId);
+      const closing = index === -1 ? [] : workbenchTabs.slice(index + 1);
+      closeBrowserSessionsForTabs(closing);
+      clearBrowserOpenRequestsForClosedTabs(closing);
+      closeTabsToRight(tabId);
+    },
+    [
+      clearBrowserOpenRequestsForClosedTabs,
+      closeBrowserSessionsForTabs,
+      closeTabsToRight,
+      workbenchTabs,
+    ],
   );
 
   const handleCloseAllTabs = useCallback(() => {
-    setBrowserOpenRequest(null);
+    closeBrowserSessionsForTabs(workbenchTabs);
+    setBrowserOpenRequestsByTabId({});
     closeAllTabs();
-  }, [closeAllTabs]);
+  }, [closeAllTabs, closeBrowserSessionsForTabs, workbenchTabs]);
 
   const handleOpenBackgroundTask = useCallback(
     (taskId: string) => {
@@ -4480,31 +4784,6 @@ function AppContent({
       />
     ) : null;
 
-  // The workspace breadcrumb names the project the pane shows: the selected
-  // thread's project, or the pending New Thread target while a draft is open.
-  // The pending target is what the composer below it shows, so a startup or
-  // toolbar draft names No Project there instead of the fallback selection.
-  // The hidden No Project space is absent from `knownProjects` and carries the
-  // composer's own fixed label until the host reports its row; a real project
-  // no list knows yet stays unnamed instead of showing a raw id.
-  const headerProjectId = selectedThread?.project_id ?? newThreadProjectTarget;
-  const headerProjectName = headerProjectId
-    ? headerProjectId === NO_PROJECT_ID
-      ? (noProjectProject?.name ?? t("No Project"))
-      : knownProjects.find((project) => project.project_id === headerProjectId)
-          ?.name
-    : undefined;
-  const headerProject =
-    headerProjectId && headerProjectName
-      ? { projectId: headerProjectId, projectName: headerProjectName }
-      : null;
-  const headerProjectPath = headerProjectId
-    ? headerProjectId === NO_PROJECT_ID
-      ? noProjectProject?.root_path
-      : knownProjects.find((project) => project.project_id === headerProjectId)
-          ?.root_path
-    : undefined;
-
   const getBlob = useCallback(
     (sha256: string) => client.http.getBlob(sha256),
     [client.http],
@@ -4609,7 +4888,7 @@ function AppContent({
         onDismissMergeConflict={dismissMergeConflict}
         onOpenDiff={openDiff}
         onOpenFiles={openFiles}
-        onOpenBrowser={openBrowser}
+        onOpenBrowser={openOrFocusBrowserTab}
         canOpenBrowser={canOpenBrowser}
         canOpenFiles={canOpenFiles}
         browserAttention={selectedThreadBrowserAttention}
@@ -4805,25 +5084,23 @@ function AppContent({
         checkpoints={checkpointsQuery.data ?? []}
         onGenerateCommitMessage={generateCommitMessage}
         browserClient={browserClient}
-        browserProjectName={
-          headerProject?.projectName ??
-          (drawerProjectId === NO_PROJECT_ID
-            ? noProjectProject?.name
-            : undefined)
-        }
-        focusBrowserSessionId={browserFocusSessionId}
-        openUrlRequest={browserOpenRequest}
+        browserProjectName={browserProjectName}
+        openUrlRequests={browserOpenRequestsByTabId}
         onOpenUrlHandled={handleBrowserOpenUrlHandled}
         onBrowserTitleChange={setBrowserTabTitle}
-        onBrowserActiveSessionChange={setBrowserFocusSessionId}
+        onBrowserSessionResolved={resolveBrowserSession}
+        onOpenBrowserSession={openBrowserSession}
+        browserAttentionSessionIds={browserAttentionSessionIds}
         onActivateTab={activateTab}
         onCloseTab={handleCloseTab}
-        onCloseOtherTabs={closeOtherTabs}
-        onCloseTabsToRight={closeTabsToRight}
+        onCloseOtherTabs={handleCloseOtherTabs}
+        onCloseTabsToRight={handleCloseTabsToRight}
         onCloseAllTabs={handleCloseAllTabs}
         onOpenDiff={openDiff}
         onOpenFiles={openFiles}
-        onOpenBrowser={openBrowser}
+        onOpenBrowser={() => {
+          openNewBrowserTab();
+        }}
         canOpenBrowser={canOpenBrowser}
         canOpenFiles={canOpenFiles}
         canOpenDiff={canOpenDiff}
@@ -4902,7 +5179,9 @@ function AppContent({
                 onOpenFile={openFile}
                 onOpenDiff={openDiff}
                 onOpenBlob={openBlob}
-                onOpenBrowserSession={openBrowserSession}
+                onOpenBrowserSession={(sessionId) =>
+                  openBrowserSession(sessionId, true)
+                }
               />
             </Suspense>
           );
@@ -4967,7 +5246,7 @@ function AppContent({
       label: "Open Browser",
       group: "Navigate",
       keywords: ["browser", "web", "globe", "chrome"],
-      run: () => openBrowser(),
+      run: () => openOrFocusBrowserTab(),
     });
   }
 

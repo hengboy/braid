@@ -3,6 +3,7 @@ import type {
   Approval,
   AttachmentInfo,
   BackgroundTaskSummary,
+  BrowserSession,
   CheckpointRecord,
   CollabPolicy,
   CollabRoleProfile,
@@ -161,16 +162,18 @@ export type WorkbenchPanelProps = {
   browserClient?: BrowserClient | null;
   /** Display name of the project whose isolated Browser Space opens in a tab. */
   browserProjectName?: string;
-  /** Isolated browser session the browser tab should focus on. */
-  focusBrowserSessionId?: string | null;
-  /** Pending request to open one URL in the built-in browser. */
-  openUrlRequest?: BrowserOpenUrlRequest | null;
-  /** Called once when the browser panel has consumed a link-open request. */
-  onOpenUrlHandled?: (requestId: number) => void;
-  /** Reports the active browser page title for the workbench tab label. */
-  onBrowserTitleChange?: (title: string) => void;
-  /** Reports the active browser session id so a remount restores it. */
-  onBrowserActiveSessionChange?: (sessionId: string | null) => void;
+  /** Pending requests to open one URL, keyed by browser tab id. */
+  openUrlRequests?: Readonly<Record<string, BrowserOpenUrlRequest>>;
+  /** Called once when a browser panel has consumed its link-open request. */
+  onOpenUrlHandled?: (requestId: number, tabId?: string) => void;
+  /** Reports one browser tab's page title for its workbench tab label. */
+  onBrowserTitleChange?: (tabId: string, title: string) => void;
+  /** Binds a browser tab to the session it resolved after booting. */
+  onBrowserSessionResolved?: (tabId: string, session: BrowserSession) => void;
+  /** Opens or focuses the workbench tab bound to one browser session. */
+  onOpenBrowserSession?: (sessionId: string) => void;
+  /** Browser sessions whose tab pill should show a compact attention dot. */
+  browserAttentionSessionIds?: ReadonlySet<string>;
 };
 
 /** Commit-message generation progress of the active workspace scope. */
@@ -294,10 +297,12 @@ function TabLeadingIcon({
       );
     case "browser":
       return (
-        <Globe
+        <span
           aria-hidden="true"
-          className="size-3.5 shrink-0 text-muted-foreground"
-        />
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-accent/85 to-accent/55 text-accent-foreground"
+        >
+          <Globe aria-hidden="true" className="size-2.5" />
+        </span>
       );
   }
 }
@@ -356,11 +361,12 @@ export function WorkbenchPanel({
   renderSubagent,
   browserClient,
   browserProjectName,
-  focusBrowserSessionId,
-  openUrlRequest,
+  openUrlRequests,
   onOpenUrlHandled,
   onBrowserTitleChange,
-  onBrowserActiveSessionChange,
+  onBrowserSessionResolved,
+  onOpenBrowserSession,
+  browserAttentionSessionIds,
 }: WorkbenchPanelProps) {
   const t = useT();
   const [view, setView] = useState<DiffViewSettings>(() =>
@@ -637,6 +643,23 @@ export function WorkbenchPanel({
                     backgroundTask={backgroundTask}
                   />
                   <span className="max-w-32 truncate">{label}</span>
+                  {tab.kind === "browser" && tab.agent ? (
+                    <span
+                      data-testid="browser-tab-agent"
+                      className="rounded-sm bg-accent/15 px-1 py-0.5 text-[9px] leading-none font-medium text-accent uppercase"
+                    >
+                      Agent
+                    </span>
+                  ) : null}
+                  {tab.kind === "browser" &&
+                  tab.sessionId &&
+                  browserAttentionSessionIds?.has(tab.sessionId) ? (
+                    <span
+                      aria-hidden="true"
+                      data-testid="browser-tab-attention"
+                      className="size-1.5 shrink-0 rounded-full bg-warning"
+                    />
+                  ) : null}
                   {subagentApproval ? (
                     <StatusIcon
                       kind="waiting"
@@ -977,12 +1000,25 @@ export function WorkbenchPanel({
                     projectId={browserTab.projectId ?? projectId ?? null}
                     projectName={browserProjectName}
                     threadId={browserTab.threadId ?? threadId ?? null}
-                    focusSessionId={focusBrowserSessionId}
-                    openUrlRequest={openUrlRequest}
-                    onOpenUrlHandled={onOpenUrlHandled}
-                    onTitleChange={isActive ? onBrowserTitleChange : undefined}
-                    onActiveSessionChange={
-                      isActive ? onBrowserActiveSessionChange : undefined
+                    sessionId={browserTab.sessionId ?? null}
+                    onSessionResolved={
+                      onBrowserSessionResolved
+                        ? (session: BrowserSession) =>
+                            onBrowserSessionResolved(browserTab.id, session)
+                        : undefined
+                    }
+                    onSwitchSession={onOpenBrowserSession}
+                    openUrlRequest={openUrlRequests?.[browserTab.id] ?? null}
+                    onOpenUrlHandled={
+                      onOpenUrlHandled
+                        ? (requestId) =>
+                            onOpenUrlHandled(requestId, browserTab.id)
+                        : undefined
+                    }
+                    onTitleChange={
+                      onBrowserTitleChange
+                        ? (title) => onBrowserTitleChange(browserTab.id, title)
+                        : undefined
                     }
                     visible={isActive}
                     onUploadAttachment={uploadAttachment}

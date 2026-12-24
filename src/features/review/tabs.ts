@@ -96,13 +96,17 @@ export type BlobTab = {
   defaultTitle?: boolean;
 };
 
-/** Project-scoped browser workbench tab, unique per workbench scope. */
+/** Dynamic right-hand browser tab, bound to at most one host browser session. */
 export type BrowserTab = {
   id: string;
   kind: "browser";
+  /** Bound browser session; null while a fresh session is still pending. */
+  sessionId?: string | null;
   projectId?: string | null;
   threadId?: string | null;
   title: string;
+  /** True when the bound session was opened by a browser subagent run. */
+  agent?: boolean;
 };
 
 /** Attachment preview tab, unique per thread + attachment id. */
@@ -220,6 +224,10 @@ export function blobTabId(threadId: string, sha256: string): string {
   return `blob:${threadId}:${sha256}`;
 }
 
+export function browserTabId(sessionId: string): string {
+  return `browser:${sessionId}`;
+}
+
 export function attachmentTabId(
   threadId: string,
   attachmentId: string,
@@ -304,9 +312,18 @@ function mergeTab(
     };
   }
   if (existing.kind === "browser" && incoming.kind === "browser") {
-    // The browser tab keeps the page title reported by the active session;
-    // re-opening the tab only refreshes its scope fields.
-    return { ...existing, ...incoming, title: existing.title };
+    // The browser tab keeps the page title reported by its bound session;
+    // re-opening the tab only refreshes its binding fields.
+    return {
+      ...existing,
+      ...incoming,
+      sessionId:
+        incoming.sessionId !== undefined
+          ? incoming.sessionId
+          : existing.sessionId,
+      agent: incoming.agent !== undefined ? incoming.agent : existing.agent,
+      title: existing.title,
+    };
   }
   return { ...existing, ...incoming } as WorkbenchTab;
 }

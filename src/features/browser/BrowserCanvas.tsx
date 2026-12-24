@@ -7,6 +7,7 @@ import type {
 import type {
   BrowserDownloadProgress,
   BrowserGrabHoverResponse,
+  BrowserGrabRect,
   BrowserRuntimeStatusResponse,
   BrowserSession,
 } from "@braid/protocol-ts";
@@ -23,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  type CSSProperties,
   type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -38,7 +40,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { BrowserAnnotation } from "./annotate/annotations/annotation-model";
-import { BrowserAnnotateOverlay } from "./annotate/annotations/BrowserAnnotateOverlay";
+import {
+  BrowserPageAnnotationOverlay,
+  type BrowserPageAnnotationSelection,
+} from "./annotate/annotations/BrowserPageAnnotationOverlay";
 import { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
 import type { BrowserAiMode, BrowserControlMode } from "./BrowserToolbar";
 import { formatByteSize } from "./downloads/BrowserDownloadShelf";
@@ -72,15 +77,15 @@ export type BrowserCanvasProps = {
   onGrabPick?: (x: number, y: number) => void;
   onViewportSizeChange?: (width: number, height: number) => void;
   annotations?: readonly BrowserAnnotation[];
-  selectedAnnotationId?: string | null;
-  threadId?: string | null;
-  onSelectAnnotation?: (id: string | null) => void;
-  onUpdateAnnotation?: (
-    id: string,
-    patch: Partial<Pick<BrowserAnnotation, "intent" | "comment">>,
-  ) => void;
+  annotationSelection?: BrowserPageAnnotationSelection | null;
+  onPageAnnotationComment?: () => void;
+  onPageAnnotationCancelComment?: () => void;
+  onPageAnnotationSaveComment?: (comment: string) => void;
+  onPageAnnotationAddToChat?: () => void;
+  onPageAnnotationDismiss?: () => void;
   onDeleteAnnotation?: (id: string) => void;
-  onAnnotationsSent?: (ids: string[]) => void;
+  canAddPageAnnotationToChat?: boolean;
+  pageAnnotationBusy?: boolean;
   onExitInteractMode?: () => void;
   onAttachDrawToThread?: (blob: Blob) => Promise<void>;
   canAttachDrawToThread?: boolean;
@@ -211,12 +216,15 @@ export function BrowserCanvas({
   onGrabPick,
   onViewportSizeChange,
   annotations = EMPTY_ANNOTATIONS,
-  selectedAnnotationId = null,
-  threadId = null,
-  onSelectAnnotation,
-  onUpdateAnnotation,
+  annotationSelection = null,
+  onPageAnnotationComment,
+  onPageAnnotationCancelComment,
+  onPageAnnotationSaveComment,
+  onPageAnnotationAddToChat,
+  onPageAnnotationDismiss,
   onDeleteAnnotation,
-  onAnnotationsSent,
+  canAddPageAnnotationToChat = false,
+  pageAnnotationBusy = false,
   onExitInteractMode,
   onAttachDrawToThread,
   canAttachDrawToThread = true,
@@ -722,7 +730,7 @@ export function BrowserCanvas({
       return;
     }
     if (interactModeRef.current) {
-      if (event.button === 0) {
+      if (interactModeRef.current === "annotate" && event.button === 0) {
         event.preventDefault();
         aiPickPointerDownRef.current = true;
         const grabPoint = toGrabPoint(event.clientX, event.clientY);
@@ -758,18 +766,20 @@ export function BrowserCanvas({
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     const mode = interactModeRef.current;
-    if (mode === "grab" || mode === "annotate") {
+    if (mode === "annotate") {
       const grabPoint = toGrabPoint(event.clientX, event.clientY);
       if (grabHoverTimerRef.current !== null) {
         window.clearTimeout(grabHoverTimerRef.current);
       }
       grabHoverTimerRef.current = window.setTimeout(() => {
         grabHoverTimerRef.current = null;
-        const currentMode = interactModeRef.current;
-        if (currentMode === "grab" || currentMode === "annotate") {
+        if (interactModeRef.current === "annotate") {
           onGrabHoverRef.current?.(grabPoint.x, grabPoint.y);
         }
       }, GRAB_HOVER_DEBOUNCE_MS);
+      return;
+    }
+    if (mode === "draw") {
       return;
     }
     if (!interactiveRef.current) {
@@ -845,6 +855,11 @@ export function BrowserCanvas({
       event.shiftKey &&
       event.key.toLowerCase() === "c"
     ) {
+      return;
+    }
+    // Page annotation / draw shortcuts and Escape belong to the overlay and
+    // the panel, never to the hosted page while an interaction mode is active.
+    if (interactModeRef.current) {
       return;
     }
     if (controlModeRef.current === "agent") {
@@ -963,44 +978,85 @@ export function BrowserCanvas({
     };
   })();
 
+  const rectToPercentBox = (
+    rect: BrowserGrabRect,
+  ): {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } => {
+    const fit = fitRef.current;
+    const frame = frameViewportRef.current;
+    const vpW =
+      frame.width > 0 ? frame.width : (emulatedViewport?.width ?? 1280);
+    const vpH =
+      frame.height > 0 ? frame.height : (emulatedViewport?.height ?? 720);
+    const container = viewportRef.current;
+    const clamp = (value: number) => Math.max(0, Math.min(100, value));
+    if (
+      fit.width > 0 &&
+      fit.height > 0 &&
+      container.cssW > 0 &&
+      container.cssH > 0
+    ) {
+      return {
+        left: clamp(
+          ((fit.offsetX + (rect.x / vpW) * fit.width) / container.cssW) * 100,
+        ),
+        top: clamp(
+          ((fit.offsetY + (rect.y / vpH) * fit.height) / container.cssH) * 100,
+        ),
+        width: clamp((((rect.width / vpW) * fit.width) / container.cssW) * 100),
+        height: clamp(
+          (((rect.height / vpH) * fit.height) / container.cssH) * 100,
+        ),
+      };
+    }
+    return {
+      left: clamp((rect.x / vpW) * 100),
+      top: clamp((rect.y / vpH) * 100),
+      width: clamp((rect.width / vpW) * 100),
+      height: clamp((rect.height / vpH) * 100),
+    };
+  };
+  const percentBoxStyle = (box: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }): CSSProperties => ({
+    left: `${box.left}%`,
+    top: `${box.top}%`,
+    width: `${box.width}%`,
+    height: `${box.height}%`,
+  });
+
   const grabHighlight =
-    (interactMode === "grab" || interactMode === "annotate") &&
+    interactMode === "annotate" &&
+    !annotationSelection &&
     grabHover?.found &&
     grabHover.rect
-      ? (() => {
-          const rect = grabHover.rect;
-          const fit = fitRef.current;
-          const frame = frameViewportRef.current;
-          const vpW =
-            frame.width > 0 ? frame.width : (emulatedViewport?.width ?? 1280);
-          const vpH =
-            frame.height > 0 ? frame.height : (emulatedViewport?.height ?? 720);
-          const container = viewportRef.current;
-          if (
-            fit.width > 0 &&
-            fit.height > 0 &&
-            container.cssW > 0 &&
-            container.cssH > 0
-          ) {
-            return {
-              left: `${((fit.offsetX + (rect.x / vpW) * fit.width) / container.cssW) * 100}%`,
-              top: `${((fit.offsetY + (rect.y / vpH) * fit.height) / container.cssH) * 100}%`,
-              width: `${(((rect.width / vpW) * fit.width) / container.cssW) * 100}%`,
-              height: `${(((rect.height / vpH) * fit.height) / container.cssH) * 100}%`,
-            };
-          }
-          return {
-            left: `${Math.max(0, Math.min(100, (rect.x / vpW) * 100))}%`,
-            top: `${Math.max(0, Math.min(100, (rect.y / vpH) * 100))}%`,
-            width: `${Math.max(0, Math.min(100, (rect.width / vpW) * 100))}%`,
-            height: `${Math.max(0, Math.min(100, (rect.height / vpH) * 100))}%`,
-          };
-        })()
+      ? percentBoxStyle(rectToPercentBox(grabHover.rect))
       : null;
-  const grabHoverLabel =
-    grabHover?.found && grabHover.rect
-      ? `${grabHover.tag_name ? `<${grabHover.tag_name}>` : t("element")}${grabHover.component_name ? ` ${grabHover.component_name}` : ""} · ${Math.round(grabHover.rect.width)}×${Math.round(grabHover.rect.height)}`
-      : "";
+
+  const selectionBoxStyle = annotationSelection
+    ? percentBoxStyle(rectToPercentBox(annotationSelection.payload.rect))
+    : null;
+  const selectionAnchorStyle = (() => {
+    if (!annotationSelection) {
+      return null;
+    }
+    const box = rectToPercentBox(annotationSelection.payload.rect);
+    const bottom = Math.min(100, box.top + box.height);
+    return {
+      left: `clamp(8px, ${box.left}%, calc(100% - 248px))`,
+      top:
+        annotationSelection.phase === "comment"
+          ? `clamp(8px, ${bottom}%, calc(100% - 196px))`
+          : `clamp(8px, ${bottom}%, calc(100% - 72px))`,
+    } satisfies CSSProperties;
+  })();
 
   return (
     <div
@@ -1027,7 +1083,7 @@ export function BrowserCanvas({
         }}
         onClick={(event) => {
           const mode = interactModeRef.current;
-          if (mode !== "grab" && mode !== "annotate") {
+          if (mode !== "annotate") {
             return;
           }
           if (aiPickPointerDownRef.current) {
@@ -1079,29 +1135,30 @@ export function BrowserCanvas({
         <div
           data-testid="browser-grab-hover-highlight"
           aria-hidden="true"
-          className="pointer-events-none absolute z-20 rounded-sm border-2 border-blue-500 bg-blue-500/10 shadow-[0_0_0_1px_rgba(255,255,255,0.6)]"
+          className="pointer-events-none absolute z-20 rounded-sm border-2 border-blue-500 bg-blue-500/15"
           style={grabHighlight}
-        >
-          <span
-            data-testid="browser-grab-hover-label"
-            className="absolute bottom-full left-0 mb-1 inline-flex max-w-64 items-center truncate rounded-sm bg-blue-600 px-1.5 py-0.5 font-mono text-[10px] leading-tight text-white shadow-md"
-          >
-            {grabHoverLabel}
-          </span>
-        </div>
+        />
       ) : null}
 
-      {interactMode === "grab" || interactMode === "annotate" ? (
-        <BrowserAnnotateOverlay
-          mode={interactMode}
+      {interactMode !== "draw" &&
+      (interactMode === "annotate" ||
+        annotations.length > 0 ||
+        annotationSelection) ? (
+        <BrowserPageAnnotationOverlay
           annotations={annotations}
-          selectedAnnotationId={selectedAnnotationId}
-          threadId={threadId}
-          onSelectAnnotation={onSelectAnnotation}
-          onUpdateAnnotation={onUpdateAnnotation}
+          selection={annotationSelection}
+          selectionBoxStyle={selectionBoxStyle}
+          selectionAnchorStyle={selectionAnchorStyle}
+          onComment={onPageAnnotationComment}
+          onCancelComment={onPageAnnotationCancelComment}
+          onSaveComment={onPageAnnotationSaveComment}
+          onAddToChat={onPageAnnotationAddToChat}
+          onDismiss={onPageAnnotationDismiss}
+          onExit={onExitInteractMode}
           onDeleteAnnotation={onDeleteAnnotation}
-          onAnnotationsSent={onAnnotationsSent}
-          onExit={onExitInteractMode ?? noop}
+          active={interactMode === "annotate"}
+          canAddToChat={canAddPageAnnotationToChat}
+          busy={pageAnnotationBusy}
         />
       ) : null}
 
