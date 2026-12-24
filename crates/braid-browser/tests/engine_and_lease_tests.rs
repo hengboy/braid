@@ -1079,7 +1079,7 @@ async fn chromium_engine_args_and_error_paths_are_safe() {
     assert!(
         headless
             .iter()
-            .any(|arg| arg == "--force-device-scale-factor=2")
+            .any(|arg| arg == "--force-device-scale-factor=3")
     );
     assert!(!headless.iter().any(|arg| arg == "--app"));
 

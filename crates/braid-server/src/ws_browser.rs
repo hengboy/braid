@@ -35,9 +35,9 @@ const DEFAULT_SCREENCAST_HEIGHT: u32 = 800;
 /// Default screencast frame rate when the client does not request one.
 const DEFAULT_SCREENCAST_FPS: u32 = 15;
 /// Maximum accepted screencast width.
-const MAX_SCREENCAST_WIDTH: u32 = 3840;
+const MAX_SCREENCAST_WIDTH: u32 = 7680;
 /// Maximum accepted screencast height.
-const MAX_SCREENCAST_HEIGHT: u32 = 2160;
+const MAX_SCREENCAST_HEIGHT: u32 = 4320;
 
 pub(crate) async fn handler(
     mut ws: WebSocketUpgrade,
@@ -389,7 +389,7 @@ async fn handle_client_text(
                 max_width: width,
                 max_height: height,
                 max_fps: max_fps.unwrap_or(DEFAULT_SCREENCAST_FPS).clamp(1, 30),
-                dpr_x100: dpr_x100.unwrap_or(100).clamp(100, 400),
+                dpr_x100: dpr_x100.unwrap_or(100).clamp(100, 300),
                 ..ScreencastConfig::default()
             };
             // Frames can start arriving before `start_screencast` resolves, so opt in first and

@@ -11,7 +11,6 @@ import type {
   AttachmentInfo,
   BrowserApproval,
   BrowserDownload,
-  BrowserGrabHoverResponse,
   BrowserGrabPayload,
   BrowserLeaseResponse,
   BrowserLocalServerEntry,
@@ -61,6 +60,10 @@ import {
 } from "./annotate/annotations/annotation-model";
 import type { BrowserPageAnnotationSelection } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 import { attachGrabPayloadToComposer } from "./annotate/grab/grab-context";
+import {
+  type BrowserGrabHoverStore,
+  createBrowserGrabHoverStore,
+} from "./annotate/grab/grab-hover-store";
 import {
   BrowserApprovalCard,
   type BrowserApprovalDecision,
@@ -344,9 +347,6 @@ export function BrowserPanel({
   const [interactMode, setInteractModeState] = useState<BrowserAiMode | null>(
     null,
   );
-  const [grabHover, setGrabHover] = useState<BrowserGrabHoverResponse | null>(
-    null,
-  );
   const [annotationSelection, setAnnotationSelection] =
     useState<BrowserPageAnnotationSelection | null>(null);
   const [annotations, setAnnotations] = useState<BrowserAnnotation[]>([]);
@@ -408,7 +408,21 @@ export function BrowserPanel({
   );
   const annotationsRef = useRef<BrowserAnnotation[]>([]);
   const canvasViewportRef = useRef({ width: 1280, height: 720 });
+  const grabHoverStoreRef = useRef<BrowserGrabHoverStore | null>(null);
+  if (!grabHoverStoreRef.current) {
+    grabHoverStoreRef.current = createBrowserGrabHoverStore();
+  }
+  const grabHoverStore = grabHoverStoreRef.current;
   const grabHoverSeqRef = useRef(0);
+  const grabHoverInFlightRef = useRef(false);
+  const grabHoverPendingRef = useRef<{
+    x: number;
+    y: number;
+    sessionId: string;
+    sequence: number;
+  } | null>(null);
+  const browserRef = useRef(browser);
+  const effectiveSessionIdRef = useRef<string | null>(null);
   const selectionScreenshotSeqRef = useRef(0);
   const selectionScreenshotRequestRef = useRef<Promise<Blob> | null>(null);
   const selectionScreenshotBlobRef = useRef<Blob | null>(null);
@@ -424,6 +438,7 @@ export function BrowserPanel({
   interactModeRef.current = interactMode;
   annotationSelectionRef.current = annotationSelection;
   annotationsRef.current = annotations;
+  browserRef.current = browser;
 
   const pendingOpenRequest =
     openUrlRequest && !consumedRequestIdsRef.current.has(openUrlRequest.id)
@@ -814,6 +829,7 @@ export function BrowserPanel({
           visibleSessions[0] ??
           null)));
   const effectiveSessionId = activeSession?.session_id ?? null;
+  effectiveSessionIdRef.current = effectiveSessionId;
   const targetThreadId = threadId ?? activeSession?.thread_id ?? null;
   const activePageUrl = activeSession?.url ?? "";
 
@@ -861,6 +877,12 @@ export function BrowserPanel({
     annotationSelectionRef.current = null;
     setAnnotationSelection(null);
   }, [activePageUrl]);
+
+  useEffect(() => {
+    grabHoverSeqRef.current += 1;
+    grabHoverPendingRef.current = null;
+    grabHoverStore.clear();
+  }, [activePageUrl, effectiveSessionId, grabHoverStore]);
 
   const activeTitleRaw = activeSession?.title?.trim() ?? "";
   const activeSessionTitle =
@@ -2188,7 +2210,8 @@ export function BrowserPanel({
     annotationSelectionRef.current = null;
     setAnnotationSelection(null);
     grabHoverSeqRef.current += 1;
-    setGrabHover(null);
+    grabHoverPendingRef.current = null;
+    grabHoverStore.clear();
   };
 
   const activateInteractMode = (mode: BrowserAiMode | null) => {
@@ -2240,7 +2263,7 @@ export function BrowserPanel({
       });
   };
 
-  const handleGrabHover = async (x: number, y: number) => {
+  const handleGrabHover = (x: number, y: number) => {
     const sessionId = effectiveSessionId;
     if (
       !browser ||
@@ -2252,23 +2275,64 @@ export function BrowserPanel({
       return;
     }
     const sequence = ++grabHoverSeqRef.current;
-    try {
-      const response = await browser.grabHover(sessionId, { x, y });
-      if (sequence !== grabHoverSeqRef.current) {
-        return;
-      }
-      if (
-        interactModeRef.current !== "annotate" ||
-        annotationSelectionRef.current !== null
-      ) {
-        return;
-      }
-      setGrabHover(response.found ? response : null);
-    } catch {
-      if (sequence === grabHoverSeqRef.current) {
-        setGrabHover(null);
-      }
+    if (grabHoverInFlightRef.current) {
+      grabHoverPendingRef.current = { x, y, sessionId, sequence };
+      return;
     }
+    grabHoverInFlightRef.current = true;
+    const run = async (first: {
+      x: number;
+      y: number;
+      sessionId: string;
+      sequence: number;
+    }) => {
+      let current: {
+        x: number;
+        y: number;
+        sessionId: string;
+        sequence: number;
+      } | null = first;
+      try {
+        while (current) {
+          const point = current;
+          try {
+            const activeClient = browserRef.current;
+            if (activeClient && typeof activeClient.grabHover === "function") {
+              const response = await activeClient.grabHover(point.sessionId, {
+                x: point.x,
+                y: point.y,
+              });
+              if (
+                point.sequence === grabHoverSeqRef.current &&
+                point.sessionId === effectiveSessionIdRef.current &&
+                interactModeRef.current === "annotate" &&
+                annotationSelectionRef.current === null
+              ) {
+                grabHoverStore.set(response.found ? response : null);
+              }
+            }
+          } catch {
+            if (
+              point.sequence === grabHoverSeqRef.current &&
+              point.sessionId === effectiveSessionIdRef.current
+            ) {
+              grabHoverStore.clear();
+            }
+          }
+          current = grabHoverPendingRef.current;
+          grabHoverPendingRef.current = null;
+        }
+      } finally {
+        grabHoverInFlightRef.current = false;
+      }
+    };
+    void run({ x, y, sessionId, sequence });
+  };
+
+  const handleGrabHoverLeave = () => {
+    grabHoverSeqRef.current += 1;
+    grabHoverPendingRef.current = null;
+    grabHoverStore.clear();
   };
 
   const handleGrabPick = async (x: number, y: number) => {
@@ -2293,7 +2357,8 @@ export function BrowserPanel({
       if (mountedRef.current) {
         setInspectedElement(response.payload);
         grabHoverSeqRef.current += 1;
-        setGrabHover(null);
+        grabHoverPendingRef.current = null;
+        grabHoverStore.clear();
         const selection: BrowserPageAnnotationSelection = {
           payload: response.payload,
           phase: "actions",
@@ -3276,8 +3341,9 @@ export function BrowserPanel({
                 visible={visible}
                 error={null}
                 interactMode={interactMode}
-                grabHover={grabHover}
-                onGrabHover={(x, y) => void handleGrabHover(x, y)}
+                grabHoverStore={grabHoverStore}
+                onGrabHover={(x, y) => handleGrabHover(x, y)}
+                onGrabHoverLeave={handleGrabHoverLeave}
                 onGrabPick={(x, y) => void handleGrabPick(x, y)}
                 onViewportSizeChange={(width, height) => {
                   canvasViewportRef.current = { width, height };

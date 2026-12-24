@@ -196,20 +196,29 @@ pub fn build_grab_hover_script(x: f64, y: f64) -> String {
         r#"(() => {{
             const x = {x};
             const y = {y};
-            {GRAB_COMMON_HELPERS_JS}
+            const deepElementFromPoint = (x, y) => {{
+                if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+                let el = document.elementFromPoint(x, y);
+                let depth = 0;
+                while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && depth < 32) {{
+                    const inner = el.shadowRoot.elementFromPoint(x, y);
+                    if (!inner || inner === el) break;
+                    el = inner;
+                    depth += 1;
+                }}
+                return el;
+            }};
+            const collapse = (value) => {{
+                if (typeof value !== 'string') return '';
+                return value.replace(/\s+/g, ' ').trim();
+            }};
             const el = deepElementFromPoint(x, y);
             if (!el) {{
                 return JSON.stringify({{ found: false }});
             }}
             const rect = el.getBoundingClientRect();
             const tagName = (el.tagName || '').toLowerCase();
-            const role = collapseWs(el.getAttribute && el.getAttribute('role')) || null;
-            const accessible = getAccessibleName(el);
-            const fallbackText = tagName !== 'input' && tagName !== 'textarea'
-                ? collapseWs(el.innerText || el.textContent).slice(0, 120)
-                : '';
-            const label = accessible || fallbackText || null;
-            const react = extractReactMeta(el);
+            const role = collapse(el.getAttribute && el.getAttribute('role')) || null;
             return JSON.stringify({{
                 found: true,
                 rect: {{
@@ -220,9 +229,6 @@ pub fn build_grab_hover_script(x: f64, y: f64) -> String {
                 }},
                 tag_name: tagName || null,
                 role,
-                label,
-                component_name: react.components[0] || null,
-                source_file: react.sourceFile || null,
             }});
         }})()"#
     )
@@ -867,9 +873,9 @@ mod tests {
     fn scripts_include_shadow_dom_react_fiber_and_16_computed_styles() {
         let hover = build_grab_hover_script(120.5, 240.0);
         assert!(hover.contains("shadowRoot"));
-        assert!(hover.contains("__reactFiber$"));
-        assert!(hover.contains("__reactInternalInstance$"));
-        assert!(hover.contains("_debugSource"));
+        assert!(!hover.contains("__reactFiber$"));
+        assert!(!hover.contains("__reactInternalInstance$"));
+        assert!(!hover.contains("_debugSource"));
 
         let element = build_grab_element_script(120.5, 240.0);
         assert!(element.contains("shadowRoot"));

@@ -181,7 +181,7 @@ impl Default for ScreencastConfig {
             max_height: 800,
             dpr_x100: 100,
             max_fps: 15,
-            quality: 80,
+            quality: 92,
         }
     }
 }

@@ -31,6 +31,7 @@ import {
   parseScreencastFrame,
   SCREENCAST_FRAME_FLAG_KEYFRAME,
   SCREENCAST_FRAME_FORMAT_JPEG,
+  SCREENCAST_FRAME_FORMAT_PNG,
   SCREENCAST_FRAME_HEADER_LEN,
 } from "../browser-client";
 import { HttpError } from "../http-client";
@@ -383,6 +384,28 @@ describe("parseScreencastFrame", () => {
       ) as ArrayBuffer,
     );
     expect(fromArrayBuffer?.seq).toBe(parsed?.seq);
+  });
+
+  it("decodes a PNG frame with the image/png mime", () => {
+    const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const encoded = encodeScreencastFrame(
+      {
+        version: 1,
+        flags: SCREENCAST_FRAME_FLAG_KEYFRAME,
+        seq: 9,
+        width: 640,
+        height: 480,
+        dprX100: 100,
+        format: SCREENCAST_FRAME_FORMAT_PNG,
+        payloadLen: payload.byteLength,
+      },
+      payload,
+    );
+    const parsed = parseScreencastFrame(encoded);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.format).toBe("png");
+    expect(parsed?.mime).toBe("image/png");
+    expect(Array.from(parsed?.payload ?? [])).toEqual(Array.from(payload));
   });
 
   it("rejects short buffers, bad magic, bad version and payload-length mismatch", () => {

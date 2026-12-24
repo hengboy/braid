@@ -25,8 +25,9 @@ use braid_protocol::browser::{
     BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
     BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSnapshotRequest,
     BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_HEADER_LEN,
-    SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION, ScreencastFrameHeader,
+    SCREENCAST_FRAME_FLAG_KEYFRAME, SCREENCAST_FRAME_FORMAT_JPEG, SCREENCAST_FRAME_FORMAT_PNG,
+    SCREENCAST_FRAME_HEADER_LEN, SCREENCAST_FRAME_MAGIC, SCREENCAST_FRAME_VERSION,
+    ScreencastFrameHeader,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -160,6 +161,16 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
         }
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+/// Read the pixel dimensions from a PNG IHDR chunk, returning `None` for non-PNG bytes.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
 }
 
 /// Build a solid-color masked screenshot response together with its PNG bytes.
@@ -367,6 +378,8 @@ impl SessionRuntime {
 struct ScreencastState {
     config: ScreencastConfig,
     seq: u64,
+    capture_width: u32,
+    capture_height: u32,
 }
 
 struct SpaceRuntime {
@@ -621,9 +634,9 @@ impl ChromiumEngine {
         ];
         if display_mode == BrowserDisplayMode::Headless {
             args.push("--headless=new".to_owned());
-            // Headless Chrome's compositor defaults to 1x even under device emulation,
-            // so force a 2x surface to keep screencast frames crisp on HiDPI displays.
-            args.push("--force-device-scale-factor=2".to_owned());
+            // Headless Chrome's compositor defaults to 1x even under device emulation, so force a
+            // 3x surface that supports up to 3x DPR while emulation still requests the client DPR.
+            args.push("--force-device-scale-factor=3".to_owned());
         }
         args
     }
@@ -1273,11 +1286,39 @@ impl ChromiumEngine {
                         };
                         if let Some((session_id, session_url)) = our_session {
                             let sensitive = PolicyEngine::new().is_sensitive_host(&session_url);
+                            let device_width = metadata
+                                .get("deviceWidth")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            let device_height = metadata
+                                .get("deviceHeight")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
                             let screencast_state = {
                                 let mut guard = state.lock().await;
                                 guard.screencasts.get_mut(&session_id).map(|screencast| {
+                                    let width = if device_width > 0.0 {
+                                        (device_width * f64::from(screencast.config.dpr_x100)
+                                            / 100.0)
+                                            .round()
+                                            .clamp(1.0, f64::from(u32::MAX))
+                                            as u32
+                                    } else {
+                                        screencast.config.max_width.max(1)
+                                    };
+                                    let height = if device_height > 0.0 {
+                                        (device_height * f64::from(screencast.config.dpr_x100)
+                                            / 100.0)
+                                            .round()
+                                            .clamp(1.0, f64::from(u32::MAX))
+                                            as u32
+                                    } else {
+                                        screencast.config.max_height.max(1)
+                                    };
                                     screencast.seq = screencast.seq.saturating_add(1);
-                                    (screencast.config, screencast.seq)
+                                    screencast.capture_width = width;
+                                    screencast.capture_height = height;
+                                    (screencast.config, screencast.seq, width, height)
                                 })
                             };
                             // Sensitive pages never leak raw pixels into the frame broadcaster.
@@ -1286,33 +1327,9 @@ impl ChromiumEngine {
                             } else {
                                 base64_decode(encoded)
                             };
-                            if let Some((config, seq)) = screencast_state
+                            if let Some((config, seq, width, height)) = screencast_state
                                 && let Ok(payload) = payload
                             {
-                                let device_width = metadata
-                                    .get("deviceWidth")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0);
-                                let device_height = metadata
-                                    .get("deviceHeight")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0);
-                                let width = if device_width > 0.0 {
-                                    (device_width * f64::from(config.dpr_x100) / 100.0)
-                                        .round()
-                                        .clamp(1.0, f64::from(u32::MAX))
-                                        as u32
-                                } else {
-                                    config.max_width.max(1)
-                                };
-                                let height = if device_height > 0.0 {
-                                    (device_height * f64::from(config.dpr_x100) / 100.0)
-                                        .round()
-                                        .clamp(1.0, f64::from(u32::MAX))
-                                        as u32
-                                } else {
-                                    config.max_height.max(1)
-                                };
                                 let bytes = build_screencast_frame(
                                     seq,
                                     &config,
@@ -1334,6 +1351,116 @@ impl ChromiumEngine {
                                     header,
                                     bytes,
                                 }));
+
+                                // After the live JPEG frame settles, capture one lossless PNG
+                                // snapshot if no newer live frame arrived meanwhile.
+                                if !sensitive
+                                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                                {
+                                    let png_state = Arc::clone(&state);
+                                    let png_client = Arc::clone(&client);
+                                    let png_tx = screencast_tx.clone();
+                                    let png_session_id = session_id.clone();
+                                    let png_cdp_session = cdp_session.clone();
+                                    handle.spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(140)).await;
+                                        let still_active = {
+                                            let guard = png_state.lock().await;
+                                            let sensitive_now = guard
+                                                .sessions
+                                                .get(&png_session_id)
+                                                .is_some_and(|session| {
+                                                    PolicyEngine::new()
+                                                        .is_sensitive_host(&session.url)
+                                                });
+                                            !sensitive_now
+                                                && guard
+                                                    .screencasts
+                                                    .get(&png_session_id)
+                                                    .is_some_and(|screencast| screencast.seq == seq)
+                                        };
+                                        if !still_active {
+                                            return;
+                                        }
+                                        let Ok(result) = png_client
+                                            .send_command(
+                                                "Page.captureScreenshot",
+                                                build_screenshot_params(false, None),
+                                                Some(&png_cdp_session),
+                                            )
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        let Some(encoded) =
+                                            result.get("data").and_then(Value::as_str)
+                                        else {
+                                            return;
+                                        };
+                                        let Ok(png) = base64_decode(encoded) else {
+                                            return;
+                                        };
+                                        let png_dims = png_dimensions(&png);
+                                        let (header, bytes) = {
+                                            let mut guard = png_state.lock().await;
+                                            if guard.sessions.get(&png_session_id).is_some_and(
+                                                |session| {
+                                                    PolicyEngine::new()
+                                                        .is_sensitive_host(&session.url)
+                                                },
+                                            ) {
+                                                return;
+                                            }
+                                            let Some(screencast) =
+                                                guard.screencasts.get_mut(&png_session_id)
+                                            else {
+                                                return;
+                                            };
+                                            if screencast.seq != seq {
+                                                return;
+                                            }
+                                            let config = screencast.config;
+                                            let width = if screencast.capture_width > 0 {
+                                                screencast.capture_width
+                                            } else {
+                                                png_dims
+                                                    .map(|(width, _)| width)
+                                                    .unwrap_or(config.max_width.max(1))
+                                            };
+                                            let height = if screencast.capture_height > 0 {
+                                                screencast.capture_height
+                                            } else {
+                                                png_dims
+                                                    .map(|(_, height)| height)
+                                                    .unwrap_or(config.max_height.max(1))
+                                            };
+                                            screencast.seq = screencast.seq.saturating_add(1);
+                                            let png_seq = screencast.seq;
+                                            let bytes = build_screencast_frame(
+                                                png_seq,
+                                                &config,
+                                                width,
+                                                height,
+                                                SCREENCAST_FRAME_FORMAT_PNG,
+                                                &png,
+                                            );
+                                            let header = screencast_header(
+                                                png_seq,
+                                                &config,
+                                                width,
+                                                height,
+                                                SCREENCAST_FRAME_FORMAT_PNG,
+                                                png.len(),
+                                            );
+                                            (header, bytes)
+                                        };
+                                        let _ = png_tx.send(Arc::new(ScreencastFrame {
+                                            session_id: png_session_id,
+                                            header,
+                                            bytes,
+                                        }));
+                                    });
+                                }
                             }
                         }
                         let ack_client = Arc::clone(&client);
@@ -3753,9 +3880,15 @@ impl BrowserEngine for ChromiumEngine {
         let was_active = {
             let mut state = self.state.lock().await;
             let was_active = state.screencasts.contains_key(session_id);
-            state
-                .screencasts
-                .insert(session_id.to_owned(), ScreencastState { config, seq: 0 });
+            state.screencasts.insert(
+                session_id.to_owned(),
+                ScreencastState {
+                    config,
+                    seq: 0,
+                    capture_width: 0,
+                    capture_height: 0,
+                },
+            );
             was_active
         };
         if was_active {
@@ -5503,6 +5636,14 @@ mod input_and_action_helper_tests {
             let owned: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
             assert_eq!(cdp_key_modifiers(&owned), *expected, "input={input:?}");
         }
+    }
+
+    #[test]
+    fn png_dimensions_reads_ihdr_and_rejects_non_png() {
+        let png = solid_color_png(12, 7, [1, 2, 3]);
+        assert_eq!(png_dimensions(&png), Some((12, 7)));
+        assert_eq!(png_dimensions(b"not a png"), None);
+        assert_eq!(png_dimensions(&png[..16]), None);
     }
 
     #[test]

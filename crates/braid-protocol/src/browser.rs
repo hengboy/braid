@@ -846,6 +846,9 @@ pub const SCREENCAST_FRAME_FORMAT_JPEG: u8 = 1;
 /// Codec byte for WebP payloads.
 pub const SCREENCAST_FRAME_FORMAT_WEBP: u8 = 2;
 
+/// Codec byte for lossless PNG payloads.
+pub const SCREENCAST_FRAME_FORMAT_PNG: u8 = 3;
+
 /// Fixed byte length of [`ScreencastFrameHeader`].
 pub const SCREENCAST_FRAME_HEADER_LEN: usize = 29;
 

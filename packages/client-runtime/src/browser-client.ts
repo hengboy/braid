@@ -103,6 +103,7 @@ export const SCREENCAST_FRAME_VERSION = 1;
 export const SCREENCAST_FRAME_FLAG_KEYFRAME = 0x01;
 export const SCREENCAST_FRAME_FORMAT_JPEG = 1;
 export const SCREENCAST_FRAME_FORMAT_WEBP = 2;
+export const SCREENCAST_FRAME_FORMAT_PNG = 3;
 const SUBPROTOCOL = "braid.v1";
 
 /** Decoded fixed-size little-endian header of one screencast frame. */
@@ -126,7 +127,7 @@ export type ScreencastFrame = {
   /** Device pixel ratio scaled from the hundredths wire field. */
   dpr: number;
   keyframe: boolean;
-  format: "jpeg" | "webp" | "unknown";
+  format: "jpeg" | "png" | "webp" | "unknown";
   mime: string;
   payload: Uint8Array;
 };
@@ -189,6 +190,9 @@ export function parseScreencastFrame(
   } else if (formatCode === SCREENCAST_FRAME_FORMAT_WEBP) {
     format = "webp";
     mime = "image/webp";
+  } else if (formatCode === SCREENCAST_FRAME_FORMAT_PNG) {
+    format = "png";
+    mime = "image/png";
   }
   return {
     header: {

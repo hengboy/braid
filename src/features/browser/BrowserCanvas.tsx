@@ -6,7 +6,6 @@ import type {
 } from "@braid/client-runtime";
 import type {
   BrowserDownloadProgress,
-  BrowserGrabHoverResponse,
   BrowserGrabRect,
   BrowserRuntimeStatusResponse,
   BrowserSession,
@@ -33,6 +32,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -45,6 +45,7 @@ import {
   type BrowserPageAnnotationSelection,
 } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 import { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
+import type { BrowserGrabHoverStore } from "./annotate/grab/grab-hover-store";
 import type { BrowserAiMode, BrowserControlMode } from "./BrowserToolbar";
 import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
@@ -72,8 +73,9 @@ export type BrowserCanvasProps = {
   visible?: boolean;
   error?: string | null;
   interactMode?: BrowserAiMode | null;
-  grabHover?: BrowserGrabHoverResponse | null;
+  grabHoverStore?: BrowserGrabHoverStore | null;
   onGrabHover?: (x: number, y: number) => void;
+  onGrabHoverLeave?: () => void;
   onGrabPick?: (x: number, y: number) => void;
   onViewportSizeChange?: (width: number, height: number) => void;
   annotations?: readonly BrowserAnnotation[];
@@ -91,7 +93,7 @@ export type BrowserCanvasProps = {
   canAttachDrawToThread?: boolean;
 };
 
-const GRAB_HOVER_DEBOUNCE_MS = 60;
+const GRAB_HOVER_THROTTLE_MS = 33;
 const EMPTY_ANNOTATIONS: readonly BrowserAnnotation[] = [];
 const noop = () => {};
 
@@ -181,14 +183,78 @@ function progressPercent(
   return null;
 }
 
+function readDpr(): number {
+  if (
+    typeof window !== "undefined" &&
+    Number.isFinite(window.devicePixelRatio)
+  ) {
+    return Math.max(1, Math.min(3, window.devicePixelRatio));
+  }
+  return 1;
+}
+
+function nowMs(): number {
+  if (
+    typeof performance !== "undefined" &&
+    typeof performance.now === "function"
+  ) {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+function percentBoxStyle(box: {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}): CSSProperties {
+  return {
+    left: `${box.left}%`,
+    top: `${box.top}%`,
+    width: `${box.width}%`,
+    height: `${box.height}%`,
+  };
+}
+
+function BrowserGrabHoverHighlight({
+  store,
+  getGeometry,
+}: {
+  store: BrowserGrabHoverStore;
+  getGeometry: (rect: BrowserGrabRect) => CSSProperties | null;
+}) {
+  const snapshot = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  );
+  if (!snapshot?.found || !snapshot.rect) {
+    return null;
+  }
+  const geometry = getGeometry(snapshot.rect);
+  if (!geometry) {
+    return null;
+  }
+  return (
+    <div
+      data-testid="browser-grab-hover-highlight"
+      aria-hidden="true"
+      className="pointer-events-none absolute z-20 rounded-sm border-2 border-blue-500 bg-blue-500/15"
+      style={geometry}
+    />
+  );
+}
+
 /**
  * Screencast rendering surface.
  *
  * Backpressure is strict: a new frame overwrites any frame still waiting to
  * decode, offscreen `createImageBitmap` decoding runs outside React and the
- * finished bitmap draws on the next animation frame before closing. Canvas
- * backing pixels track CSS size times `devicePixelRatio`, and input events map
- * through the letterbox offset into page CSS coordinates.
+ * finished bitmap draws on the next animation frame before closing. The canvas
+ * is positioned at exact device pixels (native 1:1 CSS size unless fit-width
+ * or emulated viewport), and input events map through the letterbox offset
+ * into page CSS coordinates.
  */
 export function BrowserCanvas({
   stream,
@@ -211,8 +277,9 @@ export function BrowserCanvas({
   visible = true,
   error = null,
   interactMode = null,
-  grabHover = null,
+  grabHoverStore = null,
   onGrabHover,
+  onGrabHoverLeave,
   onGrabPick,
   onViewportSizeChange,
   annotations = EMPTY_ANNOTATIONS,
@@ -236,7 +303,10 @@ export function BrowserCanvas({
   streamRef.current = stream;
 
   const pendingFrameRef = useRef<ScreencastFrame | null>(null);
-  const decodedBitmapRef = useRef<ImageBitmap | null>(null);
+  const decodedBitmapRef = useRef<{
+    bitmap: ImageBitmap;
+    dpr: number;
+  } | null>(null);
   const decodingRef = useRef(false);
   const drawRafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -281,11 +351,15 @@ export function BrowserCanvas({
   interactModeRef.current = interactMode;
   const onGrabHoverRef = useRef(onGrabHover);
   onGrabHoverRef.current = onGrabHover;
+  const onGrabHoverLeaveRef = useRef(onGrabHoverLeave);
+  onGrabHoverLeaveRef.current = onGrabHoverLeave;
   const onGrabPickRef = useRef(onGrabPick);
   onGrabPickRef.current = onGrabPick;
   const onViewportSizeChangeRef = useRef(onViewportSizeChange);
   onViewportSizeChangeRef.current = onViewportSizeChange;
   const grabHoverTimerRef = useRef<number | null>(null);
+  const pendingGrabPointRef = useRef<{ x: number; y: number } | null>(null);
+  const lastGrabHoverAtRef = useRef(Number.NEGATIVE_INFINITY);
   const aiPickPointerDownRef = useRef(false);
   const hasPaintedFrameRef = useRef(false);
 
@@ -336,44 +410,118 @@ export function BrowserCanvas({
     return true;
   }, []);
 
-  const drawBitmap = useCallback((bitmap: ImageBitmap) => {
+  const cancelGrabHover = useCallback(() => {
+    pendingGrabPointRef.current = null;
+    lastGrabHoverAtRef.current = Number.NEGATIVE_INFINITY;
+    if (grabHoverTimerRef.current !== null) {
+      window.clearTimeout(grabHoverTimerRef.current);
+      grabHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const drawBitmap = useCallback((bitmap: ImageBitmap, frameDpr: number) => {
     const canvas = canvasRef.current;
-    if (!canvas) {
+    const container = containerRef.current;
+    if (!canvas || !container) {
       return;
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       return;
     }
-    const { cssW, cssH, dpr } = viewportRef.current;
-    if (cssW <= 0 || cssH <= 0 || bitmap.width <= 0 || bitmap.height <= 0) {
+    if (bitmap.width <= 0 || bitmap.height <= 0) {
       return;
     }
-    const aspect = bitmap.width / bitmap.height;
-    let drawW = cssW;
-    let drawH = cssW / aspect;
-    if (!fitWidthRef.current && drawH > cssH) {
-      drawH = cssH;
-      drawW = cssH * aspect;
+    const containerRect = container.getBoundingClientRect();
+    if (containerRect.width <= 0 || containerRect.height <= 0) {
+      return;
     }
-    const offsetX = fitWidthRef.current ? 0 : (cssW - drawW) / 2;
-    const offsetY =
-      fitWidthRef.current && drawH > cssH ? 0 : (cssH - drawH) / 2;
+    const dpr = readDpr();
+    const layoutDpr =
+      Number.isFinite(frameDpr) && frameDpr > 0
+        ? Math.max(1, Math.min(3, frameDpr))
+        : dpr;
+    const nativeW = bitmap.width / layoutDpr;
+    const nativeH = bitmap.height / layoutDpr;
+    const fit = fitWidthRef.current;
+    const emulated = emulatedViewportRef.current;
+    let displayW: number;
+    let displayH: number;
+    let offsetX: number;
+    let offsetY: number;
+    if (fit) {
+      displayW = containerRect.width;
+      displayH = nativeH * (displayW / nativeW);
+      offsetX = 0;
+      offsetY =
+        displayH > containerRect.height
+          ? 0
+          : (containerRect.height - displayH) / 2;
+    } else if (emulated) {
+      const scale = Math.min(
+        containerRect.width / nativeW,
+        containerRect.height / nativeH,
+      );
+      displayW = nativeW * scale;
+      displayH = nativeH * scale;
+      offsetX = (containerRect.width - displayW) / 2;
+      offsetY = (containerRect.height - displayH) / 2;
+    } else {
+      displayW = nativeW;
+      displayH = nativeH;
+      offsetX = (containerRect.width - displayW) / 2;
+      offsetY = (containerRect.height - displayH) / 2;
+    }
+    const backingW = Math.max(1, Math.round(displayW * dpr));
+    const backingH = Math.max(1, Math.round(displayH * dpr));
+    const alignedOffsetX =
+      offsetX +
+      (Math.round((containerRect.left + offsetX) * dpr) -
+        (containerRect.left + offsetX) * dpr) /
+        dpr;
+    const alignedOffsetY =
+      offsetY +
+      (Math.round((containerRect.top + offsetY) * dpr) -
+        (containerRect.top + offsetY) * dpr) /
+        dpr;
+    const cssWidth = backingW / dpr;
+    const cssHeight = backingH / dpr;
     const previousFit = fitRef.current;
-    fitRef.current = { offsetX, offsetY, width: drawW, height: drawH };
+    fitRef.current = {
+      offsetX: alignedOffsetX,
+      offsetY: alignedOffsetY,
+      width: cssWidth,
+      height: cssHeight,
+    };
     if (
-      previousFit.offsetX !== offsetX ||
-      previousFit.offsetY !== offsetY ||
-      previousFit.width !== drawW ||
-      previousFit.height !== drawH
+      previousFit.offsetX !== alignedOffsetX ||
+      previousFit.offsetY !== alignedOffsetY ||
+      previousFit.width !== cssWidth ||
+      previousFit.height !== cssHeight
     ) {
       setFitVersion((version) => version + 1);
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, cssW, cssH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap, offsetX, offsetY, drawW, drawH);
+    if (canvas.width !== backingW) {
+      canvas.width = backingW;
+    }
+    if (canvas.height !== backingH) {
+      canvas.height = backingH;
+    }
+    canvas.style.position = "absolute";
+    canvas.style.left = `${alignedOffsetX}px`;
+    canvas.style.top = `${alignedOffsetY}px`;
+    canvas.style.width = `${cssWidth}px`;
+    canvas.style.height = `${cssHeight}px`;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, backingW, backingH);
+    if (bitmap.width === backingW && bitmap.height === backingH) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitmap, 0, 0);
+    } else {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(bitmap, 0, 0, backingW, backingH);
+    }
     hasPaintedFrameRef.current = true;
   }, []);
 
@@ -411,7 +559,7 @@ export function BrowserCanvas({
           pumpDecode();
           return;
         }
-        decodedBitmapRef.current = bitmap;
+        decodedBitmapRef.current = { bitmap, dpr: frame.dpr };
         drawRafRef.current = scheduleAnimationFrame(() => {
           drawRafRef.current = null;
           const current = decodedBitmapRef.current;
@@ -420,9 +568,9 @@ export function BrowserCanvas({
             return;
           }
           if (mountedRef.current) {
-            drawBitmap(current);
+            drawBitmap(current.bitmap, current.dpr);
           }
-          current.close();
+          current.bitmap.close();
           pumpDecode();
         });
       })
@@ -457,7 +605,7 @@ export function BrowserCanvas({
         drawRafRef.current = null;
       }
       if (decodedBitmapRef.current) {
-        decodedBitmapRef.current.close();
+        decodedBitmapRef.current.bitmap.close();
         decodedBitmapRef.current = null;
       }
     };
@@ -470,15 +618,15 @@ export function BrowserCanvas({
     return stream.subscribe({ onFrame: handleFrame });
   }, [handleFrame, live, stream]);
 
-  // Size the backing store to CSS pixels * devicePixelRatio and notify the
-  // host with debounced ResizeObserver updates.
+  // Track the container CSS size * devicePixelRatio and notify the host with
+  // debounced ResizeObserver updates. The canvas backing store is managed by
+  // drawBitmap from the live frame and container rect.
   useEffect(() => {
     if (!live) {
       return;
     }
     const container = containerRef.current;
-    const canvas = canvasRef.current;
-    if (!container || !canvas) {
+    if (!container) {
       return;
     }
     let debounceTimer: number | null = null;
@@ -513,16 +661,12 @@ export function BrowserCanvas({
 
     const syncSize = (force = false) => {
       const rect = container.getBoundingClientRect();
-      const cssW = Math.floor(rect.width);
+      const cssW = Math.max(1, Math.floor(rect.width));
       const cssH = Math.floor(rect.height);
-      if (cssW <= 0 || cssH <= 0) {
+      if (cssH <= 0) {
         return;
       }
-      const dpr =
-        typeof window !== "undefined" &&
-        Number.isFinite(window.devicePixelRatio)
-          ? Math.max(1, window.devicePixelRatio)
-          : 1;
+      const dpr = readDpr();
       const previous = viewportRef.current;
       if (
         previous.cssW !== cssW ||
@@ -530,8 +674,6 @@ export function BrowserCanvas({
         previous.dpr !== dpr
       ) {
         viewportRef.current = { cssW, cssH, dpr };
-        canvas.width = Math.round(cssW * dpr);
-        canvas.height = Math.round(cssH * dpr);
       }
       notifyHost(force);
     };
@@ -550,13 +692,13 @@ export function BrowserCanvas({
     let resolutionQuery: MediaQueryList | null = null;
     function watchResolution() {
       resolutionQuery?.removeEventListener("change", onResolutionChange);
-      const currentDpr =
+      const rawDpr =
         typeof window !== "undefined" &&
         Number.isFinite(window.devicePixelRatio)
           ? Math.max(1, window.devicePixelRatio)
           : 1;
       if (typeof window.matchMedia === "function") {
-        resolutionQuery = window.matchMedia(`(resolution: ${currentDpr}dppx)`);
+        resolutionQuery = window.matchMedia(`(resolution: ${rawDpr}dppx)`);
         resolutionQuery.addEventListener?.("change", onResolutionChange);
       }
     }
@@ -647,6 +789,7 @@ export function BrowserCanvas({
       if (scrollRafRef.current !== null) {
         cancelAnimationFrameHandle(scrollRafRef.current);
       }
+      pendingGrabPointRef.current = null;
       if (grabHoverTimerRef.current !== null) {
         window.clearTimeout(grabHoverTimerRef.current);
         grabHoverTimerRef.current = null;
@@ -654,13 +797,19 @@ export function BrowserCanvas({
     };
   }, []);
 
+  useEffect(() => {
+    if (interactMode !== "annotate") {
+      cancelGrabHover();
+    }
+  }, [interactMode, cancelGrabHover]);
+
   const toPagePoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
-      const canvas = canvasRef.current;
-      if (!canvas) {
+      const container = containerRef.current;
+      if (!container) {
         return null;
       }
-      const rect = canvas.getBoundingClientRect();
+      const rect = container.getBoundingClientRect();
       const fit = fitRef.current;
       if (fit.width <= 0 || fit.height <= 0) {
         return null;
@@ -686,8 +835,8 @@ export function BrowserCanvas({
       if (mapped) {
         return mapped;
       }
-      const canvas = canvasRef.current;
-      const rect = canvas?.getBoundingClientRect();
+      const container = containerRef.current;
+      const rect = container?.getBoundingClientRect();
       const frameViewport = frameViewportRef.current;
       const fallbackWidth =
         frameViewport.width > 0
@@ -732,6 +881,7 @@ export function BrowserCanvas({
     if (interactModeRef.current) {
       if (interactModeRef.current === "annotate" && event.button === 0) {
         event.preventDefault();
+        cancelGrabHover();
         aiPickPointerDownRef.current = true;
         const grabPoint = toGrabPoint(event.clientX, event.clientY);
         onGrabPickRef.current?.(grabPoint.x, grabPoint.y);
@@ -768,15 +918,31 @@ export function BrowserCanvas({
     const mode = interactModeRef.current;
     if (mode === "annotate") {
       const grabPoint = toGrabPoint(event.clientX, event.clientY);
+      pendingGrabPointRef.current = grabPoint;
       if (grabHoverTimerRef.current !== null) {
-        window.clearTimeout(grabHoverTimerRef.current);
+        return;
       }
-      grabHoverTimerRef.current = window.setTimeout(() => {
-        grabHoverTimerRef.current = null;
-        if (interactModeRef.current === "annotate") {
-          onGrabHoverRef.current?.(grabPoint.x, grabPoint.y);
-        }
-      }, GRAB_HOVER_DEBOUNCE_MS);
+      const now = nowMs();
+      const elapsed = now - lastGrabHoverAtRef.current;
+      if (elapsed >= GRAB_HOVER_THROTTLE_MS) {
+        lastGrabHoverAtRef.current = now;
+        pendingGrabPointRef.current = null;
+        onGrabHoverRef.current?.(grabPoint.x, grabPoint.y);
+      } else {
+        grabHoverTimerRef.current = window.setTimeout(() => {
+          grabHoverTimerRef.current = null;
+          if (interactModeRef.current !== "annotate") {
+            return;
+          }
+          const latest = pendingGrabPointRef.current;
+          pendingGrabPointRef.current = null;
+          if (!latest) {
+            return;
+          }
+          lastGrabHoverAtRef.current = nowMs();
+          onGrabHoverRef.current?.(latest.x, latest.y);
+        }, GRAB_HOVER_THROTTLE_MS - elapsed);
+      }
       return;
     }
     if (mode === "draw") {
@@ -978,67 +1144,57 @@ export function BrowserCanvas({
     };
   })();
 
-  const rectToPercentBox = (
-    rect: BrowserGrabRect,
-  ): {
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  } => {
-    const fit = fitRef.current;
-    const frame = frameViewportRef.current;
-    const vpW =
-      frame.width > 0 ? frame.width : (emulatedViewport?.width ?? 1280);
-    const vpH =
-      frame.height > 0 ? frame.height : (emulatedViewport?.height ?? 720);
-    const container = viewportRef.current;
-    const clamp = (value: number) => Math.max(0, Math.min(100, value));
-    if (
-      fit.width > 0 &&
-      fit.height > 0 &&
-      container.cssW > 0 &&
-      container.cssH > 0
-    ) {
+  const rectToPercentBox = useCallback(
+    (
+      rect: BrowserGrabRect,
+    ): {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    } => {
+      const fit = fitRef.current;
+      const frame = frameViewportRef.current;
+      const emulated = emulatedViewportRef.current;
+      const vpW = frame.width > 0 ? frame.width : (emulated?.width ?? 1280);
+      const vpH = frame.height > 0 ? frame.height : (emulated?.height ?? 720);
+      const viewport = viewportRef.current;
+      const containerRect = containerRef.current?.getBoundingClientRect();
+      const boxW =
+        containerRect && containerRect.width > 0
+          ? containerRect.width
+          : viewport.cssW;
+      const boxH =
+        containerRect && containerRect.height > 0
+          ? containerRect.height
+          : viewport.cssH;
+      const clamp = (value: number) => Math.max(0, Math.min(100, value));
+      if (fit.width > 0 && fit.height > 0 && boxW > 0 && boxH > 0) {
+        return {
+          left: clamp(
+            ((fit.offsetX + (rect.x / vpW) * fit.width) / boxW) * 100,
+          ),
+          top: clamp(
+            ((fit.offsetY + (rect.y / vpH) * fit.height) / boxH) * 100,
+          ),
+          width: clamp((((rect.width / vpW) * fit.width) / boxW) * 100),
+          height: clamp((((rect.height / vpH) * fit.height) / boxH) * 100),
+        };
+      }
       return {
-        left: clamp(
-          ((fit.offsetX + (rect.x / vpW) * fit.width) / container.cssW) * 100,
-        ),
-        top: clamp(
-          ((fit.offsetY + (rect.y / vpH) * fit.height) / container.cssH) * 100,
-        ),
-        width: clamp((((rect.width / vpW) * fit.width) / container.cssW) * 100),
-        height: clamp(
-          (((rect.height / vpH) * fit.height) / container.cssH) * 100,
-        ),
+        left: clamp((rect.x / vpW) * 100),
+        top: clamp((rect.y / vpH) * 100),
+        width: clamp((rect.width / vpW) * 100),
+        height: clamp((rect.height / vpH) * 100),
       };
-    }
-    return {
-      left: clamp((rect.x / vpW) * 100),
-      top: clamp((rect.y / vpH) * 100),
-      width: clamp((rect.width / vpW) * 100),
-      height: clamp((rect.height / vpH) * 100),
-    };
-  };
-  const percentBoxStyle = (box: {
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  }): CSSProperties => ({
-    left: `${box.left}%`,
-    top: `${box.top}%`,
-    width: `${box.width}%`,
-    height: `${box.height}%`,
-  });
-
-  const grabHighlight =
-    interactMode === "annotate" &&
-    !annotationSelection &&
-    grabHover?.found &&
-    grabHover.rect
-      ? percentBoxStyle(rectToPercentBox(grabHover.rect))
-      : null;
+    },
+    [],
+  );
+  const getGrabHoverGeometry = useCallback(
+    (rect: BrowserGrabRect): CSSProperties | null =>
+      percentBoxStyle(rectToPercentBox(rect)),
+    [rectToPercentBox],
+  );
 
   const selectionBoxStyle = annotationSelection
     ? percentBoxStyle(rectToPercentBox(annotationSelection.payload.rect))
@@ -1070,15 +1226,19 @@ export function BrowserCanvas({
         aria-label="Browser viewport"
         tabIndex={0}
         className={cn(
-          "block h-full w-full cursor-default bg-black/95 outline-none select-none",
+          "absolute block bg-black/95 outline-none select-none",
+          interactMode === "annotate" || interactMode === "draw"
+            ? "cursor-crosshair"
+            : "cursor-default",
         )}
+        style={{ position: "absolute" }}
         onPointerDown={handlePointerDown}
         onMouseDown={handleMouseDown}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => {
-          if (grabHoverTimerRef.current !== null) {
-            window.clearTimeout(grabHoverTimerRef.current);
-            grabHoverTimerRef.current = null;
+          cancelGrabHover();
+          if (interactModeRef.current === "annotate") {
+            onGrabHoverLeaveRef.current?.();
           }
         }}
         onClick={(event) => {
@@ -1131,12 +1291,10 @@ export function BrowserCanvas({
         }}
       />
 
-      {grabHighlight ? (
-        <div
-          data-testid="browser-grab-hover-highlight"
-          aria-hidden="true"
-          className="pointer-events-none absolute z-20 rounded-sm border-2 border-blue-500 bg-blue-500/15"
-          style={grabHighlight}
+      {grabHoverStore ? (
+        <BrowserGrabHoverHighlight
+          store={grabHoverStore}
+          getGeometry={getGrabHoverGeometry}
         />
       ) : null}
 
