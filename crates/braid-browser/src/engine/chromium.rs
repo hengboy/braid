@@ -4191,9 +4191,24 @@ impl BrowserEngine for ChromiumEngine {
                 )
                 .await;
         }
+        // Chromium only emits Page.screencastFrame events for the foreground
+        // target in a space, so switching back to a background session would
+        // otherwise leave its canvas black until the page repaints.
+        let _ = space
+            .client
+            .send_command(
+                "Target.activateTarget",
+                json!({ "targetId": session.target_id }),
+                None,
+            )
+            .await;
         // The emulated viewport is owned by `set_viewport`/`resize` so starting a
         // screencast never clobbers a preset's viewport or mobile emulation.
-        let every_nth_frame = (60 / config.max_fps).max(1);
+        // Request every frame: Chrome's `everyNthFrame` drops isolated static
+        // repaints, including the first frame after startScreencast, leaving a
+        // freshly visible canvas black. The WebSocket watch channel and canvas
+        // decoder already coalesce stale frames under backpressure.
+        let every_nth_frame = 1;
         let result = space
             .client
             .send_command(

@@ -308,6 +308,8 @@ export function BrowserCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<BrowserSessionStream | null>(stream);
   streamRef.current = stream;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
 
   const pendingFrameRef = useRef<ScreencastFrame | null>(null);
   const decodedBitmapRef = useRef<{
@@ -639,6 +641,9 @@ export function BrowserCanvas({
     let debounceTimer: number | null = null;
 
     const notifyHost = (force = false) => {
+      if (!visibleRef.current) {
+        return;
+      }
       const currentStream = streamRef.current;
       const { cssW, cssH, dpr } = viewportRef.current;
       if (!currentStream || cssW <= 0 || cssH <= 0) {
