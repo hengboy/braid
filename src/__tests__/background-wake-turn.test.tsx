@@ -40,16 +40,19 @@ function makeTurn(overrides: Partial<Turn> = {}): Turn {
 }
 
 describe("background wake turn", () => {
-  it("renders a system wake notice instead of a user bubble", () => {
+  it("renders an implicit continuation without a prompt or wake notice", () => {
     const { container } = render(<VirtualTimeline turns={[makeTurn()]} />);
-    const notice = container.querySelector('[data-background-wake="true"]');
-    expect(notice).not.toBeNull();
-    expect(notice?.textContent).toContain(
+    expect(container.querySelector('[data-background-wake="true"]')).toBeNull();
+    expect(
+      container.querySelector('[data-prompt-turn-id="turn-wake"]'),
+    ).toBeNull();
+    expect(container.textContent).toContain("wake answer");
+    expect(container.textContent).not.toContain(
+      "Background task completed. Continuing automatically.",
+    );
+    expect(container.textContent).not.toContain(
       "Background task completed · continued automatically",
     );
-    expect(
-      container.querySelector('[data-prompt-turn-id="turn-wake"]')?.textContent,
-    ).not.toContain("Background task completed. Continuing automatically.");
   });
 
   it("renders a system notice for a host-directed service failure wake", () => {

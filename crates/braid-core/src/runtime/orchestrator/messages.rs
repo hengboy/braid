@@ -221,13 +221,74 @@ struct FirstMessageBranchPlan {
 }
 
 impl Actor {
-    /// Commit and dispatch the oldest ordinary queued turn of an idle, unheld thread.
+    /// Commit and dispatch the oldest pending provider wake or ordinary queued turn of an idle,
+    /// unheld thread.
     pub(super) async fn drain_idle_thread_queue(&self, thread_id: &str) -> Result<bool, CoreError> {
         if self.reservation_held(&Self::thread_operation_key(thread_id)) {
             return Ok(false);
         }
         let now = crate::now_ms();
         let mut transaction = self.storage.begin_write().await?;
+        if self.has_pending_provider_wake_for_thread(thread_id) {
+            let thread = load_thread(&mut transaction, thread_id).await?;
+            let workspace = match thread.as_ref() {
+                Some(thread) => load_workspace(&mut transaction, &thread.workspace_id).await?,
+                None => None,
+            };
+            let ready = thread.as_ref().is_some_and(|thread| {
+                thread.archived_at.is_none()
+                    && !thread.queue_held
+                    && thread.status == ThreadStatus::Idle
+            }) && workspace.as_ref().is_some_and(|workspace| {
+                workspace.status == WorkspaceStatus::Active
+                    && workspace.setup_gate != WorkspaceSetupGate::Waiting
+            });
+            let has_active = if ready {
+                list_turns(&mut transaction, thread_id)
+                    .await?
+                    .iter()
+                    .any(|turn| is_active(turn.status))
+            } else {
+                false
+            };
+            if ready && !has_active {
+                let mut events = Vec::new();
+                let mut actions = Vec::new();
+                if let Some(dispatched) = self
+                    .dispatch_pending_provider_wake(&mut transaction, thread_id, now, &mut actions)
+                    .await?
+                {
+                    events.push((
+                        "turn_started",
+                        ServerEvent::TurnStarted {
+                            turn: dispatched.turn.clone(),
+                        },
+                    ));
+                    events.push((
+                        "thread_updated",
+                        ServerEvent::ThreadUpdated {
+                            thread: dispatched.thread.clone(),
+                        },
+                    ));
+                    actions.push(Action::Dispatch {
+                        thread: Box::new(dispatched.thread),
+                        turn: Box::new(dispatched.turn),
+                        cwd: dispatched.cwd,
+                        handoff: None,
+                        host_restart_continuation: false,
+                    });
+                    self.finalize(transaction, thread_id, &events, None, now)
+                        .await?;
+                    self.execute(actions).await;
+                    return Ok(true);
+                }
+                if !actions.is_empty() {
+                    transaction.rollback().await?;
+                    self.execute(actions).await;
+                    transaction = self.storage.begin_write().await?;
+                }
+            }
+        }
         let Some(outcome) = plan_drain_idle_queue(&mut transaction, thread_id, now).await? else {
             transaction.rollback().await?;
             return Ok(false);
@@ -1532,6 +1593,7 @@ impl Actor {
                 .push(("activity", ServerEvent::Activity { activity }));
 
             let mut dequeued = None;
+            let mut wake_dispatch = None;
             // A staged message can never reach the cancelled turn, so it becomes an ordinary queued
             // turn before the queue is drained or held, instead of keeping a marker that points at
             // a finished turn.
@@ -1544,7 +1606,17 @@ impl Actor {
                 ));
             }
             if !hold_queue {
-                dequeued = auto_dequeue(transaction, thread_id, now).await?;
+                wake_dispatch = self
+                    .dispatch_pending_provider_wake(
+                        transaction,
+                        thread_id,
+                        now,
+                        &mut outcome.actions,
+                    )
+                    .await?;
+                if wake_dispatch.is_none() {
+                    dequeued = auto_dequeue(transaction, thread_id, now).await?;
+                }
             }
             for approval in &approvals {
                 outcome.events.push((
@@ -1555,9 +1627,10 @@ impl Actor {
                 ));
             }
 
-            let thread_after = match &dequeued {
-                Some((_, thread_after)) => thread_after.clone(),
-                None => load_thread(transaction, thread_id)
+            let thread_after = match (&wake_dispatch, &dequeued) {
+                (Some(wake), _) => wake.thread.clone(),
+                (None, Some((_, thread_after))) => thread_after.clone(),
+                (None, None) => load_thread(transaction, thread_id)
                     .await?
                     .ok_or(CoreError::NotFound)?,
             };
@@ -1567,7 +1640,7 @@ impl Actor {
                     thread: thread_after.clone(),
                 },
             ));
-            if held || !demoted.is_empty() || dequeued.is_some() {
+            if held || !demoted.is_empty() || dequeued.is_some() || wake_dispatch.is_some() {
                 let queued_turn_ids = queued_ids(transaction, thread_id).await?;
                 outcome.events.push((
                     "queue_changed",
@@ -1578,7 +1651,21 @@ impl Actor {
                     },
                 ));
             }
-            if let Some((next, thread_after)) = dequeued {
+            if let Some(wake) = wake_dispatch {
+                outcome.events.push((
+                    "turn_started",
+                    ServerEvent::TurnStarted {
+                        turn: wake.turn.clone(),
+                    },
+                ));
+                outcome.actions.push(Action::Dispatch {
+                    thread: Box::new(wake.thread),
+                    turn: Box::new(wake.turn),
+                    cwd: wake.cwd,
+                    handoff: None,
+                    host_restart_continuation: false,
+                });
+            } else if let Some((next, thread_after)) = dequeued {
                 let cwd = thread_cwd(transaction, &thread_after).await?;
                 outcome.events.push((
                     "turn_started",
@@ -1797,13 +1884,21 @@ impl Actor {
 
         let turns = list_turns(transaction, thread_id).await?;
         let has_active = turns.iter().any(|turn| is_active(turn.status));
+        let mut outcome = Outcome::accepted(thread_id);
+        let mut wake_dispatch = None;
         let dequeued = if has_active {
             None
         } else {
-            auto_dequeue(transaction, thread_id, now).await?
+            wake_dispatch = self
+                .dispatch_pending_provider_wake(transaction, thread_id, now, &mut outcome.actions)
+                .await?;
+            if wake_dispatch.is_some() {
+                None
+            } else {
+                auto_dequeue(transaction, thread_id, now).await?
+            }
         };
 
-        let mut outcome = Outcome::accepted(thread_id);
         let queued_turn_ids = queued_ids(transaction, thread_id).await?;
         outcome.events.push((
             "queue_changed",
@@ -1813,7 +1908,27 @@ impl Actor {
                 queued_turn_ids,
             },
         ));
-        if let Some((next, thread_after)) = dequeued {
+        if let Some(wake) = wake_dispatch {
+            outcome.events.push((
+                "turn_started",
+                ServerEvent::TurnStarted {
+                    turn: wake.turn.clone(),
+                },
+            ));
+            outcome.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: wake.thread.clone(),
+                },
+            ));
+            outcome.actions.push(Action::Dispatch {
+                thread: Box::new(wake.thread),
+                turn: Box::new(wake.turn),
+                cwd: wake.cwd,
+                handoff: None,
+                host_restart_continuation: false,
+            });
+        } else if let Some((next, thread_after)) = dequeued {
             let cwd = thread_cwd(transaction, &thread_after).await?;
             outcome.events.push((
                 "turn_started",

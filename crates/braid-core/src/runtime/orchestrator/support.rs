@@ -992,6 +992,91 @@ pub(super) async fn insert_turn(
     Ok(())
 }
 
+/// Outcome of validating one pending provider background wake for dispatch.
+pub(super) enum PendingWakeDispatch {
+    Dispatched(DispatchedWake),
+    Cancelled { provider: String, wake_key: String },
+    Deferred,
+}
+
+/// Validate a pending provider wake against the committed thread and open its hidden continuation.
+///
+/// The continuation turn carries an empty prompt because the provider wake execution already
+/// exists and `attach_wake` adopts it without sending a prompt; it is never inserted as queued.
+pub(super) async fn plan_pending_wake_dispatch(
+    transaction: &mut Transaction<'_, Sqlite>,
+    wake: &PendingProviderWake,
+    now: i64,
+) -> Result<PendingWakeDispatch, CoreError> {
+    let thread_id = wake.source_turn.thread_id.clone();
+    let Some(thread) = load_thread(transaction, &thread_id).await? else {
+        return Ok(PendingWakeDispatch::Cancelled {
+            provider: wake.source_turn.provider.clone(),
+            wake_key: wake.wake_key.clone(),
+        });
+    };
+    let workspace = load_workspace(transaction, &thread.workspace_id).await?;
+    let session_current = thread.provider == wake.source_turn.provider
+        && thread.provider_session_id.as_deref() == Some(wake.provider_session_id.as_str());
+    if thread.archived_at.is_some()
+        || !workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
+        || !session_current
+    {
+        return Ok(PendingWakeDispatch::Cancelled {
+            provider: wake.source_turn.provider.clone(),
+            wake_key: wake.wake_key.clone(),
+        });
+    }
+    let turns = list_turns(transaction, &thread_id).await?;
+    if turns.iter().any(|turn| is_active(turn.status)) {
+        return Ok(PendingWakeDispatch::Deferred);
+    }
+    let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+    let message = UserMessage {
+        text: String::new(),
+        attachments: Vec::new(),
+    };
+    let mut turn = build_turn(
+        &thread_id,
+        ordinal,
+        TurnStatus::Preparing,
+        None,
+        None,
+        wake.source_turn.provider.clone(),
+        wake.source_turn.model.clone(),
+        wake.source_turn.reasoning_effort.clone(),
+        message,
+        now,
+    );
+    turn.origin = Some(TurnOrigin::BackgroundWake);
+    turn.wake_of_turn_id = Some(wake.source_turn.turn_id.clone());
+    insert_turn(transaction, &turn).await?;
+    sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+        .bind(&wake.wake_key)
+        .bind(&turn.turn_id)
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+         WHERE thread_id = ?",
+    )
+    .bind(now)
+    .bind(&thread_id)
+    .execute(&mut **transaction)
+    .await?;
+    let thread_after = load_thread(transaction, &thread_id)
+        .await?
+        .ok_or(CoreError::NotFound)?;
+    let cwd = thread_cwd(transaction, &thread_after).await?;
+    Ok(PendingWakeDispatch::Dispatched(DispatchedWake {
+        turn,
+        thread: thread_after,
+        cwd,
+    }))
+}
+
 pub(super) async fn load_thread(
     transaction: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
@@ -1253,6 +1338,7 @@ pub(super) async fn queued_ids(
     thread_id: &str,
 ) -> Result<Vec<String>, CoreError> {
     let sql = "SELECT turn_id FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
+         AND origin != 'background_wake' \
          ORDER BY queue_position IS NULL, queue_position, created_at"
         .to_string();
     let rows = sqlx::query(AssertSqlSafe(sql))

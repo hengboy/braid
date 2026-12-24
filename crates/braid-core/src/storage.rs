@@ -59,7 +59,7 @@ pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, ti
      queue_held, last_event_seq, updated_at, archived_at, pinned_at, completed_at, \
      forked_from_thread_id, \
      (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
-     AND qt.status = 'queued') AS queued_count";
+     AND qt.status = 'queued' AND qt.origin != 'background_wake') AS queued_count";
 
 /// One background wait start committed by [`Storage::start_turn_wait_in_tx`].
 pub(crate) struct TurnWaitStart<'a> {
@@ -3170,6 +3170,7 @@ impl Storage {
     pub async fn list_queued_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
         let sql = format!(
             "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
+             AND origin != 'background_wake' \
              ORDER BY queue_position IS NULL, queue_position, created_at"
         );
         let rows = self
@@ -3490,6 +3491,7 @@ impl Storage {
 
         let queued_sql = format!(
             "SELECT {TURN_COLUMNS} FROM proj_turns WHERE thread_id = ? AND status = 'queued' \
+             AND origin != 'background_wake' \
              ORDER BY queue_position IS NULL, queue_position, created_at"
         );
         let queued_rows = sqlx::query(AssertSqlSafe(queued_sql))
