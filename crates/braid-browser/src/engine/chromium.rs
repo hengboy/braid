@@ -414,6 +414,8 @@ struct EngineState {
     screencasts: HashMap<String, ScreencastState>,
     download_dirs: HashMap<String, PathBuf>,
     active_prompts: HashMap<String, ActivePrompt>,
+    space_policies: HashMap<String, BrowserPolicy>,
+    blocked_navigations: HashMap<String, String>,
 }
 
 struct TrackedDownload {
@@ -1031,9 +1033,28 @@ impl ChromiumEngine {
                             .unwrap_or_default()
                             .to_owned();
                         let url = info.get("url").and_then(Value::as_str).map(str::to_owned);
+                        if url
+                            .as_deref()
+                            .is_some_and(|url| url.starts_with("chrome-error://"))
+                        {
+                            continue;
+                        }
                         let mut updated = None;
                         {
                             let mut guard = state.lock().await;
+                            let policy = guard.space_policies.get(&space_id).cloned();
+                            let url_blocked = url.as_deref().is_some_and(|url| {
+                                policy.is_some_and(|policy| {
+                                    PolicyEngine::new()
+                                        .evaluate_url(
+                                            &policy,
+                                            url,
+                                            BrowserActionPermission::ExecuteUrl,
+                                        )
+                                        .decision
+                                        == PolicyDecision::Deny
+                                })
+                            });
                             if let Some(target_id) = target_id {
                                 for (session_id, session) in guard.sessions.iter_mut() {
                                     if session.space_id == space_id
@@ -1042,10 +1063,11 @@ impl ChromiumEngine {
                                     {
                                         if let Some(url) = &url
                                             && !url.is_empty()
+                                            && !url_blocked
                                         {
                                             session.url = url.clone();
                                         }
-                                        if !title.is_empty() {
+                                        if !title.is_empty() && !url_blocked {
                                             session.title = title.clone();
                                         }
                                         session.updated_at = braid_core::now_ms();
@@ -1085,11 +1107,23 @@ impl ChromiumEngine {
                         let Some(url) = frame.get("url").and_then(Value::as_str) else {
                             continue;
                         };
+                        if url.starts_with("chrome-error://") {
+                            continue;
+                        }
                         let frame_id = frame.get("id").and_then(Value::as_str).map(str::to_owned);
                         let cdp_session = event.session_id.clone();
                         let mut updated = None;
                         {
                             let mut guard = state.lock().await;
+                            let policy = guard.space_policies.get(&space_id).cloned();
+                            if policy.is_some_and(|policy| {
+                                PolicyEngine::new()
+                                    .evaluate_url(&policy, url, BrowserActionPermission::ExecuteUrl)
+                                    .decision
+                                    == PolicyDecision::Deny
+                            }) {
+                                continue;
+                            }
                             for (session_id, session) in guard.sessions.iter_mut() {
                                 if session.space_id == space_id
                                     && cdp_session.as_deref()
@@ -1222,16 +1256,31 @@ impl ChromiumEngine {
                                 let (url, title, favicon_url) =
                                     if let Some((url, title, favicon)) = metadata {
                                         let mut guard = meta_state.lock().await;
+                                        let url_blocked = guard
+                                            .space_policies
+                                            .get(&meta_space_id)
+                                            .is_some_and(|policy| {
+                                                PolicyEngine::new()
+                                                    .evaluate_url(
+                                                        policy,
+                                                        &url,
+                                                        BrowserActionPermission::ExecuteUrl,
+                                                    )
+                                                    .decision
+                                                    == PolicyDecision::Deny
+                                            });
                                         if let Some(session) = guard.sessions.get_mut(&session_id)
                                             && session.is_live()
                                         {
-                                            if !url.is_empty() {
+                                            let chrome_error = url.starts_with("chrome-error://");
+                                            let skip_url = chrome_error || url_blocked;
+                                            if !url.is_empty() && !skip_url {
                                                 session.url = url.clone();
                                             }
-                                            if !title.is_empty() {
+                                            if !title.is_empty() && !skip_url {
                                                 session.title = title.clone();
                                             }
-                                            if favicon.is_some() {
+                                            if favicon.is_some() && !skip_url {
                                                 session.favicon_url = favicon.clone();
                                             }
                                             session.loading = false;
@@ -1477,6 +1526,70 @@ impl ChromiumEngine {
                                 )
                                 .await;
                         });
+                    }
+                    "Fetch.requestPaused" => {
+                        let Some(params) = event.params.as_ref() else {
+                            continue;
+                        };
+                        let Some(request_id) = params.get("requestId").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Some(url) = params
+                            .get("request")
+                            .and_then(|request| request.get("url"))
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let Some(cdp_session) = event.session_id.clone() else {
+                            continue;
+                        };
+                        let (session_id, policy) = {
+                            let guard = state.lock().await;
+                            let session_id = guard
+                                .sessions
+                                .values()
+                                .find(|session| {
+                                    session.space_id == space_id
+                                        && session.cdp_session_id == cdp_session
+                                        && session.is_live()
+                                })
+                                .map(|session| session.session_id.clone());
+                            (session_id, guard.space_policies.get(&space_id).cloned())
+                        };
+                        let denied = policy.as_ref().is_some_and(|policy| {
+                            let evaluation = PolicyEngine::new().evaluate_url(
+                                policy,
+                                url,
+                                BrowserActionPermission::ExecuteUrl,
+                            );
+                            evaluation.decision == PolicyDecision::Deny
+                        });
+                        if denied {
+                            if let Some(session_id) = session_id {
+                                let mut guard = state.lock().await;
+                                guard.blocked_navigations.insert(session_id, url.to_owned());
+                            }
+                            let _ = client
+                                .send_command(
+                                    "Fetch.failRequest",
+                                    json!({
+                                        "requestId": request_id,
+                                        "errorReason": "BlockedByClient"
+                                    }),
+                                    Some(&cdp_session),
+                                )
+                                .await;
+                        } else {
+                            let _ = client
+                                .send_command(
+                                    "Fetch.continueRequest",
+                                    json!({ "requestId": request_id }),
+                                    Some(&cdp_session),
+                                )
+                                .await;
+                        }
                     }
                     "Network.requestWillBeSent" => {
                         let Some(params) = event.params.as_ref() else {
@@ -2378,7 +2491,10 @@ impl BrowserEngine for ChromiumEngine {
         config: &BrowserLaunchConfig,
     ) -> BrowserResult<BrowserSpaceRuntime> {
         {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state
+                .space_policies
+                .insert(space.space_id.clone(), space.policy.clone());
             if let Some(existing) = state.spaces.get(&space.space_id)
                 && existing.alive.load(Ordering::Acquire)
                 && existing.display_mode == config.display_mode
@@ -2495,6 +2611,14 @@ impl BrowserEngine for ChromiumEngine {
         Ok(browser_session)
     }
 
+    async fn set_space_policy(&self, space_id: &str, policy: &BrowserPolicy) -> BrowserResult<()> {
+        let mut state = self.state.lock().await;
+        state
+            .space_policies
+            .insert(space_id.to_owned(), policy.clone());
+        Ok(())
+    }
+
     async fn close_session(&self, session_id: &str) -> BrowserResult<()> {
         let (space, target_id, was_live) = {
             let state = self.state.lock().await;
@@ -2542,6 +2666,10 @@ impl BrowserEngine for ChromiumEngine {
             ));
         }
         let (space, session) = self.active_session(session_id).await?;
+        {
+            let mut state = self.state.lock().await;
+            state.blocked_navigations.remove(session_id);
+        }
         let mut events = space.client.subscribe_events();
         let result = space
             .client
@@ -2590,10 +2718,93 @@ impl BrowserEngine for ChromiumEngine {
             |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
         )
         .await;
+        let blocked_url = {
+            let mut state = self.state.lock().await;
+            state.blocked_navigations.remove(session_id)
+        };
+        if blocked_url.is_some() {
+            let now = braid_core::now_ms();
+            let nav_error =
+                classify_navigation_error(&request.url, "net::ERR_BLOCKED_BY_CLIENT", now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.url = request.url.clone();
+                runtime.loading = false;
+                runtime.status = BrowserSessionStatus::Active;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            let _ = self.events.send(EngineEvent::SessionUpdated {
+                session_id: session_id.to_owned(),
+                space_id: session.space_id.clone(),
+                url: request.url.clone(),
+                title: updated_session.title.clone(),
+                favicon_url: updated_session.favicon_url.clone(),
+                loading: Some(false),
+            });
+            return Ok(NavigationOutcome {
+                session: updated_session.clone(),
+                final_url: request.url.clone(),
+                title: updated_session.title,
+                navigation_occurred: false,
+                policy_decision: evaluation.decision,
+                policy_rule_id: evaluation.rule_id,
+                navigation_error: Some(nav_error),
+            });
+        }
         let (final_url, title, favicon_url) =
             refresh_session_metadata(&space.client, &cdp_session_id)
                 .await
                 .unwrap_or_else(|| (request.url.clone(), session.title.clone(), None));
+        let final_url_blocked = final_url.starts_with("chrome-error://")
+            || PolicyEngine::new()
+                .evaluate_url(&policy, &final_url, BrowserActionPermission::ExecuteUrl)
+                .decision
+                == PolicyDecision::Deny;
+        if final_url_blocked {
+            let now = braid_core::now_ms();
+            let nav_error =
+                classify_navigation_error(&request.url, "net::ERR_BLOCKED_BY_CLIENT", now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.url = request.url.clone();
+                runtime.loading = false;
+                runtime.status = BrowserSessionStatus::Active;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            let _ = self.events.send(EngineEvent::SessionUpdated {
+                session_id: session_id.to_owned(),
+                space_id: session.space_id.clone(),
+                url: request.url.clone(),
+                title: updated_session.title.clone(),
+                favicon_url: updated_session.favicon_url.clone(),
+                loading: Some(false),
+            });
+            return Ok(NavigationOutcome {
+                session: updated_session.clone(),
+                final_url: request.url.clone(),
+                title: updated_session.title,
+                navigation_occurred: false,
+                policy_decision: evaluation.decision,
+                policy_rule_id: evaluation.rule_id,
+                navigation_error: Some(nav_error),
+            });
+        }
         let updated_session = {
             let mut state = self.state.lock().await;
             let Some(runtime) = state.sessions.get_mut(session_id) else {
@@ -2664,6 +2875,7 @@ impl BrowserEngine for ChromiumEngine {
             }
         };
         let now = braid_core::now_ms();
+        let chrome_error_snapshot = snapshot.url.starts_with("chrome-error://");
         let generation = {
             let mut state = self.state.lock().await;
             let runtime = state
@@ -2675,11 +2887,20 @@ impl BrowserEngine for ChromiumEngine {
                 snapshot_id: snapshot.snapshot_id.clone(),
                 refs: refs.clone(),
             });
-            if !snapshot.url.is_empty() {
-                runtime.url = snapshot.url.clone();
-            }
-            if !snapshot.title.is_empty() {
-                runtime.title = snapshot.title.clone();
+            if chrome_error_snapshot {
+                if !runtime.url.is_empty() && !runtime.url.starts_with("chrome-error://") {
+                    snapshot.url = runtime.url.clone();
+                }
+                if !runtime.title.is_empty() {
+                    snapshot.title = runtime.title.clone();
+                }
+            } else {
+                if !snapshot.url.is_empty() {
+                    runtime.url = snapshot.url.clone();
+                }
+                if !snapshot.title.is_empty() {
+                    runtime.title = snapshot.title.clone();
+                }
             }
             runtime.discarded = false;
             runtime.updated_at = now;
@@ -3745,6 +3966,10 @@ impl BrowserEngine for ChromiumEngine {
         ignore_cache: bool,
     ) -> BrowserResult<BrowserNavigateResponse> {
         let (space, session) = self.active_session(session_id).await?;
+        {
+            let mut state = self.state.lock().await;
+            state.blocked_navigations.remove(session_id);
+        }
         let mut events = space.client.subscribe_events();
         space
             .client
@@ -3762,6 +3987,33 @@ impl BrowserEngine for ChromiumEngine {
             |event| event.session_id.as_deref() == Some(cdp_session_id.as_str()),
         )
         .await;
+        let blocked = {
+            let mut state = self.state.lock().await;
+            state.blocked_navigations.remove(session_id)
+        };
+        if blocked.is_some() {
+            let now = braid_core::now_ms();
+            let nav_error =
+                classify_navigation_error(&session.url, "net::ERR_BLOCKED_BY_CLIENT", now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.loading = false;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            return Ok(BrowserNavigateResponse {
+                session: updated_session,
+                snapshot: None,
+                navigation_error: Some(nav_error),
+            });
+        }
         let (final_url, title, favicon_url) =
             refresh_session_metadata(&space.client, &cdp_session_id)
                 .await
@@ -3772,6 +4024,44 @@ impl BrowserEngine for ChromiumEngine {
                         session.favicon_url.clone(),
                     )
                 });
+        let space_policy = {
+            let state = self.state.lock().await;
+            state.space_policies.get(&session.space_id).cloned()
+        };
+        let final_url_blocked = final_url.starts_with("chrome-error://")
+            || space_policy.is_some_and(|space_policy| {
+                PolicyEngine::new()
+                    .evaluate_url(
+                        &space_policy,
+                        &final_url,
+                        BrowserActionPermission::ExecuteUrl,
+                    )
+                    .decision
+                    == PolicyDecision::Deny
+            });
+        if final_url_blocked {
+            let now = braid_core::now_ms();
+            let nav_error =
+                classify_navigation_error(&session.url, "net::ERR_BLOCKED_BY_CLIENT", now);
+            let updated_session = {
+                let mut state = self.state.lock().await;
+                let Some(runtime) = state.sessions.get_mut(session_id) else {
+                    return Err(BrowserError::SessionClosed);
+                };
+                if !runtime.is_live() {
+                    return Err(BrowserError::SessionClosed);
+                }
+                runtime.loading = false;
+                runtime.last_error = Some(nav_error.clone());
+                runtime.updated_at = now;
+                runtime.to_browser_session()
+            };
+            return Ok(BrowserNavigateResponse {
+                session: updated_session,
+                snapshot: None,
+                navigation_error: Some(nav_error),
+            });
+        }
         let updated_session = {
             let mut state = self.state.lock().await;
             let Some(runtime) = state.sessions.get_mut(session_id) else {
@@ -4472,6 +4762,19 @@ async fn enable_session_domains(client: &EngineClient, cdp_session_id: &str) {
             .send_command(domain, json!({}), Some(cdp_session_id))
             .await;
     }
+    let _ = client
+        .send_command(
+            "Fetch.enable",
+            json!({
+                "patterns": [{
+                    "urlPattern": "*",
+                    "resourceType": "Document",
+                    "requestStage": "Request"
+                }]
+            }),
+            Some(cdp_session_id),
+        )
+        .await;
 }
 
 /// Injected page-find script template; placeholders are replaced before evaluation.

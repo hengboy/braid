@@ -255,6 +255,9 @@ impl BrowserSpaceManager {
         let mut persisted = self.storage.upsert_browser_space(&space).await?;
         persisted.profile_scope = profile_scope;
         persisted.user_agent_mode = user_agent_mode;
+        self.engine
+            .set_space_policy(&persisted.space_id, &persisted.policy)
+            .await?;
         Ok(persisted)
     }
 

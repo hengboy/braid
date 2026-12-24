@@ -226,6 +226,15 @@ pub trait BrowserEngine: Send + Sync {
         policy: &BrowserPolicy,
     ) -> BrowserResult<NavigationOutcome>;
 
+    /// Keep the engine-side navigation policy in sync with a persisted space policy.
+    async fn set_space_policy(
+        &self,
+        _space_id: &str,
+        _policy: &BrowserPolicy,
+    ) -> BrowserResult<()> {
+        Ok(())
+    }
+
     /// Capture a structured snapshot of the current page.
     async fn capture_snapshot(
         &self,

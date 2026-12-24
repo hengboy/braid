@@ -3020,18 +3020,17 @@ impl BrowserService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Check a shallow HEAD hop before the browser navigates so cross-origin 3xx redirects and
+    /// Walk every redirect hop before the browser navigates so cross-origin 3xx chains and
     /// executable attachment downloads are refused by policy instead of being followed.
     async fn preflight_redirect_and_download(
         &self,
         space: &BrowserSpace,
         url: &str,
     ) -> BrowserResult<()> {
-        let Ok(parsed) = url::Url::parse(url) else {
+        let Ok(mut current) = url::Url::parse(url) else {
             return Ok(());
         };
-        if !matches!(parsed.scheme(), "http" | "https") {
+        if !matches!(current.scheme(), "http" | "https") {
             return Ok(());
         }
         let builder = reqwest::Client::builder()
@@ -3044,84 +3043,116 @@ impl BrowserService {
         let Ok(client) = builder.build() else {
             return Ok(());
         };
-        let Ok(response) = client.head(url).send().await else {
-            return Ok(());
-        };
-        let status = response.status();
-        if status.is_redirection() {
-            if let Some(location) = response
-                .headers()
-                .get("location")
-                .and_then(|value| value.to_str().ok())
-            {
-                let target = parsed
-                    .join(location)
-                    .map(|resolved| resolved.to_string())
-                    .unwrap_or_else(|_| location.to_owned());
+        const MAX_REDIRECT_HOPS: usize = 10;
+        let mut visited: HashSet<String> = HashSet::new();
+        for _ in 0..=MAX_REDIRECT_HOPS {
+            if !visited.insert(current.to_string()) {
+                return Err(BrowserError::PolicyDenied(
+                    "redirect loop detected by the host policy".to_owned(),
+                ));
+            }
+            let response = match client.head(current.as_str()).send().await {
+                Ok(response) if matches!(response.status().as_u16(), 405 | 501) => {
+                    match client.get(current.as_str()).send().await {
+                        Ok(response) => response,
+                        Err(_) => return Ok(()),
+                    }
+                }
+                Ok(response) => response,
+                Err(_) => return Ok(()),
+            };
+            let status = response.status();
+            if status.is_redirection() {
+                let Some(location) = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Ok(());
+                };
+                let Ok(target) = current.join(location) else {
+                    return Err(BrowserError::PolicyDenied(
+                        "invalid redirect target URL".to_owned(),
+                    ));
+                };
                 let evaluation = self.policy.evaluate_redirect_hop(
                     &space.policy,
-                    url,
-                    &target,
+                    current.as_str(),
+                    target.as_str(),
                     status.as_u16(),
                     BrowserActionPermission::ExecuteUrl,
                 );
-                if evaluation.decision == PolicyDecision::Deny {
+                if !evaluation.is_allowed() {
+                    let requires_approval = evaluation.is_ask();
+                    let reason = evaluation.reason.unwrap_or_else(|| {
+                        if requires_approval {
+                            "redirect target requires approval and is blocked by the host policy"
+                                .to_owned()
+                        } else {
+                            "redirect target blocked by host policy".to_owned()
+                        }
+                    });
+                    return Err(BrowserError::PolicyDenied(reason));
+                }
+                if visited.len() > MAX_REDIRECT_HOPS {
                     return Err(BrowserError::PolicyDenied(
-                        evaluation
-                            .reason
-                            .unwrap_or_else(|| "redirect target blocked by host policy".to_owned()),
+                        "too many redirects for the host policy".to_owned(),
                     ));
                 }
+                current = target;
+                continue;
+            }
+            let disposition = response
+                .headers()
+                .get("content-disposition")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !disposition.to_ascii_lowercase().contains("attachment") {
+                return Ok(());
+            }
+            let mime = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let header_name = disposition
+                .split("filename=")
+                .nth(1)
+                .map(|value| {
+                    value
+                        .trim()
+                        .trim_matches('"')
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            let filename = if header_name.is_empty() {
+                current
+                    .path_segments()
+                    .and_then(|mut segments| segments.next_back())
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                header_name
+            };
+            let evaluation =
+                self.policy
+                    .evaluate_download(&space.policy, current.as_str(), &filename, mime);
+            if evaluation.decision == PolicyDecision::Deny {
+                return Err(BrowserError::PolicyDenied(
+                    evaluation
+                        .reason
+                        .unwrap_or_else(|| "download denied by host policy".to_owned()),
+                ));
             }
             return Ok(());
         }
-        let disposition = response
-            .headers()
-            .get("content-disposition")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !disposition.to_ascii_lowercase().contains("attachment") {
-            return Ok(());
-        }
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let header_name = disposition
-            .split("filename=")
-            .nth(1)
-            .map(|value| {
-                value
-                    .trim()
-                    .trim_matches('"')
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            })
-            .unwrap_or_default();
-        let filename = if header_name.is_empty() {
-            parsed
-                .path_segments()
-                .and_then(|mut segments| segments.next_back())
-                .unwrap_or_default()
-                .to_owned()
-        } else {
-            header_name
-        };
-        let evaluation = self
-            .policy
-            .evaluate_download(&space.policy, url, &filename, mime);
-        if evaluation.decision == PolicyDecision::Deny {
-            return Err(BrowserError::PolicyDenied(
-                evaluation
-                    .reason
-                    .unwrap_or_else(|| "download denied by host policy".to_owned()),
-            ));
-        }
-        Ok(())
+        Err(BrowserError::PolicyDenied(
+            "too many redirects for the host policy".to_owned(),
+        ))
     }
 
     async fn enforce_url_policy(
