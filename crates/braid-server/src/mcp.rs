@@ -29,13 +29,14 @@ use braid_browser::{
 };
 use braid_core::error::CoreError;
 use braid_core::runtime::RuntimeHandle;
-use braid_core::storage::Storage;
+use braid_core::storage::{ObservationEventRecord, Storage};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserReleaseControlRequest,
     BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserUploadStageRequest, LeaseOwnerKind,
     LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
 };
 use braid_protocol::collab::{CollabPermissionPolicy, CollabTaskPacket, CollabTriggerSource};
+use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::{
     CollabRoleListParams, CollabRunCancelParams, CollabRunSpawnParams, CollabRunSpawnTarget,
     CollabRunSteerParams, CollabWorktreeMergeParams, Command, CommandEnvelope, CommandStatus,
@@ -54,6 +55,12 @@ const AGENT_TOKEN_TTL_MS: i64 = 3_600_000;
 const MAX_TOKEN_TTL_MS: i64 = 3_600_000;
 /// Maximum number of unexpired scoped tokens retained in memory.
 const MAX_SCOPED_TOKENS: usize = 4_096;
+/// Default page size of the read-only hook observation tools.
+const HOOKS_EVENTS_DEFAULT_LIMIT: usize = 50;
+/// Largest page size a caller may request from the read-only hook observation tools.
+const HOOKS_EVENTS_MAX_LIMIT: usize = 200;
+/// Documented prefix of an opaque hook-event cursor: `v1:<committed sequence>`.
+const HOOKS_EVENTS_CURSOR_PREFIX: &str = "v1:";
 
 /// Anti-prompt-injection baseline returned by MCP `initialize`.
 const MCP_INSTRUCTIONS: &str = "Braid Browser is a host-controlled, isolated Chromium browser. \
@@ -787,6 +794,9 @@ async fn call_tool(
         }
         return call_collab_tool(gateway, token, name, arguments).await;
     }
+    if matches!(name, "hooks_events_list" | "hooks_events_follow") {
+        return call_hooks_events_tool(gateway, token, name, &arguments).await;
+    }
     if token.role == "browser_subagent"
         && !matches!(
             name,
@@ -1403,6 +1413,354 @@ async fn call_tool(
     }
 }
 
+struct EventScope {
+    project_id: Option<String>,
+    thread_id: Option<String>,
+    empty: bool,
+}
+
+/// Read-only observation polling over committed events for the caller's token scope.
+async fn call_hooks_events_tool(
+    gateway: &BrowserGateway,
+    token: &ScopedToken,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    if !token_may_observe_events(token) {
+        return Err(forbidden(
+            "hooks event tools require a scoped controller or readonly token",
+        ));
+    }
+    let since_seq = parse_since_cursor(arguments)?;
+    let limit = parse_event_limit(arguments)?;
+    let scope = resolve_event_scope(gateway, token).await?;
+    let newest_first = name == "hooks_events_list";
+    let (records, has_more) = if scope.empty {
+        (Vec::new(), false)
+    } else {
+        gateway
+            .storage
+            .list_observation_events(
+                scope.project_id.as_deref(),
+                scope.thread_id.as_deref(),
+                since_seq.unwrap_or(0),
+                newest_first,
+                limit,
+            )
+            .await
+            .map_err(ToolFailure::from)?
+    };
+    let has_more = has_more && !records.is_empty();
+    let next_cursor = records
+        .last()
+        .map(|record| format_event_cursor(record.seq))
+        .unwrap_or_else(|| format_event_cursor(since_seq.unwrap_or(0)));
+    let events: Vec<Value> = records.iter().map(observation_event_json).collect();
+    Ok(json!({
+        "events": events,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+        "limit": limit,
+    }))
+}
+
+fn token_may_observe_events(token: &ScopedToken) -> bool {
+    if token.collab_leaf || token.role == "collab_leaf" || token.role == "browser_subagent" {
+        return false;
+    }
+    if token.role != "controller" && token.role != "readonly" {
+        return false;
+    }
+    if token
+        .space_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return false;
+    }
+    if token
+        .session_ids
+        .iter()
+        .any(|value| !value.trim().is_empty())
+    {
+        return false;
+    }
+    [
+        token.project_id.as_deref(),
+        token.thread_id.as_deref(),
+        token.turn_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !value.trim().is_empty())
+}
+
+fn scoped_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+async fn resolve_event_scope(
+    gateway: &BrowserGateway,
+    token: &ScopedToken,
+) -> Result<EventScope, ToolFailure> {
+    let project_id = scoped_text(token.project_id.as_deref());
+    let mut thread_id = scoped_text(token.thread_id.as_deref());
+    let turn_id = scoped_text(token.turn_id.as_deref());
+    let mut empty = false;
+    if let Some(bound_thread) = thread_id.clone() {
+        match gateway
+            .storage
+            .get_thread(&bound_thread)
+            .await
+            .map_err(ToolFailure::from)?
+        {
+            Some(thread) => {
+                if project_id
+                    .as_deref()
+                    .is_some_and(|project| project != thread.project_id)
+                {
+                    empty = true;
+                }
+            }
+            None => empty = true,
+        }
+    }
+    if let Some(bound_turn) = turn_id.as_deref() {
+        match gateway
+            .storage
+            .get_turn(bound_turn)
+            .await
+            .map_err(ToolFailure::from)?
+        {
+            Some(turn) => {
+                if thread_id
+                    .as_deref()
+                    .is_some_and(|thread| thread != turn.thread_id)
+                {
+                    empty = true;
+                }
+                if let Some(project) = project_id.as_deref() {
+                    match gateway
+                        .storage
+                        .get_thread(&turn.thread_id)
+                        .await
+                        .map_err(ToolFailure::from)?
+                    {
+                        Some(thread) if thread.project_id == project => {}
+                        _ => empty = true,
+                    }
+                }
+                thread_id = Some(turn.thread_id);
+            }
+            None => empty = true,
+        }
+    }
+    Ok(EventScope {
+        project_id,
+        thread_id,
+        empty,
+    })
+}
+
+fn observation_event_json(record: &ObservationEventRecord) -> Value {
+    let event_name = serde_json::to_value(&record.event)
+        .ok()
+        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let hook_event = record
+        .hook_event_id
+        .split_once(':')
+        .map(|(kind, _)| kind)
+        .unwrap_or(&record.hook_event_id)
+        .to_owned();
+    json!({
+        "event": event_name,
+        "hook_event": hook_event,
+        "hook_event_id": record.hook_event_id,
+        "thread_id": record.thread_id,
+        "seq": record.seq,
+        "cursor": format_event_cursor(record.seq),
+        "occurred_at": record.created_at,
+        "data": observation_event_data(&record.event),
+    })
+}
+
+fn bounded_event_text(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
+/// Bounded, credential-free observation summary for one committed lifecycle event.
+fn observation_event_data(event: &ServerEvent) -> Value {
+    match event {
+        ServerEvent::ApprovalRequested { approval }
+        | ServerEvent::ApprovalResolved { approval } => {
+            json!({
+                "approval_id": approval.approval_id,
+                "thread_id": approval.thread_id,
+                "turn_id": approval.turn_id,
+                "kind": approval.kind,
+                "status": approval.status,
+                "tool_name": approval.request.tool_name.as_deref()
+                    .map(|value| bounded_event_text(value, 120)),
+                "created_at": approval.created_at,
+                "resolved_at": approval.resolved_at,
+            })
+        }
+        ServerEvent::ActionApprovalRequested {
+            approval,
+            workspace_id,
+            ..
+        }
+        | ServerEvent::ActionApprovalResolved {
+            approval,
+            workspace_id,
+            ..
+        } => {
+            json!({
+                "approval_id": approval.approval_id,
+                "workspace_id": workspace_id,
+                "thread_id": approval.thread_id,
+                "action_id": approval.action_id,
+                "status": approval.status,
+                "command_count": approval.canonical_commands.len(),
+            })
+        }
+        ServerEvent::BrowserApprovalRequested { approval }
+        | ServerEvent::BrowserApprovalResolved { approval } => {
+            json!({
+                "approval_id": approval.approval_id,
+                "session_id": approval.session_id,
+                "thread_id": approval.thread_id,
+                "turn_id": approval.turn_id,
+                "action_kind": approval.action_kind,
+                "status": approval.status,
+                "target_origin": bounded_event_text(&approval.target_origin, 200),
+                "created_at": approval.created_at,
+                "decided_at": approval.decided_at,
+            })
+        }
+        ServerEvent::AuthRequired {
+            thread_id,
+            provider,
+            message,
+        } => {
+            json!({
+                "thread_id": thread_id,
+                "provider": provider,
+                "message": bounded_event_text(message, 300),
+            })
+        }
+        ServerEvent::TurnCompleted { turn } | ServerEvent::TurnUpdated { turn } => {
+            json!({
+                "thread_id": turn.thread_id,
+                "turn_id": turn.turn_id,
+                "ordinal": turn.ordinal,
+                "status": turn.status,
+                "provider": turn.provider,
+                "model": turn.model,
+                "error_code": turn.error_code,
+                "error_message": turn.error_message.as_deref()
+                    .map(|value| bounded_event_text(value, 300)),
+                "started_at": turn.started_at,
+                "finished_at": turn.finished_at,
+            })
+        }
+        ServerEvent::TurnInterrupted { thread_id, turn_id } => {
+            json!({ "thread_id": thread_id, "turn_id": turn_id })
+        }
+        ServerEvent::BackgroundTaskUpdated { task } => {
+            json!({
+                "task_id": task.task_id,
+                "thread_id": task.thread_id,
+                "turn_id": task.turn_id,
+                "status": task.status,
+                "kind": task.kind,
+                "source": task.source,
+                "class": task.class,
+                "title": bounded_event_text(&task.title, 200),
+                "exit_code": task.exit_code,
+                "started_at": task.started_at,
+                "finished_at": task.finished_at,
+                "updated_at": task.updated_at,
+            })
+        }
+        ServerEvent::CollabGuardrailBlocked {
+            run_id,
+            reason,
+            detail,
+        } => {
+            json!({
+                "run_id": run_id,
+                "reason": bounded_event_text(reason, 120),
+                "detail": bounded_event_text(detail, 300),
+            })
+        }
+        _ => json!({}),
+    }
+}
+
+fn parse_since_cursor(arguments: &Value) -> Result<Option<i64>, ToolFailure> {
+    match arguments.get("since_cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => parse_event_cursor(raw).map(Some),
+        Some(_) => Err(validation_failed("`since_cursor` must be a string")),
+    }
+}
+
+fn parse_event_cursor(raw: &str) -> Result<i64, ToolFailure> {
+    let trimmed = raw.trim();
+    let Some(seq) = trimmed.strip_prefix(HOOKS_EVENTS_CURSOR_PREFIX) else {
+        return Err(invalid_event_cursor(raw));
+    };
+    if seq.is_empty() || !seq.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_event_cursor(raw));
+    }
+    seq.parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| invalid_event_cursor(raw))
+}
+
+fn invalid_event_cursor(raw: &str) -> ToolFailure {
+    validation_failed(format!(
+        "invalid `since_cursor` `{raw}`: expected `{HOOKS_EVENTS_CURSOR_PREFIX}<sequence>`"
+    ))
+}
+
+fn parse_event_limit(arguments: &Value) -> Result<usize, ToolFailure> {
+    match arguments.get("limit") {
+        None | Some(Value::Null) => Ok(HOOKS_EVENTS_DEFAULT_LIMIT),
+        Some(value) => {
+            let raw = value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+                .ok_or_else(|| validation_failed("`limit` must be an integer"))?;
+            let max = i64::try_from(HOOKS_EVENTS_MAX_LIMIT).unwrap_or(i64::MAX);
+            Ok(raw.clamp(1, max) as usize)
+        }
+    }
+}
+
+fn format_event_cursor(seq: i64) -> String {
+    format!("{HOOKS_EVENTS_CURSOR_PREFIX}{seq}")
+}
+
+fn validation_failed(message: impl Into<String>) -> ToolFailure {
+    ToolFailure {
+        code: "validation_failed".to_owned(),
+        message: message.into(),
+    }
+}
+
 async fn call_collab_tool(
     gateway: &BrowserGateway,
     token: &ScopedToken,
@@ -1852,11 +2210,58 @@ fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
     {
         tools.push(background_task_notify_tool_definition());
     }
+    if token_may_observe_events(token) {
+        tools.extend(hooks_event_tool_definitions());
+    }
     tools
 }
 
 fn token_has_scope(value: Option<&str>) -> bool {
     value.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Compact definitions of the read-only event observation polling tools.
+///
+/// These tools never mutate state: they read committed observation events inside the token's
+/// project/thread/turn scope and return a bounded cursor page. They are listed only for
+/// project/thread/turn scoped controller and readonly tokens and are never offered to
+/// `browser_subagent`, `collab_leaf`, space/session scoped or unscoped tokens.
+pub fn hooks_event_tool_definitions() -> Vec<Value> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "since_cursor": {
+                "type": "string",
+                "description": "Opaque cursor returned as `next_cursor`: `v1:<sequence>`."
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "description": "Page size, default 50 and clamped to 1..=200."
+            }
+        }
+    });
+    vec![
+        tool(
+            "hooks_events_list",
+            "Read-only snapshot of the newest committed observation events inside this token's \
+             project/thread/turn scope. Returns ascending `events` with `hook_event_id`, \
+             `thread_id`, `seq`, `cursor`, `occurred_at` and bounded `data`, plus `next_cursor` \
+             and `has_more`. Optional `since_cursor` (v1:<seq>) and `limit` (default 50, max 200). \
+             Never blocks and never mutates state.",
+            schema.clone(),
+        ),
+        tool(
+            "hooks_events_follow",
+            "Read-only incremental poll of committed observation events after `since_cursor` inside \
+             this token's project/thread/turn scope. Returns the earliest ascending `events` \
+             page with `next_cursor` and `has_more`; pass `next_cursor` back to continue without \
+             duplicates. Optional `limit` (default 50, max 200). Non-blocking one-shot call; no \
+             long connection, no SSE and no state mutation.",
+            schema,
+        ),
+    ]
 }
 
 /// Definition of the main-session background task completion wake hook tool.

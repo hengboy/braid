@@ -737,11 +737,22 @@ produce duplicate banners.
   host-level only; repository-provided project-level hooks are out of scope. Provider-native hooks
   stay isolated in the provider adapter layer: observation-only callbacks may map into host
   observer events, while interception callbacks never enter `hooks.toml`.
-- The MCP surface adds only read-only polling tools for the observed event catalog
-  (`hooks_events_list` and `hooks_events_follow(since_cursor)`, planned names), filtered by the
-  caller's token project/thread/space scope and served over the existing `POST /mcp`; no mutating
+- The MCP surface adds only two read-only polling tools over committed observation events,
+  `hooks_events_list` and `hooks_events_follow`, served over the existing `POST /mcp`. Both accept
+  an optional `since_cursor` (documented opaque format `v1:<sequence>`) and optional `limit`
+  (default 50, clamped to 1..=200), and return ascending `events` records carrying `event`,
+  `hook_event`, `hook_event_id`, `thread_id`, `seq`, `cursor`, `occurred_at` and bounded
+  credential-free `data`, plus `next_cursor` and `has_more`; `hooks_events_list` returns the newest
+  window while `hooks_events_follow` returns the earliest events after the cursor for incremental
+  polling without duplicates, blocking, long connections or SSE, and an invalid cursor returns a
+  `validation_failed` tool error. Results are filtered by the caller's token project/thread/turn
+  scope (only committed thread-stream events exist in the persistent source, so tokens carrying a
+  browser space or session scope are rejected), and space/session scoped, unscoped,
+  `browser_subagent` and `collab_leaf` tokens neither list nor call the tools (`policy_denied`).
+  `has_more` and `next_cursor` follow only the scanned window, so an empty page never claims more
+  and a limit-1 follow walk advances the cursor without repeating or dropping events. No mutating
   MCP tool is added, and the existing `background_task_notify` and `collab_*` tools remain
-  documented exceptions.
+  documented existing exceptions.
 - Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
   an event for external notifications and cannot override the card.
 - `braid hooks events` prints the read-only event catalog, `braid hooks list` shows each hook's
