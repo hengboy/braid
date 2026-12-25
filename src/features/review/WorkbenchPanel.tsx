@@ -1238,7 +1238,11 @@ export function WorkbenchPanel({
                     browserClient={browserClient}
                     projectId={browserTab.projectId ?? projectId ?? null}
                     projectName={browserProjectName}
-                    threadId={browserTab.threadId ?? threadId ?? null}
+                    threadId={
+                      browserTab.threadId !== undefined
+                        ? browserTab.threadId
+                        : (threadId ?? null)
+                    }
                     sessionId={browserTab.sessionId ?? null}
                     onSessionResolved={
                       onBrowserSessionResolved

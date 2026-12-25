@@ -2667,18 +2667,11 @@ function AppContent({
   );
 
   const openBrowserSession = useCallback(
-    (sessionId: string, agentFlag?: boolean) => {
-      // A tool page replaces the workspace pane, so leave it before focusing
-      // the workbench browser tab; otherwise the tab would open behind it.
-      setToolPage(null);
-      setToolNavTarget(null);
-      const existing = workbenchTabs.find(
-        (tab) => tab.kind === "browser" && tab.sessionId === sessionId,
-      );
-      if (existing) {
-        activateTab(existing.id);
-        return;
-      }
+    (
+      sessionId: string,
+      agentFlag?: boolean,
+      projectIdOverride?: string | null,
+    ) => {
       const browser = client.store.getState().hosts[client.hostId]?.browser;
       const session = browser?.sessions.find(
         (candidate) => candidate.session_id === sessionId,
@@ -2687,6 +2680,22 @@ function AppContent({
         (candidate) => candidate.space_id === session?.space_id,
       );
       const lease = browser?.leasesBySessionId[sessionId] ?? null;
+      const threadId = session?.thread_id ?? null;
+      const projectId =
+        space?.project_id ?? projectIdOverride ?? drawerProjectId ?? null;
+      // A tool page replaces the workspace pane, so leave it only when the
+      // session's own scope is visible here; background auto-opens keep the
+      // current conversation untouched.
+      const isCurrentScope =
+        threadId !== null
+          ? threadId === selectedThreadId
+          : selectedThreadId === null &&
+            projectId !== null &&
+            projectId === drawerProjectId;
+      if (isCurrentScope) {
+        setToolPage(null);
+        setToolNavTarget(null);
+      }
       const agent =
         agentFlag === true ||
         Boolean(
@@ -2698,27 +2707,26 @@ function AppContent({
         );
       openBrowserTab({
         sessionId,
-        projectId: space?.project_id ?? drawerProjectId ?? null,
-        threadId: session?.thread_id ?? selectedThread?.thread_id ?? null,
+        projectId,
+        threadId,
         title: session?.title.trim() || session?.url.trim() || "Browser",
         agent,
       });
     },
     [
-      activateTab,
       client.hostId,
       client.store,
       drawerProjectId,
       openBrowserTab,
-      selectedThread?.thread_id,
-      workbenchTabs,
+      selectedThreadId,
     ],
   );
 
-  // An agent-opened or agent-navigated session asks the workbench to focus the Browser tab once.
-  // Every queued entry is consumed on this pass so a background-thread or
-  // mismatched-project session is dropped instead of opening on a later thread
-  // switch; only the newest matching entry opens.
+  // An agent-opened or agent-navigated session asks the workbench to focus its
+  // bound Browser tab once. Each tab belongs to the session's own conversation,
+  // or to the project draft scope when the session is unbound, never to
+  // whichever conversation happens to be open; every queued entry is consumed
+  // on this pass so a closed or crashed session cannot open later.
   useEffect(() => {
     if (pendingBrowserAgentOpens.length === 0) {
       return;
@@ -2726,7 +2734,7 @@ function AppContent({
     const browser = client.store.getState().hosts[client.hostId]?.browser;
     const sessions = browser?.sessions ?? [];
     const spaces = browser?.spaces ?? [];
-    let targetSessionId: string | null = null;
+    const targets: Array<{ sessionId: string; projectId: string | null }> = [];
     for (const entry of pendingBrowserAgentOpens) {
       const session = sessions.find(
         (candidate) => candidate.session_id === entry.sessionId,
@@ -2738,37 +2746,27 @@ function AppContent({
       ) {
         continue;
       }
-      const threadId = session.thread_id ?? null;
-      if (threadId !== null) {
-        if (threadId !== selectedThreadId) {
-          continue;
-        }
-      } else {
-        const projectId =
-          entry.projectId ??
-          spaces.find((space) => space.space_id === session.space_id)
-            ?.project_id ??
-          null;
-        if (projectId === null || projectId !== drawerProjectId) {
-          continue;
-        }
+      const projectId =
+        entry.projectId ??
+        spaces.find((space) => space.space_id === session.space_id)
+          ?.project_id ??
+        null;
+      if (
+        (session.thread_id ?? null) === null &&
+        (projectId === null || projectId === NO_PROJECT_ID)
+      ) {
+        continue;
       }
-      targetSessionId = entry.sessionId;
+      targets.push({ sessionId: entry.sessionId, projectId });
     }
     client.store.consumeBrowserAgentOpens(
       client.hostId,
       pendingBrowserAgentOpens.map((entry) => entry.sessionId),
     );
-    if (targetSessionId) {
-      openBrowserSession(targetSessionId, true);
+    for (const target of targets) {
+      openBrowserSession(target.sessionId, true, target.projectId);
     }
-  }, [
-    client,
-    pendingBrowserAgentOpens,
-    selectedThreadId,
-    drawerProjectId,
-    openBrowserSession,
-  ]);
+  }, [client, pendingBrowserAgentOpens, openBrowserSession]);
 
   const selectedThreadBrowserAttention =
     useMemo<BrowserAttention | null>(() => {

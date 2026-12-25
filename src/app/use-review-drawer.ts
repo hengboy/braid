@@ -717,39 +717,49 @@ export function useReviewDrawer(input: {
     hasRealProject && selectedThread && workspace?.workspace_id,
   );
 
-  const updateCurrentScope = useCallback(
-    (updater: (current: ScopedTabState) => ScopedTabState) => {
-      if (!scopeKey) {
+  const updateScopeKey = useCallback(
+    (
+      targetKey: string | null,
+      updater: (current: ScopedTabState) => ScopedTabState,
+    ) => {
+      if (!targetKey) {
         return;
       }
       setTabsByScope((previous) => {
-        const current = previous[scopeKey] ?? EMPTY_TAB_STATE;
+        const current = previous[targetKey] ?? EMPTY_TAB_STATE;
         const next = updater(current);
         if (next === current) {
           return previous;
         }
         if (next.tabs.length === 0) {
-          if (!(scopeKey in previous)) {
+          if (!(targetKey in previous)) {
             return previous;
           }
           const copy = { ...previous };
-          delete copy[scopeKey];
+          delete copy[targetKey];
           return boundScopedTabs(
             copy,
-            scopeKey,
+            targetKey,
             MAX_WORKBENCH_TAB_SCOPES,
             MAX_WORKBENCH_TABS_PER_SCOPE,
           );
         }
         return boundScopedTabs(
-          { ...previous, [scopeKey]: next },
-          scopeKey,
+          { ...previous, [targetKey]: next },
+          targetKey,
           MAX_WORKBENCH_TAB_SCOPES,
           MAX_WORKBENCH_TABS_PER_SCOPE,
         );
       });
     },
-    [scopeKey],
+    [],
+  );
+
+  const updateCurrentScope = useCallback(
+    (updater: (current: ScopedTabState) => ScopedTabState) => {
+      updateScopeKey(scopeKey, updater);
+    },
+    [scopeKey, updateScopeKey],
   );
 
   const activateTab = useCallback(
@@ -896,37 +906,9 @@ export function useReviewDrawer(input: {
       updater: (current: ScopedTabState) => ScopedTabState,
     ) => {
       const targetKey = threadId ? `thread:${hostKey}:${threadId}` : scopeKey;
-      if (!targetKey) {
-        return;
-      }
-      setTabsByScope((previous) => {
-        const current = previous[targetKey] ?? EMPTY_TAB_STATE;
-        const next = updater(current);
-        if (next === current) {
-          return previous;
-        }
-        if (next.tabs.length === 0) {
-          if (!(targetKey in previous)) {
-            return previous;
-          }
-          const copy = { ...previous };
-          delete copy[targetKey];
-          return boundScopedTabs(
-            copy,
-            targetKey,
-            MAX_WORKBENCH_TAB_SCOPES,
-            MAX_WORKBENCH_TABS_PER_SCOPE,
-          );
-        }
-        return boundScopedTabs(
-          { ...previous, [targetKey]: next },
-          targetKey,
-          MAX_WORKBENCH_TAB_SCOPES,
-          MAX_WORKBENCH_TABS_PER_SCOPE,
-        );
-      });
+      updateScopeKey(targetKey, updater);
     },
-    [hostKey, scopeKey],
+    [hostKey, scopeKey, updateScopeKey],
   );
 
   const openCollab = useCallback(
@@ -1055,16 +1037,30 @@ export function useReviewDrawer(input: {
 
   const openBrowserTab = useCallback(
     (input: OpenBrowserTabInput): string => {
-      if (!scopeKey) {
+      const targetThreadId = input.threadId ?? null;
+      const targetProjectId = input.projectId ?? null;
+      const targetScopeKey = targetThreadId
+        ? `thread:${hostKey}:${targetThreadId}`
+        : targetProjectId && targetProjectId !== NO_PROJECT_ID
+          ? `draft:${hostKey}:${targetProjectId}`
+          : null;
+      if (!targetScopeKey) {
         return "";
       }
       const sessionId = input.sessionId ?? null;
       if (sessionId !== null) {
-        const existing = tabs.find(
+        const existing = (
+          tabsByScope[targetScopeKey] ?? EMPTY_TAB_STATE
+        ).tabs.find(
           (tab) => tab.kind === "browser" && tab.sessionId === sessionId,
         );
         if (existing) {
-          activateTab(existing.id);
+          updateScopeKey(targetScopeKey, (current) =>
+            current.tabs.some((tab) => tab.id === existing.id) &&
+            current.activeTabId !== existing.id
+              ? { ...current, activeTabId: existing.id }
+              : current,
+          );
           return existing.id;
         }
       }
@@ -1079,15 +1075,15 @@ export function useReviewDrawer(input: {
         id: targetId,
         kind: "browser",
         sessionId,
-        projectId: input.projectId ?? null,
-        threadId: input.threadId ?? null,
+        projectId: targetProjectId,
+        threadId: targetThreadId,
         title,
         ...(input.agent === true ? { agent: true } : {}),
       };
-      updateCurrentScope((current) => upsertTab(current, tab));
+      updateScopeKey(targetScopeKey, (current) => upsertTab(current, tab));
       return targetId;
     },
-    [activateTab, scopeKey, tabs, updateCurrentScope],
+    [hostKey, tabsByScope, updateScopeKey],
   );
 
   const resolveBrowserSession = useCallback(
