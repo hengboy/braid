@@ -427,10 +427,12 @@ async fn run_hook_outbox_loop(
     }
 }
 
+type HookCompletion = (tokio::task::Id, (String, Result<(), CoreError>));
+
 fn handle_hook_completion(
     busy: &mut HashSet<String>,
     task_hooks: &mut HashMap<tokio::task::Id, String>,
-    joined: Result<(tokio::task::Id, (String, Result<(), CoreError>)), tokio::task::JoinError>,
+    joined: Result<HookCompletion, tokio::task::JoinError>,
 ) {
     match joined {
         Ok((task_id, (hook_id, result))) => {

@@ -1430,6 +1430,7 @@ impl HookRegistry {
     /// Derivation always runs, even when no external hook is configured, so the transition tracker
     /// and built-in subscribers keep the same event semantics. The returned events are not
     /// published here: the caller broadcasts them only after its transaction committed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enqueue_in_tx(
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1506,7 +1507,9 @@ impl HookRegistry {
         now: i64,
     ) -> Result<(), CoreError> {
         let event = self.event(kind, event_id, thread_id, None, data, now);
-        let result = self.enqueue_detached_events(outbox, &[event.clone()]).await;
+        let result = self
+            .enqueue_detached_events(outbox, std::slice::from_ref(&event))
+            .await;
         self.publish_events(&[event]);
         result
     }
@@ -4288,9 +4291,11 @@ when = { outcome = "completed" }
             Some(thread_id.as_str())
         );
 
-        let mut turn = Turn::default();
-        turn.turn_id = "turn1".to_owned();
-        turn.status = TurnStatus::Interrupted;
+        let mut turn = Turn {
+            turn_id: "turn1".to_owned(),
+            status: TurnStatus::Interrupted,
+            ..Turn::default()
+        };
         assert!(
             detached_event_id(&ServerEvent::TurnUpdated { turn: turn.clone() }).is_none(),
             "an active turn update carries no stable timestamp and keeps a unique id"

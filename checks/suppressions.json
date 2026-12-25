@@ -29,6 +29,14 @@
       "expires_on": "2027-05-26"
     },
     {
+      "path": "crates/braid-core/src/runtime/hooks.rs",
+      "kind": "rust-allow",
+      "max_count": 1,
+      "owner": "backend",
+      "reason": "Hook enqueue threads the transaction, outbox, tracker view and event identity explicitly so every call site keeps its commit and publication semantics legible.",
+      "expires_on": "2027-05-26"
+    },
+    {
       "kind": "rust-allow",
       "owner": "backend",
       "reason": "The serial actor consumes each RuntimeRequest immediately, so boxing the largest payload would add an allocation on every request without avoiding a retained allocation.",
