@@ -612,7 +612,7 @@ describe("thread-scoped browser attention", () => {
     );
   });
 
-  it("ignores an agent-opened session from a background thread even after switching to it", async () => {
+  it("binds an agent-opened session tab to its own thread instead of the viewed thread", async () => {
     const { client, emit } = setupTwoThreads();
     renderApp(client);
     await openThread("Alpha");
@@ -637,6 +637,43 @@ describe("thread-scoped browser attention", () => {
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
 
     await openThread("Beta");
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(1);
+    expect(
+      within(panel).getByRole("tab", { name: /Beta page/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-beta-agent",
+      ),
+    );
+
+    await openThread("Alpha");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-project-agent",
+        thread_id: null,
+        space_id: "space-unregistered",
+        title: "Project page",
+      }),
+      project_id: "proj-1",
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
@@ -697,10 +734,17 @@ describe("thread-scoped browser attention", () => {
     );
   });
 
-  it("opens a project-scoped agent session only for the current project", async () => {
-    const { client, emit } = setupTwoThreads();
+  it("binds project-scoped agent sessions to their matching project draft", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const p = project();
+    client.http.listProjects.mockResolvedValue([p]);
+    client.http.listThreads.mockResolvedValue([]);
     renderApp(client);
-    await openThread("Alpha");
+    await screen.findByRole("button", { name: /^project$/i });
+    await chooseLabelledOption(user, /^project$/i, /braid/i);
+    const emit = eventEmitter(client);
 
     emit({
       type: "browser_session_opened_by_agent",
