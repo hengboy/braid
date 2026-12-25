@@ -2059,12 +2059,18 @@ describe("project groups, sections and row interactions", () => {
     expect(doneChip).not.toBeNull();
     expect(doneChip).toHaveTextContent("Done");
     expect(doneChip?.className).toContain("text-success");
+    const unreadDot = card("run").querySelector("[data-thread-unread-dot]");
+    expect(unreadDot).not.toBeNull();
+    expect(unreadDot).toHaveClass("bg-unread", "size-1.5", "rounded-full");
+    expect(unreadDot).toHaveAttribute("title", "Completed, unread");
+    expect(card("idle").querySelector("[data-thread-unread-dot]")).toBeNull();
 
-    // Opening the conversation clears the mark.
+    // Opening the conversation clears the mark and the unread dot.
     await user.click(card("run").querySelector("button") as HTMLElement);
-    await waitFor(() =>
-      expect(card("run").querySelector("[data-thread-run-state]")).toBeNull(),
-    );
+    await waitFor(() => {
+      expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+      expect(card("run").querySelector("[data-thread-unread-dot]")).toBeNull();
+    });
   });
 
   it("keeps a finished run's card running while background tasks still run", async () => {
@@ -2165,6 +2171,7 @@ describe("project groups, sections and row interactions", () => {
     expect(card("run")).toHaveAttribute("data-status-dot", "accent");
     expect(card("run").querySelector("[data-running-marker]")).not.toBeNull();
     expect(card("run").querySelector("[data-thread-run-state]")).toBeNull();
+    expect(card("run").querySelector("[data-thread-unread-dot]")).toBeNull();
     expect(projectRows()).toEqual(["run", "idle"]);
 
     // Once the last task ends the card shows its normal Done mark.
@@ -2185,6 +2192,9 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(card("run")).toHaveAttribute("data-status-dot", "none");
     expect(card("run").querySelector("[data-running-marker]")).toBeNull();
+    expect(
+      card("run").querySelector("[data-thread-unread-dot]"),
+    ).not.toBeNull();
   });
 
   it("keeps a restart-interrupted card under its project with its own chip", async () => {
@@ -2319,6 +2329,9 @@ describe("project groups, sections and row interactions", () => {
     expect(
       card("queued-row").querySelector("[data-running-marker]"),
     ).not.toBeNull();
+    expect(
+      card("queued-row").querySelector("[data-thread-unread-dot]"),
+    ).toBeNull();
 
     // A stored draft marks an idle conversation that holds unsent text.
     const draftChip = card("draft-row").querySelector(
@@ -2327,6 +2340,9 @@ describe("project groups, sections and row interactions", () => {
     expect(draftChip).not.toBeNull();
     expect(draftChip).toHaveTextContent("Draft");
     expect(draftChip?.getAttribute("title")).toBe("Unsent draft");
+    expect(
+      card("draft-row").querySelector("[data-thread-unread-dot]"),
+    ).toBeNull();
 
     // The finished run marks Done until a recorded conflict outranks it.
     act(() => {
@@ -2351,6 +2367,9 @@ describe("project groups, sections and row interactions", () => {
         card("conflict-row").querySelector('[data-thread-run-state="done"]'),
       ).not.toBeNull(),
     );
+    expect(
+      card("conflict-row").querySelector("[data-thread-unread-dot]"),
+    ).not.toBeNull();
 
     applyWorkspaceConflict(client, "ws-conflict", 981);
     await waitFor(() =>
@@ -2366,9 +2385,13 @@ describe("project groups, sections and row interactions", () => {
     expect(conflictChip).toHaveTextContent("Conflict");
     expect(conflictChip?.className).toContain("text-danger");
     expect(conflictChip?.getAttribute("title")).toBe("Merge conflict on main");
-    // Conflict suppresses Done, and the card still renders exactly one mark.
+    // Conflict suppresses Done and its unread dot, and the card still renders
+    // exactly one mark.
     expect(
       card("conflict-row").querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+    expect(
+      card("conflict-row").querySelector("[data-thread-unread-dot]"),
     ).toBeNull();
     expect(
       card("conflict-row").querySelectorAll("[data-thread-run-state]"),

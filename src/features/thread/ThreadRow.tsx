@@ -704,6 +704,19 @@ export function ThreadRow({
       <StatusIcon kind="idle" data-idle-mark="" />
     ) : null))
   ) : null;
+  // A finished run that has not been opened keeps its Done ring in the leading
+  // slot and gains a small orange-yellow unread dot right after the title.
+  // Higher-priority marks suppress it together with the Done mark, and opening
+  // the conversation clears both through the existing completion lifecycle.
+  const unreadDot =
+    mark === "done" ? (
+      <span
+        data-thread-unread-dot=""
+        aria-hidden="true"
+        title={t("Completed, unread")}
+        className="inline-block size-1.5 shrink-0 rounded-full bg-unread"
+      />
+    ) : null;
 
   const headerMetaRow =
     hideProjectBadge || compact ? null : (
@@ -900,15 +913,18 @@ export function ThreadRow({
               <span className="flex w-2 shrink-0 items-center justify-center">
                 {leadingStatus}
               </span>
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-[12px] font-medium leading-[18px]",
-                  selected
-                    ? "font-semibold text-foreground"
-                    : "text-foreground/90",
-                )}
-              >
-                {title}
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "min-w-0 truncate text-[12px] font-medium leading-[18px]",
+                    selected
+                      ? "font-semibold text-foreground"
+                      : "text-foreground/90",
+                  )}
+                >
+                  {title}
+                </span>
+                {unreadDot}
               </span>
               {mark !== null && showsLeadingStatusDot ? (
                 <CardMarkChip
@@ -953,15 +969,18 @@ export function ThreadRow({
                 <span className="flex w-2 shrink-0 items-center justify-center">
                   {leadingStatus}
                 </span>
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate text-[12.5px] font-medium leading-snug",
-                    selected
-                      ? "font-semibold text-foreground"
-                      : "text-foreground/90",
-                  )}
-                >
-                  {title}
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "min-w-0 truncate text-[12.5px] font-medium leading-snug",
+                      selected
+                        ? "font-semibold text-foreground"
+                        : "text-foreground/90",
+                    )}
+                  >
+                    {title}
+                  </span>
+                  {unreadDot}
                 </span>
                 {mark !== null && showsLeadingStatusDot ? (
                   <CardMarkChip

@@ -28,6 +28,7 @@ export const zhThreadComposer: Record<string, string> = {
   "Click a model to choose its thinking effort.": "点击模型以选择其思考强度。",
   Close: "关闭",
   Confirm: "确认",
+  "Completed, unread": "已完成，未读",
   Conflict: "冲突",
   Copy: "复制",
   "Copy branch name": "复制分支名",
