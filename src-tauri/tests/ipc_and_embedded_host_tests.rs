@@ -399,6 +399,11 @@ fn desktop_invoke_handler_registers_save_text_file() {
     assert_desktop_command_registered("commands::save_text_file");
 }
 
+#[test]
+fn desktop_invoke_handler_registers_desktop_ui_state_export() {
+    assert_desktop_command_registered("commands::export_desktop_ui_state");
+}
+
 // --- AC-012 boundary 1: absent config uses defaults and keeps HostKind::LocalEmbedded. ---
 
 #[tokio::test]

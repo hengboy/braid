@@ -95,6 +95,119 @@ pub fn get_local_host_endpoint(handle: State<'_, LocalHostHandle>) -> crate::Loc
     endpoint_snapshot(&handle)
 }
 
+/// Maximum serialized size of the exported desktop UI state file.
+const MAX_UI_STATE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum number of keys in the exported desktop UI state file.
+const MAX_UI_STATE_KEYS: usize = 1024;
+
+/// Validate and atomically write the bridge UI-state export under `<data_dir>`.
+///
+/// The file is written owner-only (0600 on Unix) through a sibling temp file so
+/// a crash can never leave a half-written export that the Electron importer
+/// would misread. Schema version 1 carries `{ schemaVersion, exportedAt, entries }`
+/// where every entry is a string under the `braid.` namespace.
+pub fn write_desktop_ui_state(
+    data_dir: &Path,
+    state: &serde_json::Value,
+) -> Result<PathBuf, String> {
+    let object = state
+        .as_object()
+        .ok_or_else(|| "desktop UI state must be a JSON object".to_owned())?;
+    if object
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return Err("desktop UI state schemaVersion must be 1".to_owned());
+    }
+    if !object
+        .get("exportedAt")
+        .is_some_and(serde_json::Value::is_number)
+    {
+        return Err("desktop UI state exportedAt must be a number".to_owned());
+    }
+    let entries = object
+        .get("entries")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "desktop UI state entries must be an object".to_owned())?;
+    if entries.len() > MAX_UI_STATE_KEYS {
+        return Err(format!(
+            "desktop UI state has too many entries (max {MAX_UI_STATE_KEYS})"
+        ));
+    }
+    for (key, value) in entries {
+        if !key.starts_with("braid.") {
+            return Err(format!("desktop UI state key `{key}` is outside braid.*"));
+        }
+        if !value.is_string() {
+            return Err(format!(
+                "desktop UI state value for `{key}` must be a string"
+            ));
+        }
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|error| format!("serialize desktop UI state: {error}"))?;
+    let payload = format!("{json}\n");
+    if payload.len() > MAX_UI_STATE_BYTES {
+        return Err(format!(
+            "desktop UI state exceeds {MAX_UI_STATE_BYTES} bytes"
+        ));
+    }
+
+    std::fs::create_dir_all(data_dir)
+        .map_err(|error| format!("create data directory {}: {error}", data_dir.display()))?;
+    let path = data_dir.join("desktop-ui-state.json");
+    let temp = data_dir.join("desktop-ui-state.json.tmp");
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|error| format!("open desktop UI state temp {}: {error}", temp.display()))?;
+        file.write_all(payload.as_bytes())
+            .map_err(|error| format!("write desktop UI state temp {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("sync desktop UI state temp {}: {error}", temp.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("set desktop UI state permissions: {error}"))?;
+    }
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        // Windows refuses to replace an existing file with rename; fall back to
+        // removing the old export after the fresh temp file is fully written.
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&temp, &path).is_ok() {
+                return Ok(path);
+            }
+        }
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "replace desktop UI state {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Bridge command: persist the workbench's `braid.*` UI state for Electron.
+#[tauri::command]
+pub fn export_desktop_ui_state(
+    handle: State<'_, LocalHostHandle>,
+    state: serde_json::Value,
+) -> Result<(), String> {
+    write_desktop_ui_state(handle.data_dir(), &state).map(|_| ())
+}
+
 /// Native runtime environment reported to the workbench.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DesktopEnvironment {
@@ -729,6 +842,66 @@ pub fn open_in_editor(path: &str, editor: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_ui_state_writes_are_validated_atomic_and_owner_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let valid = serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": 1700000000,
+            "entries": {
+                "braid.preferences": "{\"theme\":\"dark\"}",
+                "braid.unknown.key": "kept"
+            }
+        });
+        let path = write_desktop_ui_state(dir.path(), &valid).expect("valid export");
+        assert_eq!(path, dir.path().join("desktop-ui-state.json"));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read export"))
+                .expect("export json");
+        assert_eq!(written, valid);
+        assert!(!dir.path().join("desktop-ui-state.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "export must be owner-only");
+        }
+
+        // A later valid write atomically replaces the previous export.
+        let mut next = valid.clone();
+        next["entries"]["braid.preferences"] = serde_json::json!("{\"theme\":\"light\"}");
+        write_desktop_ui_state(dir.path(), &next).expect("replace export");
+        let replaced: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read replaced"))
+                .expect("replaced json");
+        assert_eq!(
+            replaced["entries"]["braid.preferences"],
+            "{\"theme\":\"light\"}"
+        );
+
+        for invalid in [
+            serde_json::json!({"schemaVersion": 2, "exportedAt": 1, "entries": {}}),
+            serde_json::json!({"schemaVersion": 1, "exportedAt": "now", "entries": {}}),
+            serde_json::json!({"schemaVersion": 1, "exportedAt": 1, "entries": {"other": "x"}}),
+            serde_json::json!({"schemaVersion": 1, "exportedAt": 1, "entries": {"braid.x": 1}}),
+            serde_json::json!({"schemaVersion": 1, "exportedAt": 1, "entries": []}),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                write_desktop_ui_state(dir.path(), &invalid).is_err(),
+                "invalid export {invalid} must be rejected"
+            );
+        }
+        // Rejections leave the previous valid export intact.
+        let survived: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read survived"))
+                .expect("survived json");
+        assert_eq!(survived["schemaVersion"], 1);
+    }
 
     #[test]
     fn markdown_file_name_adds_the_extension_only_to_a_bare_name() {

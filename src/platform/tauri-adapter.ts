@@ -11,6 +11,7 @@ import type {
   ApprovalPopoverEntry,
   AppUpdateInfo,
   DesktopEnvironment,
+  DesktopUiState,
   LocalHostEndpoint,
   NotificationPreferences,
   Platform,
@@ -162,5 +163,7 @@ export function createTauriAdapter(): Platform {
       invoke<NotificationPreferences>("set_notification_preferences", {
         preferences,
       }),
+    exportDesktopUiState: (state) =>
+      invoke<void>("export_desktop_ui_state", { state }),
   };
 }

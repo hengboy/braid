@@ -175,6 +175,7 @@ struct HostService {
 
 /// Everything the parent thread needs to expose the started host.
 struct StartedHost {
+    data_dir: PathBuf,
     endpoint: LocalHostEndpoint,
     descriptor: HostDescriptor,
     limits: HostLimits,
@@ -186,6 +187,7 @@ struct StartedHost {
 
 /// Handle to the embedded local host started for this process.
 pub struct LocalHostHandle {
+    data_dir: PathBuf,
     endpoint: LocalHostEndpoint,
     descriptor: HostDescriptor,
     limits: HostLimits,
@@ -199,6 +201,11 @@ pub struct LocalHostHandle {
 }
 
 impl LocalHostHandle {
+    /// Data directory this host was started with.
+    pub fn data_dir(&self) -> &PathBuf {
+        &self.data_dir
+    }
+
     /// The endpoint and in-memory credential the webview should use.
     pub fn endpoint(&self) -> LocalHostEndpoint {
         self.endpoint.clone()
@@ -360,6 +367,7 @@ pub fn start_local_host_with_secret_store(
 
     match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
         Ok(Ok(started)) => Ok(LocalHostHandle {
+            data_dir: started.data_dir,
             endpoint: started.endpoint,
             descriptor: started.descriptor,
             limits: started.limits,
@@ -545,6 +553,7 @@ async fn start_host(
         proxy_url: proxy.relay_url().to_owned(),
     };
     let started = StartedHost {
+        data_dir: data_dir.clone(),
         endpoint,
         descriptor,
         limits,
@@ -721,6 +730,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_local_host_endpoint,
+            commands::export_desktop_ui_state,
             commands::pick_directory,
             commands::pick_external_path,
             commands::save_text_file,

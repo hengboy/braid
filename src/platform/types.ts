@@ -123,6 +123,13 @@ export type SaveTextFileRequest = {
   content: string;
 };
 
+/** Exported `braid.*` localStorage state the Tauri bridge writes for Electron. */
+export type DesktopUiState = {
+  schemaVersion: 1;
+  exportedAt: number;
+  entries: Record<string, string>;
+};
+
 /** Persisted desktop notification preferences. */
 export type NotificationPreferences = {
   banners: boolean;
@@ -204,4 +211,6 @@ export interface Platform {
   setNotificationPreferences?(
     preferences: NotificationPreferences,
   ): Promise<NotificationPreferences>;
+  /** Bridge-only export of local UI state for the Electron migration. */
+  exportDesktopUiState?(state: DesktopUiState): Promise<void>;
 }

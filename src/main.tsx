@@ -23,6 +23,7 @@ import { createEventBatcher, shouldAcceptHostFrame } from "./app/event-batcher";
 import { AppProviders } from "./app/providers";
 import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
+import { mountDesktopUiExporter } from "./lib/desktop-ui-export";
 import { I18nProvider, readStoredLanguage, translate } from "./lib/i18n";
 import { initializeTheme, ThemeProvider } from "./lib/theme";
 import { getPlatform, type Platform } from "./platform";
@@ -235,6 +236,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const platform = await getPlatform();
+  mountDesktopUiExporter(platform);
   const endpoint = await platform.getLocalHostEndpoint();
   const localHostId = endpoint.host_id ?? "local";
   const store = createBraidStore();
