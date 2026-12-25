@@ -359,6 +359,13 @@ export function browserMcpServer(
  * through `respondPermission`; an unattended request is denied when its turn
  * ends. The process group is never signalled, because every turn shares this
  * process.
+ *
+ * Provider-native SDK hook callbacks (`options.hooks`) are provider
+ * interception/decision callbacks (`PreToolUse`, `PermissionRequest`, ...).
+ * They stay in the provider adapter layer and are never configured from the
+ * host `hooks.toml`, which is observation-only, so the sidecar accepts no hook
+ * registrations from the host. Host observation events come from the SDK's
+ * normalized stream messages mapped below.
  */
 export class SessionManager {
   private readonly options: SessionManagerOptions;
@@ -609,7 +616,8 @@ export class SessionManager {
       options.allowedTools = [`mcp__${BROWSER_MCP_SERVER_NAME}__*`];
       options.disallowedTools = RESTRICTED_DISALLOWED_TOOLS;
     }
-    if (params.hooks) options.hooks = normalizeHooks(params.hooks);
+    // `options.hooks` is intentionally never set: SDK hook callbacks are
+    // provider interception/decision callbacks, not host observation hooks.
     if (params.session_instructions?.trim()) {
       options.appendSystemPrompt = params.session_instructions;
     }
@@ -689,17 +697,6 @@ function questionUpdatedInput(
     mapped[key] = record.multiSelect === true ? selected : selected[0];
   });
   return { ...input, answers: mapped };
-}
-
-/** The SDK expects an array of callback matchers per hook event. */
-function normalizeHooks(
-  hooks: Record<string, unknown>,
-): Record<string, unknown[]> {
-  const normalized: Record<string, unknown[]> = {};
-  for (const [event, matchers] of Object.entries(hooks)) {
-    normalized[event] = Array.isArray(matchers) ? matchers : [matchers];
-  }
-  return normalized;
 }
 
 function mapSdkMessage(

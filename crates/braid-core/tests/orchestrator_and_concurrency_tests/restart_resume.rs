@@ -1099,3 +1099,251 @@ async fn startup_reconciliation_notifies_once_when_interrupted_turn_resumes() {
     );
     handle2.shutdown().await;
 }
+
+#[tokio::test]
+async fn startup_reconciliation_derives_hook_events_and_keeps_single_wake() {
+    use braid_core::runtime::hooks::{HookCondition, HookCwd, HookEventKind, HookSpec};
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], fast_runtime_config()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                "Run the verification",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    provider.release_start();
+    {
+        let wait_storage = storage.clone();
+        let wait_tid = tid.clone();
+        let wait_turn = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = wait_storage.clone();
+                let tid = wait_tid.clone();
+                let turn = wait_turn.clone();
+                async move {
+                    status_is(&storage, &turn, TurnStatus::Running).await
+                        && provider_session(&storage, &tid).await.is_some()
+                }
+            })
+            .await,
+            "the first host must leave the turn running with a persisted session"
+        );
+    }
+    let now = now_ms();
+    let task = armed_running_task(&tid, &turn_id, "job-hooked", now);
+    storage
+        .upsert_background_task(&task)
+        .await
+        .expect("task stored");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO proj_approvals \
+             (approval_id, thread_id, turn_id, kind, status, request_json, created_at) \
+             VALUES ('approval-hooked', '{tid}', '{turn_id}', 'tool_approval', 'pending', \
+             '{{}}', {now})"
+        ))
+        .await
+        .expect("pending approval stored");
+    handle.shutdown().await;
+
+    let hook_spec = |id: &str, event: HookEventKind, file: &str| HookSpec {
+        id: id.to_owned(),
+        event: event.into(),
+        when: HookCondition::default(),
+        command: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), format!("cat > {file}")],
+        cwd: HookCwd::Host,
+        timeout: Duration::from_secs(5),
+        env: BTreeMap::new(),
+        enabled: true,
+    };
+    let config = RuntimeConfig {
+        data_dir: dir.path().to_path_buf(),
+        host_id: Some("test-host".to_owned()),
+        hooks: vec![
+            hook_spec(
+                "capture-finished",
+                HookEventKind::BackgroundTaskFinished,
+                "finished.json",
+            ),
+            hook_spec(
+                "capture-resolved",
+                HookEventKind::ApprovalResolved,
+                "resolved.json",
+            ),
+        ],
+        ..fast_runtime_config()
+    };
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage2, handle2) = runtime_with_config(dir.path(), vec![provider2], config).await;
+    let mut hook_events = handle2.subscribe_hook_events();
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 1);
+    assert_eq!(report.approvals_cancelled, 1);
+    assert_eq!(report.armed_closed_tasks.len(), 1);
+
+    let mut saw_turn_ended = false;
+    let mut saw_finished = false;
+    let mut saw_status_changed = false;
+    let mut saw_resolved = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(saw_turn_ended && saw_finished && saw_status_changed && saw_resolved) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(remaining, hook_events.recv())
+            .await
+            .expect("timed out waiting for startup reconciliation hook events")
+            .expect("hook event subscriber closed");
+        match event.event {
+            HookEventKind::TurnEnded
+                if event.thread_id.as_deref() == Some(tid.as_str())
+                    && event.data["outcome"] == "interrupted" =>
+            {
+                assert!(event.event_id.starts_with(&format!("{tid}:")));
+                saw_turn_ended = true;
+            }
+            HookEventKind::BackgroundTaskFinished
+                if event.data["status"] == "cancelled"
+                    && event.data["task"]["task_id"] == "job-hooked" =>
+            {
+                assert_eq!(event.thread_id.as_deref(), Some(tid.as_str()));
+                assert_eq!(event.turn_id.as_deref(), Some(turn_id.as_str()));
+                assert!(event.event_id.starts_with(&format!("{tid}:")));
+                saw_finished = true;
+            }
+            HookEventKind::ThreadStatusChanged
+                if event.thread_id.as_deref() == Some(tid.as_str())
+                    && event.data["to"] == "interrupted" =>
+            {
+                saw_status_changed = true;
+            }
+            HookEventKind::ApprovalResolved
+                if event.data["status"] == "cancelled"
+                    && event.data["approval"]["approval_id"] == "approval-hooked" =>
+            {
+                assert_eq!(event.thread_id.as_deref(), Some(tid.as_str()));
+                saw_resolved = true;
+            }
+            _ => {}
+        }
+    }
+
+    let finished_path = dir.path().join("finished.json");
+    let resolved_path = dir.path().join("resolved.json");
+    assert!(
+        wait_until({
+            let finished_path = finished_path.clone();
+            move || {
+                let finished_path = finished_path.clone();
+                async move {
+                    std::fs::read_to_string(finished_path).is_ok_and(|text| !text.trim().is_empty())
+                }
+            }
+        })
+        .await,
+        "the background_task.finished hook must run"
+    );
+    assert!(
+        wait_until({
+            let resolved_path = resolved_path.clone();
+            move || {
+                let resolved_path = resolved_path.clone();
+                async move {
+                    std::fs::read_to_string(resolved_path).is_ok_and(|text| !text.trim().is_empty())
+                }
+            }
+        })
+        .await,
+        "the approval.resolved hook must run"
+    );
+    let finished: Value = serde_json::from_str(
+        &std::fs::read_to_string(&finished_path).expect("finished hook output"),
+    )
+    .expect("finished hook JSON");
+    assert_eq!(finished["event"], "background_task.finished");
+    assert_eq!(finished["thread_id"], tid.as_str());
+    assert_eq!(finished["data"]["status"], "cancelled");
+    let resolved: Value = serde_json::from_str(
+        &std::fs::read_to_string(&resolved_path).expect("resolved hook output"),
+    )
+    .expect("resolved hook JSON");
+    assert_eq!(resolved["event"], "approval.resolved");
+    assert_eq!(resolved["data"]["status"], "cancelled");
+
+    let finished_runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'run_hook' \
+         AND payload_json LIKE '%background_task.finished%'",
+    )
+    .fetch_one(storage2.read_pool())
+    .await
+    .expect("count finished hook runs");
+    assert_eq!(finished_runs, 1, "the finished hook must enqueue once");
+
+    let wait_storage = storage2.clone();
+    let wait_tid = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move {
+                storage.list_turns(&tid).await.is_ok_and(|turns| {
+                    turns
+                        .iter()
+                        .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+                        .count()
+                        == 1
+                })
+            }
+        })
+        .await,
+        "startup reconciliation must still enqueue one host-directed wake"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        storage2
+            .list_turns(&tid)
+            .await
+            .expect("turns")
+            .iter()
+            .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+            .count(),
+        1,
+        "hook derivation must not duplicate the startup armed task wake"
+    );
+    handle2.shutdown().await;
+}

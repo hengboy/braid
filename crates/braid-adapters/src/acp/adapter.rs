@@ -3,6 +3,11 @@
 //! All ACP wire transport, permission handling, session resumption and streaming normalisation
 //! live in the shared [`super::client::AcpClientEngine`]; this module binds it to a configured
 //! [`AcpAgentConfig`].
+//!
+//! ACP v1 exposes no provider-hook configuration or observation callback: the handshake and session
+//! configuration only carry client capabilities, model and effort options. No provider hook is
+//! mapped or fabricated for the host's observation-only `hooks.toml`; ACP notifications normalized
+//! by the engine are the observation surface, and permission requests stay on the ACP adapter path.
 
 use std::path::Path;
 use std::time::Duration;

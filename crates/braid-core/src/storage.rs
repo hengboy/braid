@@ -71,6 +71,16 @@ pub(crate) struct TurnWaitStart<'a> {
     pub deadline_at: i64,
 }
 
+/// One committed observation event read from the durable thread event log.
+#[derive(Debug, Clone)]
+pub struct ObservationEventRecord {
+    pub seq: i64,
+    pub thread_id: String,
+    pub event: ServerEvent,
+    pub hook_event_id: String,
+    pub created_at: i64,
+}
+
 /// Selected columns of a persisted turn, in the order [`turn_from_row`] reads them.
 ///
 /// The trailing `wait_*` columns are correlated subqueries over the newest active row of
@@ -3244,6 +3254,114 @@ impl Storage {
         Ok(row.try_get::<i64, _>(0)?)
     }
 
+    /// Committed observation events of one project or thread scope, in ascending sequence order.
+    ///
+    /// Only thread-stream rows that carry a stable
+    /// [`crate::runtime::hooks::notification_hook_event_id`] are considered, so streaming noise and
+    /// unclassified events never consume the bounded window. `thread_id` narrows to one thread and
+    /// takes precedence over `project_id`, which otherwise keeps only threads belonging to that
+    /// project. Both `None` returns no rows. With `newest_first` the newest `limit` observable
+    /// events are selected (then returned ascending); otherwise the earliest `limit` after
+    /// `after_seq` are returned. The boolean reports that more observable events exist beyond the
+    /// returned window in the read direction.
+    pub async fn list_observation_events(
+        &self,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+        after_seq: i64,
+        newest_first: bool,
+        limit: usize,
+    ) -> Result<(Vec<ObservationEventRecord>, bool), CoreError> {
+        if limit == 0 || (project_id.is_none() && thread_id.is_none()) {
+            return Ok((Vec::new(), false));
+        }
+        let stream_id = thread_id.map(thread_stream_id);
+        let batch_size = i64::try_from(limit.saturating_mul(4).clamp(32, 512)).unwrap_or(512);
+        let mut collected: Vec<ObservationEventRecord> = Vec::new();
+        let mut has_more = false;
+        let mut ascending_lower = after_seq;
+        let mut descending_upper = i64::MAX;
+        loop {
+            let mut sql = String::from(
+                "SELECT e.seq, e.stream_id, e.payload_json, e.created_at FROM events e \
+                 WHERE e.seq > ? AND e.event_type IN ('approval_requested', 'approval_resolved', \
+                 'action_approval_requested', 'action_approval_resolved', \
+                 'browser_approval_requested', 'browser_approval_resolved', 'auth_required', \
+                 'turn_completed', 'turn_updated', 'turn_interrupted', 'background_task_updated', \
+                 'collab_guardrail_blocked')",
+            );
+            if newest_first {
+                sql.push_str(" AND e.seq < ?");
+            }
+            if stream_id.is_some() {
+                sql.push_str(" AND e.stream_id = ?");
+            } else {
+                sql.push_str(
+                    " AND e.stream_id IN (SELECT 'thread:' || t.thread_id FROM proj_threads t \
+                     WHERE t.project_id = ?)",
+                );
+            }
+            sql.push_str(if newest_first {
+                " ORDER BY e.seq DESC LIMIT ?"
+            } else {
+                " ORDER BY e.seq ASC LIMIT ?"
+            });
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(ascending_lower);
+            if newest_first {
+                query = query.bind(descending_upper);
+            }
+            query = match (&stream_id, project_id) {
+                (Some(stream_id), _) => query.bind(stream_id),
+                (None, Some(project_id)) => query.bind(project_id),
+                (None, None) => return Ok((Vec::new(), false)),
+            };
+            let rows = self.fetch_all_read(query.bind(batch_size)).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let row_count = rows.len();
+            let mut last_seq = 0;
+            for row in &rows {
+                let seq: i64 = row.try_get("seq")?;
+                last_seq = seq;
+                let payload_json: String = row.try_get("payload_json")?;
+                let stream: String = row.try_get("stream_id")?;
+                let created_at: i64 = row.try_get("created_at")?;
+                let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+                if let Some(hook_event_id) =
+                    crate::runtime::hooks::notification_hook_event_id(&event, seq)
+                {
+                    collected.push(ObservationEventRecord {
+                        seq,
+                        thread_id: stream.strip_prefix("thread:").unwrap_or(&stream).to_owned(),
+                        event,
+                        hook_event_id,
+                        created_at,
+                    });
+                    if collected.len() > limit {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+            if collected.len() > limit || row_count < usize::try_from(batch_size).unwrap_or(512) {
+                break;
+            }
+            if newest_first {
+                descending_upper = last_seq;
+            } else {
+                ascending_lower = last_seq;
+            }
+        }
+        if collected.len() > limit {
+            collected.truncate(limit);
+        }
+        if newest_first {
+            collected.reverse();
+        }
+        Ok((collected, has_more))
+    }
+
     /// Committed events of `stream_id` with `after_seq < seq <= upto_seq`.
     pub async fn events_after(
         &self,
@@ -3265,10 +3383,14 @@ impl Storage {
         let mut events = Vec::with_capacity(rows.len());
         for row in &rows {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             events.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                event,
+                hook_event_id,
             });
         }
         Ok(events)
@@ -3346,10 +3468,14 @@ impl Storage {
         let mut events = Vec::with_capacity(rows.len().min(limit));
         for row in rows.iter().take(limit) {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             events.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                event,
+                hook_event_id,
             });
         }
         events.reverse();
@@ -3660,10 +3786,14 @@ impl Storage {
         let mut replay = Vec::with_capacity(replay_rows.len().min(max_replay));
         for row in replay_rows.iter().take(max_replay) {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             replay.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                event,
+                hook_event_id,
             });
         }
         replay.reverse();

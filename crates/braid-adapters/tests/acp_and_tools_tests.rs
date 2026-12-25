@@ -1356,6 +1356,19 @@ async fn acp_full_capabilities_selects_option_by_kind_emits_diff_exit_code_and_u
             .is_some(),
         "initialize must declare session.compaction capability: {init}"
     );
+    assert!(
+        init.pointer("/hooks").is_none() && init.pointer("/clientCapabilities/hooks").is_none(),
+        "ACP initialize must not advertise or configure provider hooks: {init}"
+    );
+    if let Some(session_params) = entries
+        .iter()
+        .find_map(|entry| entry.get("session/new_params"))
+    {
+        assert!(
+            session_params.pointer("/hooks").is_none(),
+            "ACP session creation must not configure provider hooks: {session_params}"
+        );
+    }
     let outcome = entries
         .iter()
         .find_map(|entry| entry.get("permission_outcome"))

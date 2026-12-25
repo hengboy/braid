@@ -192,7 +192,14 @@ export type CommandStatus = "accepted" | "rejected" | "already_accepted" | "unkn
 /**
  * A committed, ordered server event for a stream.
  */
-export type EventEnvelope = { seq: number, stream_id: string, event: ServerEvent, };
+export type EventEnvelope = { seq: number, stream_id: string, event: ServerEvent, 
+/**
+ * Stable identifier of the derived hook or attention event carried by this frame, when any.
+ *
+ * Clients deduplicate remote and browser notifications by `host_id:hook_event_id`.
+ * Existing frame constructors leave it `None` until derived events populate it.
+ */
+hook_event_id?: string | null, };
 
 /**
  * The host-wide snapshot returned by `global_subscribe`.

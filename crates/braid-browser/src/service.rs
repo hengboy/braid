@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use braid_core::runtime::EventBus;
+use braid_core::runtime::hooks::ObserverEventPublisher;
 use braid_core::storage::Storage;
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
@@ -252,6 +253,7 @@ pub struct BrowserService {
     last_snapshots: std::sync::Mutex<HashMap<String, BrowserSnapshot>>,
     download_meta: Arc<std::sync::Mutex<HashMap<String, DownloadRuntimeMeta>>>,
     event_bus: Arc<std::sync::RwLock<Option<EventBus>>>,
+    observer_publisher: Option<Arc<dyn ObserverEventPublisher>>,
     memory_saver: MemorySaverPolicy,
     discarded_sessions: std::sync::Mutex<HashMap<String, (String, String)>>,
     pending_prompts: Arc<std::sync::Mutex<HashMap<String, Vec<BrowserPagePrompt>>>>,
@@ -441,6 +443,7 @@ impl BrowserService {
             last_snapshots: std::sync::Mutex::new(HashMap::new()),
             download_meta,
             event_bus,
+            observer_publisher: None,
             memory_saver,
             discarded_sessions: std::sync::Mutex::new(HashMap::new()),
             pending_prompts,
@@ -484,6 +487,16 @@ impl BrowserService {
         self
     }
 
+    /// Route published browser events through the host's observer event entry.
+    ///
+    /// The host injects one publisher that broadcasts the unchanged wire frame, derives hook
+    /// events and publishes built-in subscribers. Without one (an embedded or test service) the
+    /// service falls back to broadcasting on its own event bus.
+    pub fn with_observer_publisher(mut self, publisher: Arc<dyn ObserverEventPublisher>) -> Self {
+        self.observer_publisher = Some(publisher);
+        self
+    }
+
     /// Borrow the underlying storage handle.
     pub fn storage(&self) -> &Storage {
         &self.storage
@@ -509,13 +522,19 @@ impl BrowserService {
         &self.config
     }
 
-    fn publish(&self, event: ServerEvent) {
+    async fn publish(&self, event: ServerEvent) {
+        if let Some(publisher) = &self.observer_publisher {
+            publisher
+                .publish_observer_event(BROWSER_EVENT_STREAM, event)
+                .await;
+            return;
+        }
         publish_event_slot(&self.event_bus, event);
     }
 
     /// Publish one browser event on the host-wide browser stream.
-    pub(crate) fn publish_event(&self, event: ServerEvent) {
-        self.publish(event);
+    pub(crate) async fn publish_event(&self, event: ServerEvent) {
+        self.publish(event).await;
     }
 
     /// Capability bits of the active browser engine adjusted for this machine's real desktop.
@@ -590,7 +609,8 @@ impl BrowserService {
             .await?;
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: space.clone(),
-        });
+        })
+        .await;
         Ok(space)
     }
 
@@ -612,7 +632,8 @@ impl BrowserService {
         let space = self.spaces.create_space(request).await?;
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: space.clone(),
-        });
+        })
+        .await;
         Ok(BrowserSpaceResponse { space })
     }
 
@@ -630,7 +651,8 @@ impl BrowserService {
         let space = self.spaces.update_policy(space_id, request).await?;
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: space.clone(),
-        });
+        })
+        .await;
         Ok(BrowserSpaceResponse { space })
     }
 
@@ -661,7 +683,8 @@ impl BrowserService {
         }
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: space.clone(),
-        });
+        })
+        .await;
         Ok(BrowserSpaceResponse { space })
     }
 
@@ -888,7 +911,8 @@ impl BrowserService {
             .await?;
         self.publish(ServerEvent::BrowserSpaceUpdated {
             space: updated.clone(),
-        });
+        })
+        .await;
         Ok(BrowserSpaceResponse { space: updated })
     }
 
@@ -900,7 +924,8 @@ impl BrowserService {
         let (session, _space) = self.open_session_core(request).await?;
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: session.clone(),
-        });
+        })
+        .await;
         Ok(session)
     }
 
@@ -912,11 +937,13 @@ impl BrowserService {
         let (session, space) = self.open_session_core(request).await?;
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: session.clone(),
-        });
+        })
+        .await;
         self.publish(ServerEvent::BrowserSessionOpenedByAgent {
             session: session.clone(),
             project_id: space.project_id.clone(),
-        });
+        })
+        .await;
         Ok(session)
     }
 
@@ -926,7 +953,8 @@ impl BrowserService {
         self.publish(ServerEvent::BrowserSessionOpenedByAgent {
             session: session.clone(),
             project_id: space.project_id.clone(),
-        });
+        })
+        .await;
         Ok(())
     }
 
@@ -939,7 +967,8 @@ impl BrowserService {
         if !healthy {
             self.spaces.launch_space(&space).await?;
             if let Ok(updated) = self.spaces.get_space(&space.space_id).await {
-                self.publish(ServerEvent::BrowserSpaceUpdated { space: updated });
+                self.publish(ServerEvent::BrowserSpaceUpdated { space: updated })
+                    .await;
             }
         }
         let session = self.sessions.open_session(request).await?;
@@ -1256,7 +1285,8 @@ impl BrowserService {
                         .await
                         .unwrap_or(stored);
                     published.discarded = Some(true);
-                    self.publish(ServerEvent::BrowserSessionUpdated { session: published });
+                    self.publish(ServerEvent::BrowserSessionUpdated { session: published })
+                        .await;
                     discarded.push(session.session_id);
                 }
                 MemorySaverDecision::Skip(_) => {}
@@ -1287,7 +1317,8 @@ impl BrowserService {
         restored.discarded = Some(false);
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: restored.clone(),
-        });
+        })
+        .await;
         Ok(restored)
     }
 
@@ -1323,7 +1354,8 @@ impl BrowserService {
             set.lock_or_recover().remove(session_id);
         }
         if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
-            self.publish(ServerEvent::BrowserSessionUpdated { session });
+            self.publish(ServerEvent::BrowserSessionUpdated { session })
+                .await;
         }
         result
     }
@@ -1475,7 +1507,8 @@ impl BrowserService {
             .await?;
             self.publish(ServerEvent::BrowserSessionUpdated {
                 session: updated.clone(),
-            });
+            })
+            .await;
             return Ok(BrowserNavigateResponse {
                 session: updated,
                 snapshot: None,
@@ -1555,7 +1588,8 @@ impl BrowserService {
         }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
-        });
+        })
+        .await;
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: None,
@@ -1646,7 +1680,8 @@ impl BrowserService {
         }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
-        });
+        })
+        .await;
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: response.snapshot,
@@ -1669,7 +1704,8 @@ impl BrowserService {
         let persisted = self.storage.upsert_browser_session(&session).await?;
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: persisted.clone(),
-        });
+        })
+        .await;
         Ok(persisted)
     }
 
@@ -1797,7 +1833,8 @@ impl BrowserService {
             updated = self.storage.upsert_browser_session(&updated).await?;
             self.publish(ServerEvent::BrowserSessionUpdated {
                 session: updated.clone(),
-            });
+            })
+            .await;
             if actor != "human" {
                 return Err(BrowserError::HumanHandoffRequired(
                     "sensitive page requires a human operator".to_owned(),
@@ -1830,7 +1867,8 @@ impl BrowserService {
         }
         self.publish(ServerEvent::BrowserSessionUpdated {
             session: updated.clone(),
-        });
+        })
+        .await;
         Ok(BrowserNavigateResponse {
             session: updated,
             snapshot: response.snapshot,
@@ -2017,7 +2055,8 @@ impl BrowserService {
             }
             stored.updated_at = braid_core::now_ms();
             if let Ok(persisted) = self.storage.upsert_browser_session(&stored).await {
-                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted })
+                    .await;
             }
         }
         let facts = BrowserHostFacts {
@@ -2142,7 +2181,8 @@ impl BrowserService {
                 action_kind: Some(request.kind),
                 label: Some(agent_cursor_label(request)),
                 timestamp_ms: audited.finished_at.unwrap_or_else(braid_core::now_ms),
-            });
+            })
+            .await;
         }
         response.action = audited;
         let mut effective_session = session.clone();
@@ -2156,7 +2196,8 @@ impl BrowserService {
             if let Ok(persisted) = self.storage.upsert_browser_session(&updated).await {
                 self.publish(ServerEvent::BrowserSessionUpdated {
                     session: persisted.clone(),
-                });
+                })
+                .await;
                 effective_session = persisted;
             } else {
                 effective_session = updated;
@@ -2722,7 +2763,8 @@ impl BrowserService {
             session.status = BrowserSessionStatus::Active;
             session.updated_at = braid_core::now_ms();
             if let Ok(persisted) = self.storage.upsert_browser_session(&session).await {
-                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted })
+                    .await;
             }
         }
     }
@@ -2762,7 +2804,8 @@ impl BrowserService {
             space.status = BrowserSpaceStatus::Active;
             space.updated_at = braid_core::now_ms();
             if let Ok(space) = self.storage.upsert_browser_space(&space).await {
-                self.publish(ServerEvent::BrowserSpaceUpdated { space });
+                self.publish(ServerEvent::BrowserSpaceUpdated { space })
+                    .await;
             }
         }
         Ok(())
@@ -2830,7 +2873,8 @@ impl BrowserService {
         self.approvals.resolve(approval_id, status);
         self.publish(ServerEvent::BrowserApprovalResolved {
             approval: approval.clone(),
-        });
+        })
+        .await;
         self.refresh_session_after_control(&approval.session_id)
             .await;
         Ok(BrowserApprovalResponse { approval })
@@ -2850,7 +2894,8 @@ impl BrowserService {
             waiting.status = BrowserSessionStatus::WaitingHuman;
             waiting.updated_at = braid_core::now_ms();
             let persisted = self.storage.upsert_browser_session(&waiting).await?;
-            self.publish(ServerEvent::BrowserSessionUpdated { session: persisted });
+            self.publish(ServerEvent::BrowserSessionUpdated { session: persisted })
+                .await;
         }
         let approval = self
             .await_approval(
@@ -2894,7 +2939,8 @@ impl BrowserService {
         self.storage.insert_browser_approval(&approval).await?;
         self.publish(ServerEvent::BrowserApprovalRequested {
             approval: approval.clone(),
-        });
+        })
+        .await;
         let received = tokio::time::timeout(APPROVAL_TIMEOUT, receiver).await;
         match received {
             Ok(Ok(status)) => {
@@ -2918,7 +2964,8 @@ impl BrowserService {
                     .await?;
                 self.publish(ServerEvent::BrowserApprovalResolved {
                     approval: resolved.clone(),
-                });
+                })
+                .await;
                 Ok(resolved)
             }
         }
@@ -3331,7 +3378,8 @@ impl BrowserService {
         let updated = apply_download_meta(persisted, &self.download_meta);
         self.publish(ServerEvent::BrowserDownloadUpdated {
             download: updated.clone(),
-        });
+        })
+        .await;
         Ok(BrowserDownloadResponse { download: updated })
     }
 
@@ -3377,7 +3425,8 @@ impl BrowserService {
                 {
                     self.approvals
                         .resolve(&approval.approval_id, BrowserApprovalStatus::Expired);
-                    self.publish(ServerEvent::BrowserApprovalResolved { approval: resolved });
+                    self.publish(ServerEvent::BrowserApprovalResolved { approval: resolved })
+                        .await;
                 }
             }
         }
@@ -3509,6 +3558,7 @@ fn publish_envelope(bus: &EventBus, event: ServerEvent) {
         seq: 0,
         stream_id: BROWSER_EVENT_STREAM.to_owned(),
         event,
+        hook_event_id: None,
     });
 }
 

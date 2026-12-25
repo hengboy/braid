@@ -28,6 +28,19 @@ fn wake_policy_allows_wake(policy: BackgroundTaskWakePolicy, status: BackgroundT
     }
 }
 
+/// Whether a task outcome keeps serving the provider-native OpenCode wake path instead of a
+/// host-directed completion wake.
+fn uses_provider_native_task_wake(task: &BackgroundTaskSummary, provider: &str) -> bool {
+    task.source == BackgroundTaskSource::ProviderJob
+        && task.kind == BackgroundTaskKind::ProviderJob
+        && task.class == BackgroundTaskClass::Task
+        && provider == "opencode"
+        && matches!(
+            task.status,
+            BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+        )
+}
+
 /// Whether a background task outcome is terminal for wake notification.
 fn is_terminal_background_task_status(status: BackgroundTaskStatus) -> bool {
     matches!(
@@ -623,6 +636,7 @@ impl Actor {
             seq: 0,
             stream_id: thread_stream_id(thread_id),
             event,
+            hook_event_id: None,
         });
         if let Some(checkpoint) = checkpoint {
             let transaction = self.storage.begin_write().await?;
@@ -800,6 +814,7 @@ impl Actor {
                 seq: 0,
                 stream_id: thread_stream_id(thread_id),
                 event,
+                hook_event_id: None,
             });
             return Ok(());
         }
@@ -945,10 +960,6 @@ impl Actor {
             output_blob_sha256 = Some(self.blobs.put(preview.as_bytes()).await?);
         }
         let mut transaction = self.storage.begin_write().await?;
-        let previous_status =
-            Storage::get_background_task_in_tx(&mut transaction, &progress.tool_call_id)
-                .await?
-                .map(|task| task.status);
         let task = self
             .project_background_tool(
                 &mut transaction,
@@ -969,14 +980,6 @@ impl Actor {
                 now,
             )
             .await?;
-        let notify_task = task
-            .as_ref()
-            .filter(|task| {
-                task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
-                    && is_terminal_background_task_status(task.status)
-                    && previous_status != Some(task.status)
-            })
-            .cloned();
         let mut events = vec![(
             "tool_progress",
             ServerEvent::ToolProgress {
@@ -1004,10 +1007,6 @@ impl Actor {
         }
         self.finalize(transaction, thread_id, &events, None, now)
             .await?;
-        if let Some(notify_task) = notify_task {
-            self.enqueue_background_task_notify_wake(&notify_task, now, false)
-                .await?;
-        }
         Ok(())
     }
     pub(super) async fn agent_approval_requested(
@@ -2184,14 +2183,7 @@ impl Actor {
                 );
                 return Ok(());
             }
-            let provider_native_wake = task.source == BackgroundTaskSource::ProviderJob
-                && task.kind == BackgroundTaskKind::ProviderJob
-                && task.class == BackgroundTaskClass::Task
-                && source_turn.provider == "opencode"
-                && matches!(
-                    task.status,
-                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
-                );
+            let provider_native_wake = uses_provider_native_task_wake(task, &source_turn.provider);
             if !force && provider_native_wake {
                 return Ok(());
             }
@@ -2550,9 +2542,15 @@ impl Actor {
             now,
         )
         .await?;
+        // Non-forced terminal wakes are already dispatched by the built-in
+        // `background_task.finished` subscriber inside the same commit; only a task whose outcome
+        // would take the provider-native OpenCode wake path needs this forced host wake.
         let notify_tasks: Vec<BackgroundTaskSummary> = closed_tasks
             .iter()
-            .filter(|task| task.wake_policy == BackgroundTaskWakePolicy::OnCompletion)
+            .filter(|task| {
+                task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                    && uses_provider_native_task_wake(task, &provider)
+            })
             .cloned()
             .collect();
         for task in closed_tasks {
@@ -2695,10 +2693,10 @@ impl Actor {
             }
             background_tasks::ProviderJobAdmission::PersistTerminal => {
                 let candidate = self.take_pending_background_job(&job_id);
-                let notify_on_completion = match &candidate {
-                    Some(candidate) => candidate.notify_on_completion,
-                    None => self.consume_background_task_notify_hook(&thread_id, &turn.turn_id),
-                };
+                let had_candidate = candidate.is_some();
+                let notify_on_completion = candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.notify_on_completion);
                 let started_at = candidate
                     .as_ref()
                     .map_or(now, |candidate| candidate.started_at);
@@ -2786,10 +2784,15 @@ impl Actor {
                     updated_at: now,
                 };
                 task.can_cancel = self.can_cancel_background_task(&provider, &task);
-                let notify_task = (task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
-                    && is_terminal_background_task_status(task.status))
-                .then(|| task.clone());
                 let mut transaction = self.storage.begin_write().await?;
+                // The hook is consumed inside the task's writing transaction, so the persisted
+                // wake policy and the task row record the same armed decision.
+                if !had_candidate {
+                    task.wake_policy = self
+                        .internal_hooks
+                        .consume_background_notify_policy(&thread_id, &turn.turn_id)
+                        .unwrap_or(task.wake_policy);
+                }
                 Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
                 self.finalize(
                     transaction,
@@ -2802,10 +2805,6 @@ impl Actor {
                     now,
                 )
                 .await?;
-                if let Some(notify_task) = notify_task {
-                    self.enqueue_background_task_notify_wake(&notify_task, now, false)
-                        .await?;
-                }
                 Ok(())
             }
             background_tasks::ProviderJobAdmission::Drop => {
@@ -2858,8 +2857,9 @@ impl Actor {
         let title = background_tasks::job_title(title.as_deref(), command.as_deref());
         let command = command.map(|command| background_tasks::bounded_command(&command).0);
         let cwd = self.background_workspace_cwd(&thread_id).await;
-        let notify_on_completion =
-            self.consume_background_task_notify_hook(&thread_id, &turn.turn_id);
+        let notify_on_completion = self
+            .internal_hooks
+            .consume_background_notify(&thread_id, &turn.turn_id);
         let timer = self.arm_background_job_timer(
             &job_id,
             Duration::from_millis(background_tasks::PROVIDER_JOB_ADMISSION_MS as u64),
@@ -2916,7 +2916,6 @@ impl Actor {
             None => (None, false),
         };
         let mut task = existing;
-        let was_running = task.status == BackgroundTaskStatus::Running;
         // A cancelled task keeps its outcome even if a provider frame arrives late.
         if task.status != BackgroundTaskStatus::Cancelled {
             task.status = status;
@@ -2961,10 +2960,6 @@ impl Actor {
         task.can_cancel = self.can_cancel_background_task(provider, &task);
         let task_id = task.task_id.clone();
         let running = task.status == BackgroundTaskStatus::Running;
-        let notify_task = (was_running
-            && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
-            && is_terminal_background_task_status(task.status))
-        .then(|| task.clone());
         let mut transaction = self.storage.begin_write().await?;
         Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
         self.finalize(
@@ -2982,10 +2977,6 @@ impl Actor {
             self.mark_provider_managed_background_task(&task_id, &turn.turn_id);
         } else {
             self.clear_provider_managed_background_task(&task_id);
-        }
-        if let Some(notify_task) = notify_task {
-            self.enqueue_background_task_notify_wake(&notify_task, now, false)
-                .await?;
         }
         Ok(())
     }
@@ -3295,7 +3286,9 @@ impl Actor {
             if is_new_task {
                 let armed = match &pending {
                     Some(pending) => pending.notify_on_completion,
-                    None => self.consume_background_task_notify_hook(thread_id, turn_id),
+                    None => self
+                        .internal_hooks
+                        .consume_background_notify(thread_id, turn_id),
                 };
                 task.wake_policy = if armed {
                     BackgroundTaskWakePolicy::OnCompletion

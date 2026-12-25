@@ -2,6 +2,7 @@ import type {
   AnalysisRunnerPreferences,
   ComposerDefaultPreferences,
   FavoriteModelPreference,
+  HooksConfigResponse,
   LanguagePreference,
   UpdateChecksPreferences,
 } from "@braid/client-runtime";
@@ -60,6 +61,7 @@ import {
 import { AboutSettingsPanel } from "./AboutSettings";
 import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
+import { HooksSettingsPanel } from "./HooksSettingsPanel";
 import type { HostSwitcherHost } from "./HostSwitcher";
 import { HostsSettingsPanel } from "./HostsSettings";
 import { NetworkProxySettingsPanel } from "./NetworkProxySettingsPanel";
@@ -148,6 +150,12 @@ export type HostSettingsDialogProps = {
   onUpdateNetworkProxy?: (
     body: UpdateNetworkProxyRequest,
   ) => Promise<NetworkProxyStatus>;
+  /** Reads the active host's hook configuration and edit capability. */
+  onLoadHooks?: () => Promise<HooksConfigResponse>;
+  /** Validates and writes a candidate hooks.toml on the local embedded host. */
+  onSaveHooks?: (contents: string) => Promise<HooksConfigResponse>;
+  /** Re-reads hooks.toml from disk on the local embedded host. */
+  onReloadHooks?: () => Promise<HooksConfigResponse>;
   /** Persisted appearance preference; defaults to following the system. */
   themePreference?: ThemePreference;
   /** Applies a new appearance preference. */
@@ -391,6 +399,9 @@ export function HostSettingsDialog({
   onInstallBraidSkill,
   onLoadNetworkProxy,
   onUpdateNetworkProxy,
+  onLoadHooks,
+  onSaveHooks,
+  onReloadHooks,
   themePreference = "system",
   onThemePreferenceChange,
   languagePreference = "en",
@@ -864,15 +875,26 @@ export function HostSettingsDialog({
         );
       case "hosts":
         return (
-          <HostsSettingsPanel
-            descriptor={descriptor}
-            hosts={hosts}
-            activeHostId={activeHostId}
-            onAddHost={onAddHost}
-            onEditHost={onEditHost}
-            onToggleHost={onToggleHost}
-            onRemoveHost={onRemoveHost}
-          />
+          <div className="flex flex-col gap-5">
+            <HostsSettingsPanel
+              descriptor={descriptor}
+              hosts={hosts}
+              activeHostId={activeHostId}
+              onAddHost={onAddHost}
+              onEditHost={onEditHost}
+              onToggleHost={onToggleHost}
+              onRemoveHost={onRemoveHost}
+            />
+            {onLoadHooks !== undefined ||
+            onSaveHooks !== undefined ||
+            onReloadHooks !== undefined ? (
+              <HooksSettingsPanel
+                loadHooks={onLoadHooks}
+                saveHooks={onSaveHooks}
+                reloadHooks={onReloadHooks}
+              />
+            ) : null}
+          </div>
         );
       case "cli":
         return (

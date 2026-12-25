@@ -115,6 +115,8 @@ export type BraidEventFrame = {
   seq: number;
   stream_id: string;
   event: ServerEvent;
+  /** Stable observation-event id for notifiable frames; absent on legacy peers. */
+  hook_event_id?: string | null;
 };
 
 type JsonRpcFrame = {
@@ -827,12 +829,17 @@ export class RpcClient {
     if (typeof event.type !== "string") {
       return;
     }
+    const hookEventId =
+      typeof raw.hook_event_id === "string" && raw.hook_event_id.length > 0
+        ? raw.hook_event_id
+        : null;
     const frame: BraidEventFrame = {
       jsonrpc: typeof raw.jsonrpc === "string" ? raw.jsonrpc : "2.0",
       method: "braid.event",
       seq,
       stream_id: streamId,
       event: event as ServerEvent,
+      ...(hookEventId === null ? {} : { hook_event_id: hookEventId }),
     };
     for (const listener of this.eventListeners) {
       try {

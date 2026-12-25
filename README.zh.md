@@ -546,8 +546,9 @@ cargo tauri build                                # 需要 Tauri CLI
 ## 桌面通知
 
 桌面外壳会为本地内嵌 Host 发送系统原生通知：登录失效与轮次的终态。横幅包含“动作 + 项目 + 会话 +
-具体对象”，但不包含 Host 显示名。审批与结构化提问留在菜单栏审批浮层中，不发送横幅。完成、中断和
-取消的轮次发出静音横幅；登录失效与失败的轮次会响铃。点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
+具体对象”，但不包含 Host 显示名。工具审批与结构化提问留在菜单栏审批浮层中，浏览器审批停留在会话内的
+浏览器卡片中，两者都不发送桌面横幅。完成、中断和取消的轮次发出静音横幅；登录失效与失败的轮次会响铃。
+点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
 
 设置 → Notifications 编辑持久化偏好 —— 横幅、提示音与“Braid 聚焦时静默”—— 保存在
 `<data_dir>/desktop-preferences.json`（默认横幅开、提示音开、聚焦时静默关），并通过
@@ -555,29 +556,81 @@ cargo tauri build                                # 需要 Tauri CLI
 专属提示。关闭横幅会抑制所有原生通知，关闭提示音会保留横幅但去掉声音，聚焦时静默只在主窗口聚焦期间
 抑制横幅。
 
-通知只针对本地 Host。远程无头 Host 不会在桌面机器上弹横幅；无头自动化仍应使用 Host 级 Hook。
+通知只针对本地 Host。远程无头 Host 不会在桌面机器上弹横幅：远端与浏览器客户端在宿主事件流上收到相同的
+可通知观察事件，并折叠进客户端运行时的有界 attention 流，而原生桌面横幅与审批浮层仍只保留在本地。
+桌面通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subscribe_hook_events()`）的内置订阅者：
+`auth.required` 与 `turn.ended` 驱动横幅和提示音，偏好仍保存在 `<data_dir>/desktop-preferences.json`；
+等待中的工具审批和结构化提问留在菜单栏浮层，浏览器审批留在会话内浏览器卡片，两者都不发送桌面横幅。
+Host 级 Hook 仍是无头自动化的合适工具。
 
 ## 会话 Hook
 
-宿主在启动时读取 `<数据目录>/hooks.toml`，把会话生命周期事件作为只读观察者交给外部命令；
-`hooks.example.toml` 给出审批、提问、轮次结束通知和可选的开发自动化示例。这些 Hook 面向无头
-Host 和外部自动化；桌面应用已经发送原生通知，把其中的 `osascript` 示例复制到桌面 Host 会产生重复横幅。
+宿主在启动时读取 `<数据目录>/hooks.toml`，可在运行中的本地内嵌 Host 上热加载它，并把会话生命周期事件
+转化为只读观察者外部命令；`hooks.example.toml` 给出审批、提问、轮次结束通知和可选的开发自动化示例。
+这些 Hook 面向无头 Host 和外部自动化：桌面应用以内置通知消费者身份消费同一宿主 Hook 事件流中的
+`auth.required` 与 `turn.ended`，而审批和提问从不发送桌面横幅，因此把其中的 `osascript` 审批/提问示例
+复制到桌面 Host 会与 popover 提醒重叠，而不是产生重复桌面横幅。
 
-- 事件覆盖 `thread.started`、`thread.idle`、`thread.archived`、`thread.deleted`、
-  `thread.status_changed`、`prompt.submitted`、`turn.started`、`turn.ended`、
+- 事件覆盖 34 种低频生命周期观察者：`thread.started`、`thread.idle`、`thread.archived`、`thread.deleted`、
+  `thread.status_changed`、`thread.renamed`、`prompt.submitted`、`turn.started`、`turn.ended`、
   `approval.waiting/resolved`、`question.waiting/resolved`、`action_approval.waiting/resolved`、
-  `changes.committed/pushed` 与 `auth.required`；等待审批和等待选择是两条独立事件。会话检出中观察到
-  的提交或推送以 `changes.committed` / `changes.pushed` 送达，携带 `workspace_id`、`branch`、
-  `head`，提交事件另带 `subject`。
-- 每条 Hook 在宿主事务内以 `run_hook` outbox 任务入队，由独立 worker 执行；命令从标准输入读取
-  `braid.hook.v1` JSON，`BRAID_EVENT` 等变量描述事件，`cwd = "thread"` 在会话工作区运行，
-  `cwd = "host"` 在数据目录运行。
-- Hook 只观察、不阻塞、不改变状态；超时、非零退出或输出过大只记录并重试，不影响轮次、审批或卡片。
-  `hooks.toml` 只允许宿主级配置，仓库内的项目级 Hook 不属于当前能力。
-- 会话卡片的状态图标与文字仍由 `ThreadStatus` 前端投影决定；`thread.status_changed` 只是给外部通知
-  使用的事件，不能覆盖卡片。
-- `braid hooks list`、`braid hooks test approval.waiting` 与 `braid hooks log` 分别列出配置、用合成
-  载荷试跑和读取最近投递。
+  `auth.required`、`changes.committed/pushed`、`project.deleted`、`workspace.updated`、
+  `checkpoint.created/restored`、`pull_requests.updated`、`queue.changed`、`subagent.started/completed`、
+  `providers.updated`、`remote_hosts.updated`、`browser.session_opened_by_agent`、
+  `background_task.started/finished`、`browser_approval.waiting/resolved` 与 `collab.guardrail_blocked`；
+  等待审批和等待选择是两条独立事件。会话检出中观察到的提交或推送以 `changes.committed` /
+  `changes.pushed` 送达，携带 `workspace_id`、`branch`、`head`，提交事件另带 `subject`。流式与高频进度
+  事件（文本/推理增量、工具进度、浏览器光标与子代理步骤、下载进度）永久排除，`background_task.*` 只报告
+  状态转换。`braid hooks events` 打印事件目录，以及每个事件的来源（`committed`、`detached` 或 `direct`）
+  和描述。
+- 每条匹配的 Hook 在宿主事务内以 `run_hook` outbox 任务入队，由独立 worker 执行；命令从标准输入读取
+  `braid.hook.v1` JSON，通过 `BRAID_*` 变量获得事件身份，`cwd = "thread"` 在会话工作区运行，
+  `cwd = "host"` 在数据目录运行。Hook 标准输入信封保持 `braid.hook.v1` 兼容且既有 `event_id` 不变。
+  宿主事件流 `EventEnvelope` 在可通知观察事件（审批/提问/action 审批/浏览器审批、`auth.required`、
+  `turn.ended`、`background_task.started/finished` 与 `collab.guardrail_blocked`）上携带可选的稳定
+  `hook_event_id`，按事件类型与稳定身份限定，使重复的 thread/global 投递、重放与重连保持同一 id；重复的
+  `background_task_updated` 进度帧共享其所属转换的身份，流式增量与工具进度没有该字段。宿主级摘要白名单
+  额外转发 `turn_completed`、`turn_updated`、`turn_interrupted` 与 `collab_guardrail_blocked`。
+  `@braid/client-runtime` 把来自每个宿主已接受的帧折叠进有界内存 attention 流
+  （`BraidState.attention.events` 与 `onAttention`），按 `host_id:hook_event_id` 去重，并为省略该字段的
+  旧 peer 按载荷身份合成同一 key；工作台通过侧边栏底部“通知”入口提供应用内通知中心；远端宿主仍不发送 OS 横幅，远端桌面原生通知仍属后续工作。
+- 既有 `hooks.toml` 文档无需修改即可继续工作。本宿主实现增量 `when`（别名 `filter`）条件，键为
+  `outcome`、`status`、`provider`、`workspace_id`、`workspace_id_contains`、`thread_id` 与 `origin`，
+  以及 `<namespace>.*` 通配事件（如 `turn.*` 或 `approval.*`）；未知键、空值、错误类型、格式错误模式与
+  未知精确事件都会按 fail-closed 拒绝。所有条件必须同时成立，外部入队、outbox 复核与去重使用同一匹配器。
+  `status` 与 `outcome` 可互换，并读取各事件真实的嵌套载荷字段（`thread`、`workspace`、`turn`、
+  `approval`、`run`、`task`、`session` 或转换的 `to`）；`BackgroundTaskSummary` 不含 provider 字段，
+  因此 `provider` 条件永不匹配后台任务事件。旧宿主会 fail-closed 拒绝未知字段并拒绝启动，所以
+  `hooks.example.toml` 只在注释中记录新语法。热加载通过共享 `HookRegistry` 应用候选配置而不重建它：
+  `PUT /api/hooks` 用同样的 `parse_hooks` 规则校验文档，通过同目录临时文件与重命名原子写入
+  `<data dir>/hooks.toml` 并替换活动配置，`POST /api/hooks/reload` 重新读取操作者编辑的文件并应用；
+  转换跟踪器、内置事件订阅与代理环境保持连接，无效候选或写入失败会同时保留旧文件与旧活动配置。
+  写入仅限本地内嵌 Host（`HostKind::LocalEmbedded`；远程无头 Host 返回 `403 forbidden`），
+  读取（`GET /api/hooks`）对所有已认证客户端可用；所有候选遵循既有 `/api` Bearer/cookie、Origin
+  与 CSRF 规则。回滚已接受新字段的宿主前，需要先停止新事件源或清理待处理的 `run_hook` outbox 行。
+- Hook 只观察。超时、非零退出或过大输出只记录并重试，绝不影响轮次、审批或卡片；任何 Hook 都不能阻塞、
+  拒绝或改变状态。`hooks.toml` 只允许宿主级配置，仓库提供的项目级 Hook 不属于当前能力。provider 原生
+  Hook 隔离在 provider 适配器层：观察型回调可映射为宿主观察事件，拦截型回调永不进入 `hooks.toml`。
+- MCP 表面只在既有 `POST /mcp` 上新增两个只读事件轮询工具 `hooks_events_list` 与
+  `hooks_events_follow`。两者都接受可选 `since_cursor`（文档化的不透明格式 `v1:<sequence>`）与可选
+  `limit`（默认 50，限制在 1..=200），返回升序 `events` 记录（携带 `event`、`hook_event`、
+  `hook_event_id`、`thread_id`、`seq`、`cursor`、`occurred_at` 与有界、无凭据的 `data`），外加
+  `next_cursor` 与 `has_more`；`hooks_events_list` 返回最新窗口，`hooks_events_follow` 返回游标之后最早的
+  事件用于增量轮询，不阻塞、不建立长连接、不使用 SSE，无效游标返回 `validation_failed` 工具错误。
+  结果按调用者令牌的项目/会话/轮次范围过滤（持久化来源只保存会话流事件，所以携带浏览器 space 或
+  session 范围的令牌会被拒绝）；space/session 范围、无范围、`browser_subagent` 与 `collab_leaf` 令牌
+  既不列出也无法调用这些工具（`policy_denied`）。`has_more` 与 `next_cursor` 只反映已扫描窗口，因此
+  空页永远不会声称还有更多，limit 为 1 的 follow 遍历也能推进游标且不重复、不丢事件。不新增变更型 MCP
+  工具，既有 `background_task_notify` 与 `collab_*` 工具仍是已记录在案的例外。
+- 会话卡片的状态图标与文字仍由 `ThreadStatus` 前端投影决定；`thread.status_changed` 只是给外部通知使用
+  的事件，不能覆盖卡片。
+- `braid hooks events` 打印只读事件目录，`braid hooks list` 显示每条 Hook 的事件选择器与条件，
+  `braid hooks check` 离线校验 hooks 文档并报告失败行或原因，`braid hooks reload` 通过
+  `POST /api/hooks/reload` 让运行中的本地内嵌 Host 重新读取 `<data dir>/hooks.toml`（从
+  `BRAID_HOST_URL`/`BRAID_TOKEN`、`cli-control.json` 或 `secret` 发现端点与凭据，也可传入
+  `--url`/`--token`），`braid hooks test approval.waiting` 用事件的合成样例载荷运行匹配的 Hook
+  （并解释被 `when` 跳过的 Hook），`braid hooks log --limit 20 --status dead_letter` 读取 outbox
+  中最近的投递记录。
 
 ## 数据目录
 

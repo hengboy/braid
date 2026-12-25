@@ -4,6 +4,11 @@
 //! `thread/resume`) handshake, then streams `turn/start` notifications into normalised events. A
 //! per-turn runtime keeps the child's stdin, pending approval ids and activity monitor so steering,
 //! approval responses and cancellation can reach the same process.
+//!
+//! The `app-server` protocol used here exposes no provider-hook configuration or observation
+//! callback: spawn arguments carry only browser MCP configuration, and approvals stay in the
+//! adapter's JSON-RPC approval path. Normalized notifications are the observation surface; no
+//! provider hook is mapped into or configured through the host's observation-only `hooks.toml`.
 
 use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
@@ -409,7 +414,8 @@ impl CodexAdapter {
     ///
     /// Returns the managed child together with its protocol streams and stderr, so one-shot
     /// requests such as `thread/fork` and `thread/rollback` share the same startup path as a turn
-    /// while each caller decides how to drain stderr.
+    /// while each caller decides how to drain stderr. `config_args` carries only browser MCP
+    /// configuration; no provider hook configuration is ever passed.
     async fn open_app_server(
         &self,
         cwd: &Path,

@@ -46,10 +46,10 @@ impl Heartbeat {
 }
 
 /// An effect claimed from the table, already marked as processing.
-struct ClaimedEffect {
-    effect_id: String,
+pub(crate) struct ClaimedEffect {
+    pub(crate) effect_id: String,
     effect_type: String,
-    payload_json: String,
+    pub(crate) payload_json: String,
 }
 
 /// Worker that owns the lease protocol for `outbox_effects`.
@@ -58,6 +58,7 @@ pub struct OutboxWorker {
     storage: Storage,
     lease: Duration,
     handlers: Arc<RwLock<HashMap<String, Arc<dyn EffectHandler>>>>,
+    wake: Arc<Notify>,
 }
 
 impl OutboxWorker {
@@ -67,7 +68,21 @@ impl OutboxWorker {
             storage,
             lease,
             handlers: Arc::new(RwLock::new(HashMap::new())),
+            wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Signal a waiting background loop that new work may be claimable.
+    ///
+    /// Only producers that know their work must be picked up without waiting for the next poll
+    /// interval call this; an ordinary enqueue keeps the polling semantics of its worker.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Shared wake signal a background loop selects on beside its poll timer.
+    pub fn wake_signal(&self) -> Arc<Notify> {
+        self.wake.clone()
     }
 
     /// Register the handler for one effect type.
@@ -117,15 +132,25 @@ impl OutboxWorker {
         max_retries: u32,
     ) -> Result<String, CoreError> {
         if let Some(key) = dedupe_key {
-            let existing = sqlx::query(
+            // A hook event id identifies one immutable event, so a retried detached delivery that
+            // already ran its hook must not run it again after the effect completed. Every other
+            // effect keeps the pending/processing window only, so periodic work can be scheduled
+            // again once the previous pass is done.
+            let statuses = if effect_type == "run_hook" {
+                "('pending', 'processing', 'done')"
+            } else {
+                "('pending', 'processing')"
+            };
+            let sql = format!(
                 "SELECT effect_id FROM outbox_effects \
-                 WHERE effect_type = ? AND dedupe_key = ? AND status IN ('pending', 'processing') \
-                 ORDER BY created_at, effect_id LIMIT 1",
-            )
-            .bind(effect_type)
-            .bind(key)
-            .fetch_optional(&mut **transaction)
-            .await?;
+                 WHERE effect_type = ? AND dedupe_key = ? AND status IN {statuses} \
+                 ORDER BY created_at, effect_id LIMIT 1"
+            );
+            let existing = sqlx::query(AssertSqlSafe(sql))
+                .bind(effect_type)
+                .bind(key)
+                .fetch_optional(&mut **transaction)
+                .await?;
             if let Some(row) = existing {
                 return Ok(row.try_get("effect_id")?);
             }
@@ -158,15 +183,104 @@ impl OutboxWorker {
     /// guarded update is what makes the takeover exclusive, so a second worker holding a live lease
     /// never runs the same effect concurrently.
     pub async fn run_once(&self, now_ms: i64) -> Result<Option<String>, CoreError> {
-        let Some(claimed) = self.claim(now_ms).await? else {
+        let Some(claimed) = self.claim_excluding(now_ms, &[]).await? else {
             return Ok(None);
         };
+        let effect_id = claimed.effect_id.clone();
+        self.execute_claimed(claimed).await?;
+        Ok(Some(effect_id))
+    }
+
+    /// Claim the oldest claimable effect whose dedupe key starts with no excluded prefix.
+    ///
+    /// The dedicated hook outbox runs several effects concurrently while keeping one hook id at a
+    /// time: its dedupe keys start with `<hook_id>:`, so excluding the busy hook ids leaves the
+    /// next effect of every idle hook claimable in outbox order.
+    pub(crate) async fn claim_excluding(
+        &self,
+        now_ms: i64,
+        excluded_dedupe_prefixes: &[String],
+    ) -> Result<Option<ClaimedEffect>, CoreError> {
+        // Only effects this worker can run are claimable. An unregistered type left by another
+        // build would otherwise be claimed and released forever, starving the rest of the queue.
+        let effect_types: Vec<String> = self.handlers().keys().cloned().collect();
+        if effect_types.is_empty() {
+            return Ok(None);
+        }
+        let placeholders = vec!["?"; effect_types.len()].join(", ");
+        // Only `?` placeholders are interpolated; every effect type and prefix is bound below.
+        let mut sql = format!(
+            "SELECT effect_id, effect_type, payload_json FROM outbox_effects \
+             WHERE effect_type IN ({placeholders}) \
+               AND ((status = 'pending' AND (locked_until IS NULL OR locked_until < ?)) \
+                 OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < ?))"
+        );
+        if !excluded_dedupe_prefixes.is_empty() {
+            sql.push_str(" AND (dedupe_key IS NULL OR (");
+            for index in 0..excluded_dedupe_prefixes.len() {
+                if index > 0 {
+                    sql.push_str(" AND ");
+                }
+                sql.push_str("substr(dedupe_key, 1, ?) != ?");
+            }
+            sql.push_str("))");
+        }
+        sql.push_str(" ORDER BY created_at, effect_id LIMIT 1");
+
+        let mut transaction = self.storage.begin_write().await?;
+        let mut candidate = sqlx::query(AssertSqlSafe(sql));
+        for effect_type in &effect_types {
+            candidate = candidate.bind(effect_type);
+        }
+        candidate = candidate.bind(now_ms).bind(now_ms);
+        for prefix in excluded_dedupe_prefixes {
+            candidate = candidate.bind(prefix.chars().count() as i64).bind(prefix);
+        }
+        let candidate = candidate.fetch_optional(&mut *transaction).await?;
+        let Some(row) = candidate else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let effect_id: String = row.try_get("effect_id")?;
+        let effect_type: String = row.try_get("effect_type")?;
+        let payload_json: String = row.try_get("payload_json")?;
+
+        let locked_until = now_ms.saturating_add(self.lease.as_millis() as i64);
+        let updated = sqlx::query(
+            "UPDATE outbox_effects SET status = 'processing', locked_until = ?, updated_at = ? \
+             WHERE effect_id = ? \
+               AND ((status = 'pending' AND (locked_until IS NULL OR locked_until < ?)) \
+                 OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < ?))",
+        )
+        .bind(locked_until)
+        .bind(now_ms)
+        .bind(&effect_id)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(ClaimedEffect {
+            effect_id,
+            effect_type,
+            payload_json,
+        }))
+    }
+
+    /// Run one effect already claimed through [`Self::claim_excluding`].
+    ///
+    /// Lease renewal and the terminal status write match [`Self::run_once`], so a concurrent hook
+    /// runner keeps the same crash and retry contract as the serial worker.
+    pub(crate) async fn execute_claimed(&self, claimed: ClaimedEffect) -> Result<(), CoreError> {
         let Some(handler) = self.handler(&claimed.effect_type) else {
             self.release(&claimed.effect_id).await?;
-            return Ok(None);
+            return Ok(());
         };
 
-        let effect_id = claimed.effect_id.clone();
+        let effect_id = claimed.effect_id;
         let payload: serde_json::Value = serde_json::from_str(&claimed.payload_json)?;
         let lease_ms = self.lease.as_millis().max(1) as i64;
 
@@ -239,67 +353,7 @@ impl OutboxWorker {
                 .await?;
             }
         }
-        Ok(Some(effect_id))
-    }
-
-    async fn claim(&self, now_ms: i64) -> Result<Option<ClaimedEffect>, CoreError> {
-        // Only effects this worker can run are claimable. An unregistered type left by another
-        // build would otherwise be claimed and released forever, starving the rest of the queue.
-        let effect_types: Vec<String> = self.handlers().keys().cloned().collect();
-        if effect_types.is_empty() {
-            return Ok(None);
-        }
-        let placeholders = vec!["?"; effect_types.len()].join(", ");
-        // Only `?` placeholders are interpolated; every effect type is bound below.
-        let sql = format!(
-            "SELECT effect_id, effect_type, payload_json FROM outbox_effects \
-             WHERE effect_type IN ({placeholders}) \
-               AND ((status = 'pending' AND (locked_until IS NULL OR locked_until < ?)) \
-                 OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < ?)) \
-             ORDER BY created_at, effect_id LIMIT 1"
-        );
-
-        let mut transaction = self.storage.begin_write().await?;
-        let mut candidate = sqlx::query(AssertSqlSafe(sql));
-        for effect_type in &effect_types {
-            candidate = candidate.bind(effect_type);
-        }
-        let candidate = candidate
-            .bind(now_ms)
-            .bind(now_ms)
-            .fetch_optional(&mut *transaction)
-            .await?;
-        let Some(row) = candidate else {
-            transaction.commit().await?;
-            return Ok(None);
-        };
-        let effect_id: String = row.try_get("effect_id")?;
-        let effect_type: String = row.try_get("effect_type")?;
-        let payload_json: String = row.try_get("payload_json")?;
-
-        let locked_until = now_ms.saturating_add(self.lease.as_millis() as i64);
-        let updated = sqlx::query(
-            "UPDATE outbox_effects SET status = 'processing', locked_until = ?, updated_at = ? \
-             WHERE effect_id = ? \
-               AND ((status = 'pending' AND (locked_until IS NULL OR locked_until < ?)) \
-                 OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < ?))",
-        )
-        .bind(locked_until)
-        .bind(now_ms)
-        .bind(&effect_id)
-        .bind(now_ms)
-        .bind(now_ms)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        if updated.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Some(ClaimedEffect {
-            effect_id,
-            effect_type,
-            payload_json,
-        }))
+        Ok(())
     }
 
     async fn release(&self, effect_id: &str) -> Result<(), CoreError> {

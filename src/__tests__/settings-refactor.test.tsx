@@ -681,6 +681,13 @@ describe("Hosts and Notifications categories", () => {
     expect(screen.getByText("Turn failed")).toBeInTheDocument();
     expect(screen.getByText("Approvals & questions")).toBeInTheDocument();
     expect(
+      screen.getByText(
+        "Tool approvals and questions use the menu-bar popover; browser approvals stay in their thread card. No desktop banner.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("In-app, no banner")).toBeInTheDocument();
+    expect(screen.queryByText("Popover only")).not.toBeInTheDocument();
+    expect(
       screen.getByRole("heading", { name: "When Braid notifies you" }),
     ).toBeInTheDocument();
   });
@@ -715,6 +722,9 @@ describe("Hosts and Notifications categories", () => {
     render(<NotificationsSettingsPanel />);
 
     expect(screen.getByText(/Desktop app only\./)).toBeInTheDocument();
+    expect(
+      screen.getByText(/built-in consumer of the local embedded host/i),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
     expect(
       screen.getByRole("heading", { name: "When Braid notifies you" }),

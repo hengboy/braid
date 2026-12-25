@@ -89,8 +89,12 @@ export const zhHosts: Record<string, string> = {
     "每个项目中会话启动时的默认值。",
   "Defaults for new drafts and favorite models.": "新草稿默认值和收藏模型。",
   "Defaults for new sessions on this host.": "此主机上新会话的默认访问范围。",
-  "Desktop app only. Native banners and sounds observe the local embedded host. Remote hosts rely on host-level hooks.":
-    "仅桌面应用可用。原生横幅和声音仅针对本地内嵌主机。远程主机依赖主机级钩子。",
+  "Desktop app only. Native banners and sounds are a built-in consumer of the local embedded host's hook events. Remote hosts rely on host-level hooks.":
+    "仅桌面应用可用。原生横幅和声音是本地内嵌主机钩子事件的内置消费者。远程主机依赖主机级钩子。",
+  "Tool approvals and questions use the menu-bar popover; browser approvals stay in their thread card. No desktop banner.":
+    "工具审批与结构性提问走菜单栏弹窗；浏览器审批停留在会话内浏览器卡片。桌面不显示横幅。",
+  "Built-in hook consumer rules on the local host; tool approvals and questions stay in the menu-bar popover, browser approvals stay in their thread card, and none posts a banner.":
+    "本地主机的内置钩子消费者规则：工具审批与结构性提问走菜单栏弹窗，浏览器审批停留在会话内浏览器卡片，均不弹桌面横幅。",
   "Desktop banners and sounds for the local host.":
     "本地主机的桌面横幅和声音。",
   "Desktop notification preferences are only available in the Braid desktop app.":
@@ -132,8 +136,8 @@ export const zhHosts: Record<string, string> = {
   "Exporting…": "正在导出…",
   Failed: "失败",
   "Favorite models": "收藏模型",
-  "Fixed rules from the desktop shell; approvals and questions stay in the popover instead of a banner.":
-    "来自桌面壳的固定规则；审批和问题只在弹窗中显示，不发送横幅。",
+  "Built-in hook consumer rules on the local host; approvals and questions stay in the popover instead of a banner.":
+    "本地主机的内置钩子消费者规则；审批和问题只在弹窗中显示，不发送横幅。",
   Forward: "前进",
   "Full Access": "完全访问",
   "Full Access skips all permission checks.": "完全访问会跳过所有权限检查。",
@@ -163,8 +167,6 @@ export const zhHosts: Record<string, string> = {
   "Loading devices…": "正在加载设备…",
   Local: "本地",
   "Local workbench bridge": "本地工作台桥接",
-  "Menu-bar approval popover; no banner on the desktop.":
-    "菜单栏审批弹窗；桌面不显示横幅。",
   Model: "模型",
   "Model default": "模型默认",
   Navigate: "导航",
@@ -208,9 +210,8 @@ export const zhHosts: Record<string, string> = {
   "Pending approvals": "待处理审批",
   "Play a sound when a turn fails or authentication is required.":
     "轮次失败或需要认证时播放声音。",
-  "Popover only": "仅弹窗",
-  "Post macOS banners for terminal turn outcomes and authentication failures on this local host.":
-    "为此本地主机的终端轮次结果和认证失败发布 macOS 横幅。",
+  "Post macOS banners for terminal turn outcomes and authentication failures reported by the local host's hook events.":
+    "为本地主机钩子事件上报的终端轮次结果和认证失败发布 macOS 横幅。",
   "Press Command or Control plus a key. Escape cancels.":
     "按 Command 或 Control 加一个键。按 Escape 取消。",
   "Press keys…": "请按快捷键…",

@@ -1215,7 +1215,8 @@ async fn short_outbox_interval_runs_session_hook_without_manual_pass() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut ran = false;
     while Instant::now() < deadline {
-        if marker.exists() {
+        // The shell creates the marker before its write lands; accept only the complete output.
+        if std::fs::read_to_string(&marker).is_ok_and(|contents| contents == "ran") {
             ran = true;
             break;
         }

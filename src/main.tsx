@@ -403,6 +403,10 @@ async function bootstrap(): Promise<void> {
           seq: frame.seq,
           stream_id: frame.stream_id,
           event: frame.event,
+          ...(typeof frame.hook_event_id === "string" &&
+          frame.hook_event_id.length > 0
+            ? { hook_event_id: frame.hook_event_id }
+            : {}),
         };
         eventBatcher.push(envelope);
       }),

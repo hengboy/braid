@@ -4,6 +4,10 @@
 //! `session/resume`, `session/load`, `session/set_mode`, `session/set_config_option`,
 //! `session/fork`, `session/close`), streaming frame normalisation, spec-compliant permission
 //! responses, active steering and staged watchdog supervision.
+//!
+//! ACP v1 has no provider-hook configuration or observation callback in this client surface, so
+//! neither the handshake nor session configuration advertises or maps provider hooks into the
+//! host's observation-only `hooks.toml`; permission requests stay on the ACP adapter path.
 
 use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;

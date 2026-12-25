@@ -290,6 +290,9 @@ const RESULT_DTO_METHODS: &[&str] = &[
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.
+///
+/// `hook_event_id` is omitted when the event carries no notifiable observation identity, so older
+/// frames and non-notification events stay byte-compatible.
 #[derive(serde::Serialize)]
 struct EventFrame<'a> {
     jsonrpc: &'static str,
@@ -297,6 +300,8 @@ struct EventFrame<'a> {
     seq: i64,
     stream_id: &'a str,
     event: &'a ServerEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_event_id: Option<&'a str>,
 }
 
 pub(crate) async fn handler(
@@ -533,7 +538,11 @@ async fn handle_request(
                             thread_id: thread_id.clone(),
                             snapshot,
                         };
-                        send(out, event_frame(0, &thread_stream_id(&thread_id), &event)).await;
+                        send(
+                            out,
+                            event_frame(0, &thread_stream_id(&thread_id), &event, None),
+                        )
+                        .await;
                     }
                     subscriptions.thread = Some(spawn_forwarder(
                         out.clone(),
@@ -1263,7 +1272,7 @@ fn spawn_forwarder(
                 let event = ServerEvent::ThreadResyncRequired {
                     thread_id: thread_id.clone(),
                 };
-                let frame = event_frame(0, &thread_stream_id(&thread_id), &event);
+                let frame = event_frame(0, &thread_stream_id(&thread_id), &event, None);
                 if send_gated(&gate, &out, frame).await.is_err() {
                     break;
                 }
@@ -1439,9 +1448,19 @@ fn spawn_global_forwarder(
 /// frame keeps the stream it was published on and carries no sequence.
 fn global_frame(envelope: &EventEnvelope, host_stream: &str) -> String {
     if envelope.seq > 0 {
-        event_frame(envelope.seq, host_stream, &envelope.event)
+        event_frame(
+            envelope.seq,
+            host_stream,
+            &envelope.event,
+            envelope.hook_event_id.as_deref(),
+        )
     } else {
-        event_frame(0, &envelope.stream_id, &envelope.event)
+        event_frame(
+            0,
+            &envelope.stream_id,
+            &envelope.event,
+            envelope.hook_event_id.as_deref(),
+        )
     }
 }
 
@@ -1551,16 +1570,27 @@ fn ready_frame(host: &HostDescriptor, session_id: &str) -> String {
 }
 
 fn commit_frame(envelope: &EventEnvelope) -> String {
-    event_frame(envelope.seq, &envelope.stream_id, &envelope.event)
+    event_frame(
+        envelope.seq,
+        &envelope.stream_id,
+        &envelope.event,
+        envelope.hook_event_id.as_deref(),
+    )
 }
 
-fn event_frame(seq: i64, stream_id: &str, event: &ServerEvent) -> String {
+fn event_frame(
+    seq: i64,
+    stream_id: &str,
+    event: &ServerEvent,
+    hook_event_id: Option<&str>,
+) -> String {
     serde_json::to_string(&EventFrame {
         jsonrpc: "2.0",
         method: "braid.event",
         seq,
         stream_id,
         event,
+        hook_event_id,
     })
     .unwrap_or_default()
 }
@@ -1615,6 +1645,7 @@ mod tests {
             seq: 0,
             stream_id: thread_stream_id(THREAD),
             event,
+            hook_event_id: None,
         }
     }
 
@@ -1712,6 +1743,81 @@ mod tests {
 
     fn event_type(frame: &Value) -> &str {
         frame["event"]["type"].as_str().unwrap_or_default()
+    }
+
+    #[test]
+    fn event_frames_serialize_hook_event_id_only_when_present() {
+        let event = ServerEvent::ThreadResyncRequired {
+            thread_id: THREAD.to_owned(),
+        };
+        let bare: Value =
+            serde_json::from_str(&event_frame(1, &thread_stream_id(THREAD), &event, None))
+                .expect("bare JSON frame");
+        assert!(
+            bare.get("hook_event_id").is_none(),
+            "non-notification frames keep the legacy shape: {bare}"
+        );
+
+        let with_id: Value = serde_json::from_str(&event_frame(
+            1,
+            &thread_stream_id(THREAD),
+            &event,
+            Some("approval.waiting:a-1:pending"),
+        ))
+        .expect("identified JSON frame");
+        assert_eq!(
+            with_id["hook_event_id"],
+            json!("approval.waiting:a-1:pending")
+        );
+
+        let envelope = EventEnvelope {
+            seq: 5,
+            stream_id: thread_stream_id(THREAD),
+            event: ServerEvent::AuthRequired {
+                thread_id: THREAD.to_owned(),
+                provider: "codex".to_owned(),
+                message: "expired".to_owned(),
+            },
+            hook_event_id: Some("auth.required:thread-1:codex".to_owned()),
+        };
+        let global: Value =
+            serde_json::from_str(&global_frame(&envelope, "host:host-1")).expect("global frame");
+        assert_eq!(global["seq"], json!(5));
+        assert_eq!(global["stream_id"], json!("host:host-1"));
+        assert_eq!(
+            global["hook_event_id"],
+            json!("auth.required:thread-1:codex")
+        );
+
+        let commit: Value = serde_json::from_str(&commit_frame(&envelope)).expect("commit frame");
+        assert_eq!(commit["stream_id"], json!(thread_stream_id(THREAD)));
+        assert_eq!(
+            commit["hook_event_id"],
+            json!("auth.required:thread-1:codex")
+        );
+
+        let transient = EventEnvelope {
+            seq: 0,
+            stream_id: "browser".to_owned(),
+            event: ServerEvent::BrowserApprovalRequested {
+                approval: braid_protocol::browser::BrowserApproval {
+                    approval_id: "ba-1".to_owned(),
+                    session_id: "s-1".to_owned(),
+                    status: braid_protocol::browser::BrowserApprovalStatus::Pending,
+                    ..Default::default()
+                },
+            },
+            hook_event_id: Some("browser_approval.waiting:s-1:ba-1:pending".to_owned()),
+        };
+        let transient_global: Value =
+            serde_json::from_str(&global_frame(&transient, "host:host-1"))
+                .expect("transient global frame");
+        assert_eq!(transient_global["seq"], json!(0));
+        assert_eq!(transient_global["stream_id"], json!("browser"));
+        assert_eq!(
+            transient_global["hook_event_id"],
+            json!("browser_approval.waiting:s-1:ba-1:pending")
+        );
     }
 
     #[tokio::test]

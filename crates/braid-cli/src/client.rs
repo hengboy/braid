@@ -62,6 +62,16 @@ impl HostEndpoint {
     /// Resolve the host from the environment, the local CLI control descriptor, or the headless
     /// secret file. Credentials are read only for this process and never printed.
     pub fn discover(data_dir: &Path) -> Result<Self, CliError> {
+        Self::discover_with_overrides(data_dir, None, None)
+    }
+
+    /// Resolve the host with optional explicit URL/token overrides. Each override is independent:
+    /// supplying a token still resolves the URL from the environment/control descriptor/default.
+    pub fn discover_with_overrides(
+        data_dir: &Path,
+        url_override: Option<&str>,
+        token_override: Option<&str>,
+    ) -> Result<Self, CliError> {
         let control_path = data_dir.join("cli-control.json");
         let control = std::fs::read_to_string(&control_path)
             .ok()
@@ -86,14 +96,26 @@ impl HostEndpoint {
                     .map(str::to_owned)
             });
 
-        let base_url = std::env::var("BRAID_HOST_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
+        let base_url = url_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("BRAID_HOST_URL")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
             .or(control_url)
             .unwrap_or_else(|| "http://127.0.0.1:7420".to_owned());
-        let token = std::env::var("BRAID_TOKEN")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
+        let token = token_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("BRAID_TOKEN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
             .or(control_token)
             .or(secret_token)
             .ok_or_else(|| {

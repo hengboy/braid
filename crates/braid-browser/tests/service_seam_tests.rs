@@ -20,10 +20,12 @@ use braid_browser::{
     BrowserSpaceManager, SnapshotRequest,
 };
 use braid_core::runtime::EventBus;
+use braid_core::runtime::hooks::ObserverEventPublisher;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
+    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApproval,
+    BrowserApprovalRespondRequest, BrowserApprovalStatus, BrowserCapabilities,
     BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
     BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode, BrowserDownloadStatus,
     BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
@@ -39,6 +41,7 @@ use braid_protocol::browser::{
     UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
+use braid_protocol::rpc::EventEnvelope;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -3551,5 +3554,197 @@ async fn service_passwords_never_leak_in_list_and_fail_closed_when_tampered() {
             .expect("list after delete")
             .entries
             .is_empty()
+    );
+}
+
+struct RecordingPublisher {
+    bus: EventBus,
+    stream_ids: Mutex<Vec<String>>,
+    events: Mutex<Vec<ServerEvent>>,
+}
+
+#[async_trait]
+impl ObserverEventPublisher for RecordingPublisher {
+    async fn publish_observer_event(&self, stream_id: &str, event: ServerEvent) {
+        self.stream_ids.lock_or_recover().push(stream_id.to_owned());
+        self.events.lock_or_recover().push(event.clone());
+        self.bus.broadcast(EventEnvelope {
+            seq: 0,
+            stream_id: stream_id.to_owned(),
+            event,
+            hook_event_id: None,
+        });
+    }
+}
+
+#[tokio::test]
+async fn browser_events_route_through_observer_publisher_and_keep_wire_frames() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().join("data"),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(3600),
+    })
+    .await
+    .expect("storage opens");
+    let engine = Arc::new(FakeEngine::default());
+    let engine_dyn: Arc<dyn BrowserEngine> = engine.clone();
+    let discovery = BrowserDiscovery::new(BrowserDiscoveryConfig {
+        custom_path: None,
+        cft_root: dir.path().join("cft"),
+    });
+    let config = BrowserServiceConfig {
+        spaces: BrowserSpaceConfig {
+            profiles_root: dir.path().join("profiles"),
+            ..Default::default()
+        },
+        sandbox: BrowserSandboxConfig {
+            root: dir.path().join("sandbox"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bus = EventBus::new();
+    let publisher = Arc::new(RecordingPublisher {
+        bus: bus.clone(),
+        stream_ids: Mutex::new(Vec::new()),
+        events: Mutex::new(Vec::new()),
+    });
+    let service = Arc::new(
+        BrowserService::new(storage.clone(), engine_dyn, discovery, config)
+            .with_event_bus(bus.clone())
+            .with_observer_publisher(publisher.clone()),
+    );
+    let mut wire = bus.subscribe_raw();
+
+    let space = service
+        .create_space(&CreateBrowserSpaceRequest {
+            project_id: Some("project-route".to_owned()),
+            name: "Route".to_owned(),
+            display_mode: BrowserDisplayMode::Headless,
+            policy: None,
+        })
+        .await
+        .expect("space created")
+        .space;
+    let session = service
+        .open_agent_session(&OpenBrowserSessionRequest {
+            space_id: space.space_id,
+            thread_id: Some("thread-route".to_owned()),
+            url: Some("https://app.example.com/route".to_owned()),
+        })
+        .await
+        .expect("agent session opened");
+
+    {
+        let stream_ids = publisher.stream_ids.lock_or_recover();
+        assert!(
+            !stream_ids.is_empty(),
+            "browser publish must route through the injected publisher"
+        );
+        assert!(stream_ids.iter().all(|stream_id| stream_id == "browser"));
+    }
+    {
+        let events = publisher.events.lock_or_recover();
+        let kinds: Vec<&'static str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::BrowserSessionUpdated { session: updated }
+                    if updated.session_id == session.session_id =>
+                {
+                    Some("updated")
+                }
+                ServerEvent::BrowserSessionOpenedByAgent {
+                    session: opened, ..
+                } if opened.session_id == session.session_id => Some("opened"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["updated", "opened"],
+            "agent open must route both frames through the publisher in order"
+        );
+    }
+    let mut saw_opened_on_wire = false;
+    while let Ok(envelope) = wire.try_recv() {
+        if let ServerEvent::BrowserSessionOpenedByAgent {
+            session: opened, ..
+        } = envelope.event
+            && opened.session_id == session.session_id
+        {
+            saw_opened_on_wire = true;
+        }
+    }
+    assert!(
+        saw_opened_on_wire,
+        "the publisher must keep the unchanged browser wire broadcast"
+    );
+
+    let service_for_handoff = service.clone();
+    let session_id = session.session_id.clone();
+    let handoff = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_id,
+                "confirm upload",
+                Some("thread-route".to_owned()),
+                Some("turn-route".to_owned()),
+            )
+            .await
+    });
+    let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let recorded = publisher.events.lock_or_recover();
+            if let Some(BrowserApproval {
+                approval_id,
+                status: BrowserApprovalStatus::Pending,
+                ..
+            }) = recorded.iter().find_map(|event| match event {
+                ServerEvent::BrowserApprovalRequested { approval } => Some(approval.clone()),
+                _ => None,
+            }) {
+                return approval_id;
+            }
+            drop(recorded);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("browser approval request published through the publisher");
+    let response = service
+        .respond_approval(
+            &approval_id,
+            &BrowserApprovalRespondRequest {
+                approved: true,
+                decided_by: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("approval responds");
+    assert_eq!(response.approval.status, BrowserApprovalStatus::Approved);
+    let resolved = handoff
+        .await
+        .expect("handoff task joins")
+        .expect("handoff resolves");
+    assert_eq!(resolved.status, BrowserApprovalStatus::Approved);
+
+    let recorded = publisher.events.lock_or_recover();
+    assert!(
+        recorded.iter().any(|event| matches!(
+            event,
+            ServerEvent::BrowserApprovalRequested { approval }
+                if approval.approval_id == approval_id
+        )),
+        "BrowserApprovalRequested must route through the publisher"
+    );
+    assert!(
+        recorded.iter().any(|event| matches!(
+            event,
+            ServerEvent::BrowserApprovalResolved { approval }
+                if approval.approval_id == approval_id
+                    && approval.status == BrowserApprovalStatus::Approved
+        )),
+        "BrowserApprovalResolved must route through the publisher"
     );
 }

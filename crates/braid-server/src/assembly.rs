@@ -25,7 +25,7 @@ use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
 use braid_core::proxy::ProxyRuntime;
-use braid_core::runtime::hooks::HookSpec;
+use braid_core::runtime::hooks::{HookSpec, hooks_path};
 use braid_core::runtime::{RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_git::{
@@ -34,7 +34,6 @@ use braid_git::{
 };
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::host::ProviderHealthStatus;
-use braid_protocol::rpc::EventEnvelope;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::mcp::BrowserGateway;
@@ -245,7 +244,7 @@ impl std::error::Error for HostStateError {
 pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostStateError> {
     let config = HostConfig::load_from(&HostConfig::path_in(data_dir))
         .map_err(HostStateError::Configuration)?;
-    let hooks = braid_core::runtime::hooks::load_hooks(&data_dir.join("hooks.toml"))
+    let hooks = braid_core::runtime::hooks::load_hooks(&hooks_path(data_dir))
         .map_err(HostStateError::Configuration)?;
     let proxy = ProxyRuntime::start(data_dir)
         .await
@@ -533,16 +532,17 @@ pub fn spawn_catalog_forwarder(
     host_id: String,
     mut catalog_updates: tokio::sync::watch::Receiver<u64>,
 ) -> tokio::task::JoinHandle<()> {
-    let bus = runtime.bus();
+    let stream_id = format!("host:{host_id}");
     tokio::spawn(async move {
         while catalog_updates.changed().await.is_ok() {
-            bus.broadcast(EventEnvelope {
-                seq: 0,
-                stream_id: format!("host:{host_id}"),
-                event: ServerEvent::ProvidersUpdated {
-                    providers: providers.summaries(),
-                },
-            });
+            runtime
+                .publish_observer_event(
+                    &stream_id,
+                    ServerEvent::ProvidersUpdated {
+                        providers: providers.summaries(),
+                    },
+                )
+                .await;
         }
     })
 }

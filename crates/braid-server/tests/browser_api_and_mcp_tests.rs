@@ -1055,7 +1055,7 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 18, "expected exactly 18 browser MCP tools");
+    assert_eq!(tools.len(), 20, "expected exactly 20 browser MCP tools");
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -1079,6 +1079,8 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         "browser_subagent_message",
         "browser_subagent_status",
         "browser_subagent_stop",
+        "hooks_events_list",
+        "hooks_events_follow",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -3378,7 +3380,7 @@ async fn rest_browser_identity_cookies_extensions_and_passwords_routes_and_mcp_i
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 18);
+    assert_eq!(tool_names.len(), 20);
     assert!(
         tool_names.iter().all(|name| !name.contains("password")),
         "MCP must not expose password tools: {tool_names:?}"

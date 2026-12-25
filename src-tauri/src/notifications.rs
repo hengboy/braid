@@ -1,26 +1,29 @@
 //! Native desktop notifications for the local embedded host.
 //!
-//! The shell observes the host runtime bus rather than the host-level command hooks, so a
-//! notification belongs to the desktop app (Braid icon, Braid permission entry) and works while
-//! the window is hidden. Only the local embedded host is observed: a remote headless host must not
-//! post banners on the machine it happens to run on.
+//! The shell is a built-in consumer of the runtime's hook event stream (`HookEvent`), rather than
+//! the host-level command hooks, so a notification belongs to the desktop app (Braid icon, Braid
+//! permission entry) and works while the window is hidden. Only the local embedded host is
+//! observed: a remote headless host must not post banners on the machine it happens to run on.
 //!
 //! A notification names the action, the project and thread, and the concrete object that needs
 //! attention. The host display name is deliberately absent.
 //!
-//! Waiting approvals and structured questions are not banners: the shell shows them in the
-//! menu-bar approval popover, which lists every host at once. Authentication failures and terminal
-//! turn outcomes still post banners because they cannot wait for the operator to look.
+//! Waiting tool approvals and structured questions are not banners: the shell shows them in the
+//! menu-bar approval popover, which lists every host at once, while browser approvals stay in the
+//! thread-scoped browser card and in-app reminder surface. None of them posts a desktop banner.
+//! Authentication failures and terminal turn outcomes still post banners because they cannot wait
+//! for the operator to look.
 
+use braid_core::runtime::RuntimeHandle;
+use braid_core::runtime::hooks::{HookEvent, HookEventKind};
+use braid_core::storage::Storage;
 use braid_core::sync::RwLockRecovery;
+use braid_protocol::domain::{Turn, TurnStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-
-use braid_core::runtime::RuntimeHandle;
-use braid_core::storage::Storage;
-use braid_protocol::domain::{ServerEvent, Turn, TurnStatus};
-use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
 use tauri_plugin_notification::NotificationExt;
 
@@ -211,20 +214,9 @@ pub fn start<R: Runtime>(
     }
 
     tauri::async_runtime::spawn(async move {
-        let mut events = runtime.events();
-        let mut notified_turns = HashSet::new();
-        loop {
-            let envelope = match events.recv().await {
-                Ok(envelope) => envelope,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "native notification stream lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-            let Some(draft) = plan_event(&envelope.event) else {
-                continue;
-            };
+        let mut events = runtime.subscribe_hook_events();
+        let mut notified_turns = TurnDeduper::new();
+        while let Some(draft) = next_draft(&mut events).await {
             let current = preferences.get();
             let focused = app
                 .get_webview_window("main")
@@ -233,14 +225,10 @@ pub fn start<R: Runtime>(
             let Some(draft) = filter_draft(draft, &current, focused) else {
                 continue;
             };
-            if let Some(turn_id) = &draft.turn_id {
-                if !notified_turns.insert(turn_id.clone()) {
-                    continue;
-                }
-                if notified_turns.len() > MAX_REMEMBERED_TURNS {
-                    notified_turns.clear();
-                    notified_turns.insert(turn_id.clone());
-                }
+            if let Some(turn_id) = &draft.turn_id
+                && !notified_turns.first(turn_id)
+            {
+                continue;
             }
             let context = load_context(
                 &storage,
@@ -258,52 +246,112 @@ pub fn start<R: Runtime>(
     });
 }
 
-/// Map one committed event onto a notification, or `None` for events that stay quiet.
+/// Remembers terminal turn ids so one turn never posts two banners.
+struct TurnDeduper {
+    seen: HashSet<String>,
+}
+
+impl TurnDeduper {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Report whether `turn_id` is new, remembering it when it is.
+    fn first(&mut self, turn_id: &str) -> bool {
+        if !self.seen.insert(turn_id.to_owned()) {
+            return false;
+        }
+        if self.seen.len() > MAX_REMEMBERED_TURNS {
+            self.seen.clear();
+            self.seen.insert(turn_id.to_owned());
+        }
+        true
+    }
+}
+
+/// Wait for the next hook event that maps onto a desktop notification.
 ///
-/// `ApprovalRequested` carries tool approvals, questions and login hand-offs the popover already
-/// lists; keeping it silent here avoids a banner for work the operator can see in the popover.
-fn plan_event(event: &ServerEvent) -> Option<NotificationDraft> {
-    match event {
-        ServerEvent::AuthRequired {
-            thread_id,
-            provider,
-            message,
-        } => Some(NotificationDraft {
-            title: "Authentication required",
-            detail: join_nonempty(provider, message, ": "),
-            sound: Some(ALERT_SOUND),
-            thread_id: Some(thread_id.clone()),
-            workspace_id: None,
-            turn_id: None,
-        }),
-        ServerEvent::TurnCompleted { turn } => turn_draft(turn),
-        ServerEvent::TurnUpdated { turn } if is_terminal(turn.status) => turn_draft(turn),
-        ServerEvent::TurnInterrupted { thread_id, turn_id } => Some(NotificationDraft {
-            title: "Turn interrupted",
-            detail: "Open Braid to review the turn".to_owned(),
-            sound: None,
-            thread_id: Some(thread_id.clone()),
-            workspace_id: None,
-            turn_id: Some(turn_id.clone()),
-        }),
+/// A lagged receiver skips the events it missed and keeps listening, and a closed channel ends the
+/// consumer; neither blocks the host actor.
+async fn next_draft(
+    events: &mut tokio::sync::broadcast::Receiver<HookEvent>,
+) -> Option<NotificationDraft> {
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if let Some(draft) = plan_hook_event(&event) {
+                    return Some(draft);
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::debug!(skipped, "native notification stream lagged");
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+/// Map one derived hook event onto a notification, or `None` for events that stay quiet.
+///
+/// Tool approvals and structured questions stay in the menu-bar popover, browser approvals stay in
+/// their thread-scoped browser card, and keeping all of them silent here avoids a desktop banner
+/// for work already visible in the app.
+fn plan_hook_event(event: &HookEvent) -> Option<NotificationDraft> {
+    match event.event {
+        HookEventKind::AuthRequired => Some(auth_draft(event)),
+        HookEventKind::TurnEnded => turn_end_draft(event),
         _ => None,
     }
 }
 
-/// Turn outcome copy; completed and failed carry their own detail.
-fn turn_draft(turn: &Turn) -> Option<NotificationDraft> {
-    let (title, sound, detail) = match turn.status {
+/// Authentication failure banner built from the `auth.required` payload.
+fn auth_draft(event: &HookEvent) -> NotificationDraft {
+    let provider = text_field(&event.data, "provider");
+    let message = text_field(&event.data, "message");
+    NotificationDraft {
+        title: "Authentication required",
+        detail: join_nonempty(&provider, &message, ": "),
+        sound: Some(ALERT_SOUND),
+        thread_id: event.thread_id.clone(),
+        workspace_id: None,
+        turn_id: None,
+    }
+}
+
+/// Read one string field from a hook event payload.
+fn text_field(data: &Value, key: &str) -> String {
+    data.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Terminal turn banner built from the `turn.ended` payload (`outcome` plus an optional `turn`).
+fn turn_end_draft(event: &HookEvent) -> Option<NotificationDraft> {
+    let turn = event
+        .data
+        .get("turn")
+        .and_then(|value| serde_json::from_value::<Turn>(value.clone()).ok());
+    let status = match &turn {
+        Some(turn) => turn.status,
+        None => outcome_status(&event.data)?,
+    };
+    let (title, sound, detail) = match status {
         TurnStatus::Completed => (
             "Turn completed",
             None,
-            first_line(turn.assistant_message.as_deref())
+            turn.as_ref()
+                .and_then(|turn| first_line(turn.assistant_message.as_deref()))
                 .unwrap_or_else(|| "Open Braid to review the turn".to_owned()),
         ),
         TurnStatus::Failed => (
             "Turn failed",
             Some(ALERT_SOUND),
-            turn.error_code
-                .clone()
+            turn.as_ref()
+                .and_then(|turn| turn.error_code.clone())
                 .filter(|code| !code.trim().is_empty())
                 .unwrap_or_else(|| "Open Braid to review the turn".to_owned()),
         ),
@@ -319,25 +367,30 @@ fn turn_draft(turn: &Turn) -> Option<NotificationDraft> {
         ),
         _ => return None,
     };
+    let thread_id = turn
+        .as_ref()
+        .map(|turn| turn.thread_id.clone())
+        .or_else(|| event.thread_id.clone())
+        .unwrap_or_default();
+    let turn_id = turn
+        .as_ref()
+        .map(|turn| turn.turn_id.clone())
+        .or_else(|| event.turn_id.clone())
+        .unwrap_or_default();
     Some(NotificationDraft {
         title,
         detail,
         sound,
-        thread_id: Some(turn.thread_id.clone()),
+        thread_id: Some(thread_id),
         workspace_id: None,
-        turn_id: Some(turn.turn_id.clone()),
+        turn_id: Some(turn_id),
     })
 }
 
-/// Whether a turn status ends the turn.
-fn is_terminal(status: TurnStatus) -> bool {
-    matches!(
-        status,
-        TurnStatus::Completed
-            | TurnStatus::Interrupted
-            | TurnStatus::Failed
-            | TurnStatus::Cancelled
-    )
+/// Parse the `outcome` string of a `turn.ended` payload.
+fn outcome_status(data: &Value) -> Option<TurnStatus> {
+    let raw = data.get("outcome").and_then(Value::as_str)?;
+    serde_json::from_value::<TurnStatus>(Value::String(raw.to_owned())).ok()
 }
 
 /// Join two labels, skipping the empty one.
@@ -461,18 +514,24 @@ fn show<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str, sound: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use braid_protocol::domain::{
-        ActionApproval, Approval, ApprovalKind, ApprovalRequest, TurnStatus,
-    };
+    use braid_core::runtime::hooks::HOOK_VERSION;
+    use serde_json::json;
 
-    fn approval(kind: ApprovalKind, request: ApprovalRequest) -> Approval {
-        Approval {
-            approval_id: "approval-1".to_owned(),
-            thread_id: "thread-1".to_owned(),
-            turn_id: "turn-1".to_owned(),
-            kind,
-            request,
-            ..Approval::default()
+    fn hook_event(
+        event: HookEventKind,
+        thread_id: Option<&str>,
+        turn_id: Option<&str>,
+        data: Value,
+    ) -> HookEvent {
+        HookEvent {
+            hook_version: HOOK_VERSION.to_owned(),
+            event,
+            event_id: "thread-1:1".to_owned(),
+            occurred_at: 0,
+            host_id: None,
+            thread_id: thread_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            data,
         }
     }
 
@@ -485,87 +544,175 @@ mod tests {
         }
     }
 
-    #[test]
-    fn approval_request_is_left_to_the_popover() {
-        let event = ServerEvent::ApprovalRequested {
-            approval: approval(
-                ApprovalKind::ToolApproval,
-                ApprovalRequest {
-                    tool_name: Some("Bash".to_owned()),
-                    command: Some("pnpm test".to_owned()),
-                    ..ApprovalRequest::default()
-                },
-            ),
-        };
-        assert!(plan_event(&event).is_none());
+    fn turn_ended(turn: &Turn) -> HookEvent {
+        hook_event(
+            HookEventKind::TurnEnded,
+            Some("thread-1"),
+            Some("turn-1"),
+            json!({ "outcome": turn.status.as_str(), "turn": turn }),
+        )
     }
 
     #[test]
-    fn action_approval_stays_quiet() {
-        let approval = ActionApproval {
-            action_id: "run-tests".to_owned(),
-            canonical_commands: vec!["pnpm test".to_owned(), "pnpm lint".to_owned()],
-            ..ActionApproval::default()
-        };
-        let event = ServerEvent::ActionApprovalRequested {
-            approval,
-            workspace_id: "workspace-1".to_owned(),
-            pty_session_id: None,
-        };
-        assert!(plan_event(&event).is_none());
+    fn attention_events_stay_in_app_without_a_banner() {
+        for kind in [
+            HookEventKind::ApprovalWaiting,
+            HookEventKind::QuestionWaiting,
+            HookEventKind::ActionApprovalWaiting,
+            HookEventKind::BrowserApprovalWaiting,
+        ] {
+            let event = hook_event(
+                kind,
+                Some("thread-1"),
+                Some("turn-1"),
+                json!({ "approval": { "approval_id": "approval-1" } }),
+            );
+            assert!(
+                plan_hook_event(&event).is_none(),
+                "{kind:?} must stay in the app without a desktop banner"
+            );
+        }
     }
 
     #[test]
     fn auth_required_names_provider_and_message() {
-        let event = ServerEvent::AuthRequired {
-            thread_id: "thread-1".to_owned(),
-            provider: "claude".to_owned(),
-            message: "OAuth token expired".to_owned(),
-        };
-        let draft = plan_event(&event).expect("auth failure notifies");
+        let event = hook_event(
+            HookEventKind::AuthRequired,
+            Some("thread-1"),
+            None,
+            json!({ "provider": "claude", "message": "OAuth token expired" }),
+        );
+        let draft = plan_hook_event(&event).expect("auth failure notifies");
         assert_eq!(draft.title, "Authentication required");
         assert_eq!(draft.detail, "claude: OAuth token expired");
+        assert_eq!(draft.sound, Some(ALERT_SOUND));
+        assert_eq!(draft.thread_id.as_deref(), Some("thread-1"));
     }
 
     #[test]
     fn completed_turn_is_silent_and_shows_the_first_line() {
         let mut turn = turn(TurnStatus::Completed);
         turn.assistant_message = Some("\nStarter split into modules.\nMore detail.".to_owned());
-        let event = ServerEvent::TurnCompleted { turn };
-        let draft = plan_event(&event).expect("completed turn notifies");
+        let event = turn_ended(&turn);
+        let draft = plan_hook_event(&event).expect("completed turn notifies");
         assert_eq!(draft.title, "Turn completed");
         assert_eq!(draft.detail, "Starter split into modules.");
         assert_eq!(draft.sound, None);
+        assert_eq!(draft.turn_id.as_deref(), Some("turn-1"));
     }
 
     #[test]
     fn failed_turn_uses_the_error_code_and_alerts() {
         let mut turn = turn(TurnStatus::Failed);
         turn.error_code = Some("provider_timeout".to_owned());
-        let event = ServerEvent::TurnUpdated { turn };
-        let draft = plan_event(&event).expect("failed turn notifies");
+        let event = turn_ended(&turn);
+        let draft = plan_hook_event(&event).expect("failed turn notifies");
         assert_eq!(draft.title, "Turn failed");
         assert_eq!(draft.detail, "provider_timeout");
         assert_eq!(draft.sound, Some(ALERT_SOUND));
     }
 
     #[test]
-    fn non_terminal_turn_update_stays_quiet() {
-        let event = ServerEvent::TurnUpdated {
-            turn: turn(TurnStatus::Running),
-        };
-        assert!(plan_event(&event).is_none());
+    fn cancelled_turn_notifies_without_sound() {
+        let event = turn_ended(&turn(TurnStatus::Cancelled));
+        let draft = plan_hook_event(&event).expect("cancelled turn notifies");
+        assert_eq!(draft.title, "Turn cancelled");
+        assert_eq!(draft.detail, "Open Braid to review the turn");
+        assert_eq!(draft.sound, None);
     }
 
     #[test]
     fn interrupted_turn_notifies_without_a_turn_object() {
-        let event = ServerEvent::TurnInterrupted {
-            thread_id: "thread-1".to_owned(),
-            turn_id: "turn-1".to_owned(),
-        };
-        let draft = plan_event(&event).expect("interrupted turn notifies");
+        let event = hook_event(
+            HookEventKind::TurnEnded,
+            Some("thread-1"),
+            Some("turn-1"),
+            json!({ "outcome": "interrupted", "thread_id": "thread-1", "turn_id": "turn-1" }),
+        );
+        let draft = plan_hook_event(&event).expect("interrupted turn notifies");
         assert_eq!(draft.title, "Turn interrupted");
         assert_eq!(draft.detail, "Open Braid to review the turn");
+        assert_eq!(draft.sound, None);
+        assert_eq!(draft.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(draft.turn_id.as_deref(), Some("turn-1"));
+    }
+
+    #[test]
+    fn non_terminal_or_unrelated_hook_events_stay_quiet() {
+        let running = hook_event(
+            HookEventKind::TurnStarted,
+            Some("thread-1"),
+            Some("turn-1"),
+            json!({ "turn": turn(TurnStatus::Running) }),
+        );
+        assert!(plan_hook_event(&running).is_none());
+        let non_terminal_end = hook_event(
+            HookEventKind::TurnEnded,
+            Some("thread-1"),
+            Some("turn-1"),
+            json!({ "outcome": "running", "turn": turn(TurnStatus::Running) }),
+        );
+        assert!(plan_hook_event(&non_terminal_end).is_none());
+    }
+
+    #[test]
+    fn one_turn_notifies_only_once() {
+        let mut deduper = TurnDeduper::new();
+        assert!(deduper.first("turn-1"));
+        assert!(!deduper.first("turn-1"));
+        assert!(deduper.first("turn-2"));
+    }
+
+    #[tokio::test]
+    async fn hook_event_subscription_skips_quiet_events() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel::<HookEvent>(4);
+        sender
+            .send(hook_event(
+                HookEventKind::ApprovalWaiting,
+                Some("thread-1"),
+                Some("turn-1"),
+                json!({}),
+            ))
+            .expect("send quiet event");
+        let mut failed = turn(TurnStatus::Failed);
+        failed.error_code = Some("provider_timeout".to_owned());
+        sender.send(turn_ended(&failed)).expect("send failed turn");
+        drop(sender);
+        let draft = next_draft(&mut receiver)
+            .await
+            .expect("failed turn notifies");
+        assert_eq!(draft.title, "Turn failed");
+        assert_eq!(draft.detail, "provider_timeout");
+        assert!(next_draft(&mut receiver).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lagged_hook_subscription_keeps_listening() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel::<HookEvent>(1);
+        sender
+            .send(hook_event(
+                HookEventKind::ApprovalWaiting,
+                Some("thread-1"),
+                Some("turn-1"),
+                json!({}),
+            ))
+            .expect("send first quiet event");
+        sender
+            .send(hook_event(
+                HookEventKind::QuestionWaiting,
+                Some("thread-1"),
+                Some("turn-1"),
+                json!({}),
+            ))
+            .expect("send lagging quiet event");
+        let mut failed = turn(TurnStatus::Failed);
+        failed.error_code = Some("provider_timeout".to_owned());
+        sender.send(turn_ended(&failed)).expect("send failed turn");
+        drop(sender);
+        let draft = next_draft(&mut receiver)
+            .await
+            .expect("a lagged receiver still sees the newest turn event");
+        assert_eq!(draft.title, "Turn failed");
     }
 
     #[test]
@@ -594,15 +741,6 @@ mod tests {
         );
         assert!(body.chars().count() <= MAX_BODY_CHARS);
         assert!(!body.contains('\n'));
-    }
-
-    #[test]
-    fn terminal_statuses_are_recognized() {
-        assert!(is_terminal(TurnStatus::Completed));
-        assert!(is_terminal(TurnStatus::Failed));
-        assert!(is_terminal(TurnStatus::Interrupted));
-        assert!(is_terminal(TurnStatus::Cancelled));
-        assert!(!is_terminal(TurnStatus::Running));
     }
 
     fn draft() -> NotificationDraft {

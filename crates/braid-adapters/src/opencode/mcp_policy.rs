@@ -4,6 +4,12 @@
 //! always enables the experimental `todowrite` tool (`experimental.todo = true`) so the model can
 //! maintain a Steps list, and it applies the host's MCP fan-out policy without editing the user's
 //! own config file: the file on disk always stays exactly as the user wrote it.
+//!
+//! Provider-native OpenCode hooks are interception callbacks that stay in the provider layer and
+//! never map into the host's observation-only `hooks.toml`; the adapter's normalized HTTP/SSE
+//! server events are the observation surface. This policy injects no hook configuration; an
+//! existing `experimental.hook` key in the merged document is provider-owned and preserved
+//! untouched rather than enabled or rewritten.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,7 +33,8 @@ pub(crate) const USER_CONFIG_RELATIVE_PATH: &str = ".config/opencode/opencode.js
 /// `existing` is the document the host already carries in `OPENCODE_CONFIG_CONTENT`, if any; its
 /// servers take precedence over the file exactly like OpenCode's own document order, and its other
 /// keys (including other `experimental` keys) are preserved. A missing or unreadable user config
-/// still yields the document with `experimental.todo`.
+/// still yields the document with `experimental.todo`. The only experimental key this policy ever
+/// adds is `todo`; it never injects or enables provider hook configuration.
 pub(crate) fn managed_config_content(
     policy: OpenCodeMcpPolicy,
     user_config: Option<&Path>,
@@ -292,6 +299,45 @@ mod tests {
             document.pointer("/experimental/todo"),
             Some(&serde_json::json!(true)),
             "todo must be set alongside existing experimental keys: {content}"
+        );
+    }
+
+    #[test]
+    fn managed_config_never_injects_or_rewrites_provider_hook_configuration() {
+        let (_dir, path) = user_config(USER_CONFIG);
+        let content = managed_config_content(OpenCodeMcpPolicy::RemoteOnly, Some(&path), None);
+        let document = document_in(&content);
+        assert!(
+            document.pointer("/experimental/hook").is_none(),
+            "no provider hook configuration may be injected: {content}"
+        );
+        assert!(
+            document.get("hook").is_none() && document.get("hooks").is_none(),
+            "no provider hook configuration may be injected at any level: {content}"
+        );
+        let experimental = document
+            .pointer("/experimental")
+            .and_then(serde_json::Value::as_object)
+            .expect("experimental object");
+        assert_eq!(
+            experimental.keys().collect::<Vec<_>>(),
+            vec!["todo"],
+            "the policy only adds the todo flag under experimental: {content}"
+        );
+
+        let existing = r#"{ "experimental": { "hook": { "enabled": false } } }"#;
+        let preserved =
+            managed_config_content(OpenCodeMcpPolicy::Inherit, Some(&path), Some(existing));
+        let preserved_document = document_in(&preserved);
+        assert_eq!(
+            preserved_document.pointer("/experimental/hook"),
+            Some(&serde_json::json!({ "enabled": false })),
+            "an existing provider hook key stays exactly as configured: {preserved}"
+        );
+        assert_eq!(
+            preserved_document.pointer("/experimental/todo"),
+            Some(&serde_json::json!(true)),
+            "todo is set beside an existing provider hook key: {preserved}"
         );
     }
 

@@ -417,8 +417,8 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
     let names = tool_names(&rig, &token).await;
     assert_eq!(
         names.len(),
-        26,
-        "18 browser tools plus 7 collab tools plus background_task_notify"
+        28,
+        "18 browser tools plus 7 collab tools plus background_task_notify plus 2 read-only hook event tools"
     );
     assert!(
         names.contains(&"background_task_notify".to_owned()),

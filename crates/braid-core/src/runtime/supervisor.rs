@@ -34,8 +34,10 @@ use crate::ports::{
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
+use crate::runtime::hooks::{HookEvent, HookRegistry};
 use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use crate::runtime::subagents;
+use crate::runtime::worker::OutboxWorker;
 use crate::runtime::{HandoffPlan, RuntimeSink, SettledHandoff, parse_turn_status};
 use crate::storage::collab::{COLLAB_RUN_COLUMNS, collab_run_from_row};
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
@@ -2043,8 +2045,41 @@ impl ActiveRunSupervisor {
         storage: &Storage,
         bus: &EventBus,
     ) -> Result<ReconcileReport, CoreError> {
+        Self::reconcile_startup_inner(storage, bus, None).await
+    }
+
+    /// Startup reconciliation that also derives and publishes hook events for the events it
+    /// commits.
+    ///
+    /// Hook derivation runs inside the same write transaction as the reconciliation events, so a
+    /// matching external `run_hook` effect commits atomically with them and the shared tracker is
+    /// only advanced after the commit. Derived hook events are published to built-in in-process
+    /// subscribers after the wire frames, and the dedicated hook outbox is woken only then. The
+    /// built-in `BackgroundTaskFinishedWake` subscriber is intentionally not dispatched here: the
+    /// caller's `NotifyClosedBackgroundTasks` force path owns the single directed wake for armed
+    /// tasks closed by startup reconciliation.
+    pub(crate) async fn reconcile_startup_with_hooks(
+        storage: &Storage,
+        bus: &EventBus,
+        hooks: &HookRegistry,
+        hook_outbox: &OutboxWorker,
+    ) -> Result<ReconcileReport, CoreError> {
+        Self::reconcile_startup_inner(storage, bus, Some((hooks, hook_outbox))).await
+    }
+
+    async fn reconcile_startup_inner(
+        storage: &Storage,
+        bus: &EventBus,
+        hook_pipeline: Option<(&HookRegistry, &OutboxWorker)>,
+    ) -> Result<ReconcileReport, CoreError> {
         let now = crate::now_ms();
         let mut transaction = storage.begin_write().await?;
+        // Acquire the tracker gate after the write transaction, matching command ordering, so a
+        // concurrent actor command can never hold the write connection while waiting for the gate.
+        let mut tracker_view = match hook_pipeline {
+            Some((hooks, _)) => Some(hooks.begin_tracker_view().await),
+            None => None,
+        };
         let mut published: Vec<(String, EventEnvelope)> = Vec::new();
         let mut turns_interrupted = 0usize;
         let mut armed_closed_tasks: Vec<BackgroundTaskSummary> = Vec::new();
@@ -2087,6 +2122,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: stream_id.clone(),
                     event,
+                    hook_event_id: None,
                 },
             ));
             // A host that crashed mid-turn leaves its child runs nonterminal; close each one and
@@ -2127,6 +2163,7 @@ impl ActiveRunSupervisor {
                         seq,
                         stream_id: stream_id.clone(),
                         event,
+                        hook_event_id: None,
                     },
                 ));
             }
@@ -2158,6 +2195,7 @@ impl ActiveRunSupervisor {
                         seq,
                         stream_id: stream_id.clone(),
                         event,
+                        hook_event_id: None,
                     },
                 ));
             }
@@ -2192,6 +2230,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: thread_stream_id(&thread_id),
                     event,
+                    hook_event_id: None,
                 },
             ));
         }
@@ -2245,6 +2284,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: thread_stream_id(&run.parent_thread_id),
                     event,
+                    hook_event_id: None,
                 },
             ));
         }
@@ -2338,6 +2378,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: stream_id.clone(),
                     event,
+                    hook_event_id: None,
                 },
             ));
             if let Some(update) = update {
@@ -2350,11 +2391,45 @@ impl ActiveRunSupervisor {
             sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE status = 'queued'")
                 .fetch_one(&mut *transaction)
                 .await?;
-        transaction.commit().await?;
 
+        let mut hook_events: Vec<HookEvent> = Vec::new();
+        if let Some((hooks, hook_outbox)) = hook_pipeline
+            && let Some(tracker) = tracker_view.as_mut()
+        {
+            for (thread_id, envelope) in &published {
+                let derived = hooks
+                    .enqueue_in_tx(
+                        &mut transaction,
+                        hook_outbox,
+                        tracker,
+                        thread_id,
+                        envelope.seq,
+                        &envelope.event,
+                        now,
+                    )
+                    .await?;
+                hook_events.extend(derived);
+            }
+        }
+
+        transaction.commit().await?;
+        if let Some((hooks, _)) = hook_pipeline
+            && let Some(tracker) = tracker_view
+        {
+            hooks.commit_tracker_view(tracker);
+        }
         for (thread_id, envelope) in published {
             bus.set_committed_seq(&thread_id, envelope.seq);
             bus.broadcast(envelope);
+        }
+        if let Some((hooks, hook_outbox)) = hook_pipeline {
+            // Built-in subscribers observe the derived events only after the reconciliation
+            // committed. External hook effects were enqueued in the same transaction, so the
+            // dedicated worker is woken only after both the commit and the wire broadcasts.
+            hooks.publish_events(&hook_events);
+            if !hook_events.is_empty() {
+                hook_outbox.wake();
+            }
         }
         // The mirror is warmed only after the cancellations above are durable and published, so an
         // approval reconciled away here can never be mirrored back into a fresh subscription.
@@ -2670,6 +2745,7 @@ async fn mark_thread_interrupted(
         seq: update_seq,
         stream_id: thread_stream_id(thread_id),
         event,
+        hook_event_id: None,
     })
 }
 

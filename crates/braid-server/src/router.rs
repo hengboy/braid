@@ -47,6 +47,7 @@ use crate::api_forge;
 use crate::api_fs;
 use crate::api_git;
 use crate::api_health;
+use crate::api_hooks;
 use crate::api_hosts;
 use crate::api_network_proxy;
 use crate::api_preview;
@@ -652,6 +653,11 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             get(api_threads::list_running_background_tasks),
         )
         .route("/usage", get(api_usage::usage))
+        .route(
+            "/hooks",
+            get(api_hooks::get_hooks).put(api_hooks::update_hooks),
+        )
+        .route("/hooks/reload", post(api_hooks::reload_hooks))
         .route(
             "/provider-quotas",
             get(api_provider_quota::get_provider_quotas),
