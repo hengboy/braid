@@ -5,9 +5,18 @@
 # observer: it receives one JSON event on standard input and can never change a turn, an approval or
 # a thread card.
 #
+# Version requirement:
+#   Every uncommented entry below uses only syntax the current released host accepts. The hook
+#   unification contract adds optional per-hook match conditions `when` / `filter`, wildcard event
+#   patterns (`turn.*`, `background_task.*`, `changes.*`) and hot reload in a later host version.
+#   Older hosts parse `hooks.toml` with unknown-field rejection (`deny_unknown_fields`) and refuse to
+#   start on any field they do not know, so the new syntax is shown below only as commented
+#   examples. Do not uncomment them until every host reading this file supports them; the existing
+#   entries keep working unchanged on both versions. A failed hot reload keeps the old configuration.
+#
 # `cwd = "thread"` runs in the thread's workspace checkout and falls back to the data directory for
 # an event without a thread. `cwd = "host"` runs in the data directory. An absolute path is used as
-# written. `timeout_secs` is clamped to 1..=60 and defaults to 10.
+# written. `timeout_secs` must be between 1 and 60 and defaults to 10 (invalid values are rejected).
 #
 # Available events:
 #   thread.started, thread.idle, thread.archived, thread.deleted, thread.status_changed
@@ -15,6 +24,16 @@
 #   approval.waiting, approval.resolved, question.waiting, question.resolved
 #   action_approval.waiting, action_approval.resolved, auth.required
 #   changes.committed, changes.pushed
+#
+# Additional observer events:
+#   thread.renamed, project.deleted, workspace.updated, checkpoint.created, checkpoint.restored,
+#   pull_requests.updated, queue.changed, subagent.started, subagent.completed,
+#   providers.updated, remote_hosts.updated, browser.session_opened_by_agent,
+#   background_task.started, background_task.finished, browser_approval.waiting,
+#   browser_approval.resolved, collab.guardrail_blocked.
+#   `background_task.*` reports state transitions only; streaming and high-frequency progress
+#   events (text/reasoning deltas, tool progress, browser cursor/subagent steps, download progress)
+#   are excluded and never become hook events.
 #
 # The desktop app already posts native notifications for its local host. The osascript examples
 # below are for headless hosts and external automation; copying them into a desktop host would
@@ -86,3 +105,18 @@ enabled = false
 # after these entries, so a hook can never spoof the event identity.
 [hooks.env]
 # BRAID_NOTIFY_TOKEN = "replace-me"
+
+# Planned incremental syntax (commented because current hosts reject unknown fields):
+#
+# Match conditions and wildcard events, applied by a later host version. `when` narrows an event by
+# fields such as `outcome`, `status`, `provider`, `workspace_id`, `workspace_id_contains`,
+# `thread_id` or `origin`; `event` also accepts a wildcard pattern.
+#
+# [[hooks]]
+# id = "notify-background-finished"
+# event = "background_task.*"
+# command = "/usr/bin/osascript"
+# args = ["-e", "display notification \"Background task finished\" with title \"Braid\""]
+# cwd = "host"
+# timeout_secs = 10
+# when = { status = "failed", provider = "codex" }

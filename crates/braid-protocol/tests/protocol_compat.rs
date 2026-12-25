@@ -20,7 +20,7 @@ use braid_protocol::http::{
     UsageSummary,
 };
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, MessageSubmitParams,
+    Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, MessageSubmitParams,
     RpcErrorResponse, RpcRequest, RpcSuccess, TurnHotSnapshot,
 };
 use braid_protocol::{
@@ -646,6 +646,39 @@ fn command_envelope_keeps_command_id_for_unknown_method() {
     assert_eq!(back["command_id"], json!("cmd-20"));
     assert_eq!(back["method"], json!("unknown"));
     assert!(back.get("y").is_none());
+}
+
+#[test]
+fn event_envelope_legacy_frame_defaults_hook_event_id_to_none() {
+    let envelope: EventEnvelope = serde_json::from_value(json!({
+        "seq": 4,
+        "stream_id": "thread:t-1",
+        "event": { "type": "thread_resync_required", "thread_id": "t-1" }
+    }))
+    .unwrap();
+
+    assert_eq!(envelope.seq, 4);
+    assert_eq!(envelope.stream_id, "thread:t-1");
+    assert!(envelope.hook_event_id.is_none());
+    let back = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(back["hook_event_id"], json!(null));
+}
+
+#[test]
+fn event_envelope_round_trips_hook_event_id_and_ignores_unknown_fields() {
+    let envelope: EventEnvelope = serde_json::from_value(json!({
+        "seq": 5,
+        "stream_id": "thread:t-1",
+        "event": { "type": "thread_resync_required", "thread_id": "t-1" },
+        "hook_event_id": "evt-5",
+        "future_field": true
+    }))
+    .unwrap();
+
+    assert_eq!(envelope.hook_event_id.as_deref(), Some("evt-5"));
+    let back = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(back["hook_event_id"], json!("evt-5"));
+    assert!(back.get("future_field").is_none());
 }
 
 #[test]

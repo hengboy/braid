@@ -29,7 +29,7 @@ const DESKTOP_ROWS: readonly DesktopNotificationRow[] = [
     key: "banners",
     label: "Show desktop notifications",
     description:
-      "Post macOS banners for terminal turn outcomes and authentication failures on this local host.",
+      "Post macOS banners for terminal turn outcomes and authentication failures reported by the local host's hook events.",
   },
   {
     key: "sound",
@@ -83,10 +83,10 @@ const NOTIFICATION_RULES: readonly {
 ];
 
 /**
- * Settings → Notifications. Native banners and sounds belong to the desktop
- * shell and observe the local embedded host, so browser builds and adapters
- * without the optional preference methods show a desktop-only notice instead
- * of inert switches. The fixed notification rules are always documented.
+ * Settings → Notifications. Native banners and sounds are a built-in hook
+ * consumer of the local embedded host, so browser builds and adapters without
+ * the optional preference methods show a desktop-only notice instead of inert
+ * switches. The fixed notification rules are always documented.
  */
 export function NotificationsSettingsPanel() {
   const t = useT();
@@ -199,7 +199,7 @@ export function NotificationsSettingsPanel() {
       <div className="rounded-md border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-foreground">
         <p>
           {t(
-            "Desktop app only. Native banners and sounds observe the local embedded host. Remote hosts rely on host-level hooks.",
+            "Desktop app only. Native banners and sounds are a built-in consumer of the local embedded host's hook events. Remote hosts rely on host-level hooks.",
           )}
         </p>
       </div>
@@ -285,7 +285,7 @@ export function NotificationsSettingsPanel() {
         </h3>
         <p className="text-xs text-muted-foreground">
           {t(
-            "Fixed rules from the desktop shell; approvals and questions stay in the popover instead of a banner.",
+            "Built-in hook consumer rules on the local host; approvals and questions stay in the popover instead of a banner.",
           )}
         </p>
         <div className="overflow-hidden rounded-md border border-border bg-surface">

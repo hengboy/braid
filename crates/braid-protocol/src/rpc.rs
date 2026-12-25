@@ -1006,6 +1006,13 @@ pub struct EventEnvelope {
     pub seq: i64,
     pub stream_id: String,
     pub event: ServerEvent,
+    /// Stable identifier of the derived hook or attention event carried by this frame, when any.
+    ///
+    /// Clients deduplicate remote and browser notifications by `host_id:hook_event_id`.
+    /// Existing frame constructors leave it `None` until derived events populate it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub hook_event_id: Option<String>,
 }
 
 /// The active-turn hot buffer snapshot returned when subscribing mid-stream.

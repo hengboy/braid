@@ -344,6 +344,7 @@ impl Actor {
                 seq,
                 stream_id: thread_stream_id(&stream_thread),
                 event,
+                hook_event_id: None,
             };
             self.bus.set_committed_seq(&stream_thread, seq);
             self.bus.broadcast(envelope);

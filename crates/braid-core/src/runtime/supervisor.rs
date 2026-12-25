@@ -2087,6 +2087,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: stream_id.clone(),
                     event,
+                    hook_event_id: None,
                 },
             ));
             // A host that crashed mid-turn leaves its child runs nonterminal; close each one and
@@ -2127,6 +2128,7 @@ impl ActiveRunSupervisor {
                         seq,
                         stream_id: stream_id.clone(),
                         event,
+                        hook_event_id: None,
                     },
                 ));
             }
@@ -2158,6 +2160,7 @@ impl ActiveRunSupervisor {
                         seq,
                         stream_id: stream_id.clone(),
                         event,
+                        hook_event_id: None,
                     },
                 ));
             }
@@ -2192,6 +2195,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: thread_stream_id(&thread_id),
                     event,
+                    hook_event_id: None,
                 },
             ));
         }
@@ -2245,6 +2249,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: thread_stream_id(&run.parent_thread_id),
                     event,
+                    hook_event_id: None,
                 },
             ));
         }
@@ -2338,6 +2343,7 @@ impl ActiveRunSupervisor {
                     seq,
                     stream_id: stream_id.clone(),
                     event,
+                    hook_event_id: None,
                 },
             ));
             if let Some(update) = update {
@@ -2670,6 +2676,7 @@ async fn mark_thread_interrupted(
         seq: update_seq,
         stream_id: thread_stream_id(thread_id),
         event,
+        hook_event_id: None,
     })
 }
 

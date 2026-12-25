@@ -165,6 +165,7 @@ async fn seed_committed_burst(
             seq,
             stream_id: stream_id.clone(),
             event,
+            hook_event_id: None,
         });
     }
     events
@@ -542,6 +543,7 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
         event: ServerEvent::ThreadResyncRequired {
             thread_id: "t-1".into(),
         },
+        hook_event_id: None,
     };
     let transient = EventEnvelope {
         seq: 0,
@@ -553,6 +555,7 @@ async fn subscribe_before_snapshot_replays_gap_and_dedupes() {
             text: "dup".into(),
             segment_id: None,
         },
+        hook_event_id: None,
     };
     bus.broadcast(duplicate.clone());
     bus.broadcast(transient.clone());
@@ -636,6 +639,7 @@ async fn slow_consumer_lag_is_observable_for_resync() {
             event: ServerEvent::ThreadResyncRequired {
                 thread_id: "t-1".into(),
             },
+            hook_event_id: None,
         });
     }
     assert!(
@@ -1001,6 +1005,7 @@ async fn subscription_never_delivers_another_threads_stream() {
         event: ServerEvent::ThreadResyncRequired {
             thread_id: "thread-B".into(),
         },
+        hook_event_id: None,
     };
     assert!(
         !subscription.should_deliver(&foreign),
@@ -1013,6 +1018,7 @@ async fn subscription_never_delivers_another_threads_stream() {
         event: ServerEvent::ThreadResyncRequired {
             thread_id: "thread-A".into(),
         },
+        hook_event_id: None,
     };
     assert!(
         subscription.should_deliver(&own),
@@ -1373,6 +1379,7 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
             seq: 0,
             stream_id,
             event,
+            hook_event_id: None,
         };
         assert!(
             global.should_deliver(&envelope),
@@ -1422,6 +1429,7 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
             seq: 0,
             stream_id,
             event,
+            hook_event_id: None,
         };
         assert!(
             !global.should_deliver(&envelope),
@@ -1452,6 +1460,7 @@ async fn global_and_thread_subscriptions_coexist_on_the_same_bus() {
         event: ServerEvent::ApprovalRequested {
             approval: pending_approval("t-1", "a-1"),
         },
+        hook_event_id: None,
     };
     assert!(thread.should_deliver(&own));
     assert!(global.should_deliver(&own));
@@ -1462,6 +1471,7 @@ async fn global_and_thread_subscriptions_coexist_on_the_same_bus() {
         event: ServerEvent::ThreadUpdated {
             thread: Thread::default(),
         },
+        hook_event_id: None,
     };
     assert!(!thread.should_deliver(&renamed));
     assert!(global.should_deliver(&renamed));
@@ -1473,6 +1483,7 @@ async fn global_and_thread_subscriptions_coexist_on_the_same_bus() {
             thread_id: "t-2".into(),
             pull_requests: vec![],
         },
+        hook_event_id: None,
     };
     assert!(!thread.should_deliver(&pull_requests));
     assert!(global.should_deliver(&pull_requests));
@@ -1498,6 +1509,7 @@ async fn global_subscription_receives_broadcast_frames_live() {
         event: ServerEvent::RemoteHostsUpdated {
             hosts: vec![RemoteHostSummary::default()],
         },
+        hook_event_id: None,
     };
     bus.broadcast(expected.clone());
     let received = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
@@ -1530,6 +1542,7 @@ async fn global_summary_survives_a_delta_flood() {
                 text: "x".into(),
                 segment_id: None,
             },
+            hook_event_id: None,
         });
     }
     assert!(
@@ -1543,6 +1556,7 @@ async fn global_summary_survives_a_delta_flood() {
         event: ServerEvent::ThreadUpdated {
             thread: Thread::default(),
         },
+        hook_event_id: None,
     };
     bus.broadcast(expected.clone());
 
@@ -1577,6 +1591,7 @@ async fn global_subscription_receives_thread_deleted_summary() {
         seq: 1,
         stream_id: thread_stream_id("t-deleted"),
         event,
+        hook_event_id: None,
     };
     assert!(
         global.should_deliver(&expected),
@@ -1610,6 +1625,7 @@ async fn global_subscription_receives_project_deleted_summary() {
         seq: 1,
         stream_id: "global".to_owned(),
         event,
+        hook_event_id: None,
     };
     assert!(
         global.should_deliver(&expected),
@@ -1647,6 +1663,7 @@ async fn global_subscription_receives_workspace_updated_summary() {
         seq: 0,
         stream_id: thread_stream_id("t-other"),
         event,
+        hook_event_id: None,
     };
     assert!(
         global.should_deliver(&envelope),

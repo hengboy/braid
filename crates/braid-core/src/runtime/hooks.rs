@@ -6,15 +6,18 @@
 //! worker, which keeps a slow or failing command away from the actor and from checkpoint and
 //! pull-request effects.
 
-use crate::sync::MutexRecovery;
+use crate::sync::{MutexRecovery, RwLockRecovery};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-use braid_protocol::domain::{ApprovalKind, ServerEvent, ThreadStatus, TurnStatus};
+use async_trait::async_trait;
+use braid_protocol::domain::{
+    ApprovalKind, BackgroundTaskStatus, ServerEvent, ThreadStatus, TurnStatus, WorkspaceStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -53,6 +56,9 @@ const HOOK_RETRIES: u32 = 2;
 /// Thread states remembered for status-change detection.
 const TRACKER_CAPACITY: usize = 4096;
 
+/// Capacity of the in-process hook-event broadcast channel.
+const EVENT_SUBSCRIBER_CAPACITY: usize = 1024;
+
 /// One lifecycle point a host-level hook may subscribe to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HookEventKind {
@@ -90,11 +96,45 @@ pub enum HookEventKind {
     ChangesCommitted,
     #[serde(rename = "changes.pushed")]
     ChangesPushed,
+    #[serde(rename = "thread.renamed")]
+    ThreadRenamed,
+    #[serde(rename = "project.deleted")]
+    ProjectDeleted,
+    #[serde(rename = "workspace.updated")]
+    WorkspaceUpdated,
+    #[serde(rename = "checkpoint.created")]
+    CheckpointCreated,
+    #[serde(rename = "checkpoint.restored")]
+    CheckpointRestored,
+    #[serde(rename = "pull_requests.updated")]
+    PullRequestsUpdated,
+    #[serde(rename = "queue.changed")]
+    QueueChanged,
+    #[serde(rename = "subagent.started")]
+    SubagentStarted,
+    #[serde(rename = "subagent.completed")]
+    SubagentCompleted,
+    #[serde(rename = "providers.updated")]
+    ProvidersUpdated,
+    #[serde(rename = "remote_hosts.updated")]
+    RemoteHostsUpdated,
+    #[serde(rename = "browser.session_opened_by_agent")]
+    BrowserSessionOpenedByAgent,
+    #[serde(rename = "background_task.started")]
+    BackgroundTaskStarted,
+    #[serde(rename = "background_task.finished")]
+    BackgroundTaskFinished,
+    #[serde(rename = "browser_approval.waiting")]
+    BrowserApprovalWaiting,
+    #[serde(rename = "browser_approval.resolved")]
+    BrowserApprovalResolved,
+    #[serde(rename = "collab.guardrail_blocked")]
+    CollabGuardrailBlocked,
 }
 
 impl HookEventKind {
     /// Every event this build accepts in `hooks.toml`.
-    pub const ALL: [HookEventKind; 17] = [
+    pub const ALL: [HookEventKind; 34] = [
         Self::ThreadStarted,
         Self::ThreadIdle,
         Self::ThreadArchived,
@@ -112,6 +152,23 @@ impl HookEventKind {
         Self::AuthRequired,
         Self::ChangesCommitted,
         Self::ChangesPushed,
+        Self::ThreadRenamed,
+        Self::ProjectDeleted,
+        Self::WorkspaceUpdated,
+        Self::CheckpointCreated,
+        Self::CheckpointRestored,
+        Self::PullRequestsUpdated,
+        Self::QueueChanged,
+        Self::SubagentStarted,
+        Self::SubagentCompleted,
+        Self::ProvidersUpdated,
+        Self::RemoteHostsUpdated,
+        Self::BrowserSessionOpenedByAgent,
+        Self::BackgroundTaskStarted,
+        Self::BackgroundTaskFinished,
+        Self::BrowserApprovalWaiting,
+        Self::BrowserApprovalResolved,
+        Self::CollabGuardrailBlocked,
     ];
 
     /// Canonical dotted name used in configuration and payloads.
@@ -134,6 +191,23 @@ impl HookEventKind {
             Self::AuthRequired => "auth.required",
             Self::ChangesCommitted => "changes.committed",
             Self::ChangesPushed => "changes.pushed",
+            Self::ThreadRenamed => "thread.renamed",
+            Self::ProjectDeleted => "project.deleted",
+            Self::WorkspaceUpdated => "workspace.updated",
+            Self::CheckpointCreated => "checkpoint.created",
+            Self::CheckpointRestored => "checkpoint.restored",
+            Self::PullRequestsUpdated => "pull_requests.updated",
+            Self::QueueChanged => "queue.changed",
+            Self::SubagentStarted => "subagent.started",
+            Self::SubagentCompleted => "subagent.completed",
+            Self::ProvidersUpdated => "providers.updated",
+            Self::RemoteHostsUpdated => "remote_hosts.updated",
+            Self::BrowserSessionOpenedByAgent => "browser.session_opened_by_agent",
+            Self::BackgroundTaskStarted => "background_task.started",
+            Self::BackgroundTaskFinished => "background_task.finished",
+            Self::BrowserApprovalWaiting => "browser_approval.waiting",
+            Self::BrowserApprovalResolved => "browser_approval.resolved",
+            Self::CollabGuardrailBlocked => "collab.guardrail_blocked",
         }
     }
 }
@@ -206,12 +280,25 @@ impl HookOutcome {
     }
 }
 
-/// Configured hooks plus the in-memory transition tracker.
+/// Shared publisher for events that originate outside the serial actor.
+///
+/// The provider-catalog forwarder, the remote-host list and the browser service publish directly
+/// instead of committing through the actor. They hand each event here so the wire frame, hook
+/// derivation, external `run_hook` enqueueing and built-in subscriber publication all pass through
+/// the single hook registry.
+#[async_trait]
+pub trait ObserverEventPublisher: Send + Sync {
+    /// Publish one directly sourced event on `stream_id`.
+    async fn publish_observer_event(&self, stream_id: &str, event: ServerEvent);
+}
+
+/// Configured hooks, the in-memory transition tracker and the built-in event stream.
 pub struct HookRegistry {
-    specs: Vec<HookSpec>,
+    specs: RwLock<Vec<HookSpec>>,
     host_id: Option<String>,
     data_dir: PathBuf,
     tracker: Mutex<HookTracker>,
+    events: tokio::sync::broadcast::Sender<HookEvent>,
     proxy_env: crate::proxy::ProxyEnv,
 }
 
@@ -219,10 +306,11 @@ impl HookRegistry {
     /// Build a registry around the host configuration.
     pub fn new(specs: Vec<HookSpec>, host_id: Option<String>, data_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
-            specs,
+            specs: RwLock::new(specs),
             host_id,
             data_dir,
             tracker: Mutex::new(HookTracker::default()),
+            events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
             proxy_env: crate::proxy::ProxyEnv::default(),
         })
     }
@@ -233,11 +321,13 @@ impl HookRegistry {
             inner.proxy_env = proxy_env;
             self
         } else {
+            let specs = self.specs();
             Arc::new(Self {
-                specs: self.specs.clone(),
+                specs: RwLock::new(specs),
                 host_id: self.host_id.clone(),
                 data_dir: self.data_dir.clone(),
                 tracker: Mutex::new(HookTracker::default()),
+                events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
                 proxy_env,
             })
         }
@@ -248,14 +338,65 @@ impl HookRegistry {
         &self.proxy_env
     }
 
-    /// Configured hooks in file order.
-    pub fn specs(&self) -> &[HookSpec] {
-        &self.specs
+    /// Snapshot of the configured hooks in file order.
+    pub fn specs(&self) -> Vec<HookSpec> {
+        self.specs.read_or_recover().clone()
     }
 
-    /// Resolve one configured hook by id.
-    pub fn spec(&self, hook_id: &str) -> Option<&HookSpec> {
-        self.specs.iter().find(|spec| spec.id == hook_id)
+    /// Snapshot of one configured hook by id.
+    pub fn spec(&self, hook_id: &str) -> Option<HookSpec> {
+        self.specs
+            .read_or_recover()
+            .iter()
+            .find(|spec| spec.id == hook_id)
+            .cloned()
+    }
+
+    /// Atomically replace the active hook configuration on this shared registry.
+    ///
+    /// The transition tracker, in-process subscription channel and proxy environment stay attached
+    /// to the same registry, so a hot reload neither loses observed state nor disconnects built-in
+    /// subscribers.
+    pub fn replace_specs(&self, specs: Vec<HookSpec>) -> Result<(), CoreError> {
+        if specs.len() > MAX_HOOKS {
+            return Err(CoreError::InvalidInput(format!(
+                "at most {MAX_HOOKS} hooks may be declared"
+            )));
+        }
+        let mut seen = HashSet::with_capacity(specs.len());
+        for spec in &specs {
+            if spec.id.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "hook id must not be empty".to_owned(),
+                ));
+            }
+            if !seen.insert(spec.id.as_str()) {
+                return Err(CoreError::InvalidInput(format!(
+                    "hook id `{}` is declared more than once",
+                    spec.id
+                )));
+            }
+        }
+        *self.specs.write_or_recover() = specs;
+        Ok(())
+    }
+
+    /// Subscribe to derived hook events for in-process built-in consumers.
+    ///
+    /// The channel is bounded: a slow receiver lags without blocking or failing the actor, a
+    /// dropped receiver is ignored, and a send with no subscribers discards the event.
+    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<HookEvent> {
+        self.events.subscribe()
+    }
+
+    /// Broadcast derived events to in-process subscribers after their event is durable.
+    ///
+    /// Sending never waits for a subscriber; a receiver that fell behind observes `Lagged` on its
+    /// own side while the actor and command transaction continue unaffected.
+    pub(crate) fn publish_events(&self, events: &[HookEvent]) {
+        for event in events {
+            let _ = self.events.send(event.clone());
+        }
     }
 
     /// Directory the host owns, used as the `host` cwd and as the fallback.
@@ -501,12 +642,251 @@ impl HookRegistry {
                     now,
                 ));
             }
+            ServerEvent::ThreadRenamed { thread } => {
+                derived.push(self.event(
+                    HookEventKind::ThreadRenamed,
+                    event_id,
+                    Some(&thread.thread_id),
+                    None,
+                    json!({ "thread": thread }),
+                    now,
+                ));
+            }
+            ServerEvent::ProjectDeleted { project_id } => {
+                derived.push(self.event(
+                    HookEventKind::ProjectDeleted,
+                    event_id,
+                    None,
+                    None,
+                    json!({ "project_id": project_id }),
+                    now,
+                ));
+            }
+            ServerEvent::WorkspaceUpdated { workspace } => {
+                // Every committed workspace update is an observer event: status-preserving updates
+                // (merge conflict set/cleared, branch rename, setup gate) must not be dropped.
+                let previous = tracker
+                    .workspaces
+                    .insert(workspace.workspace_id.clone(), workspace.status);
+                derived.push(self.event(
+                    HookEventKind::WorkspaceUpdated,
+                    event_id,
+                    None,
+                    None,
+                    json!({
+                        "from": previous.map(|status| status.as_str()),
+                        "to": workspace.status.as_str(),
+                        "workspace": workspace,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::CheckpointCreated { checkpoint } => {
+                derived.push(self.event(
+                    HookEventKind::CheckpointCreated,
+                    event_id,
+                    Some(&checkpoint.thread_id),
+                    Some(&checkpoint.turn_id),
+                    json!({ "checkpoint": checkpoint }),
+                    now,
+                ));
+            }
+            ServerEvent::CheckpointRestored {
+                thread_id,
+                restore_mode,
+                rolled_back_turn_ids,
+                restored_turn_ids,
+            } => {
+                derived.push(self.event(
+                    HookEventKind::CheckpointRestored,
+                    event_id,
+                    Some(thread_id),
+                    None,
+                    json!({
+                        "restore_mode": restore_mode.as_str(),
+                        "rolled_back_turn_ids": rolled_back_turn_ids,
+                        "restored_turn_ids": restored_turn_ids,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::PullRequestsUpdated {
+                thread_id,
+                pull_requests,
+            } => {
+                derived.push(self.event(
+                    HookEventKind::PullRequestsUpdated,
+                    event_id,
+                    Some(thread_id),
+                    None,
+                    json!({ "pull_requests": pull_requests }),
+                    now,
+                ));
+            }
+            ServerEvent::QueueChanged {
+                thread_id,
+                queue_held,
+                queued_turn_ids,
+            } => {
+                derived.push(self.event(
+                    HookEventKind::QueueChanged,
+                    event_id,
+                    Some(thread_id),
+                    None,
+                    json!({
+                        "queue_held": queue_held,
+                        "queued_turn_ids": queued_turn_ids,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::SubagentStarted { run } => {
+                derived.push(self.event(
+                    HookEventKind::SubagentStarted,
+                    event_id,
+                    Some(&run.thread_id),
+                    run.parent_turn_id.as_deref(),
+                    json!({ "run": run }),
+                    now,
+                ));
+            }
+            ServerEvent::SubagentCompleted { thread_id, run } => {
+                derived.push(self.event(
+                    HookEventKind::SubagentCompleted,
+                    event_id,
+                    Some(thread_id),
+                    run.parent_turn_id.as_deref(),
+                    json!({
+                        "status": run.status.as_str(),
+                        "run": run,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::ProvidersUpdated { providers } => {
+                derived.push(self.event(
+                    HookEventKind::ProvidersUpdated,
+                    event_id,
+                    None,
+                    None,
+                    json!({ "providers": providers }),
+                    now,
+                ));
+            }
+            ServerEvent::RemoteHostsUpdated { hosts } => {
+                derived.push(self.event(
+                    HookEventKind::RemoteHostsUpdated,
+                    event_id,
+                    None,
+                    None,
+                    json!({ "hosts": hosts }),
+                    now,
+                ));
+            }
+            ServerEvent::BrowserSessionOpenedByAgent {
+                session,
+                project_id,
+            } => {
+                derived.push(self.event(
+                    HookEventKind::BrowserSessionOpenedByAgent,
+                    event_id,
+                    session.thread_id.as_deref(),
+                    None,
+                    json!({
+                        "session": session,
+                        "project_id": project_id,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::BackgroundTaskUpdated { task } => match task.status {
+                BackgroundTaskStatus::Running => {
+                    if tracker.background_started.insert(&task.task_id) {
+                        derived.push(self.event(
+                            HookEventKind::BackgroundTaskStarted,
+                            event_id,
+                            Some(&task.thread_id),
+                            Some(&task.turn_id),
+                            json!({ "task": task }),
+                            now,
+                        ));
+                    }
+                }
+                BackgroundTaskStatus::Completed
+                | BackgroundTaskStatus::Failed
+                | BackgroundTaskStatus::Cancelled => {
+                    // Mark the task observed as started so a late running frame can never emit a
+                    // second start after the first terminal report.
+                    tracker.background_started.insert(&task.task_id);
+                    if tracker.background_finished.insert(&task.task_id) {
+                        derived.push(self.event(
+                            HookEventKind::BackgroundTaskFinished,
+                            event_id,
+                            Some(&task.thread_id),
+                            Some(&task.turn_id),
+                            json!({
+                                "status": task.status.as_str(),
+                                "exit_code": task.exit_code,
+                                "task": task,
+                            }),
+                            now,
+                        ));
+                    }
+                }
+                BackgroundTaskStatus::Unknown => {}
+            },
+            ServerEvent::BrowserApprovalRequested { approval } => {
+                derived.push(self.event(
+                    HookEventKind::BrowserApprovalWaiting,
+                    event_id,
+                    approval.thread_id.as_deref(),
+                    approval.turn_id.as_deref(),
+                    serde_json::to_value(approval).unwrap_or(Value::Null),
+                    now,
+                ));
+            }
+            ServerEvent::BrowserApprovalResolved { approval } => {
+                derived.push(self.event(
+                    HookEventKind::BrowserApprovalResolved,
+                    event_id,
+                    approval.thread_id.as_deref(),
+                    approval.turn_id.as_deref(),
+                    json!({
+                        "status": approval.status.as_str(),
+                        "approval": approval,
+                    }),
+                    now,
+                ));
+            }
+            ServerEvent::CollabGuardrailBlocked {
+                run_id,
+                reason,
+                detail,
+            } => {
+                derived.push(self.event(
+                    HookEventKind::CollabGuardrailBlocked,
+                    event_id,
+                    None,
+                    None,
+                    json!({
+                        "run_id": run_id,
+                        "reason": reason,
+                        "detail": detail,
+                    }),
+                    now,
+                ));
+            }
             _ => {}
         }
         derived
     }
 
-    /// Enqueue one `run_hook` effect per matching enabled hook.
+    /// Derive events for one committed server event and enqueue one `run_hook` effect per matching
+    /// enabled spec.
+    ///
+    /// Derivation always runs, even when no external hook is configured, so the transition tracker
+    /// and built-in subscribers keep the same event semantics. The returned events are not
+    /// published here: the caller broadcasts them only after its transaction committed.
     pub(crate) async fn enqueue_in_tx(
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -515,15 +895,12 @@ impl HookRegistry {
         seq: i64,
         event: &ServerEvent,
         now: i64,
-    ) -> Result<(), CoreError> {
-        if self.specs.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<Vec<HookEvent>, CoreError> {
         let event_id = format!("{thread_id}:{seq}");
         let derived = self.derive_events(&event_id, event, now);
-        for hook_event in derived {
-            for spec in self
-                .specs
+        let specs = self.specs();
+        for hook_event in &derived {
+            for spec in specs
                 .iter()
                 .filter(|spec| spec.enabled && spec.event == hook_event.event)
             {
@@ -544,10 +921,10 @@ impl HookRegistry {
                     .await?;
             }
         }
-        Ok(())
+        Ok(derived)
     }
 
-    /// Enqueue hooks for a committed workspace-scoped event that has no thread stream.
+    /// Derive and enqueue hooks for a committed workspace-scoped event that has no thread stream.
     ///
     /// Notices are published after their command committed, so this delivery cannot share that
     /// transaction. The synthetic event id still gives retries one stable dedupe key.
@@ -557,15 +934,14 @@ impl HookRegistry {
         event: &ServerEvent,
         now: i64,
     ) -> Result<(), CoreError> {
-        if self.specs.is_empty() {
-            return Ok(());
-        }
         let event_id = format!("detached:{}", uuid::Uuid::now_v7());
         let derived = self.derive_events(&event_id, event, now);
-        self.enqueue_detached_events(outbox, derived).await
+        let result = self.enqueue_detached_events(outbox, &derived).await;
+        self.publish_events(&derived);
+        result
     }
 
-    /// Enqueue a detached event of one kind that no [`ServerEvent`] derives.
+    /// Derive and enqueue a detached event of one kind that no [`ServerEvent`] derives.
     ///
     /// Session checkout commits and pushes happen outside the actor, so they use the same
     /// workspace-scoped delivery as [`Self::enqueue_detached`] with an explicitly built event.
@@ -577,23 +953,22 @@ impl HookRegistry {
         data: Value,
         now: i64,
     ) -> Result<(), CoreError> {
-        if self.specs.is_empty() {
-            return Ok(());
-        }
         let event_id = format!("detached:{}", uuid::Uuid::now_v7());
         let event = self.event(kind, &event_id, thread_id, None, data, now);
-        self.enqueue_detached_events(outbox, vec![event]).await
+        let result = self.enqueue_detached_events(outbox, &[event.clone()]).await;
+        self.publish_events(&[event]);
+        result
     }
 
     /// Enqueue one deduplicated `run_hook` effect per enabled matching spec.
     async fn enqueue_detached_events(
         &self,
         outbox: &OutboxWorker,
-        events: Vec<HookEvent>,
+        events: &[HookEvent],
     ) -> Result<(), CoreError> {
+        let specs = self.specs();
         for hook_event in events {
-            for spec in self
-                .specs
+            for spec in specs
                 .iter()
                 .filter(|spec| spec.enabled && spec.event == hook_event.event)
             {
@@ -713,10 +1088,13 @@ impl EffectHandler for RunHookHandler {
         }
         let cwd = self
             .handle
-            .block_on(self.hooks.resolve_cwd(spec, &event, &self.storage))?;
-        let outcome =
-            self.handle
-                .block_on(run_hook_command(spec, &event, &cwd, self.hooks.proxy_env()))?;
+            .block_on(self.hooks.resolve_cwd(&spec, &event, &self.storage))?;
+        let outcome = self.handle.block_on(run_hook_command(
+            &spec,
+            &event,
+            &cwd,
+            self.hooks.proxy_env(),
+        ))?;
         let duration_ms = outcome.duration.as_millis();
         if outcome.success() {
             tracing::info!(
@@ -961,6 +1339,112 @@ pub fn sample_event(kind: HookEventKind, host_id: Option<String>) -> HookEvent {
             HookEventKind::ThreadStatusChanged => json!({ "from": "working", "to": "idle" }),
             HookEventKind::TurnEnded => json!({ "outcome": "completed" }),
             HookEventKind::QuestionWaiting => json!({ "questions": [] }),
+            HookEventKind::ThreadRenamed => {
+                json!({ "thread": { "thread_id": "test-thread", "title": "Renamed thread" } })
+            }
+            HookEventKind::ProjectDeleted => json!({ "project_id": "test-project" }),
+            HookEventKind::WorkspaceUpdated => json!({
+                "from": "active",
+                "to": "cleaned",
+                "workspace": {
+                    "workspace_id": "test-workspace",
+                    "project_id": "test-project",
+                    "status": "cleaned",
+                },
+            }),
+            HookEventKind::CheckpointCreated => json!({
+                "checkpoint": {
+                    "checkpoint_id": "test-checkpoint",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "kind": "turn",
+                },
+            }),
+            HookEventKind::CheckpointRestored => json!({
+                "restore_mode": "files_and_conversation",
+                "rolled_back_turn_ids": ["test-turn"],
+                "restored_turn_ids": ["previous-turn"],
+            }),
+            HookEventKind::PullRequestsUpdated => json!({ "pull_requests": [] }),
+            HookEventKind::QueueChanged => json!({
+                "queue_held": false,
+                "queued_turn_ids": [],
+            }),
+            HookEventKind::SubagentStarted => json!({
+                "run": {
+                    "subagent_id": "test-subagent",
+                    "thread_id": "test-thread",
+                    "status": "running",
+                },
+            }),
+            HookEventKind::SubagentCompleted => json!({
+                "status": "completed",
+                "run": {
+                    "subagent_id": "test-subagent",
+                    "thread_id": "test-thread",
+                    "status": "completed",
+                },
+            }),
+            HookEventKind::ProvidersUpdated => json!({ "providers": [] }),
+            HookEventKind::RemoteHostsUpdated => json!({ "hosts": [] }),
+            HookEventKind::BrowserSessionOpenedByAgent => json!({
+                "session": {
+                    "session_id": "test-browser-session",
+                    "space_id": "test-browser-space",
+                    "thread_id": "test-thread",
+                    "url": "https://example.test",
+                },
+                "project_id": "test-project",
+            }),
+            HookEventKind::BackgroundTaskStarted => json!({
+                "task": {
+                    "task_id": "test-task",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "status": "running",
+                    "title": "Background task",
+                },
+            }),
+            HookEventKind::BackgroundTaskFinished => json!({
+                "status": "completed",
+                "exit_code": 0,
+                "task": {
+                    "task_id": "test-task",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "status": "completed",
+                    "title": "Background task",
+                    "exit_code": 0,
+                },
+            }),
+            HookEventKind::BrowserApprovalWaiting => json!({
+                "approval": {
+                    "approval_id": "test-approval",
+                    "session_id": "test-browser-session",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "action_kind": "upload_file",
+                    "target_origin": "https://example.test",
+                    "status": "pending",
+                },
+            }),
+            HookEventKind::BrowserApprovalResolved => json!({
+                "status": "approved",
+                "approval": {
+                    "approval_id": "test-approval",
+                    "session_id": "test-browser-session",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "action_kind": "upload_file",
+                    "target_origin": "https://example.test",
+                    "status": "approved",
+                },
+            }),
+            HookEventKind::CollabGuardrailBlocked => json!({
+                "run_id": "test-run",
+                "reason": "read_only",
+                "detail": "blocked a write tool call",
+            }),
             _ => json!({}),
         },
     }
@@ -1141,14 +1625,13 @@ impl BoundedSet {
 }
 
 /// Bounded status map used by the transition tracker.
-#[derive(Default)]
-struct BoundedStatuses {
-    values: HashMap<String, ThreadStatus>,
+struct BoundedStatuses<V: Copy> {
+    values: HashMap<String, V>,
     order: VecDeque<String>,
     capacity: usize,
 }
 
-impl BoundedStatuses {
+impl<V: Copy> BoundedStatuses<V> {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             values: HashMap::new(),
@@ -1158,7 +1641,7 @@ impl BoundedStatuses {
     }
 
     /// Store the new status and return the previous one.
-    fn insert(&mut self, key: String, value: ThreadStatus) -> Option<ThreadStatus> {
+    fn insert(&mut self, key: String, value: V) -> Option<V> {
         let previous = self.values.insert(key.clone(), value);
         if previous.is_none() {
             self.order.push_back(key);
@@ -1231,19 +1714,25 @@ impl ArchivedSet {
 
 /// Last observed state of each thread.
 struct HookTracker {
-    statuses: BoundedStatuses,
+    statuses: BoundedStatuses<ThreadStatus>,
+    workspaces: BoundedStatuses<WorkspaceStatus>,
     archived: ArchivedSet,
     submitted_turns: BoundedSet,
     terminal_turns: BoundedSet,
+    background_started: BoundedSet,
+    background_finished: BoundedSet,
 }
 
 impl Default for HookTracker {
     fn default() -> Self {
         Self {
             statuses: BoundedStatuses::with_capacity(TRACKER_CAPACITY),
+            workspaces: BoundedStatuses::with_capacity(TRACKER_CAPACITY),
             archived: ArchivedSet::with_capacity(TRACKER_CAPACITY),
             submitted_turns: BoundedSet::with_capacity(TRACKER_CAPACITY),
             terminal_turns: BoundedSet::with_capacity(TRACKER_CAPACITY),
+            background_started: BoundedSet::with_capacity(TRACKER_CAPACITY),
+            background_finished: BoundedSet::with_capacity(TRACKER_CAPACITY),
         }
     }
 }
@@ -1251,7 +1740,16 @@ impl Default for HookTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use braid_protocol::domain::{Approval, ApprovalRequest, ApprovalStatus, Thread, Turn};
+    use braid_protocol::browser::{
+        BrowserApproval, BrowserApprovalActionKind, BrowserApprovalStatus, BrowserDownload,
+        BrowserDownloadProgress, BrowserSubagentStep,
+    };
+    use braid_protocol::domain::{
+        Approval, ApprovalRequest, ApprovalStatus, BackgroundTaskSummary, CheckpointRecord,
+        RestoreMode, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
+        ToolCallProgress, Turn, Workspace,
+    };
+    use braid_protocol::rpc::TurnHotSnapshot;
 
     fn thread(id: &str, status: ThreadStatus) -> Thread {
         Thread {
@@ -1546,10 +2044,11 @@ cwd = "relative/path"
         };
         for seq in [1_i64, 1] {
             let mut transaction = storage.write_pool().begin().await.expect("transaction");
-            registry
+            let derived = registry
                 .enqueue_in_tx(&mut transaction, &outbox, "t1", seq, &event, 10)
                 .await
                 .expect("enqueue");
+            assert_eq!(derived.len(), 1);
             transaction.commit().await.expect("commit");
         }
         let count: i64 = sqlx::query_scalar(
@@ -1559,5 +2058,666 @@ cwd = "relative/path"
         .await
         .expect("count");
         assert_eq!(count, 1);
+    }
+
+    fn approval_waiting_spec(id: &str) -> HookSpec {
+        HookSpec {
+            id: id.to_owned(),
+            event: HookEventKind::ApprovalWaiting,
+            command: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    async fn test_storage(dir: &tempfile::TempDir) -> Storage {
+        Storage::open(crate::storage::StorageConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..crate::storage::StorageConfig::default()
+        })
+        .await
+        .expect("storage")
+    }
+
+    async fn run_hook_effect_count(storage: &Storage) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'run_hook'")
+            .fetch_one(storage.read_pool())
+            .await
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn replace_specs_keeps_tracker_and_subscription() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(
+            Vec::new(),
+            Some("host-test".to_owned()),
+            dir.path().to_path_buf(),
+        );
+        let mut subscriber = registry.subscribe_events();
+
+        let working = thread("t1", ThreadStatus::Working);
+        let observed =
+            registry.derive_events("t1:1", &ServerEvent::ThreadUpdated { thread: working }, 10);
+        assert!(
+            observed
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadStatusChanged)
+        );
+        let idle = thread("t1", ThreadStatus::Idle);
+        let observed = registry.derive_events(
+            "t1:2",
+            &ServerEvent::ThreadUpdated {
+                thread: idle.clone(),
+            },
+            20,
+        );
+        assert!(
+            observed
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadIdle)
+        );
+
+        registry
+            .replace_specs(vec![approval_waiting_spec("waiting")])
+            .expect("replace specs");
+        assert_eq!(registry.specs().len(), 1);
+        assert_eq!(
+            registry.spec("waiting").map(|spec| spec.event),
+            Some(HookEventKind::ApprovalWaiting)
+        );
+
+        let duplicate =
+            registry.derive_events("t1:3", &ServerEvent::ThreadUpdated { thread: idle }, 30);
+        assert!(
+            duplicate.is_empty(),
+            "tracker state must survive spec replacement"
+        );
+
+        let duplicate_specs = vec![approval_waiting_spec("same"), approval_waiting_spec("same")];
+        assert!(registry.replace_specs(duplicate_specs).is_err());
+        assert_eq!(
+            registry.specs().len(),
+            1,
+            "a rejected replacement keeps the previous specs"
+        );
+
+        let requested = ServerEvent::ApprovalRequested {
+            approval: approval(ApprovalKind::ToolApproval),
+        };
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let derived = registry
+            .enqueue_in_tx(&mut transaction, &outbox, "t1", 1, &requested, 40)
+            .await
+            .expect("enqueue");
+        transaction.commit().await.expect("commit");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].event, HookEventKind::ApprovalWaiting);
+        assert!(
+            subscriber.try_recv().is_err(),
+            "enqueueing inside a transaction must not publish before commit"
+        );
+        registry.publish_events(&derived);
+        assert_eq!(
+            subscriber.try_recv().expect("published event").event,
+            HookEventKind::ApprovalWaiting
+        );
+        assert_eq!(run_hook_effect_count(&storage).await, 1);
+
+        registry.replace_specs(Vec::new()).expect("clear specs");
+        let resolved = ServerEvent::ApprovalResolved {
+            approval: approval(ApprovalKind::ToolApproval),
+        };
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let derived = registry
+            .enqueue_in_tx(&mut transaction, &outbox, "t1", 2, &resolved, 50)
+            .await
+            .expect("enqueue");
+        transaction.commit().await.expect("commit");
+        assert_eq!(derived.len(), 1);
+        registry.publish_events(&derived);
+        assert_eq!(
+            subscriber.try_recv().expect("published event").event,
+            HookEventKind::ApprovalResolved
+        );
+        assert_eq!(
+            run_hook_effect_count(&storage).await,
+            1,
+            "replaced specs must control external matching"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_subscriber_does_not_block_or_fail_command() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(Vec::new(), None, dir.path().to_path_buf());
+
+        let dropped = registry.subscribe_events();
+        drop(dropped);
+
+        let mut stalled = registry.subscribe_events();
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let derived = registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                "t1",
+                1,
+                &ServerEvent::ThreadUpdated {
+                    thread: thread("t1", ThreadStatus::Working),
+                },
+                10,
+            )
+            .await
+            .expect("derive");
+        for _ in 0..(EVENT_SUBSCRIBER_CAPACITY + 8) {
+            registry.publish_events(&derived);
+        }
+        transaction
+            .commit()
+            .await
+            .expect("commit succeeds with a stalled subscriber");
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        let mut rollback_subscriber = registry.subscribe_events();
+        let mut rolled_back = storage.write_pool().begin().await.expect("transaction");
+        let rolled_back_event = registry
+            .enqueue_in_tx(
+                &mut rolled_back,
+                &outbox,
+                "t1",
+                2,
+                &ServerEvent::ThreadUpdated {
+                    thread: thread("t1", ThreadStatus::Idle),
+                },
+                20,
+            )
+            .await
+            .expect("derive");
+        rolled_back.rollback().await.expect("rollback");
+        assert!(matches!(
+            rollback_subscriber.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let mut committed = storage.write_pool().begin().await.expect("transaction");
+        let approved = registry
+            .enqueue_in_tx(
+                &mut committed,
+                &outbox,
+                "t1",
+                3,
+                &ServerEvent::ApprovalRequested {
+                    approval: approval(ApprovalKind::ToolApproval),
+                },
+                30,
+            )
+            .await
+            .expect("derive");
+        committed.commit().await.expect("commit");
+        let mut fresh = registry.subscribe_events();
+        registry.publish_events(&approved);
+        assert_eq!(
+            fresh.try_recv().expect("fresh subscriber receives").event,
+            HookEventKind::ApprovalWaiting
+        );
+        assert_eq!(
+            rolled_back_event[0].event,
+            HookEventKind::ThreadStatusChanged
+        );
+    }
+
+    fn background_task(task_id: &str, status: BackgroundTaskStatus) -> BackgroundTaskSummary {
+        BackgroundTaskSummary {
+            task_id: task_id.to_owned(),
+            thread_id: "t1".to_owned(),
+            turn_id: "turn1".to_owned(),
+            status,
+            title: "Background task".to_owned(),
+            ..BackgroundTaskSummary::default()
+        }
+    }
+
+    fn browser_approval(status: BrowserApprovalStatus) -> BrowserApproval {
+        BrowserApproval {
+            approval_id: "ba1".to_owned(),
+            session_id: "bs1".to_owned(),
+            thread_id: Some("t1".to_owned()),
+            turn_id: Some("turn1".to_owned()),
+            action_kind: BrowserApprovalActionKind::UploadFile,
+            target_origin: "https://example.test".to_owned(),
+            status,
+            ..BrowserApproval::default()
+        }
+    }
+
+    fn workspace(status: WorkspaceStatus) -> Workspace {
+        Workspace {
+            workspace_id: "ws1".to_owned(),
+            status,
+            ..Workspace::default()
+        }
+    }
+
+    #[test]
+    fn maps_low_frequency_lifecycle_events() {
+        let registry = registry();
+
+        let renamed = registry.derive_events(
+            "t1:1",
+            &ServerEvent::ThreadRenamed {
+                thread: thread("t1", ThreadStatus::Idle),
+            },
+            10,
+        );
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].event, HookEventKind::ThreadRenamed);
+        assert_eq!(renamed[0].thread_id.as_deref(), Some("t1"));
+
+        let deleted = registry.derive_events(
+            "p:1",
+            &ServerEvent::ProjectDeleted {
+                project_id: "p1".to_owned(),
+            },
+            10,
+        );
+        assert_eq!(deleted[0].event, HookEventKind::ProjectDeleted);
+        assert!(deleted[0].thread_id.is_none());
+        assert_eq!(deleted[0].data["project_id"], "p1");
+
+        let updated = registry.derive_events(
+            "w:1",
+            &ServerEvent::WorkspaceUpdated {
+                workspace: workspace(WorkspaceStatus::Active),
+            },
+            10,
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].event, HookEventKind::WorkspaceUpdated);
+        assert_eq!(updated[0].data["to"], "active");
+        let repeated = registry.derive_events(
+            "w:2",
+            &ServerEvent::WorkspaceUpdated {
+                workspace: workspace(WorkspaceStatus::Active),
+            },
+            20,
+        );
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated[0].event, HookEventKind::WorkspaceUpdated);
+        assert_eq!(repeated[0].data["from"], "active");
+        assert_eq!(repeated[0].data["to"], "active");
+        let mut renamed_branch = workspace(WorkspaceStatus::Active);
+        renamed_branch.branch_name = "feature/renamed".to_owned();
+        let branch_update = registry.derive_events(
+            "w:3",
+            &ServerEvent::WorkspaceUpdated {
+                workspace: renamed_branch,
+            },
+            25,
+        );
+        assert_eq!(branch_update.len(), 1);
+        assert_eq!(
+            branch_update[0].data["workspace"]["branch_name"],
+            "feature/renamed"
+        );
+        let changed = registry.derive_events(
+            "w:4",
+            &ServerEvent::WorkspaceUpdated {
+                workspace: workspace(WorkspaceStatus::Cleaned),
+            },
+            30,
+        );
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].data["from"], "active");
+        assert_eq!(changed[0].data["to"], "cleaned");
+
+        let checkpoint = CheckpointRecord {
+            checkpoint_id: "cp1".to_owned(),
+            thread_id: "t1".to_owned(),
+            turn_id: "turn1".to_owned(),
+            ..CheckpointRecord::default()
+        };
+        let created = registry.derive_events(
+            "t1:4",
+            &ServerEvent::CheckpointCreated {
+                checkpoint: checkpoint.clone(),
+            },
+            40,
+        );
+        assert_eq!(created[0].event, HookEventKind::CheckpointCreated);
+        assert_eq!(created[0].thread_id.as_deref(), Some("t1"));
+        assert_eq!(created[0].turn_id.as_deref(), Some("turn1"));
+
+        let restored = registry.derive_events(
+            "t1:5",
+            &ServerEvent::CheckpointRestored {
+                thread_id: "t1".to_owned(),
+                restore_mode: RestoreMode::FilesAndConversation,
+                rolled_back_turn_ids: vec!["turn2".to_owned()],
+                restored_turn_ids: vec!["turn1".to_owned()],
+            },
+            50,
+        );
+        assert_eq!(restored[0].event, HookEventKind::CheckpointRestored);
+        assert_eq!(restored[0].data["restore_mode"], "files_and_conversation");
+        assert_eq!(restored[0].data["rolled_back_turn_ids"][0], "turn2");
+
+        let pull_requests = registry.derive_events(
+            "t1:6",
+            &ServerEvent::PullRequestsUpdated {
+                thread_id: "t1".to_owned(),
+                pull_requests: Vec::new(),
+            },
+            60,
+        );
+        assert_eq!(pull_requests[0].event, HookEventKind::PullRequestsUpdated);
+        assert_eq!(pull_requests[0].thread_id.as_deref(), Some("t1"));
+
+        let queue = registry.derive_events(
+            "t1:7",
+            &ServerEvent::QueueChanged {
+                thread_id: "t1".to_owned(),
+                queue_held: true,
+                queued_turn_ids: vec!["turn2".to_owned()],
+            },
+            70,
+        );
+        assert_eq!(queue[0].event, HookEventKind::QueueChanged);
+        assert_eq!(queue[0].data["queue_held"], true);
+        assert_eq!(queue[0].data["queued_turn_ids"][0], "turn2");
+
+        let run = SubagentRun {
+            subagent_id: "sub1".to_owned(),
+            thread_id: "t1".to_owned(),
+            parent_turn_id: Some("turn1".to_owned()),
+            status: SubagentStatus::Running,
+            ..SubagentRun::default()
+        };
+        let subagent_started = registry.derive_events(
+            "t1:8",
+            &ServerEvent::SubagentStarted { run: run.clone() },
+            80,
+        );
+        assert_eq!(subagent_started[0].event, HookEventKind::SubagentStarted);
+        assert_eq!(subagent_started[0].turn_id.as_deref(), Some("turn1"));
+        assert_eq!(subagent_started[0].data["run"]["subagent_id"], "sub1");
+
+        let mut completed = run;
+        completed.status = SubagentStatus::Completed;
+        let subagent_completed = registry.derive_events(
+            "t1:9",
+            &ServerEvent::SubagentCompleted {
+                thread_id: "t1".to_owned(),
+                run: completed,
+            },
+            90,
+        );
+        assert_eq!(
+            subagent_completed[0].event,
+            HookEventKind::SubagentCompleted
+        );
+        assert_eq!(subagent_completed[0].data["status"], "completed");
+
+        let blocked = registry.derive_events(
+            "t1:10",
+            &ServerEvent::CollabGuardrailBlocked {
+                run_id: "run1".to_owned(),
+                reason: "read_only".to_owned(),
+                detail: "blocked a write tool call".to_owned(),
+            },
+            100,
+        );
+        assert_eq!(blocked[0].event, HookEventKind::CollabGuardrailBlocked);
+        assert_eq!(blocked[0].data["run_id"], "run1");
+        assert_eq!(blocked[0].data["reason"], "read_only");
+        assert_eq!(blocked[0].data["detail"], "blocked a write tool call");
+    }
+
+    #[test]
+    fn background_task_updates_emit_started_and_finished_once() {
+        let registry = registry();
+        let running = background_task("task1", BackgroundTaskStatus::Running);
+        let started = registry.derive_events(
+            "t1:1",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: running.clone(),
+            },
+            10,
+        );
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].event, HookEventKind::BackgroundTaskStarted);
+        assert_eq!(started[0].thread_id.as_deref(), Some("t1"));
+        assert_eq!(started[0].turn_id.as_deref(), Some("turn1"));
+        assert_eq!(started[0].data["task"]["status"], "running");
+
+        let mut progress = running;
+        progress.updated_at = 20;
+        let repeated = registry.derive_events(
+            "t1:2",
+            &ServerEvent::BackgroundTaskUpdated { task: progress },
+            20,
+        );
+        assert!(
+            repeated.is_empty(),
+            "repeated running progress must not re-emit background_task.started"
+        );
+
+        let mut completed = background_task("task1", BackgroundTaskStatus::Completed);
+        completed.exit_code = Some(0);
+        let finished = registry.derive_events(
+            "t1:3",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: completed.clone(),
+            },
+            30,
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].event, HookEventKind::BackgroundTaskFinished);
+        assert_eq!(finished[0].data["status"], "completed");
+        assert_eq!(finished[0].data["exit_code"], 0);
+        assert_eq!(finished[0].data["task"]["task_id"], "task1");
+
+        let duplicate = registry.derive_events(
+            "t1:4",
+            &ServerEvent::BackgroundTaskUpdated { task: completed },
+            40,
+        );
+        assert!(
+            duplicate.is_empty(),
+            "repeated terminal updates must not re-emit background_task.finished"
+        );
+
+        let failed_first = registry.derive_events(
+            "t1:5",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: background_task("task2", BackgroundTaskStatus::Failed),
+            },
+            50,
+        );
+        assert_eq!(failed_first.len(), 1);
+        assert_eq!(failed_first[0].event, HookEventKind::BackgroundTaskFinished);
+        assert_eq!(failed_first[0].data["status"], "failed");
+
+        let cancelled_first = registry.derive_events(
+            "t1:6",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: background_task("task3", BackgroundTaskStatus::Cancelled),
+            },
+            60,
+        );
+        assert_eq!(
+            cancelled_first
+                .iter()
+                .map(|event| event.event)
+                .collect::<Vec<_>>(),
+            vec![HookEventKind::BackgroundTaskFinished]
+        );
+        assert_eq!(cancelled_first[0].data["status"], "cancelled");
+    }
+
+    #[test]
+    fn maps_browser_approvals_and_opened_sessions() {
+        let registry = registry();
+        let waiting = registry.derive_events(
+            "b:1",
+            &ServerEvent::BrowserApprovalRequested {
+                approval: browser_approval(BrowserApprovalStatus::Pending),
+            },
+            10,
+        );
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].event, HookEventKind::BrowserApprovalWaiting);
+        assert_eq!(waiting[0].thread_id.as_deref(), Some("t1"));
+        assert_eq!(waiting[0].turn_id.as_deref(), Some("turn1"));
+        assert_eq!(waiting[0].data["approval_id"], "ba1");
+        assert_eq!(waiting[0].data["status"], "pending");
+
+        let resolved = registry.derive_events(
+            "b:2",
+            &ServerEvent::BrowserApprovalResolved {
+                approval: browser_approval(BrowserApprovalStatus::Approved),
+            },
+            20,
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].event, HookEventKind::BrowserApprovalResolved);
+        assert_eq!(resolved[0].data["status"], "approved");
+        assert_eq!(resolved[0].data["approval"]["approval_id"], "ba1");
+
+        let opened = registry.derive_events(
+            "b:3",
+            &ServerEvent::BrowserSessionOpenedByAgent {
+                session: braid_protocol::browser::BrowserSession {
+                    session_id: "bs1".to_owned(),
+                    thread_id: Some("t1".to_owned()),
+                    ..Default::default()
+                },
+                project_id: Some("p1".to_owned()),
+            },
+            30,
+        );
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].event, HookEventKind::BrowserSessionOpenedByAgent);
+        assert_eq!(opened[0].thread_id.as_deref(), Some("t1"));
+        assert_eq!(opened[0].data["project_id"], "p1");
+        assert_eq!(opened[0].data["session"]["session_id"], "bs1");
+    }
+
+    #[test]
+    fn excludes_streaming_and_progress_events() {
+        let registry = registry();
+        let events = vec![
+            ServerEvent::TextDelta {
+                thread_id: "t1".to_owned(),
+                turn_id: "turn1".to_owned(),
+                delta_seq: 1,
+                text: "token".to_owned(),
+                segment_id: None,
+            },
+            ServerEvent::ReasoningDelta {
+                thread_id: "t1".to_owned(),
+                turn_id: "turn1".to_owned(),
+                delta_seq: 1,
+                text: "thinking".to_owned(),
+                segment_id: None,
+            },
+            ServerEvent::TurnHotSnapshot {
+                thread_id: "t1".to_owned(),
+                snapshot: TurnHotSnapshot::default(),
+            },
+            ServerEvent::ToolProgress {
+                thread_id: "t1".to_owned(),
+                turn_id: "turn1".to_owned(),
+                progress: ToolCallProgress::default(),
+            },
+            ServerEvent::SubagentDelta {
+                thread_id: "t1".to_owned(),
+                subagent_id: "sub1".to_owned(),
+                item: SubagentItem {
+                    kind: SubagentItemKind::Reasoning,
+                    ..SubagentItem::default()
+                },
+            },
+            ServerEvent::BrowserAgentCursor {
+                session_id: "bs1".to_owned(),
+                x: 1.0,
+                y: 2.0,
+                action_kind: None,
+                label: None,
+                timestamp_ms: 1,
+            },
+            ServerEvent::BrowserSubagentStepRecorded {
+                run_id: "run1".to_owned(),
+                step: BrowserSubagentStep::default(),
+            },
+            ServerEvent::BrowserRuntimeDownloadProgress {
+                progress: BrowserDownloadProgress::default(),
+            },
+            ServerEvent::BrowserDownloadUpdated {
+                download: BrowserDownload::default(),
+            },
+            ServerEvent::Unknown,
+        ];
+        for event in events {
+            let derived = registry.derive_events("t1:1", &event, 10);
+            assert!(
+                derived.is_empty(),
+                "streaming or progress event must not derive a hook event: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_kind_has_a_unique_name_and_sample_payload() {
+        let mut names = HashSet::new();
+        for kind in HookEventKind::ALL {
+            assert!(
+                names.insert(kind.as_str()),
+                "duplicate event name {}",
+                kind.as_str()
+            );
+            let event = sample_event(kind, Some("host-test".to_owned()));
+            assert_eq!(event.event, kind);
+            assert_eq!(
+                serde_json::to_value(&event).expect("serializes")["event"],
+                kind.as_str()
+            );
+        }
+        for kind in [
+            HookEventKind::ThreadRenamed,
+            HookEventKind::ProjectDeleted,
+            HookEventKind::WorkspaceUpdated,
+            HookEventKind::CheckpointCreated,
+            HookEventKind::CheckpointRestored,
+            HookEventKind::PullRequestsUpdated,
+            HookEventKind::QueueChanged,
+            HookEventKind::SubagentStarted,
+            HookEventKind::SubagentCompleted,
+            HookEventKind::ProvidersUpdated,
+            HookEventKind::RemoteHostsUpdated,
+            HookEventKind::BrowserSessionOpenedByAgent,
+            HookEventKind::BackgroundTaskStarted,
+            HookEventKind::BackgroundTaskFinished,
+            HookEventKind::BrowserApprovalWaiting,
+            HookEventKind::BrowserApprovalResolved,
+            HookEventKind::CollabGuardrailBlocked,
+        ] {
+            let event = sample_event(kind, None);
+            assert!(
+                event.data.as_object().is_some_and(|data| !data.is_empty()),
+                "{} must have meaningful sample data",
+                kind.as_str()
+            );
+        }
     }
 }

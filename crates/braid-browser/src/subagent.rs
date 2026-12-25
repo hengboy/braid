@@ -109,7 +109,9 @@ impl BrowserSubagentManager {
             finished_at: None,
         };
         service.storage().insert_browser_subagent_run(&run).await?;
-        service.publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() });
+        service
+            .publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() })
+            .await;
 
         let target = target_url(request.url.as_deref(), &request.task);
         let scripted = request
@@ -211,7 +213,9 @@ impl BrowserSubagentManager {
             )));
         };
         run = saved;
-        service.publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() });
+        service
+            .publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() })
+            .await;
 
         let target = target_url(request.url.as_deref(), &request.message);
         let outcome =
@@ -236,7 +240,9 @@ impl BrowserSubagentManager {
             .transition_browser_subagent_runs_on_takeover(session_id, braid_core::now_ms())
             .await?;
         for run in runs {
-            service.publish_event(ServerEvent::BrowserSubagentUpdated { run });
+            service
+                .publish_event(ServerEvent::BrowserSubagentUpdated { run })
+                .await;
         }
         Ok(())
     }
@@ -274,7 +280,9 @@ impl BrowserSubagentManager {
             None => load_run(service, run_id).await?,
         };
         if saved.status == BrowserSubagentStatus::Cancelled {
-            service.publish_event(ServerEvent::BrowserSubagentUpdated { run: saved.clone() });
+            service
+                .publish_event(ServerEvent::BrowserSubagentUpdated { run: saved.clone() })
+                .await;
         }
         Ok(saved)
     }
@@ -799,9 +807,11 @@ async fn execute_navigation(
                 session.status = BrowserSessionStatus::Active;
                 session.updated_at = braid_core::now_ms();
                 if let Ok(saved) = service.storage().upsert_browser_session(&session).await {
-                    service.publish_event(ServerEvent::BrowserSessionUpdated {
-                        session: saved.clone(),
-                    });
+                    service
+                        .publish_event(ServerEvent::BrowserSessionUpdated {
+                            session: saved.clone(),
+                        })
+                        .await;
                     session = saved;
                 }
             }
@@ -1200,11 +1210,15 @@ async fn record_step(
         .update_browser_subagent_run_progress(run)
         .await?;
     *run = saved;
-    service.publish_event(ServerEvent::BrowserSubagentStepRecorded {
-        run_id: run.run_id.clone(),
-        step,
-    });
-    service.publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() });
+    service
+        .publish_event(ServerEvent::BrowserSubagentStepRecorded {
+            run_id: run.run_id.clone(),
+            step,
+        })
+        .await;
+    service
+        .publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() })
+        .await;
     Ok(())
 }
 
@@ -1264,7 +1278,9 @@ async fn mark_session_waiting(service: &BrowserService, session_id: &str) -> Bro
         session.status = BrowserSessionStatus::WaitingHuman;
         session.updated_at = braid_core::now_ms();
         let saved = service.storage().upsert_browser_session(&session).await?;
-        service.publish_event(ServerEvent::BrowserSessionUpdated { session: saved });
+        service
+            .publish_event(ServerEvent::BrowserSessionUpdated { session: saved })
+            .await;
     }
     Ok(())
 }
@@ -1279,7 +1295,9 @@ async fn mark_run_waiting(
         .await?
     {
         *run = saved;
-        service.publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() });
+        service
+            .publish_event(ServerEvent::BrowserSubagentUpdated { run: run.clone() })
+            .await;
     } else {
         *run = load_run(service, &run.run_id).await?;
     }
@@ -1305,7 +1323,9 @@ async fn finalize_run(
         .finalize_browser_subagent_run(&run.run_id, status, error.as_deref(), finished_at, now)
         .await?
     {
-        service.publish_event(ServerEvent::BrowserSubagentUpdated { run: saved.clone() });
+        service
+            .publish_event(ServerEvent::BrowserSubagentUpdated { run: saved.clone() })
+            .await;
         return Ok(saved);
     }
     load_run(service, &run.run_id).await

@@ -662,15 +662,19 @@ Turning banners off suppresses every native notification, turning sound off keep
 drops its sound, and quiet-while-focused suppresses banners only while the main window is focused.
 
 Notifications describe the local host only. A remote headless host does not post banners on the
-desktop machine; host-level hooks remain the right tool for headless automation.
+desktop machine. The desktop notification consumer is a built-in subscriber of the host's unified
+hook event stream (`RuntimeHandle::subscribe_hook_events()`): `auth.required` and `turn.ended`
+drive banners and sounds while the preferences stay at `<data_dir>/desktop-preferences.json`, and
+waiting approvals, questions and browser approvals remain popover-only. Host-level hooks remain the
+right tool for headless automation.
 
 ## Session hooks
 
 The host reads `<data dir>/hooks.toml` at startup and turns session lifecycle events into
 observer-only external commands; `hooks.example.toml` shows approval, question, turn-end and opt-in
 development-automation entries. These hooks are for headless hosts and external automation: the
-desktop app already posts native notifications, so copying the `osascript` entries into a desktop
-host would produce duplicate banners.
+desktop app consumes the same host hook events as a built-in notification consumer, so copying the
+`osascript` entries into a desktop host would produce duplicate banners.
 
 - Events cover `thread.started`, `thread.idle`, `thread.archived`, `thread.deleted`,
   `thread.status_changed`, `prompt.submitted`, `turn.started`, `turn.ended`,
@@ -678,14 +682,35 @@ host would produce duplicate banners.
   `changes.committed/pushed` and `auth.required`; waiting for an approval and waiting for a
   selection are separate events. A commit or push observed in a session checkout arrives as
   `changes.committed` or `changes.pushed` with `workspace_id`, `branch`, `head` and, for a commit,
-  `subject`.
+  `subject`. The hook unification contract (target contract, implemented incrementally) extends the
+  observer catalog with the other low-frequency lifecycle events and adds `background_task.started`,
+  `background_task.finished`, `browser_approval.waiting/resolved` and `collab.guardrail_blocked`;
+  streaming and high-frequency progress events (text/reasoning deltas, tool progress, browser
+  cursor and subagent steps, download progress) are permanently excluded, and
+  `background_task.*` reports state transitions only.
 - Each matching hook is enqueued as a `run_hook` outbox effect inside the host transaction and runs
   on a dedicated worker. The command reads a `braid.hook.v1` JSON envelope from standard input,
   receives event identity through `BRAID_*` variables, and runs in the thread workspace for
-  `cwd = "thread"` or the data directory for `cwd = "host"`.
+  `cwd = "thread"` or the data directory for `cwd = "host"`. The hook stdin envelope stays
+  `braid.hook.v1` compatible with its existing `event_id` unchanged. The host event stream
+  `EventEnvelope` adds an optional stable `hook_event_id` field, and forwarding clients deduplicate
+  by `host_id:hook_event_id`.
+- Existing `hooks.toml` documents keep working unchanged. Optional `when`/`filter` match conditions
+  and wildcard events such as `turn.*` are incremental fields for a later host version: an older
+  host rejects unknown fields fail-closed and refuses to start, so `hooks.example.toml` documents
+  the new syntax only in comments. A failed hot reload keeps the previous configuration, and
+  rolling back a host that accepted new fields requires stopping the new event sources or clearing
+  pending `run_hook` outbox rows first.
 - Hooks only observe. A timeout, non-zero exit or large output is recorded and retried, never
-  failing a turn, approval or card. `hooks.toml` is host-level only; repository-provided
-  project-level hooks are out of scope.
+  failing a turn, approval or card; no hook can block, deny or mutate state. `hooks.toml` is
+  host-level only; repository-provided project-level hooks are out of scope. Provider-native hooks
+  stay isolated in the provider adapter layer: observation-only callbacks may map into host
+  observer events, while interception callbacks never enter `hooks.toml`.
+- The MCP surface adds only read-only polling tools for the observed event catalog
+  (`hooks_events_list` and `hooks_events_follow(since_cursor)`, planned names), filtered by the
+  caller's token project/thread/space scope and served over the existing `POST /mcp`; no mutating
+  MCP tool is added, and the existing `background_task_notify` and `collab_*` tools remain
+  documented exceptions.
 - Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
   an event for external notifications and cannot override the card.
 - `braid hooks list`, `braid hooks test approval.waiting` and `braid hooks log` list configuration,

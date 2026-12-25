@@ -55,7 +55,7 @@ use crate::runtime::background_tasks::{self, TaskCandidate};
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
-use crate::runtime::hooks::{HookEventKind, HookRegistry, RunHookHandler};
+use crate::runtime::hooks::{HookEvent, HookEventKind, HookRegistry, RunHookHandler};
 use crate::runtime::hot_buffer::TerminalSealMode;
 use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{
@@ -264,7 +264,7 @@ impl Runtime {
             background_task_updates: std::sync::Mutex::new(HashMap::new()),
             provider_managed_tasks: std::sync::Mutex::new(HashMap::new()),
             pending_background_jobs: std::sync::Mutex::new(HashMap::new()),
-            pending_background_notify_hooks: std::sync::Mutex::new(HashMap::new()),
+            internal_hooks: InternalHookRegistry::default(),
             pending_provider_wakes: std::sync::Mutex::new(HashMap::new()),
             tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(HashMap::new()),
@@ -553,6 +553,36 @@ impl RuntimeHandle {
     /// Live stream of committed and transient events.
     pub fn events(&self) -> broadcast::Receiver<EventEnvelope> {
         self.bus.subscribe_raw()
+    }
+
+    /// In-process stream of derived hook events for built-in consumers.
+    ///
+    /// Bounded and non-blocking: a slow or dropped subscriber never delays the actor, a command
+    /// transaction or the outbox.
+    pub fn subscribe_hook_events(&self) -> broadcast::Receiver<HookEvent> {
+        self.hooks.subscribe_events()
+    }
+
+    /// Publish one directly sourced host event through the single observer path.
+    ///
+    /// The provider-catalog forwarder, the remote-host list and the browser service never pass
+    /// through a committed actor transaction. This entry keeps their wire frame unchanged, derives
+    /// hook events, enqueues matching external hooks as detached effects and publishes built-in
+    /// subscribers. An enqueue failure is logged and never propagates back to the source.
+    pub async fn publish_observer_event(&self, stream_id: &str, event: ServerEvent) {
+        self.bus.broadcast(EventEnvelope {
+            seq: 0,
+            stream_id: stream_id.to_owned(),
+            event: event.clone(),
+            hook_event_id: None,
+        });
+        if let Err(error) = self
+            .hooks
+            .enqueue_detached(&self.hook_outbox, &event, crate::now_ms())
+            .await
+        {
+            tracing::warn!(%error, stream_id, "direct hook event could not be enqueued");
+        }
     }
 
     /// Attach a receiver and snapshot a thread without missing or duplicating a frame.
@@ -845,6 +875,13 @@ impl RuntimeHandle {
             "scheduled queued collaborative child runs of unarchived threads"
         );
         Ok(report)
+    }
+}
+
+#[async_trait]
+impl crate::runtime::hooks::ObserverEventPublisher for RuntimeHandle {
+    async fn publish_observer_event(&self, stream_id: &str, event: ServerEvent) {
+        RuntimeHandle::publish_observer_event(self, stream_id, event).await;
     }
 }
 
@@ -1463,6 +1500,114 @@ struct DispatchedWake {
     cwd: PathBuf,
 }
 
+/// Host-internal hook subscriptions and their one-shot trigger state.
+///
+/// External `hooks.toml` commands stay in [`HookRegistry`] and enqueue through the hook outbox.
+/// The host's own hooks live here instead: one-shot `background_task_notify` registrations and the
+/// built-in subscribers of committed events share this registry and dispatch entry, and none of
+/// them is exposed as a user hook.
+#[derive(Default)]
+struct InternalHookRegistry {
+    /// Unbound completion wake hooks, keyed by `(thread_id, turn_id)`, counting queued hooks.
+    background_notify: std::sync::Mutex<HashMap<(String, String), usize>>,
+}
+
+impl InternalHookRegistry {
+    /// Queue one one-shot completion wake hook for the next background task of a turn.
+    fn register_background_notify(&self, thread_id: &str, turn_id: &str) {
+        *self
+            .background_notify
+            .lock_or_recover()
+            .entry((thread_id.to_owned(), turn_id.to_owned()))
+            .or_default() += 1;
+    }
+
+    /// Consume one queued hook of a turn, reporting whether a task may arm completion wake.
+    fn consume_background_notify(&self, thread_id: &str, turn_id: &str) -> bool {
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        let mut hooks = self.background_notify.lock_or_recover();
+        let Some(count) = hooks.get_mut(&key) else {
+            return false;
+        };
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            hooks.remove(&key);
+        }
+        true
+    }
+
+    /// Consume one queued hook into the wake policy a newly persisted task must record.
+    fn consume_background_notify_policy(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<BackgroundTaskWakePolicy> {
+        self.consume_background_notify(thread_id, turn_id)
+            .then_some(BackgroundTaskWakePolicy::OnCompletion)
+    }
+
+    /// Drop every unbound hook of a turn that reached a terminal state.
+    fn expire_turn(&self, turn_id: &str) {
+        self.background_notify
+            .lock_or_recover()
+            .retain(|(_, owner), _| owner != turn_id);
+    }
+
+    /// Drop every unbound hook of an archived or deleted thread.
+    fn expire_thread(&self, thread_id: &str) {
+        self.background_notify
+            .lock_or_recover()
+            .retain(|(owner, _), _| owner != thread_id);
+    }
+
+    /// Drop every unbound hook on host shutdown or project deletion.
+    fn clear_background_notify(&self) {
+        self.background_notify.lock_or_recover().clear();
+    }
+}
+
+/// One built-in, in-process subscriber of committed events.
+///
+/// Subscribers run inside the event's command transaction beside external-hook enqueueing and are
+/// selected from one table by the signal they observe. They are host effects, never `hooks.toml`
+/// entries, and never gate or veto an event.
+#[derive(Clone, Copy)]
+struct BuiltinSubscriber {
+    effect: BuiltinEffect,
+}
+
+/// A host effect scheduled by one built-in subscriber.
+#[derive(Clone, Copy)]
+enum BuiltinEffect {
+    /// Title, branch name, checkpoint and pull-request refresh of a completed turn.
+    TurnCompletedEffects,
+    /// One host-directed completion wake for an armed terminal background task.
+    BackgroundTaskFinishedWake,
+}
+
+impl BuiltinEffect {
+    /// Whether this built-in effect observes the committed event and its derived hook events.
+    fn observes(self, event: &ServerEvent, derived: &[HookEvent]) -> bool {
+        match self {
+            Self::TurnCompletedEffects => matches!(event, ServerEvent::TurnCompleted { .. }),
+            Self::BackgroundTaskFinishedWake => derived
+                .iter()
+                .any(|hook| hook.event == HookEventKind::BackgroundTaskFinished),
+        }
+    }
+}
+
+/// The built-in subscribers every committed server event is dispatched to.
+const BUILTIN_SUBSCRIBERS: &[BuiltinSubscriber] = &[
+    BuiltinSubscriber {
+        effect: BuiltinEffect::TurnCompletedEffects,
+    },
+    BuiltinSubscriber {
+        effect: BuiltinEffect::BackgroundTaskFinishedWake,
+    },
+];
+
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
@@ -1495,8 +1640,8 @@ struct Actor {
     provider_managed_tasks: std::sync::Mutex<HashMap<String, String>>,
     /// Provider jobs waiting out the admission threshold, keyed by job id.
     pending_background_jobs: std::sync::Mutex<HashMap<String, PendingBackgroundJob>>,
-    /// Unbound completion wake hooks, keyed by `(thread_id, turn_id)`, counting queued hooks.
-    pending_background_notify_hooks: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// Host-internal hook subscriptions: one-shot completion wakes and built-in subscribers.
+    internal_hooks: InternalHookRegistry,
     /// Provider wakes waiting for their thread's active turn, keyed by thread id in arrival order.
     pending_provider_wakes: std::sync::Mutex<HashMap<String, Vec<PendingProviderWake>>>,
     /// Last persisted streamed output of each tool call, keyed by thread and tool call id.
@@ -2311,7 +2456,7 @@ impl Actor {
                         let _ = task.await;
                     }
                     self.clear_all_pending_background_jobs();
-                    self.clear_all_background_notify_hooks();
+                    self.internal_hooks.clear_background_notify();
                     let wakes = self.take_all_pending_provider_wakes();
                     self.cancel_provider_wakes(wakes);
                     let _ = reply.send(());
@@ -2973,34 +3118,88 @@ impl Actor {
         })
     }
 
-    /// Enqueue external hooks and built-in lifecycle effects for one committed event.
+    /// Hand one committed event to external hooks and built-in subscribers in one dispatch.
     ///
-    /// Both calls run inside the command transaction, so an event and the work it schedules are
-    /// committed together. External hooks use the dedicated hook outbox; built-in effects keep
-    /// their original outbox types and dedupe keys.
-    async fn enqueue_hooks_for_event(
+    /// Both run inside the command transaction, so the event and the work it schedules commit
+    /// together. External hooks enqueue `run_hook` on the dedicated hook outbox; built-in
+    /// subscribers keep their original outbox effects and dedupe keys, and any post-commit action
+    /// they schedule (a background task completion wake) is returned to the caller to execute only
+    /// after the commit. Derived hook events are returned so the caller can publish them to
+    /// built-in event subscribers only after the transaction commits.
+    async fn dispatch_committed_event(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         thread_id: &str,
         seq: i64,
         event: &ServerEvent,
         now: i64,
-    ) -> Result<(), CoreError> {
-        self.hooks
+    ) -> Result<(Vec<HookEvent>, Vec<Action>), CoreError> {
+        let derived = self
+            .hooks
             .enqueue_in_tx(transaction, &self.hook_outbox, thread_id, seq, event, now)
             .await?;
-        self.enqueue_builtin_effects(transaction, event, now).await
+        let actions = self
+            .dispatch_builtin_subscribers(transaction, event, &derived, now)
+            .await?;
+        Ok((derived, actions))
     }
 
-    async fn enqueue_builtin_effects(
+    /// Dispatch one committed event and its derived hook events to every matching built-in
+    /// subscriber through the single built-in subscriber table.
+    ///
+    /// Subscribers run in table order inside the event's transaction: effects that enqueue outbox
+    /// work write it in that transaction, and a completion wake is returned as an action for the
+    /// caller to execute after the commit.
+    async fn dispatch_builtin_subscribers(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        event: &ServerEvent,
+        derived: &[HookEvent],
+        now: i64,
+    ) -> Result<Vec<Action>, CoreError> {
+        let mut actions = Vec::new();
+        for subscriber in BUILTIN_SUBSCRIBERS {
+            if !subscriber.effect.observes(event, derived) {
+                continue;
+            }
+            match subscriber.effect {
+                BuiltinEffect::TurnCompletedEffects => {
+                    self.enqueue_turn_completed_effects(transaction, event, now)
+                        .await?;
+                }
+                BuiltinEffect::BackgroundTaskFinishedWake => {
+                    if let ServerEvent::BackgroundTaskUpdated { task } = event
+                        && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                        && matches!(
+                            task.status,
+                            BackgroundTaskStatus::Completed
+                                | BackgroundTaskStatus::Failed
+                                | BackgroundTaskStatus::Cancelled
+                        )
+                    {
+                        actions.push(Action::NotifyBackgroundTask {
+                            task: Box::new(task.clone()),
+                            force: false,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    /// Schedule the built-in effects of one completed turn.
+    ///
+    /// A completed turn captures one checkpoint and refreshes the pull-request stack unless the
+    /// thread belongs to the hidden No Project space. The first completed turn also supplies the
+    /// text for a locally derived title at zero token cost. These effects are internal subscribers,
+    /// never `hooks.toml` entries, and keep their original outbox types and dedupe keys.
+    async fn enqueue_turn_completed_effects(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
         event: &ServerEvent,
         _now: i64,
     ) -> Result<(), CoreError> {
-        // A completed turn captures one checkpoint and refreshes the pull-request stack unless the
-        // thread belongs to the hidden No Project space. The first completed turn also supplies the
-        // text for a locally derived title at zero token cost.
         let ServerEvent::TurnCompleted { turn } = event else {
             return Ok(());
         };
@@ -3085,6 +3284,8 @@ impl Actor {
         now: i64,
     ) -> Result<(), CoreError> {
         let mut envelopes = Vec::with_capacity(events.len());
+        let mut hook_events = Vec::new();
+        let mut builtin_actions = Vec::new();
         for (event_type, event) in events {
             // A child run's completion carries the files that run wrote. The items are read inside
             // the same transaction and keyed by `subagent_id`, so the persisted event replays with
@@ -3106,12 +3307,16 @@ impl Actor {
                 other => other.clone(),
             };
             let seq = append_event(&mut transaction, thread_id, event_type, &event, now).await?;
-            self.enqueue_hooks_for_event(&mut transaction, thread_id, seq, &event, now)
+            let (derived, actions) = self
+                .dispatch_committed_event(&mut transaction, thread_id, seq, &event, now)
                 .await?;
+            hook_events.extend(derived);
+            builtin_actions.extend(actions);
             envelopes.push(EventEnvelope {
                 seq,
                 stream_id: thread_stream_id(thread_id),
                 event,
+                hook_event_id: None,
             });
         }
         if let Some(envelope) = envelopes.last() {
@@ -3141,7 +3346,13 @@ impl Actor {
             self.bus.set_committed_seq(thread_id, envelope.seq);
             self.bus.broadcast(envelope);
         }
+        // Built-in subscribers observe derived hook events only after the command committed; a
+        // rolled-back or failed transaction returns above without reaching this broadcast.
+        self.hooks.publish_events(&hook_events);
         self.apply_committed_turn_state(events);
+        // Built-in post-commit actions can re-enter `finalize` through another event path, so the
+        // call is boxed to keep the async future finite.
+        Box::pin(self.execute(builtin_actions)).await;
         Ok(())
     }
 
@@ -3208,7 +3419,7 @@ impl Actor {
             }
         }
         for (turn_id, status) in ended_turns {
-            self.clear_background_notify_hooks_for_turn(&turn_id);
+            self.internal_hooks.expire_turn(&turn_id);
             if matches!(status, TurnStatus::Completed | TurnStatus::Failed) {
                 // A completed or failed turn releases only its provider-managed ownership: pending
                 // provider-job candidates outlive the turn so an in-flight job can still be admitted.
@@ -3221,17 +3432,17 @@ impl Actor {
         let mut cancelled_wakes = Vec::new();
         for thread_id in deleted_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
-            self.clear_background_notify_hooks_for_thread(&thread_id);
+            self.internal_hooks.expire_thread(&thread_id);
             cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         for thread_id in archived_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
-            self.clear_background_notify_hooks_for_thread(&thread_id);
+            self.internal_hooks.expire_thread(&thread_id);
             cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         if clear_all {
             self.clear_all_pending_background_jobs();
-            self.clear_all_background_notify_hooks();
+            self.internal_hooks.clear_background_notify();
             cancelled_wakes.extend(self.take_all_pending_provider_wakes());
             self.provider_managed_tasks.lock_or_recover().clear();
         }
@@ -3360,6 +3571,7 @@ impl Actor {
                 seq: 0,
                 stream_id: stream_id.clone(),
                 event,
+                hook_event_id: None,
             });
         }
     }
@@ -3518,52 +3730,9 @@ impl Actor {
                 "turn `{turn_id}` is already terminal"
             )));
         }
-        *self
-            .pending_background_notify_hooks
-            .lock_or_recover()
-            .entry((thread_id.to_owned(), turn_id.to_owned()))
-            .or_default() += 1;
+        self.internal_hooks
+            .register_background_notify(thread_id, turn_id);
         Ok(())
-    }
-
-    /// Consume one queued notify hook of a turn, reporting whether a task was armed.
-    pub(super) fn consume_background_task_notify_hook(
-        &self,
-        thread_id: &str,
-        turn_id: &str,
-    ) -> bool {
-        let key = (thread_id.to_owned(), turn_id.to_owned());
-        let mut hooks = self.pending_background_notify_hooks.lock_or_recover();
-        let Some(count) = hooks.get_mut(&key) else {
-            return false;
-        };
-        if *count > 1 {
-            *count -= 1;
-        } else {
-            hooks.remove(&key);
-        }
-        true
-    }
-
-    /// Drop every unbound hook of a turn that reached a terminal state.
-    pub(super) fn clear_background_notify_hooks_for_turn(&self, turn_id: &str) {
-        self.pending_background_notify_hooks
-            .lock_or_recover()
-            .retain(|(_, owner), _| owner != turn_id);
-    }
-
-    /// Drop every unbound hook of an archived or deleted thread.
-    pub(super) fn clear_background_notify_hooks_for_thread(&self, thread_id: &str) {
-        self.pending_background_notify_hooks
-            .lock_or_recover()
-            .retain(|(owner, _), _| owner != thread_id);
-    }
-
-    /// Drop every unbound hook on host shutdown.
-    pub(super) fn clear_all_background_notify_hooks(&self) {
-        self.pending_background_notify_hooks
-            .lock_or_recover()
-            .clear();
     }
 
     /// Persist and publish one host-owned preview service task for an existing thread.
@@ -3950,5 +4119,69 @@ impl Actor {
             // returned while a slow close remains detached from the actor path.
             tokio::task::yield_now().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_hook_registry_consumes_one_shot_and_expires_by_owner() {
+        let hooks = InternalHookRegistry::default();
+        hooks.register_background_notify("thread-a", "turn-a");
+        hooks.register_background_notify("thread-a", "turn-a");
+        hooks.register_background_notify("thread-b", "turn-b");
+
+        assert_eq!(
+            hooks.consume_background_notify_policy("thread-a", "turn-a"),
+            Some(BackgroundTaskWakePolicy::OnCompletion)
+        );
+        assert!(hooks.consume_background_notify("thread-a", "turn-a"));
+        assert!(!hooks.consume_background_notify("thread-a", "turn-a"));
+        assert_eq!(
+            hooks.consume_background_notify_policy("thread-a", "turn-missing"),
+            None
+        );
+
+        hooks.expire_turn("turn-b");
+        assert!(!hooks.consume_background_notify("thread-b", "turn-b"));
+
+        hooks.register_background_notify("thread-c", "turn-c");
+        hooks.expire_thread("thread-c");
+        assert!(!hooks.consume_background_notify("thread-c", "turn-c"));
+
+        hooks.register_background_notify("thread-d", "turn-d");
+        hooks.clear_background_notify();
+        assert!(!hooks.consume_background_notify("thread-d", "turn-d"));
+    }
+
+    #[test]
+    fn builtin_subscriber_table_keys_background_wake_on_derived_finished_event() {
+        let subscribers = BUILTIN_SUBSCRIBERS
+            .iter()
+            .filter(|subscriber| {
+                matches!(subscriber.effect, BuiltinEffect::BackgroundTaskFinishedWake)
+            })
+            .count();
+        assert_eq!(subscribers, 1);
+        let activity = ServerEvent::Activity {
+            activity: Activity {
+                activity_id: "a".to_owned(),
+                thread_id: "t".to_owned(),
+                turn_id: None,
+                kind: ActivityKind::AuthRequired,
+                summary: "test".to_owned(),
+                payload: json!({}),
+                created_at: 0,
+            },
+        };
+        assert!(!BuiltinEffect::BackgroundTaskFinishedWake.observes(&activity, &[]));
+        let finished = [crate::runtime::hooks::sample_event(
+            HookEventKind::BackgroundTaskFinished,
+            None,
+        )];
+        assert!(BuiltinEffect::BackgroundTaskFinishedWake.observes(&activity, &finished));
+        assert!(!BuiltinEffect::TurnCompletedEffects.observes(&activity, &finished));
     }
 }

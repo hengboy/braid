@@ -34,7 +34,6 @@ use braid_git::{
 };
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::host::ProviderHealthStatus;
-use braid_protocol::rpc::EventEnvelope;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::mcp::BrowserGateway;
@@ -533,16 +532,17 @@ pub fn spawn_catalog_forwarder(
     host_id: String,
     mut catalog_updates: tokio::sync::watch::Receiver<u64>,
 ) -> tokio::task::JoinHandle<()> {
-    let bus = runtime.bus();
+    let stream_id = format!("host:{host_id}");
     tokio::spawn(async move {
         while catalog_updates.changed().await.is_ok() {
-            bus.broadcast(EventEnvelope {
-                seq: 0,
-                stream_id: format!("host:{host_id}"),
-                event: ServerEvent::ProvidersUpdated {
-                    providers: providers.summaries(),
-                },
-            });
+            runtime
+                .publish_observer_event(
+                    &stream_id,
+                    ServerEvent::ProvidersUpdated {
+                        providers: providers.summaries(),
+                    },
+                )
+                .await;
         }
     })
 }

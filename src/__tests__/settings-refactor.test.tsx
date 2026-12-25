@@ -715,6 +715,9 @@ describe("Hosts and Notifications categories", () => {
     render(<NotificationsSettingsPanel />);
 
     expect(screen.getByText(/Desktop app only\./)).toBeInTheDocument();
+    expect(
+      screen.getByText(/built-in consumer of the local embedded host/i),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
     expect(
       screen.getByRole("heading", { name: "When Braid notifies you" }),

@@ -30,7 +30,6 @@ use braid_protocol::http::{
     CreateRemoteHostRequest, PairRequest, PairResponse, RemoteHostSummary, RemoteHostsResponse,
     UpdateRemoteHostRequest,
 };
-use braid_protocol::rpc::EventEnvelope;
 
 use crate::api_auth::CredentialTransport;
 use crate::router::ApiError;
@@ -245,13 +244,15 @@ async fn publish_host_list(
     registry: &HostRegistry,
 ) -> Result<RemoteHostsResponse, ApiError> {
     let hosts = registry.list().await?;
-    state.runtime.bus().broadcast(EventEnvelope {
-        seq: 0,
-        stream_id: format!("host:{}", state.identity.host_id),
-        event: ServerEvent::RemoteHostsUpdated {
-            hosts: hosts.clone(),
-        },
-    });
+    state
+        .runtime
+        .publish_observer_event(
+            &format!("host:{}", state.identity.host_id),
+            ServerEvent::RemoteHostsUpdated {
+                hosts: hosts.clone(),
+            },
+        )
+        .await;
     Ok(RemoteHostsResponse { hosts })
 }
 

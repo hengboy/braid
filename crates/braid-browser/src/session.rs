@@ -459,6 +459,7 @@ fn publish_session_updated(event_bus: &RwLock<Option<EventBus>>, session: Browse
             seq: 0,
             stream_id: BROWSER_EVENT_STREAM.to_owned(),
             event: ServerEvent::BrowserSessionUpdated { session },
+            hook_event_id: None,
         });
     }
 }

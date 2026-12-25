@@ -3269,6 +3269,7 @@ impl Storage {
                 seq: row.try_get("seq")?,
                 stream_id: row.try_get("stream_id")?,
                 event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                hook_event_id: None,
             });
         }
         Ok(events)
@@ -3350,6 +3351,7 @@ impl Storage {
                 seq: row.try_get("seq")?,
                 stream_id: row.try_get("stream_id")?,
                 event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                hook_event_id: None,
             });
         }
         events.reverse();
@@ -3664,6 +3666,7 @@ impl Storage {
                 seq: row.try_get("seq")?,
                 stream_id: row.try_get("stream_id")?,
                 event: serde_json::from_str::<ServerEvent>(&payload_json)?,
+                hook_event_id: None,
             });
         }
         replay.reverse();

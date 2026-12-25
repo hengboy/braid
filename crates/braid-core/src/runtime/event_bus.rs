@@ -152,6 +152,7 @@ impl EventBus {
                 event: ServerEvent::WorkspaceFilesChanged {
                     workspace_id: workspace_id.to_owned(),
                 },
+                hook_event_id: None,
             });
         }
     }
@@ -171,6 +172,7 @@ impl EventBus {
                 seq: 0,
                 stream_id: format!("workspace:{workspace_id}"),
                 event,
+                hook_event_id: None,
             });
             return;
         }
@@ -179,6 +181,7 @@ impl EventBus {
                 seq: 0,
                 stream_id: thread_stream_id(thread_id),
                 event: event.clone(),
+                hook_event_id: None,
             });
         }
     }

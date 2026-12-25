@@ -254,7 +254,8 @@ impl BrowserGateway {
             discovery,
             config,
         )
-        .with_event_bus(bus);
+        .with_event_bus(bus)
+        .with_observer_publisher(Arc::new(state.runtime.clone()));
         let service = match state.proxy.as_ref() {
             Some(proxy) => service.with_proxy(Arc::clone(proxy)),
             None => service,

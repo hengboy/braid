@@ -22,6 +22,7 @@ use braid_core::ports::{
     PortError, ProviderRegistry, PullRequestPort, PullRequestSyncRequest, SecretError, SecretStore,
 };
 use braid_core::proxy::{ProxyRuntime, SystemProxy};
+use braid_core::runtime::hooks::HookEventKind;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
@@ -3236,4 +3237,99 @@ async fn network_proxy_api_reads_saves_and_rejects_invalid_settings() {
         still_manual["manual_url"],
         json!("socks5://u:p%40ss@127.0.0.1:1080")
     );
+}
+
+#[tokio::test]
+async fn host_list_mutation_publishes_remote_hosts_observer_event() {
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
+    let router = build_router(r.state.clone());
+    let mut hook_events = r.state.runtime.subscribe_hook_events();
+    let token = "b".repeat(64);
+    let created = http(
+        router,
+        with_bearer(
+            json_request(
+                "POST",
+                "/api/hosts",
+                json!({
+                    "display_name": "Observer",
+                    "base_url": "http://127.0.0.1:9222",
+                    "token": token,
+                }),
+            ),
+            MEMORY_TOKEN,
+        ),
+    )
+    .await;
+    assert!(created.status().is_success(), "host create should succeed");
+    let event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = hook_events.recv().await.expect("hook stream open");
+            if event.event == HookEventKind::RemoteHostsUpdated {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("remote_hosts.updated observer event");
+    assert!(event.event_id.starts_with("detached:"));
+    assert_eq!(
+        event.data["hosts"].as_array().expect("hosts array").len(),
+        1
+    );
+    assert_eq!(event.data["hosts"][0]["display_name"], "Observer");
+    assert!(
+        braid_core::runtime::hooks::list_hook_runs(&r.storage, 10)
+            .await
+            .expect("hook runs")
+            .is_empty(),
+        "empty hooks.toml must not enqueue a run_hook effect"
+    );
+}
+
+#[tokio::test]
+async fn catalog_forwarder_publishes_providers_observer_event() {
+    let r = new_rig(HostKind::LocalEmbedded, None).await;
+    let mut hook_events = r.state.runtime.subscribe_hook_events();
+    let mut wire = r.state.runtime.bus().subscribe_raw();
+    let (updates_tx, updates_rx) = tokio::sync::watch::channel(0_u64);
+    let forwarder = braid_server::assembly::spawn_catalog_forwarder(
+        r.state.runtime.clone(),
+        r.providers.clone(),
+        "host-test".to_owned(),
+        updates_rx,
+    );
+    updates_tx.send(1).expect("catalog update");
+    let event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = hook_events.recv().await.expect("hook stream open");
+            if event.event == HookEventKind::ProvidersUpdated {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("providers.updated observer event");
+    assert!(event.event_id.starts_with("detached:"));
+    assert!(event.data["providers"].is_array());
+
+    let envelope = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .expect("wire event")
+        .expect("bus open");
+    assert_eq!(envelope.stream_id, "host:host-test");
+    assert_eq!(envelope.seq, 0);
+    assert!(envelope.hook_event_id.is_none());
+    assert!(matches!(
+        envelope.event,
+        ServerEvent::ProvidersUpdated { .. }
+    ));
+    assert!(
+        braid_core::runtime::hooks::list_hook_runs(&r.storage, 10)
+            .await
+            .expect("hook runs")
+            .is_empty(),
+        "empty hooks.toml must not enqueue a run_hook effect"
+    );
+    forwarder.abort();
 }

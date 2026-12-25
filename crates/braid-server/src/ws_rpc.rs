@@ -1615,6 +1615,7 @@ mod tests {
             seq: 0,
             stream_id: thread_stream_id(THREAD),
             event,
+            hook_event_id: None,
         }
     }
 
