@@ -96,6 +96,24 @@ export type DiffQueryParams = {
 /** Terminal dimensions requested when opening a PTY session. */
 export type PtySize = { cols?: number; rows?: number };
 
+/** One active hook entry returned by `GET /api/hooks`. */
+export type HookConfigEntry = {
+  id: string;
+  event: string;
+  when: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  timeout_secs: number;
+  enabled: boolean;
+};
+
+/** Active hook configuration and whether this host allows editing it. */
+export type HooksConfigResponse = {
+  editable: boolean;
+  hooks: HookConfigEntry[];
+};
+
 export type HttpClientOptions = {
   baseUrl: string;
   /** Device token for `Authorization: Bearer`; omit to use the session cookie. */
@@ -587,6 +605,21 @@ export class HttpClient {
       "/api/archived-session-cleanup-rules",
       rules,
     );
+  }
+
+  /** Reads the host's active hook configuration and edit capability. */
+  getHooks(): Promise<HooksConfigResponse> {
+    return this.send<HooksConfigResponse>("GET", "/api/hooks");
+  }
+
+  /** Validates, writes and activates a candidate hooks.toml on the local embedded host. */
+  updateHooks(contents: string): Promise<HooksConfigResponse> {
+    return this.send<HooksConfigResponse>("PUT", "/api/hooks", { contents });
+  }
+
+  /** Re-reads hooks.toml from disk and activates it on the local embedded host. */
+  reloadHooks(): Promise<HooksConfigResponse> {
+    return this.send<HooksConfigResponse>("POST", "/api/hooks/reload");
   }
 
   /** Deletes every archived session past the retention period. */

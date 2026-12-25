@@ -26,6 +26,8 @@ export type SidebarFooterProps = {
   /** An accepted arrangement that can still be reversed. */
   undoNotice?: SidebarUndoNotice | null;
   onUndo?: () => void;
+  /** Fixed notification center control mounted before the updates slot. */
+  notificationsControl?: ReactNode;
   /** Fixed control mounted in the right system group before Settings. */
   updateControl?: ReactNode;
   onOpenSettings: () => void;
@@ -43,6 +45,7 @@ export function SidebarFooter({
   onOpenTool,
   undoNotice = null,
   onUndo,
+  notificationsControl,
   updateControl,
   onOpenSettings,
 }: SidebarFooterProps) {
@@ -120,6 +123,7 @@ export function SidebarFooter({
           </button>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
+          {notificationsControl}
           {updateControl}
           <button
             type="button"

@@ -13,6 +13,10 @@ export {
 } from "./ComposerSettings";
 export { DesktopUpdateCard } from "./DesktopUpdate";
 export {
+  HooksSettingsPanel,
+  type HooksSettingsPanelProps,
+} from "./HooksSettingsPanel";
+export {
   HostSettingsDialog,
   type HostSettingsDialogProps,
   type SettingsCategory,

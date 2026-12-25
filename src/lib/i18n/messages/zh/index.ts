@@ -2,6 +2,7 @@ import { zhAgentSetup } from "./agent-setup";
 import { zhBrowser } from "./browser";
 import { zhComponents } from "./components";
 import { zhFoundation } from "./foundation";
+import { zhHooksNotifications } from "./hooks-notifications";
 import { zhHosts } from "./hosts";
 import { zhProjectsTools } from "./projects-tools";
 import { zhProviderQuota } from "./provider-quota";
@@ -22,4 +23,5 @@ export const ZH_MESSAGES: Record<string, string> = {
   ...zhBrowser,
   ...zhAgentSetup,
   ...zhProviderQuota,
+  ...zhHooksNotifications,
 };

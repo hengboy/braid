@@ -46,11 +46,13 @@
 #   events (text/reasoning deltas, tool progress, browser cursor/subagent steps, download progress)
 #   are excluded and never become hook events.
 #
-# The desktop app already posts native notifications for its local host. The osascript examples
-# below are for headless hosts and external automation; copying them into a desktop host would
-# produce duplicate banners.
+# The desktop app already consumes the same host hook events as a built-in notification consumer
+# for `auth.required` and `turn.ended`, and it never posts desktop banners for approvals or
+# questions. The osascript examples below are for headless hosts and external automation; on a
+# desktop host the approval/question samples duplicate the in-app popover reminder rather than
+# posting a second desktop banner.
 
-# Desktop notification when a tool approval waits (macOS example; use `notify-send` on Linux).
+# Automation notification when a tool approval waits (macOS example; use `notify-send` on Linux).
 [[hooks]]
 id = "notify-approval"
 event = "approval.waiting"
@@ -59,7 +61,7 @@ args = ["-e", "display notification \"Approval needed\" with title \"Braid\""]
 cwd = "host"
 timeout_secs = 10
 
-# The same notification for a structured question.
+# The same automation notification for a structured question.
 [[hooks]]
 id = "notify-question"
 event = "question.waiting"

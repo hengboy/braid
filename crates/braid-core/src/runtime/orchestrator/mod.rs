@@ -932,7 +932,13 @@ impl RuntimeHandle {
     /// its workspace and is reconciled between the two passes, so the resume pass can never dispatch
     /// into a workspace that has no directory left.
     pub async fn reconcile_and_resume(&self) -> Result<ReconcileReport, CoreError> {
-        let report = ActiveRunSupervisor::reconcile_startup(&self.storage, &self.bus).await?;
+        let report = ActiveRunSupervisor::reconcile_startup_with_hooks(
+            &self.storage,
+            &self.bus,
+            &self.hooks,
+            &self.hook_outbox,
+        )
+        .await?;
         let (reply, response) = oneshot::channel();
         self.tx
             .send(RuntimeRequest::ReconcileRemovedWorkspaces { reply })

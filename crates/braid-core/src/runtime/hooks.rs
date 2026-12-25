@@ -838,6 +838,7 @@ impl HookRegistry {
 
     /// Atomically replace the active hook configuration on this shared registry.
     ///
+    /// Validation runs before the swap, so an invalid spec list leaves the active specs untouched.
     /// The transition tracker, in-process subscription channel and proxy environment stay attached
     /// to the same registry, so a hot reload neither loses observed state nor disconnects built-in
     /// subscribers.
@@ -1046,6 +1047,9 @@ impl HookRegistry {
                 }
             }
             ServerEvent::TurnStarted { turn } => {
+                // A resumed interrupted turn reuses its turn_id; let its real terminal state emit
+                // a fresh turn.ended instead of being suppressed by the startup interruption.
+                tracker.terminal_turns.remove(&turn.turn_id);
                 if tracker.submitted_turns.insert(&turn.turn_id) {
                     derived.push(self.event(
                         HookEventKind::PromptSubmitted,
@@ -2102,7 +2106,10 @@ fn sample_browser_session() -> Value {
 ///
 /// The envelope `thread_id`/`turn_id` and the payload mirror what the host derives for that event
 /// kind (including `None` ids for host-wide events), so `when` conditions and `BRAID_THREAD_ID` /
-/// `BRAID_TURN_ID` behave in a test the same way they do on real events.
+/// `BRAID_TURN_ID` behave in a test the same way they do on real events. `changes.committed` and
+/// `changes.pushed` use the synthetic `test-thread` context so `cwd = "thread"` and `thread_id`
+/// filters can be exercised; a real detached checkout event names the workspace's first bound
+/// thread when one exists and omits `thread_id` otherwise.
 pub fn sample_event(kind: HookEventKind, host_id: Option<String>) -> HookEvent {
     const THREAD: &str = "test-thread";
     const TURN: &str = "test-turn";
@@ -2850,6 +2857,11 @@ impl BoundedSet {
         }
         true
     }
+
+    fn remove(&mut self, value: &str) {
+        self.members.remove(value);
+        self.order.retain(|item| item != value);
+    }
 }
 
 /// Bounded status map used by the transition tracker.
@@ -2942,6 +2954,11 @@ impl ArchivedSet {
 }
 
 /// Last observed state of each thread.
+///
+/// The tracker is in-memory and starts empty on every host start. After a restart the first
+/// archived-state observation of a thread records only a baseline and emits no `thread.archived`,
+/// while a first `ThreadUpdated` for an unseen thread reports `thread.status_changed` with
+/// `from: null`.
 #[derive(Clone)]
 struct HookTracker {
     statuses: BoundedStatuses<ThreadStatus>,
@@ -3098,6 +3115,61 @@ mod tests {
         );
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].event, HookEventKind::TurnEnded);
+        let duplicate =
+            registry.derive_events("t1:4", &ServerEvent::TurnUpdated { turn: completed }, 40);
+        assert!(duplicate.is_empty());
+    }
+
+    #[test]
+    fn resumed_turn_started_rearms_terminal_notification() {
+        let registry = registry();
+        let interrupted = registry.derive_events(
+            "t1:1",
+            &ServerEvent::TurnInterrupted {
+                thread_id: "t1".to_owned(),
+                turn_id: "turn1".to_owned(),
+            },
+            10,
+        );
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].data["outcome"], "interrupted");
+
+        let resumed = registry.derive_events(
+            "t1:2",
+            &ServerEvent::TurnStarted {
+                turn: Turn {
+                    turn_id: "turn1".to_owned(),
+                    thread_id: "t1".to_owned(),
+                    status: TurnStatus::Running,
+                    ..Turn::default()
+                },
+            },
+            20,
+        );
+        assert!(
+            resumed
+                .iter()
+                .any(|event| event.event == HookEventKind::TurnStarted)
+        );
+
+        let mut completed = Turn {
+            turn_id: "turn1".to_owned(),
+            thread_id: "t1".to_owned(),
+            status: TurnStatus::Completed,
+            ..Turn::default()
+        };
+        let ended = registry.derive_events(
+            "t1:3",
+            &ServerEvent::TurnCompleted {
+                turn: completed.clone(),
+            },
+            30,
+        );
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].event, HookEventKind::TurnEnded);
+        assert_eq!(ended[0].data["outcome"], "completed");
+
+        completed.status = TurnStatus::Failed;
         let duplicate =
             registry.derive_events("t1:4", &ServerEvent::TurnUpdated { turn: completed }, 40);
         assert!(duplicate.is_empty());

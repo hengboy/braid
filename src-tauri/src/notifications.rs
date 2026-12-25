@@ -8,9 +8,11 @@
 //! A notification names the action, the project and thread, and the concrete object that needs
 //! attention. The host display name is deliberately absent.
 //!
-//! Waiting approvals and structured questions are not banners: the shell shows them in the
-//! menu-bar approval popover, which lists every host at once. Authentication failures and terminal
-//! turn outcomes still post banners because they cannot wait for the operator to look.
+//! Waiting tool approvals and structured questions are not banners: the shell shows them in the
+//! menu-bar approval popover, which lists every host at once, while browser approvals stay in the
+//! thread-scoped browser card and in-app reminder surface. None of them posts a desktop banner.
+//! Authentication failures and terminal turn outcomes still post banners because they cannot wait
+//! for the operator to look.
 
 use braid_core::runtime::RuntimeHandle;
 use braid_core::runtime::hooks::{HookEvent, HookEventKind};
@@ -294,8 +296,9 @@ async fn next_draft(
 
 /// Map one derived hook event onto a notification, or `None` for events that stay quiet.
 ///
-/// Waiting approvals, questions and browser approvals are listed by the popover; keeping them
-/// silent here avoids a banner for work the operator can see in the popover.
+/// Tool approvals and structured questions stay in the menu-bar popover, browser approvals stay in
+/// their thread-scoped browser card, and keeping all of them silent here avoids a desktop banner
+/// for work already visible in the app.
 fn plan_hook_event(event: &HookEvent) -> Option<NotificationDraft> {
     match event.event {
         HookEventKind::AuthRequired => Some(auth_draft(event)),
@@ -551,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_events_are_left_to_the_popover() {
+    fn attention_events_stay_in_app_without_a_banner() {
         for kind in [
             HookEventKind::ApprovalWaiting,
             HookEventKind::QuestionWaiting,
@@ -566,7 +569,7 @@ mod tests {
             );
             assert!(
                 plan_hook_event(&event).is_none(),
-                "{kind:?} must stay in the popover"
+                "{kind:?} must stay in the app without a desktop banner"
             );
         }
     }

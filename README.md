@@ -649,10 +649,11 @@ Archived section above the footer.
 
 The desktop shell posts native OS notifications for the local embedded host: authentication
 failures and terminal turn outcomes. A banner names the action and the project and thread; the host
-display name is never included. Approvals and questions stay in the menu-bar popover instead of a
-banner. Completed, interrupted and cancelled turns post a silent banner, while authentication
-failures and failed turns use the alert sound. Clicking a banner reveals and focuses the Braid
-window. macOS asks for notification permission on first launch.
+display name is never included. Tool approvals and structured questions stay in the menu-bar
+approval popover, and browser approvals stay in their thread-scoped browser card; neither posts a
+desktop banner. Completed, interrupted and cancelled turns post a silent banner, while
+authentication failures and failed turns use the alert sound. Clicking a banner reveals and focuses
+the Braid window. macOS asks for notification permission on first launch.
 
 Settings → Notifications edits the persisted preferences — banners, alert sound and quiet while
 Braid is focused — stored at `<data_dir>/desktop-preferences.json` (banners on, sound on, quiet
@@ -667,9 +668,10 @@ host event stream and fold them into the client runtime's bounded attention stre
 desktop banners and the approval popover stay local. The desktop notification consumer is a
 built-in subscriber of the host's unified
 hook event stream (`RuntimeHandle::subscribe_hook_events()`): `auth.required` and `turn.ended`
-drive banners and sounds while the preferences stay at `<data_dir>/desktop-preferences.json`, and
-waiting approvals, questions and browser approvals remain popover-only. Host-level hooks remain the
-right tool for headless automation.
+drive banners and sounds while the preferences stay at `<data_dir>/desktop-preferences.json`;
+waiting tool approvals and structured questions stay in the menu-bar popover and browser approvals
+stay in their thread-scoped browser card, with no desktop banner for either. Host-level hooks
+remain the right tool for headless automation.
 
 ## Session hooks
 
@@ -677,8 +679,9 @@ The host reads `<data dir>/hooks.toml` at startup, can hot reload it on a runnin
 host, and turns session lifecycle events into observer-only external commands; `hooks.example.toml`
 shows approval, question, turn-end and opt-in development-automation entries. These hooks are for
 headless hosts and external automation: the desktop app consumes the same host hook events as a
-built-in notification consumer, so copying the `osascript` entries into a desktop host would
-produce duplicate banners.
+built-in notification consumer for `auth.required` and `turn.ended`, while approvals and questions
+never post desktop banners, so copying the `osascript` approval/question entries into a desktop
+host would duplicate the in-app popover reminder rather than a desktop banner.
 
 - Events cover the 34 admitted low-frequency lifecycle observers: `thread.started`, `thread.idle`,
   `thread.archived`, `thread.deleted`, `thread.status_changed`, `thread.renamed`,
@@ -709,8 +712,9 @@ produce duplicate banners.
   `turn_updated`, `turn_interrupted` and `collab_guardrail_blocked`. `@braid/client-runtime` folds
   accepted frames from every host into the bounded in-memory attention stream
   (`BraidState.attention.events` with `onAttention`), deduplicating by `host_id:hook_event_id` and
-  synthesizing the same key from payload identity for legacy peers that omit the field; the browser
-  notification-center UI is still a later pass, and remote hosts still post no OS banners.
+  synthesizing the same key from payload identity for legacy peers that omit the field; the workbench
+  renders the in-app notification center from that stream (sidebar footer Notifications entry), while
+  remote hosts still post no OS banners.
 - Existing `hooks.toml` documents keep working unchanged. This host implements the additive `when`
   (or `filter`) matcher with keys `outcome`, `status`, `provider`, `workspace_id`,
   `workspace_id_contains`, `thread_id` and `origin`, plus wildcard events written `<namespace>.*`

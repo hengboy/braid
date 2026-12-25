@@ -76,8 +76,9 @@ const NOTIFICATION_RULES: readonly {
   },
   {
     title: "Approvals & questions",
-    description: "Menu-bar approval popover; no banner on the desktop.",
-    badge: "Popover only",
+    description:
+      "Tool approvals and questions use the menu-bar popover; browser approvals stay in their thread card. No desktop banner.",
+    badge: "In-app, no banner",
     tone: "neutral",
   },
 ];
@@ -285,7 +286,7 @@ export function NotificationsSettingsPanel() {
         </h3>
         <p className="text-xs text-muted-foreground">
           {t(
-            "Built-in hook consumer rules on the local host; approvals and questions stay in the popover instead of a banner.",
+            "Built-in hook consumer rules on the local host; tool approvals and questions stay in the menu-bar popover, browser approvals stay in their thread card, and none posts a banner.",
           )}
         </p>
         <div className="overflow-hidden rounded-md border border-border bg-surface">
