@@ -550,9 +550,10 @@ Archived section above the footer.
   Branch controls; its session context panel shows the checkout's live uncommitted `Changes` totals,
   file count and `+/-` with a compact status icon for uncommitted, committed, pushed or conflicted
   work rather than a badge or status word, and does not render a branch row or a Push Repository
-  disclosure. Review's diff tab carries the Commit and Push actions; the Commit action generates a
-  commit message automatically when its message field is empty, while the left sidebar hover
-  preview shows the current branch's source branch (`From <base>`) only when one exists;
+  disclosure. Review's diff tab carries the Commit and Push actions and auto-generates the commit
+  message into its editable field when the tab opens with a blank message (a still-blank Commit
+  fills it too), while the left sidebar hover preview shows the current branch's source branch
+  (`From <base>`) only when one exists;
   switching Project from a 0-turn thread moves to a draft for the chosen project without changing
   that thread's own `project_id`. `braid.preferences` persists a validated `composerDefaults` group
   resolved by `resolveComposerDefaults`: a stored provider, model or effort survives only while the

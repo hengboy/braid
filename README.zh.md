@@ -474,8 +474,8 @@ cargo tauri build                                # 需要 Tauri CLI
   主检出当前所在的分支，宿主在列出工作区时从 Git 刷新该分支。有内容或运行中的会话详情会隐藏
   Host、Project 与 Branch 控件；会话上下文卡片只显示检出实时的 `Changes` 总计、文件数与 `+/−`，
   并用紧凑状态图标表示未提交、已提交、已推送或冲突，而非徽章或状态文字，不再显示分支行或
-  Push Repository 区域。Review 的差异标签页提供 Commit 与 Push 操作：提交信息为空时 Commit 会自动
-  生成提交信息；左侧会话悬浮详情仅在存在源分支时显示当前分支的源分支（`From <base>`）；
+  Push Repository 区域。Review 的差异标签页提供 Commit 与 Push 操作：打开差异标签页且提交信息为空时会
+  自动生成并填入可编辑的提交信息（点击 Commit 时若仍为空也会补生成）；左侧会话悬浮详情仅在存在源分支时显示当前分支的源分支（`From <base>`）；
   从零轮次会话切换 Project 会转到面向所选项目的草稿，同时不改变该
   会话自身的 `project_id`。`braid.preferences` 持久化由 `resolveComposerDefaults` 解析的、经过校验的
   `composerDefaults` 组：已记录的 provider、模型或推理强度仅在宿主仍提供时保留，否则回退到第一个就绪
