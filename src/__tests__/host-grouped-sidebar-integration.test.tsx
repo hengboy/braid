@@ -1,5 +1,6 @@
-import { createBraidStore } from "@braid/client-runtime";
+import { createBraidStore, workspaceKeys } from "@braid/client-runtime";
 import type { Project, Thread, Workspace } from "@braid/protocol-ts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -8,13 +9,22 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AppProviders } from "../app/providers";
 import type { HostSwitcherHost } from "../features/hosts";
 import { makeHostDescriptor } from "./host-fixtures";
-import { createFakeClient, platformHarness } from "./support/app-flow-harness";
+import {
+  asRecord,
+  clickActionEntry,
+  clickProjectNewThread,
+  createFakeClient,
+  dispatched,
+  type FakeClient,
+  platformHarness,
+} from "./support/app-flow-harness";
 
 type AppProps = Parameters<typeof App>[0];
 type AppManager = NonNullable<AppProps["manager"]>;
@@ -643,6 +653,132 @@ describe("host-grouped sidebar integration", () => {
 
     await waitFor(() =>
       expect(threadCard("thread-a")).toHaveTextContent("fix/sidebar-sync"),
+    );
+  });
+
+  it("refetches the sidebar workspace query after creating a worktree thread", async () => {
+    const user = userEvent.setup();
+    const fixture: HostFixture = {
+      hostId: "host-a",
+      displayName: "Alpha Mac",
+      kind: "local_embedded",
+      status: "connected",
+      projects: [project("proj-a", "Alpha Project")],
+      threads: {},
+    };
+    const harness = createHarness([fixture]);
+    const appClient = harness.clients["host-a"];
+    const client = appClient as unknown as FakeClient;
+    const mainWorkspace: Workspace = {
+      workspace_id: "ws-main",
+      project_id: "proj-a",
+      kind: "main",
+      status: "active",
+      branch_name: "main",
+      worktree_path: "/work/proj-a",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const worktreeWorkspace: Workspace = {
+      workspace_id: "ws-worktree",
+      project_id: "proj-a",
+      kind: "worktree",
+      status: "active",
+      branch_name: "braid/isolated-new",
+      worktree_path: "/worktrees/proj-a/braid-isolated-new",
+      created_at: 1,
+      updated_at: 1,
+    };
+    let worktreeCreated = false;
+    let releaseWorkspaceRead: () => void = () => {};
+    const workspaceReadGate = new Promise<void>((resolve) => {
+      releaseWorkspaceRead = resolve;
+    });
+    client.http.listWorkspaces.mockImplementation(async () => {
+      if (worktreeCreated) {
+        await workspaceReadGate;
+        return [mainWorkspace, worktreeWorkspace];
+      }
+      return [mainWorkspace];
+    });
+    const originalSubmit = client.submit.getMockImplementation() as
+      | ((command: unknown) => Promise<unknown>)
+      | undefined;
+    client.submit.mockImplementation(async (command: unknown) => {
+      const record = asRecord(command);
+      if (record?.method === "thread_create") {
+        worktreeCreated = true;
+        const created = thread("thread-new", "proj-a", "Auth refactor", {
+          workspace_id: "ws-worktree",
+        });
+        return {
+          command_id: String(record.command_id ?? "cmd-1"),
+          status: "accepted",
+          data: created,
+          error: null,
+        };
+      }
+      return originalSubmit?.(command);
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          refetchOnWindowFocus: false,
+          staleTime: 5_000,
+        },
+      },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <App client={appClient} manager={harness.manager} />
+      </QueryClientProvider>,
+    );
+
+    const sidebarKey = workspaceKeys.sidebar("host-a", "proj-a");
+    expect(sidebarKey.slice(0, workspaceKeys.all("host-a").length)).toEqual(
+      workspaceKeys.all("host-a"),
+    );
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<Workspace[]>(sidebarKey)
+          ?.map((row) => row.workspace_id),
+      ).toEqual(["ws-main"]),
+    );
+
+    await clickProjectNewThread(user, "Alpha Project");
+    const draft = await screen.findByPlaceholderText(
+      "Ask anything, @ for skills and commands",
+    );
+    await user.type(draft, "start in a worktree");
+    await user.click(await screen.findByLabelText("Branch"));
+    await clickActionEntry(user, /start new thread in isolated worktree/i);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_create").length).toBeGreaterThan(0),
+    );
+
+    // The new card renders from the thread row before the workspace read lands,
+    // so it starts on the project default branch.
+    const card = await waitForCard("thread-new");
+    await waitFor(() => expect(card).toHaveTextContent("main"));
+    expect(
+      queryClient
+        .getQueryData<Workspace[]>(sidebarKey)
+        ?.map((row) => row.workspace_id),
+    ).toEqual(["ws-main"]);
+
+    releaseWorkspaceRead();
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<Workspace[]>(sidebarKey)
+          ?.map((row) => row.workspace_id),
+      ).toEqual(["ws-main", "ws-worktree"]),
+    );
+    await waitFor(() =>
+      expect(threadCard("thread-new")).toHaveTextContent("braid/isolated-new"),
     );
   });
 

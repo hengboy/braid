@@ -213,7 +213,7 @@ export function useProjectActions(input: {
         ]);
       }
       draftThreadsRef.current.set(projectId, created);
-      void refreshProjectProjections(projectId);
+      void refreshProjectProjections();
       return created;
     } catch (error) {
       setCommandError(describeError(error));
@@ -222,18 +222,18 @@ export function useProjectActions(input: {
   };
 
   /**
-   * Refreshes one project's thread and workspace projections together. A
-   * created or isolated thread persists its workspace row in the same command,
-   * so refreshing only the thread would leave the project's workspace list
-   * stale and the session card on an unknown checkout.
+   * Refreshes the host's thread and workspace projections together. A created
+   * or isolated thread persists its workspace row in the same command, so
+   * refreshing only the thread would leave the project and sidebar workspace
+   * lists stale and the session card on an unknown checkout.
    */
-  const refreshProjectProjections = (projectId: string) =>
+  const refreshProjectProjections = () =>
     Promise.all([
       queryClient.invalidateQueries({
         queryKey: threadKeys.all(client.hostId),
       }),
       queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
+        queryKey: workspaceKeys.all(client.hostId),
       }),
     ]);
 
@@ -267,8 +267,7 @@ export function useProjectActions(input: {
         queryKey: [...threadKeys.all(client.hostId), "composite"],
       }),
       queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, created.project_id)
-          .queryKey,
+        queryKey: workspaceKeys.all(client.hostId),
       }),
     ];
     if (!cacheHadProjects) {
@@ -447,7 +446,7 @@ export function useProjectActions(input: {
     // client subscribes to only after selecting the thread. Merging the command
     // result shows the row now, and this mutation refresh reconciles it with the
     // committed projection.
-    await refreshProjectProjections(projectId);
+    await refreshProjectProjections();
   };
 
   /**
@@ -481,7 +480,7 @@ export function useProjectActions(input: {
       setCommandError(describeError(error));
       return true;
     }
-    await refreshProjectProjections(projectId);
+    await refreshProjectProjections();
     return true;
   };
 
@@ -715,7 +714,7 @@ export function useProjectActions(input: {
         // The host persists the thread's workspace row with the thread, so the
         // project's projection refetches now instead of waiting for the first
         // message to be accepted.
-        void refreshProjectProjections(projectId);
+        void refreshProjectProjections();
       }
       const collabTargets =
         draft.collabTargets && draft.collabTargets.length > 0
@@ -818,7 +817,7 @@ export function useProjectActions(input: {
         reasoning_effort: input.reasoningEffort,
         command_id: nextCommandId(),
       });
-      await refreshProjectProjections(input.projectId);
+      await refreshProjectProjections();
       const workspace = (
         client.store.getState().hosts[client.hostId]?.workspacesByProject?.[
           input.projectId

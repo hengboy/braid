@@ -1844,6 +1844,20 @@ fn worktree_listed(repo: &Repo, runner: &Path, worktree_path: &Path) -> bool {
         .any(|listed| canonical_path_any(Path::new(listed)) == target)
 }
 
+fn local_branch_present(repo: &Repo, dir: &Path, branch: &str) -> bool {
+    repo.git_result_at(
+        dir,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .status
+    .success()
+}
+
 fn worktree_lock_matches(
     repo: &Repo,
     runner: &Path,
@@ -4097,5 +4111,547 @@ async fn rename_worktree_moves_branch_directory_and_lock_with_collision_suffix()
             .file_name()
             .and_then(|name| name.to_str()),
         Some("fix-login-bug-2")
+    );
+}
+
+#[tokio::test]
+async fn rename_worktree_moves_submodule_worktrees_branches_and_locks() {
+    let repo = super_with_absorbed_submodules("sub-rename-absorbed");
+    let root = root_for("sub-rename-absorbed");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-rename-absorbed";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree with absorbed submodules");
+    let old_branch = wt.branch_name.clone();
+    let old_parent = wt.worktree_path.clone();
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let frontend_main = repo.root.join(SUB_FRONTEND);
+    let backend_head = repo.stdout_at(&backend_main, &["rev-parse", &old_branch]);
+    let frontend_head = repo.stdout_at(&frontend_main, &["rev-parse", &old_branch]);
+    repo.write_at(&old_parent, "top.txt", "parent edit before rename\n");
+    repo.write_at(
+        &old_parent.join(SUB_BACKEND),
+        "a.txt",
+        "sub edit before rename\n",
+    );
+
+    let renamed = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: format!("project-{id}"),
+            workspace_id: id.to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: old_parent.clone(),
+            branch_name: old_branch.clone(),
+            proposed_branch: "fix/submodules".to_owned(),
+        })
+        .await
+        .expect("rename worktree with submodules");
+
+    assert_eq!(renamed.branch_name, "fix/submodules");
+    assert_eq!(
+        renamed
+            .worktree_path
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("fix-submodules")
+    );
+    assert_eq!(
+        renamed.worktree_path.parent(),
+        old_parent.parent(),
+        "the renamed worktree stays in the same repository directory"
+    );
+    assert!(!old_parent.exists(), "old parent worktree path is gone");
+    assert_eq!(
+        repo.stdout_at(&renamed.worktree_path, &["symbolic-ref", "--short", "HEAD"]),
+        "fix/submodules"
+    );
+    assert_eq!(
+        std::fs::read_to_string(renamed.worktree_path.join("top.txt")).expect("parent content"),
+        "parent edit before rename\n",
+        "parent working-tree edits survive the move"
+    );
+    assert!(!local_branch_present(&repo, &repo.root, &old_branch));
+    assert!(local_branch_present(&repo, &repo.root, "fix/submodules"));
+    assert!(!worktree_listed(&repo, &repo.root, &old_parent));
+    assert!(worktree_listed(&repo, &repo.root, &renamed.worktree_path));
+    assert!(worktree_lock_matches(
+        &repo,
+        &repo.root,
+        &renamed.worktree_path,
+        id
+    ));
+
+    for (path, main, head, file, content) in [
+        (
+            SUB_BACKEND,
+            &backend_main,
+            backend_head,
+            "a.txt",
+            "sub edit before rename\n",
+        ),
+        (
+            SUB_FRONTEND,
+            &frontend_main,
+            frontend_head,
+            "b.txt",
+            "base\n",
+        ),
+    ] {
+        let old_sub = old_parent.join(path);
+        let new_sub = renamed.worktree_path.join(path);
+        assert!(!old_sub.exists(), "{path} old worktree path is gone");
+        assert!(
+            new_sub.join(".git").exists(),
+            "{path} moved worktree exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_sub.join(file)).expect("submodule content"),
+            content,
+            "{path} working-tree content survives the move"
+        );
+        assert_eq!(
+            repo.stdout_at(&new_sub, &["symbolic-ref", "--short", "HEAD"]),
+            "fix/submodules",
+            "{path} worktree is on the renamed branch"
+        );
+        assert!(
+            !local_branch_present(&repo, main, &old_branch),
+            "{path} old branch is gone"
+        );
+        assert!(
+            local_branch_present(&repo, main, "fix/submodules"),
+            "{path} new branch exists"
+        );
+        assert_eq!(
+            repo.stdout_at(main, &["rev-parse", "fix/submodules"]),
+            head,
+            "{path} branch rename keeps the branch head"
+        );
+        assert!(
+            !worktree_listed(&repo, main, &old_sub),
+            "{path} old worktree registration is gone"
+        );
+        assert!(
+            worktree_listed(&repo, main, &new_sub),
+            "{path} worktree registration points at the new path"
+        );
+        assert!(
+            worktree_lock_matches(&repo, main, &new_sub, id),
+            "{path} moved worktree is locked for the workspace"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_worktree_suffixes_branches_and_directory_when_only_submodule_collides() {
+    let repo = super_with_absorbed_submodules("sub-rename-collision");
+    let root = root_for("sub-rename-collision");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-rename-collision";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree with absorbed submodules");
+    let old_branch = wt.branch_name.clone();
+    let old_parent = wt.worktree_path.clone();
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let frontend_main = repo.root.join(SUB_FRONTEND);
+    repo.git_at(&backend_main, &["branch", "fix/collide", "develop"]);
+    assert!(!local_branch_present(&repo, &repo.root, "fix/collide"));
+    assert!(!local_branch_present(&repo, &frontend_main, "fix/collide"));
+
+    let renamed = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: format!("project-{id}"),
+            workspace_id: id.to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: old_parent.clone(),
+            branch_name: old_branch.clone(),
+            proposed_branch: "fix/collide".to_owned(),
+        })
+        .await
+        .expect("rename worktree when only a submodule branch collides");
+
+    assert_eq!(renamed.branch_name, "fix/collide-2");
+    assert_eq!(
+        renamed
+            .worktree_path
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("fix-collide-2")
+    );
+    assert!(!old_parent.exists());
+    assert_eq!(
+        repo.stdout_at(&renamed.worktree_path, &["symbolic-ref", "--short", "HEAD"]),
+        "fix/collide-2"
+    );
+    assert!(!local_branch_present(&repo, &repo.root, &old_branch));
+    assert!(local_branch_present(&repo, &repo.root, "fix/collide-2"));
+    assert!(!local_branch_present(&repo, &repo.root, "fix/collide"));
+    assert!(worktree_listed(&repo, &repo.root, &renamed.worktree_path));
+    assert!(worktree_lock_matches(
+        &repo,
+        &repo.root,
+        &renamed.worktree_path,
+        id
+    ));
+
+    assert!(
+        local_branch_present(&repo, &backend_main, "fix/collide"),
+        "the unrelated submodule branch survives"
+    );
+    for (path, main) in [(SUB_BACKEND, &backend_main), (SUB_FRONTEND, &frontend_main)] {
+        let old_sub = old_parent.join(path);
+        let new_sub = renamed.worktree_path.join(path);
+        assert!(!old_sub.exists(), "{path} old worktree path is gone");
+        assert!(
+            new_sub.join(".git").exists(),
+            "{path} moved worktree exists"
+        );
+        assert_eq!(
+            repo.stdout_at(&new_sub, &["symbolic-ref", "--short", "HEAD"]),
+            "fix/collide-2",
+            "{path} worktree takes the shared collision suffix"
+        );
+        assert!(
+            !local_branch_present(&repo, main, &old_branch),
+            "{path} old branch is gone"
+        );
+        assert!(
+            local_branch_present(&repo, main, "fix/collide-2"),
+            "{path} submodule branch takes the shared collision suffix"
+        );
+        assert!(
+            !worktree_listed(&repo, main, &old_sub),
+            "{path} old worktree registration is gone"
+        );
+        assert!(
+            worktree_listed(&repo, main, &new_sub),
+            "{path} worktree registration points at the new path"
+        );
+        assert!(
+            worktree_lock_matches(&repo, main, &new_sub, id),
+            "{path} moved worktree is locked for the workspace"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_worktree_moves_recursive_submodule_worktrees() {
+    let repo = super_with_recursive_submodule("sub-rename-recursive");
+    let root = root_for("sub-rename-recursive");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-rename-recursive";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("main")))
+        .await
+        .expect("create worktree with recursive submodule");
+    let old_branch = wt.branch_name.clone();
+    let old_parent = wt.worktree_path.clone();
+    let top_main = repo.root.join(RECURSIVE_TOP);
+    let nested_main = repo.root.join(RECURSIVE_NESTED);
+    let top_head = repo.stdout_at(&top_main, &["rev-parse", &old_branch]);
+    let nested_head = repo.stdout_at(&nested_main, &["rev-parse", &old_branch]);
+    repo.write_at(
+        &old_parent.join(RECURSIVE_NESTED),
+        "n.txt",
+        "nested edit before rename\n",
+    );
+
+    let renamed = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: format!("project-{id}"),
+            workspace_id: id.to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: old_parent.clone(),
+            branch_name: old_branch.clone(),
+            proposed_branch: "feature/nested-rename".to_owned(),
+        })
+        .await
+        .expect("rename worktree with recursive submodule");
+
+    assert_eq!(renamed.branch_name, "feature/nested-rename");
+    assert_eq!(
+        renamed
+            .worktree_path
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("feature-nested-rename")
+    );
+    assert!(!old_parent.exists(), "old parent worktree path is gone");
+    assert_eq!(
+        repo.stdout_at(&renamed.worktree_path, &["symbolic-ref", "--short", "HEAD"]),
+        "feature/nested-rename"
+    );
+    assert!(!local_branch_present(&repo, &repo.root, &old_branch));
+    assert!(local_branch_present(
+        &repo,
+        &repo.root,
+        "feature/nested-rename"
+    ));
+    assert!(worktree_lock_matches(
+        &repo,
+        &repo.root,
+        &renamed.worktree_path,
+        id
+    ));
+
+    for (path, main, head, file, content) in [
+        (RECURSIVE_TOP, &top_main, top_head, "t.txt", "top\n"),
+        (
+            RECURSIVE_NESTED,
+            &nested_main,
+            nested_head,
+            "n.txt",
+            "nested edit before rename\n",
+        ),
+    ] {
+        let old_sub = old_parent.join(path);
+        let new_sub = renamed.worktree_path.join(path);
+        assert!(!old_sub.exists(), "{path} old worktree path is gone");
+        assert!(
+            new_sub.join(".git").exists(),
+            "{path} moved worktree exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_sub.join(file)).expect("submodule content"),
+            content,
+            "{path} working-tree content survives the move"
+        );
+        assert_eq!(
+            repo.stdout_at(&new_sub, &["symbolic-ref", "--short", "HEAD"]),
+            "feature/nested-rename",
+            "{path} worktree is on the renamed branch"
+        );
+        assert!(
+            !local_branch_present(&repo, main, &old_branch),
+            "{path} old branch is gone"
+        );
+        assert!(
+            local_branch_present(&repo, main, "feature/nested-rename"),
+            "{path} new branch exists"
+        );
+        assert_eq!(
+            repo.stdout_at(main, &["rev-parse", "feature/nested-rename"]),
+            head,
+            "{path} branch rename keeps the branch head"
+        );
+        assert!(
+            !worktree_listed(&repo, main, &old_sub),
+            "{path} old worktree registration is gone"
+        );
+        assert!(
+            worktree_listed(&repo, main, &new_sub),
+            "{path} worktree registration points at the new path"
+        );
+        assert!(
+            worktree_lock_matches(&repo, main, &new_sub, id),
+            "{path} moved worktree is locked for the workspace"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_worktree_refuses_foreign_checkout_at_submodule_path_without_mutation() {
+    let repo = super_with_absorbed_submodules("sub-rename-foreign");
+    let root = root_for("sub-rename-foreign");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-rename-foreign";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree with absorbed submodules");
+    let old_branch = wt.branch_name.clone();
+    let old_parent = wt.worktree_path.clone();
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let frontend_main = repo.root.join(SUB_FRONTEND);
+    let backend_wt = old_parent.join(SUB_BACKEND);
+    let frontend_wt = old_parent.join(SUB_FRONTEND);
+
+    // Replace the linked backend submodule worktree with a populated foreign checkout.
+    let backend_wt_text = backend_wt.to_string_lossy().into_owned();
+    repo.git_at(&backend_main, &["worktree", "unlock", &backend_wt_text]);
+    repo.git_at(&backend_main, &["worktree", "remove", &backend_wt_text]);
+    repo.git_at(
+        &old_parent,
+        &[
+            "clone",
+            "-q",
+            backend_main.to_str().expect("utf8 backend main path"),
+            SUB_BACKEND,
+        ],
+    );
+    repo.git_at(&backend_wt, &["config", "commit.gpgsign", "false"]);
+    repo.write_at(&backend_wt, "a.txt", "foreign branch edit\n");
+    repo.commit_at(&backend_wt, "foreign checkout commit");
+    repo.write_at(&old_parent, "top.txt", "parent edit before refusal\n");
+
+    let error = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: format!("project-{id}"),
+            workspace_id: id.to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: old_parent.clone(),
+            branch_name: old_branch.clone(),
+            proposed_branch: "fix/rename-foreign".to_owned(),
+        })
+        .await
+        .expect_err("foreign checkout at a submodule path blocks rename");
+    assert_eq!(error.code, ErrorCode::WorktreeConflict);
+    assert!(
+        error.message.contains(SUB_BACKEND),
+        "conflict names the submodule path: {}",
+        error.message
+    );
+    assert!(old_parent.exists(), "parent checkout is not moved");
+    assert_eq!(
+        repo.stdout_at(&old_parent, &["symbolic-ref", "--short", "HEAD"]),
+        old_branch,
+        "parent branch is unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(old_parent.join("top.txt")).expect("parent content"),
+        "parent edit before refusal\n"
+    );
+    assert!(local_branch_present(&repo, &repo.root, &old_branch));
+    assert!(!local_branch_present(
+        &repo,
+        &repo.root,
+        "fix/rename-foreign"
+    ));
+    assert!(worktree_listed(&repo, &repo.root, &old_parent));
+    assert!(worktree_lock_matches(&repo, &repo.root, &old_parent, id));
+
+    assert_eq!(
+        std::fs::read_to_string(backend_wt.join("a.txt")).expect("foreign checkout content"),
+        "foreign branch edit\n",
+        "the foreign checkout is left untouched"
+    );
+    assert!(
+        frontend_wt.join(".git").exists(),
+        "the linked frontend submodule worktree was not staged or moved"
+    );
+    assert!(worktree_listed(&repo, &frontend_main, &frontend_wt));
+    assert!(worktree_lock_matches(
+        &repo,
+        &frontend_main,
+        &frontend_wt,
+        id
+    ));
+    assert!(local_branch_present(&repo, &frontend_main, &old_branch));
+    assert!(!local_branch_present(
+        &repo,
+        &frontend_main,
+        "fix/rename-foreign"
+    ));
+
+    let entries: Vec<String> = std::fs::read_dir(old_parent.parent().expect("worktree parent"))
+        .expect("list worktree root")
+        .map(|entry| {
+            entry
+                .expect("worktree root entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            old_parent
+                .file_name()
+                .expect("worktree directory name")
+                .to_string_lossy()
+                .into_owned()
+        ],
+        "no renamed worktree or staging directory is left behind"
+    );
+}
+
+#[tokio::test]
+async fn rename_worktree_skips_missing_and_empty_submodule_paths() {
+    let repo = super_with_absorbed_submodules("sub-rename-missing");
+    let root = root_for("sub-rename-missing");
+    let ws = git_workspace(&root);
+    let id = "ws-sub-rename-missing";
+    let wt = ws
+        .create_worktree(request_on(&repo, id, Some("develop")))
+        .await
+        .expect("create worktree with absorbed submodules");
+    let old_branch = wt.branch_name.clone();
+    let old_parent = wt.worktree_path.clone();
+    let backend_main = repo.root.join(SUB_BACKEND);
+    let frontend_main = repo.root.join(SUB_FRONTEND);
+    let backend_wt = old_parent.join(SUB_BACKEND);
+    let frontend_wt = old_parent.join(SUB_FRONTEND);
+
+    // Leave the backend path missing and the frontend path an empty placeholder directory.
+    let backend_wt_text = backend_wt.to_string_lossy().into_owned();
+    repo.git_at(&backend_main, &["worktree", "unlock", &backend_wt_text]);
+    repo.git_at(&backend_main, &["worktree", "remove", &backend_wt_text]);
+    let frontend_wt_text = frontend_wt.to_string_lossy().into_owned();
+    repo.git_at(&frontend_main, &["worktree", "unlock", &frontend_wt_text]);
+    repo.git_at(&frontend_main, &["worktree", "remove", &frontend_wt_text]);
+    std::fs::create_dir_all(&frontend_wt).expect("create empty placeholder directory");
+
+    let renamed = ws
+        .rename_worktree(braid_core::ports::WorktreeRenameRequest {
+            project_id: format!("project-{id}"),
+            workspace_id: id.to_owned(),
+            repository_root: repo.root.clone(),
+            worktree_path: old_parent.clone(),
+            branch_name: old_branch.clone(),
+            proposed_branch: "fix/rename-skip".to_owned(),
+        })
+        .await
+        .expect("rename skips missing and empty submodule paths");
+
+    assert_eq!(renamed.branch_name, "fix/rename-skip");
+    assert!(!old_parent.exists(), "old parent worktree path is gone");
+    assert_eq!(
+        repo.stdout_at(&renamed.worktree_path, &["symbolic-ref", "--short", "HEAD"]),
+        "fix/rename-skip"
+    );
+    assert!(!local_branch_present(&repo, &repo.root, &old_branch));
+    assert!(local_branch_present(&repo, &repo.root, "fix/rename-skip"));
+    assert!(worktree_listed(&repo, &repo.root, &renamed.worktree_path));
+    assert!(worktree_lock_matches(
+        &repo,
+        &repo.root,
+        &renamed.worktree_path,
+        id
+    ));
+    assert!(!renamed.worktree_path.join(SUB_BACKEND).exists());
+    assert!(
+        !renamed
+            .worktree_path
+            .join(SUB_FRONTEND)
+            .join(".git")
+            .exists(),
+        "empty placeholder is not promoted into a submodule worktree"
+    );
+    let entries: Vec<String> = std::fs::read_dir(old_parent.parent().expect("worktree parent"))
+        .expect("list worktree root")
+        .map(|entry| {
+            entry
+                .expect("worktree root entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            renamed
+                .worktree_path
+                .file_name()
+                .expect("worktree directory name")
+                .to_string_lossy()
+                .into_owned()
+        ],
+        "no staging directory is left behind after success"
     );
 }

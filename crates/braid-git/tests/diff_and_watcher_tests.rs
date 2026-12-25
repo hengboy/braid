@@ -749,3 +749,406 @@ async fn watcher_attach_to_an_existing_tree_emits_nothing() {
     repo.write_at(&repo.root, "src/new.txt", "new\n");
     expect_change(&mut rx, "ws-attach").await;
 }
+
+const SUB_PATH: &str = "deps/sub";
+const RECURSIVE_TOP: &str = "backend/isp-top";
+const RECURSIVE_NESTED: &str = "backend/isp-top/deep/nested";
+
+/// Superproject with one initialized absorbed submodule whose base holds four files.
+fn super_with_submodule(tag: &str) -> Repo {
+    let superproject = Repo::init(tag);
+    superproject.write_at(&superproject.root, "top.txt", "base\n");
+    superproject.commit("base");
+    let origin = Repo::init(&format!("{tag}-origin"));
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        origin.write_at(&origin.root, name, &format!("base {name}\n"));
+    }
+    origin.commit("base");
+    superproject.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        origin.root.to_str().expect("utf8 origin path"),
+        SUB_PATH,
+    ]);
+    superproject.git_at(
+        &superproject.root.join(SUB_PATH),
+        &["config", "commit.gpgsign", "false"],
+    );
+    superproject.commit("add submodule");
+    superproject
+}
+
+/// Superproject whose submodule itself contains an initialized nested submodule.
+fn super_with_recursive_submodule(tag: &str) -> Repo {
+    let nested_origin = Repo::init(&format!("{tag}-nested-origin"));
+    nested_origin.write_at(&nested_origin.root, "n.txt", "nested\n");
+    nested_origin.commit("nested base");
+    let top_origin = Repo::init(&format!("{tag}-top-origin"));
+    top_origin.write_at(&top_origin.root, "t.txt", "top\n");
+    top_origin.commit("top base");
+    top_origin.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        nested_origin
+            .root
+            .to_str()
+            .expect("utf8 nested origin path"),
+        "deep/nested",
+    ]);
+    top_origin.git_at(
+        &top_origin.root.join("deep/nested"),
+        &["config", "commit.gpgsign", "false"],
+    );
+    top_origin.commit("add nested");
+    let superproject = Repo::init(tag);
+    superproject.write_at(&superproject.root, "top.txt", "base\n");
+    superproject.commit("base");
+    superproject.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        top_origin.root.to_str().expect("utf8 top origin path"),
+        RECURSIVE_TOP,
+    ]);
+    superproject.git_at(
+        &superproject.root.join(RECURSIVE_TOP),
+        &["config", "commit.gpgsign", "false"],
+    );
+    superproject.commit("add top");
+    superproject.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+    ]);
+    superproject
+}
+
+#[tokio::test]
+async fn live_diff_aggregates_submodule_changes_and_skips_parent_gitlink() {
+    let repo = super_with_submodule("sub-aggregate");
+    let wt = checkout(&repo, "ws-sub-aggregate", "aggregate").await;
+    let sub_wt = wt.join(SUB_PATH);
+
+    // Committed submodule work ahead of the parent HEAD gitlink.
+    repo.write_at(&sub_wt, "a.txt", "one\ntwo\n");
+    repo.git_at(&sub_wt, &["add", "-A"]);
+    repo.git_at(&sub_wt, &["commit", "-q", "-m", "advance submodule"]);
+    // Uncommitted tracked change.
+    repo.write_at(&sub_wt, "b.txt", "changed\n");
+    // Untracked submodule file.
+    repo.write_at(&sub_wt, "new.txt", "alpha\nbeta\ngamma\n");
+    // Root file still reported alongside submodule files.
+    repo.write_at(&wt, "top.txt", "root change\n");
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("aggregated diff");
+
+    let paths: Vec<&str> = page.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "deps/sub/a.txt",
+            "deps/sub/b.txt",
+            "deps/sub/new.txt",
+            "top.txt",
+        ]
+    );
+    assert!(
+        !paths.contains(&SUB_PATH),
+        "recursed submodule gitlink entry is not double-counted"
+    );
+    let by_path = |path: &str| {
+        page.files
+            .iter()
+            .find(|file| file.path == path)
+            .expect("file present")
+    };
+    let committed = by_path("deps/sub/a.txt");
+    assert_eq!((committed.additions, committed.deletions), (2, 1));
+    let tracked = by_path("deps/sub/b.txt");
+    assert_eq!((tracked.additions, tracked.deletions), (1, 1));
+    let untracked = by_path("deps/sub/new.txt");
+    assert_eq!((untracked.additions, untracked.deletions), (3, 0));
+    assert_eq!(page.total_files, Some(4));
+    assert_eq!(page.total_additions, Some(7));
+    assert_eq!(page.total_deletions, Some(3));
+}
+
+#[tokio::test]
+async fn live_diff_renders_prefixed_submodule_patches() {
+    let repo = super_with_submodule("sub-patch");
+    let wt = checkout(&repo, "ws-sub-patch", "patch").await;
+    let sub_wt = wt.join(SUB_PATH);
+    repo.write_at(&sub_wt, "a.txt", "changed line\n");
+    repo.write_at(&sub_wt, "new.txt", "fresh\nfile\n");
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("diff with patches");
+
+    assert_eq!(page.patches.len(), page.files.len());
+    let tracked = page
+        .patches
+        .iter()
+        .find(|patch| patch.path == "deps/sub/a.txt")
+        .expect("tracked submodule patch");
+    assert!(
+        tracked
+            .patch
+            .contains("diff --git a/deps/sub/a.txt b/deps/sub/a.txt"),
+        "tracked patch uses the prefixed display path: {}",
+        tracked.patch
+    );
+    assert!(tracked.patch.contains("-base a.txt"));
+    assert!(tracked.patch.contains("+changed line"));
+
+    let untracked = page
+        .patches
+        .iter()
+        .find(|patch| patch.path == "deps/sub/new.txt")
+        .expect("untracked submodule patch");
+    assert!(
+        untracked
+            .patch
+            .contains("diff --git a/deps/sub/new.txt b/deps/sub/new.txt"),
+        "untracked patch uses the prefixed display path: {}",
+        untracked.patch
+    );
+    assert!(untracked.patch.contains("+fresh"));
+    assert!(untracked.patch.contains("+file"));
+}
+
+#[tokio::test]
+async fn live_diff_paginates_and_filters_aggregated_submodule_files() {
+    let repo = super_with_submodule("sub-page");
+    let wt = checkout(&repo, "ws-sub-page", "page").await;
+    let sub_wt = wt.join(SUB_PATH);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        repo.write_at(&sub_wt, name, "changed\n");
+    }
+    repo.write_at(&sub_wt, "new.txt", "fresh\n");
+    let service = GitDiffService::new();
+
+    let mut first_request = diff_request(&repo.root, Some(&wt), Some(2), 0);
+    first_request.include_patches = false;
+    let first = service.diff(first_request).await.expect("first page");
+    assert_eq!(
+        first
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deps/sub/a.txt", "deps/sub/b.txt"]
+    );
+    assert!(
+        first.patches.is_empty(),
+        "include_patches=false skips submodule patches"
+    );
+    assert_eq!(first.total_files, Some(4));
+    assert_eq!(first.total_additions, Some(4));
+    assert_eq!(first.total_deletions, Some(3));
+    assert!(first.has_more);
+    assert_eq!(first.next_cursor.as_deref(), Some("2"));
+
+    let mut second_request = diff_request(&repo.root, Some(&wt), Some(2), 2);
+    second_request.include_patches = false;
+    let second = service.diff(second_request).await.expect("second page");
+    assert_eq!(
+        second
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deps/sub/c.txt", "deps/sub/new.txt"]
+    );
+    assert!(!second.has_more);
+    assert!(second.next_cursor.is_none());
+    assert_eq!(second.total_files, Some(4));
+    assert_eq!(second.total_additions, Some(4));
+    assert_eq!(second.total_deletions, Some(3));
+
+    let mut filtered_request = diff_request(&repo.root, Some(&wt), None, 0);
+    filtered_request.file_path = Some("deps/sub/b.txt".to_owned());
+    let filtered = service.diff(filtered_request).await.expect("filtered diff");
+    assert_eq!(
+        filtered
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deps/sub/b.txt"]
+    );
+    assert_eq!(filtered.files[0].additions, 1);
+    assert_eq!(filtered.files[0].deletions, 1);
+    assert_eq!(filtered.patches.len(), 1);
+    assert!(
+        filtered.patches[0]
+            .patch
+            .contains("diff --git a/deps/sub/b.txt b/deps/sub/b.txt")
+    );
+}
+
+#[tokio::test]
+async fn live_diff_keeps_parent_entry_for_missing_submodule_worktree() {
+    let repo = super_with_submodule("sub-missing");
+    let wt = checkout(&repo, "ws-sub-missing", "missing").await;
+    let sub_wt = wt.join(SUB_PATH);
+    repo.write_at(&sub_wt, "a.txt", "advanced\n");
+    repo.git_at(&sub_wt, &["add", "-A"]);
+    repo.git_at(&sub_wt, &["commit", "-q", "-m", "advance submodule"]);
+    std::fs::remove_dir_all(&sub_wt).expect("remove submodule worktree dir");
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("diff with missing submodule worktree");
+    let paths: Vec<&str> = page.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec![SUB_PATH], "parent gitlink entry remains");
+    assert_eq!(page.patches.len(), 1);
+    assert_eq!(page.patches[0].path, SUB_PATH);
+    assert!(
+        !paths
+            .iter()
+            .any(|path| path.starts_with(&format!("{SUB_PATH}/"))),
+        "missing submodule worktree is not expanded"
+    );
+}
+
+#[tokio::test]
+async fn live_diff_keeps_parent_entry_for_foreign_submodule_checkout() {
+    let repo = super_with_submodule("sub-foreign");
+    let wt = checkout(&repo, "ws-sub-foreign", "foreign").await;
+    let sub_wt = wt.join(SUB_PATH);
+    std::fs::remove_dir_all(&sub_wt).expect("remove linked submodule worktree");
+    repo.git_at(
+        &wt,
+        &[
+            "clone",
+            "-q",
+            repo.root.join(SUB_PATH).to_str().expect("utf8 sub path"),
+            SUB_PATH,
+        ],
+    );
+    repo.git_at(&sub_wt, &["config", "commit.gpgsign", "false"]);
+    repo.write_at(&sub_wt, "a.txt", "foreign change\n");
+    repo.git_at(&sub_wt, &["add", "-A"]);
+    repo.git_at(&sub_wt, &["commit", "-q", "-m", "foreign commit"]);
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("diff with foreign submodule checkout");
+    let paths: Vec<&str> = page.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec![SUB_PATH], "parent gitlink entry remains");
+    assert!(
+        !paths.iter().any(|path| path.starts_with("deps/sub/")),
+        "foreign checkout is not expanded"
+    );
+}
+
+#[tokio::test]
+async fn live_diff_recurses_nested_submodules_with_full_display_paths() {
+    let repo = super_with_recursive_submodule("sub-recursive");
+    let wt = checkout(&repo, "ws-sub-recursive", "recursive").await;
+    let nested_wt = wt.join(RECURSIVE_NESTED);
+    repo.write_at(&nested_wt, "n.txt", "nested change\n");
+    repo.git_at(&nested_wt, &["add", "-A"]);
+    repo.git_at(&nested_wt, &["commit", "-q", "-m", "advance nested"]);
+
+    let page = GitDiffService::new()
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("nested diff");
+    let paths: Vec<&str> = page.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["backend/isp-top/deep/nested/n.txt"]);
+    assert_eq!(page.total_files, Some(1));
+    assert_eq!(page.total_additions, Some(1));
+    assert_eq!(page.total_deletions, Some(1));
+    assert_eq!(page.patches.len(), 1);
+    assert!(
+        page.patches[0].patch.contains(
+            "diff --git a/backend/isp-top/deep/nested/n.txt b/backend/isp-top/deep/nested/n.txt"
+        ),
+        "nested patch uses the full display path: {}",
+        page.patches[0].patch
+    );
+}
+
+#[tokio::test]
+async fn live_diff_rejects_a_merge_in_progress_in_a_submodule_and_recovers_after_abort() {
+    let repo = super_with_submodule("sub-merge-progress");
+    let wt = checkout(&repo, "ws-sub-merge-progress", "merge").await;
+    let sub_wt = wt.join(SUB_PATH);
+    let git_text = |args: &[&str]| {
+        String::from_utf8(repo.git_at(&sub_wt, args).stdout)
+            .expect("utf8 git output")
+            .trim()
+            .to_owned()
+    };
+    let base_branch = git_text(&["symbolic-ref", "--short", "HEAD"]);
+
+    repo.git_at(&sub_wt, &["checkout", "-q", "-b", "feature"]);
+    repo.write_at(&sub_wt, "a.txt", "feature sub line\n");
+    repo.git_at(&sub_wt, &["add", "-A"]);
+    repo.git_at(&sub_wt, &["commit", "-q", "-m", "feature sub change"]);
+
+    repo.git_at(&sub_wt, &["checkout", "-q", &base_branch]);
+    repo.write_at(&sub_wt, "a.txt", "base sub line\n");
+    repo.git_at(&sub_wt, &["add", "-A"]);
+    repo.git_at(&sub_wt, &["commit", "-q", "-m", "base sub change"]);
+
+    // Leave the conflicting merge paused before its commit inside the linked submodule worktree.
+    let merge = repo.git_result_at(&sub_wt, &["merge", "--no-commit", "--no-ff", "feature"]);
+    assert!(
+        !merge.status.success(),
+        "fixture merge should conflict: {}",
+        String::from_utf8_lossy(&merge.stderr)
+    );
+    let git_dir = git_text(&["rev-parse", "--path-format=absolute", "--git-dir"]);
+    assert!(
+        Path::new(&git_dir).join("MERGE_HEAD").exists(),
+        "submodule merge is paused before committing"
+    );
+
+    let service = GitDiffService::new();
+    let mut request = diff_request(&repo.root, Some(&wt), None, 0);
+    request.include_patches = false;
+    let result = service.diff(request).await;
+    assert_diff_error(result, ErrorCode::InvalidState);
+
+    repo.git_at(&sub_wt, &["merge", "--abort"]);
+    let page = service
+        .diff(diff_request(&repo.root, Some(&wt), None, 0))
+        .await
+        .expect("live diff after submodule merge abort");
+    let paths: Vec<&str> = page.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["deps/sub/a.txt"]);
+    assert_eq!(page.total_files, Some(1));
+    assert_eq!(page.total_additions, Some(1));
+    assert_eq!(page.total_deletions, Some(1));
+    assert_eq!(page.patches.len(), 1);
+    let patch = &page.patches[0].patch;
+    assert!(patch.contains("diff --git a/deps/sub/a.txt b/deps/sub/a.txt"));
+    assert!(patch.contains("-base a.txt"));
+    assert!(patch.contains("+base sub line"));
+    assert!(!patch.contains("<<<<<<<") && !patch.contains(">>>>>>>"));
+    let content = std::fs::read_to_string(sub_wt.join("a.txt")).expect("read submodule file");
+    assert!(
+        !content.contains("<<<<<<<") && !content.contains(">>>>>>>"),
+        "no conflict markers remain after abort: {content}"
+    );
+}

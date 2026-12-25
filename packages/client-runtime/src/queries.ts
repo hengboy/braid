@@ -202,6 +202,13 @@ export const workspaceKeys = {
     descriptor([hostId, "workspace", "list", projectId], async () =>
       requireClient(client).listWorkspaces(projectId),
     ),
+  /** Sidebar-wide workspace read across a set of project ids. */
+  sidebar: (hostId: HostId, projectIdsKey: string): BraidQueryKey => [
+    hostId,
+    "workspace",
+    "sidebar",
+    projectIdsKey,
+  ],
 };
 
 /** Local branch list queries of one project on one host. */

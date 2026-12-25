@@ -1,4 +1,9 @@
-import { NO_PROJECT_ID, projectKeys, threadKeys } from "@braid/client-runtime";
+import {
+  NO_PROJECT_ID,
+  projectKeys,
+  threadKeys,
+  workspaceKeys,
+} from "@braid/client-runtime";
 import type {
   EventEnvelope,
   Project,
@@ -287,7 +292,7 @@ export function useSidebarWorkspaces(input: {
     [sidebarWorkspaceProjectIds],
   );
   const sidebarWorkspacesQuery = useQuery({
-    queryKey: [client.hostId, "workspaces", "sidebar", projectIdsKey],
+    queryKey: workspaceKeys.sidebar(client.hostId, projectIdsKey),
     queryFn: async () => {
       if (!client.http.listWorkspaces) {
         return [] as Workspace[];
