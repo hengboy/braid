@@ -8,6 +8,9 @@ import { type Translate, translate } from "../lib/i18n";
  */
 export const UNDO_NOTICE_MS = 8_000;
 
+/** Lifetime of the archive notice's confirmation card after an inverse lands. */
+export const ARCHIVE_CONFIRM_MS = 2_200;
+
 export type ArrangementMethod =
   | "thread_pin"
   | "thread_unpin"
@@ -30,6 +33,31 @@ export type UndoNotice = {
   summary: string;
   commands: UndoCommand[];
   expiresAt: number;
+};
+
+/** One accepted archive row shown in the stacked archive notice. */
+export type ArchiveNoticeItem = {
+  threadId: string;
+  title: string;
+  projectName: string;
+};
+
+/**
+ * Thread-archive notice state. Accepted items undo individually or as a set,
+ * pending entries are archive commands still awaiting the host, and the
+ * confirmation card is only shown after an inverse command was accepted.
+ */
+export type ArchiveNotice = {
+  /** Accepted archived items, newest first, undoable. */
+  items: ArchiveNoticeItem[];
+  /** Archive commands still awaiting the host. */
+  pending: ArchiveNoticeItem[];
+  /** Active undo deadline; null when only pending or confirmation remains. */
+  expiresAt: number | null;
+  expanded: boolean;
+  /** Inverse commands in flight: all, one thread id, or none. */
+  undoing: "all" | string[] | null;
+  confirmation: { items: ArchiveNoticeItem[]; expiresAt: number } | null;
 };
 
 type Inverse = {

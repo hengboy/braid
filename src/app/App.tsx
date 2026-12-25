@@ -153,6 +153,7 @@ import {
   type AttentionTarget as NotificationTarget,
 } from "../features/notifications";
 import { PairDialog } from "../features/pairing/PairDialog";
+import { ArchiveNoticeStack } from "../features/projects/ArchiveNoticeStack";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectPickerDialog } from "../features/projects/ProjectPickerDialog";
 import { ProjectSidebar } from "../features/projects/ProjectSidebar";
@@ -3409,6 +3410,11 @@ function AppContent({
   const {
     undoNotice,
     undoArrangement,
+    archiveNotice,
+    undoArchiveAll,
+    undoArchiveItem,
+    toggleArchiveNoticeExpanded,
+    collapseArchiveNotice,
     pinThread,
     unpinThread,
     archiveThread,
@@ -4577,7 +4583,7 @@ function AppContent({
   const sidebarBody = (
     <aside
       aria-label={t("Projects")}
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"
+      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-surface"
     >
       <div className="flex items-center justify-end border-b border-border px-3 py-1 min-[901px]:hidden">
         <Button
@@ -4785,6 +4791,17 @@ function AppContent({
           />
         </ThreadErrorHintsProvider>
       </div>
+      {archiveNotice ? (
+        <div className="pointer-events-none absolute inset-x-2.5 bottom-[50px] z-40">
+          <ArchiveNoticeStack
+            notice={archiveNotice}
+            onUndoAll={undoArchiveAll}
+            onUndoItem={undoArchiveItem}
+            onToggleExpanded={toggleArchiveNoticeExpanded}
+            onCollapse={collapseArchiveNotice}
+          />
+        </div>
+      ) : null}
       <SidebarFooter
         capabilities={descriptor?.capabilities}
         activeTool={toolPage}

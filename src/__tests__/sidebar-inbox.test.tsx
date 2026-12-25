@@ -1480,6 +1480,44 @@ describe("project groups, sections and row interactions", () => {
     return section(name).contains(card(id));
   }
 
+  function archiveNotice(root: HTMLElement): HTMLElement | null {
+    return root.querySelector<HTMLElement>("[data-archive-notice]");
+  }
+
+  async function waitForArchiveNotice(root: HTMLElement): Promise<HTMLElement> {
+    await waitFor(() => {
+      expect(archiveNotice(root)).not.toBeNull();
+    });
+    return archiveNotice(root) as HTMLElement;
+  }
+
+  function archiveNoticeRows(notice: HTMLElement): HTMLElement[] {
+    return [...notice.querySelectorAll<HTMLElement>("[data-archive-row]")];
+  }
+
+  function ghostLayers(notice: HTMLElement): Element[] {
+    return [...notice.children].filter(
+      (child) =>
+        child.tagName === "DIV" && child.getAttribute("aria-hidden") === "true",
+    );
+  }
+
+  async function archiveRow(
+    user: ReturnType<typeof userEvent.setup>,
+    client: FakeClient,
+    id: string,
+  ): Promise<void> {
+    const row = card(id);
+    fireEvent.mouseEnter(row);
+    const before = dispatched(client, "thread_archive").length;
+    await user.click(
+      within(row).getByRole("button", { name: "Archive thread" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(before + 1),
+    );
+  }
+
   function transferred(ids: string[]): DataTransfer {
     return {
       setData: vi.fn(),
@@ -4055,7 +4093,162 @@ describe("project groups, sections and row interactions", () => {
     await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
   });
 
-  it("undoes an archived thread with Mod+Z and clears the notice", async () => {
+  it("keeps an active pin notice when a later archive is rejected", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a" }),
+      arranged({ thread_id: "other", project_id: "proj-a" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("other")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(1),
+    );
+    const pinned = await within(root).findByRole("status");
+    expect(pinned).toHaveTextContent(/pinned 1 thread/i);
+    expect(archiveNotice(root)).toBeNull();
+
+    client.submit.mockImplementationOnce(async () => {
+      throw new Error("archive denied");
+    });
+    await archiveRow(user, client, "other");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "archive denied",
+    );
+    await waitFor(() => {
+      const status = within(root).queryByRole("status");
+      expect(status).not.toBeNull();
+      expect(status).toHaveTextContent("Pinned 1 thread");
+    });
+    expect(archiveNotice(root)).toBeNull();
+    expect(within(root).getAllByRole("status")).toHaveLength(1);
+    expect(within(root).queryByText(/archiving/i)).toBeNull();
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="other"]',
+      ),
+    ).not.toBeNull();
+
+    const restored = within(root).getByRole("status");
+    await user.click(within(restored).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unpin")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_unpin")[0]).toEqual(
+      expect.objectContaining({ thread_id: "row" }),
+    );
+    await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
+  });
+
+  it("replaces an active pin notice only after an archive is accepted", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a" }),
+      arranged({ thread_id: "other", project_id: "proj-a" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("other")).not.toBeNull());
+
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(1),
+    );
+    expect(await within(root).findByRole("status")).toHaveTextContent(
+      /pinned 1 thread/i,
+    );
+
+    await archiveRow(user, client, "other");
+    const archive = await waitForArchiveNotice(root);
+    await waitFor(() => expect(archive).toHaveTextContent("Archived 1 thread"));
+    await waitFor(() => {
+      const statuses = within(root).getAllByRole("status");
+      expect(statuses).toHaveLength(1);
+      expect(statuses[0]).toBe(archiveNotice(root));
+      expect(within(root).queryByText(/Pinned 1 thread/i)).toBeNull();
+    });
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="other"]',
+      ),
+    ).toBeNull();
+
+    await user.click(within(archive).getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_unarchive")[0]).toEqual(
+      expect.objectContaining({ thread_id: "other" }),
+    );
+    expect(dispatched(client, "thread_unpin")).toHaveLength(0);
+    await waitFor(() => {
+      const confirmation = archiveNotice(root);
+      expect(confirmation).not.toBeNull();
+      expect(confirmation).toHaveTextContent("Archive undone");
+      expect(confirmation).toHaveTextContent(/other/i);
+    });
+    await waitFor(() =>
+      expect(
+        listScroller().querySelector(
+          '#sidebar-threads-list [data-thread-id="other"]',
+        ),
+      ).not.toBeNull(),
+    );
+  });
+
+  it("replaces an active archive notice when a later pin is accepted", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a" }),
+      arranged({ thread_id: "other", project_id: "proj-a" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("other")).not.toBeNull());
+
+    await archiveRow(user, client, "row");
+    const archive = await waitForArchiveNotice(root);
+    await waitFor(() => expect(archive).toHaveTextContent("Archived 1 thread"));
+
+    fireEvent.mouseEnter(card("other"));
+    await user.click(
+      within(card("other")).getByRole("button", { name: "Thread actions" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Pin" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_pin")).toHaveLength(1),
+    );
+    await waitFor(() => {
+      expect(archiveNotice(root)).toBeNull();
+      const status = within(root).queryByRole("status");
+      expect(status).not.toBeNull();
+      expect(status).toHaveTextContent("Pinned 1 thread");
+    });
+    expect(within(root).getAllByRole("status")).toHaveLength(1);
+  });
+
+  it("undoes an archived thread with Mod+Z and shows the confirmation", async () => {
     const user = userEvent.setup();
     const client = projectionClient(createFakeClient().client);
     client.store.setHostDescriptor(HOST_ID, descriptor());
@@ -4087,7 +4280,9 @@ describe("project groups, sections and row interactions", () => {
         '#sidebar-threads-list [data-thread-id="row"]',
       ),
     ).not.toBeNull();
-    await waitFor(() => expect(within(root).queryByRole("status")).toBeNull());
+    const confirmation = await within(root).findByRole("status");
+    expect(confirmation).toHaveTextContent(/archive undone/i);
+    expect(confirmation).toHaveTextContent(/row/i);
   });
 
   it("does not undo anything from an expired notice", async () => {
@@ -4154,7 +4349,533 @@ describe("project groups, sections and row interactions", () => {
       /thread is gone/i,
     );
     expect(dispatched(client, "thread_unarchive")).toHaveLength(1);
+    await waitFor(() => {
+      const activeNotice = archiveNotice(root);
+      expect(activeNotice).not.toBeNull();
+      expect(activeNotice).toHaveTextContent("Archived 1 thread");
+      expect(
+        within(activeNotice as HTMLElement).getByRole("button", {
+          name: "Undo",
+        }),
+      ).toBeEnabled();
+    });
     expect(within(root).queryByText(/unarchived/i)).toBeNull();
+    expect(within(root).queryByText(/archive undone/i)).toBeNull();
+  });
+
+  it("shows the stacked archive notice with expand, collapse and Escape", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a", title: "Row one" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    await archiveRow(user, client, "row");
+
+    let notice = await waitForArchiveNotice(root);
+    expect(notice).toHaveAttribute("role", "status");
+    expect(notice).toHaveTextContent("Archived 1 thread");
+    const collapsedProgress = notice.querySelector<HTMLElement>(
+      "[data-archive-progress]",
+    );
+    expect(collapsedProgress).not.toBeNull();
+    expect(collapsedProgress?.style.width).toMatch(/%$/);
+    expect(ghostLayers(notice)).toHaveLength(2);
+    expect(
+      within(notice).queryByRole("button", { name: "Undo all" }),
+    ).toBeNull();
+    expect(
+      within(notice).getByRole("button", { name: "Undo" }),
+    ).toBeInTheDocument();
+    expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(0);
+
+    await user.click(
+      within(notice).getByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(
+        within(notice).queryByRole("button", { name: "Undo all" }),
+      ).not.toBeNull();
+    });
+    expect(
+      within(notice).getByRole("button", { name: "Collapse archived list" }),
+    ).toBeInTheDocument();
+    expect(within(notice).queryByText(/Undo within/i)).toBeNull();
+    const rows = archiveNoticeRows(notice);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveAttribute("data-archive-row", "row");
+    expect(within(rows[0]).getByText("Row one")).toBeInTheDocument();
+    expect(
+      within(rows[0]).getByRole("button", {
+        name: "Undo archive of “Row one”",
+      }),
+    ).toBeInTheDocument();
+    expect(within(rows[0]).getAllByRole("button")).toHaveLength(1);
+    expect(rows[0]).not.toHaveTextContent(/Alpha|8s|Undo within/i);
+    const expandedProgress = notice.querySelector<HTMLElement>(
+      "[data-archive-progress]",
+    );
+    expect(expandedProgress).not.toBeNull();
+    expect(expandedProgress?.style.width).toMatch(/%$/);
+    expect(notice.querySelectorAll("[data-archive-progress]")).toHaveLength(1);
+    expect(within(notice).queryByText(/list shows about 3 rows/i)).toBeNull();
+    expect(within(notice).queryByText(/Scroll to see all/i)).toBeNull();
+
+    await user.click(
+      within(notice).getByRole("button", { name: "Collapse archived list" }),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(
+        within(notice).queryByRole("button", {
+          name: "Click to expand archived list",
+        }),
+      ).not.toBeNull();
+    });
+    expect(
+      within(notice).queryByRole("button", { name: "Undo all" }),
+    ).toBeNull();
+    expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(0);
+    expect(
+      within(notice).getByRole("button", { name: "Undo" }),
+    ).toBeInTheDocument();
+    expect(ghostLayers(notice)).toHaveLength(2);
+
+    await user.click(
+      within(notice).getByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(archiveNotice(root) as HTMLElement).queryByRole("button", {
+          name: "Undo all",
+        }),
+      ).not.toBeNull(),
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(
+        within(notice).queryByRole("button", {
+          name: "Click to expand archived list",
+        }),
+      ).not.toBeNull();
+    });
+    expect(
+      within(notice).queryByRole("button", { name: "Undo all" }),
+    ).toBeNull();
+  });
+
+  it("caps the expanded list, undoes a single row and undoes all with a confirmation", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(
+      client,
+      [1, 2, 3, 4, 5].map((index) =>
+        arranged({
+          thread_id: `t${index}`,
+          project_id: "proj-a",
+          title: `Thread ${index}`,
+        }),
+      ),
+    );
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("t5")).not.toBeNull());
+
+    for (const id of ["t1", "t2", "t3", "t4", "t5"]) {
+      await archiveRow(user, client, id);
+    }
+    let notice = await waitForArchiveNotice(root);
+    await waitFor(() => expect(notice).toHaveTextContent("Archived 5 threads"));
+    expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(0);
+
+    await user.click(
+      within(notice).getByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(5);
+    });
+    const list = notice.querySelector<HTMLElement>("[data-archive-list]");
+    expect(list).not.toBeNull();
+    expect(list).toHaveClass("max-h-[138px]");
+    expect(list).toHaveClass("overflow-y-auto");
+    expect(
+      within(notice).getByText("5 archived · list shows about 3 rows"),
+    ).toBeInTheDocument();
+    expect(within(notice).getByText("Scroll to see all")).toBeInTheDocument();
+    const itemRows = archiveNoticeRows(notice);
+    expect(itemRows.map((row) => row.getAttribute("data-archive-row"))).toEqual(
+      expect.arrayContaining(["t1", "t2", "t3", "t4", "t5"]),
+    );
+    for (const row of itemRows) {
+      const id = row.getAttribute("data-archive-row") as string;
+      const title = `Thread ${id.slice(1)}`;
+      expect(within(row).getByText(title)).toBeInTheDocument();
+      expect(within(row).getAllByRole("button")).toHaveLength(1);
+      expect(
+        within(row).getByRole("button", {
+          name: `Undo archive of “${title}”`,
+        }),
+      ).toBeInTheDocument();
+      expect(row).not.toHaveTextContent(/Alpha|8s|Undo within/i);
+    }
+
+    const thirdRow = notice.querySelector<HTMLElement>(
+      '[data-archive-row="t3"]',
+    );
+    expect(thirdRow).not.toBeNull();
+    await user.click(
+      within(thirdRow as HTMLElement).getByRole("button", {
+        name: "Undo archive of “Thread 3”",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        dispatched(client, "thread_unarchive").map(
+          (command) => command.thread_id,
+        ),
+      ).toEqual(["t3"]),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(notice.querySelector('[data-archive-row="t3"]')).toBeNull();
+    });
+    expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(4);
+    expect(
+      within(notice).getByRole("button", { name: "Undo all" }),
+    ).toBeInTheDocument();
+    expect(
+      within(notice).getByRole("button", { name: "Collapse archived list" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        listScroller().querySelector(
+          '#sidebar-threads-list [data-thread-id="t3"]',
+        ),
+      ).not.toBeNull(),
+    );
+
+    await user.click(within(notice).getByRole("button", { name: "Undo all" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(5),
+    );
+    expect(
+      dispatched(client, "thread_unarchive").map(
+        (command) => command.thread_id,
+      ),
+    ).toEqual(expect.arrayContaining(["t1", "t2", "t3", "t4", "t5"]));
+    await waitFor(() => {
+      const confirmation = archiveNotice(root);
+      expect(confirmation).not.toBeNull();
+      expect(confirmation).toHaveTextContent("Archive undone");
+      expect(confirmation).toHaveTextContent(
+        "4 conversations moved back to their projects",
+      );
+    });
+    const confirmation = archiveNotice(root) as HTMLElement;
+    expect(
+      within(confirmation).queryByRole("button", { name: "Undo" }),
+    ).toBeNull();
+    expect(
+      within(confirmation).queryByRole("button", { name: "Undo all" }),
+    ).toBeNull();
+    expect(within(confirmation).queryAllByRole("button")).toHaveLength(0);
+    for (const id of ["t1", "t2", "t3", "t4", "t5"]) {
+      await waitFor(() =>
+        expect(
+          listScroller().querySelector(
+            `#sidebar-threads-list [data-thread-id="${id}"]`,
+          ),
+        ).not.toBeNull(),
+      );
+    }
+
+    await waitFor(() => expect(archiveNotice(root)).toBeNull(), {
+      timeout: 3_500,
+    });
+  }, 10_000);
+
+  it("merges sequential archives, keeps both rows and refreshes the deadline", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([
+      project("proj-a", "Alpha"),
+      project("proj-b", "Beta"),
+    ]);
+    seedRows(client, [
+      arranged({ thread_id: "a", project_id: "proj-a", title: "Alpha one" }),
+      arranged({ thread_id: "b", project_id: "proj-b", title: "Beta one" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("b")).not.toBeNull());
+
+    await archiveRow(user, client, "a");
+    let notice = await waitForArchiveNotice(root);
+    await waitFor(() => expect(notice).toHaveTextContent("Archived 1 thread"));
+
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, "now");
+    clock.mockReturnValue(realNow + 5_000);
+    try {
+      await archiveRow(user, client, "b");
+      await waitFor(() => {
+        notice = archiveNotice(root) as HTMLElement;
+        expect(notice).toHaveTextContent("Archived 2 threads");
+      });
+      expect(root.querySelectorAll("[data-archive-notice]")).toHaveLength(1);
+
+      await user.click(
+        within(notice).getByRole("button", {
+          name: "Click to expand archived list",
+        }),
+      );
+      await waitFor(() => {
+        notice = archiveNotice(root) as HTMLElement;
+        expect(archiveNoticeRows(notice)).toHaveLength(2);
+      });
+      const mergedRows = archiveNoticeRows(notice);
+      expect(
+        mergedRows.map((row) => row.getAttribute("data-archive-row")),
+      ).toEqual(expect.arrayContaining(["a", "b"]));
+      expect(within(notice).getByText("Alpha one")).toBeInTheDocument();
+      expect(within(notice).getByText("Beta one")).toBeInTheDocument();
+
+      // Past the first archive's eight-second deadline, the merged notice is
+      // still active because the second archive refreshed the deadline.
+      clock.mockReturnValue(realNow + 9_000);
+      await user.click(
+        within(notice).getByRole("button", { name: "Undo all" }),
+      );
+      await waitFor(() =>
+        expect(dispatched(client, "thread_unarchive")).toHaveLength(2),
+      );
+      expect(
+        dispatched(client, "thread_unarchive").map(
+          (command) => command.thread_id,
+        ),
+      ).toEqual(expect.arrayContaining(["a", "b"]));
+      await waitFor(() => {
+        const confirmation = archiveNotice(root);
+        expect(confirmation).not.toBeNull();
+        expect(confirmation).toHaveTextContent("Archive undone");
+        expect(confirmation).toHaveTextContent(
+          "2 conversations moved back to their projects",
+        );
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("counts concurrent pending archives in one loading card and merges them on accept", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "p1", project_id: "proj-a", title: "Pending one" }),
+      arranged({ thread_id: "p2", project_id: "proj-a", title: "Pending two" }),
+    ]);
+    type SubmitResult = Awaited<ReturnType<FakeClient["submit"]>>;
+    const original = client.submit.getMockImplementation();
+    if (!original) {
+      throw new Error("projection submit implementation is missing");
+    }
+    const pending: Array<() => Promise<void>> = [];
+    client.submit.mockImplementation((command: unknown) => {
+      const record = command as Record<string, unknown>;
+      if (record.method === "thread_archive") {
+        return new Promise<SubmitResult>((resolve, reject) => {
+          pending.push(async () => {
+            try {
+              resolve(await original(command));
+            } catch (error) {
+              reject(error);
+            }
+          });
+        });
+      }
+      return original(command);
+    });
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("p2")).not.toBeNull());
+
+    await archiveRow(user, client, "p1");
+    await archiveRow(user, client, "p2");
+    await waitFor(() =>
+      expect(dispatched(client, "thread_archive")).toHaveLength(2),
+    );
+    expect(pending).toHaveLength(2);
+
+    const loading = await waitForArchiveNotice(root);
+    await waitFor(() =>
+      expect(loading).toHaveTextContent("Archiving 2 threads…"),
+    );
+    expect(loading).toHaveAttribute("role", "status");
+    expect(within(loading).queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(
+      within(loading).queryByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    ).toBeNull();
+    expect(within(loading).queryAllByRole("button")).toHaveLength(0);
+
+    await act(async () => {
+      for (const resolve of pending) {
+        await resolve();
+      }
+    });
+
+    let notice = await waitForArchiveNotice(root);
+    await waitFor(() => expect(notice).toHaveTextContent("Archived 2 threads"));
+    await waitFor(() => {
+      expect(
+        listScroller().querySelector(
+          '#sidebar-threads-list [data-thread-id="p1"]',
+        ),
+      ).toBeNull();
+      expect(
+        listScroller().querySelector(
+          '#sidebar-threads-list [data-thread-id="p2"]',
+        ),
+      ).toBeNull();
+    });
+
+    await user.click(
+      within(notice).getByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(archiveNoticeRows(notice)).toHaveLength(2);
+    });
+    expect(
+      archiveNoticeRows(notice).map((row) =>
+        row.getAttribute("data-archive-row"),
+      ),
+    ).toEqual(expect.arrayContaining(["p1", "p2"]));
+
+    await user.click(within(notice).getByRole("button", { name: "Undo all" }));
+    await waitFor(() =>
+      expect(dispatched(client, "thread_unarchive")).toHaveLength(2),
+    );
+    expect(
+      dispatched(client, "thread_unarchive").map(
+        (command) => command.thread_id,
+      ),
+    ).toEqual(expect.arrayContaining(["p1", "p2"]));
+    for (const id of ["p1", "p2"]) {
+      await waitFor(() =>
+        expect(
+          listScroller().querySelector(
+            `#sidebar-threads-list [data-thread-id="${id}"]`,
+          ),
+        ).not.toBeNull(),
+      );
+    }
+  });
+
+  it("clears a rejected archive notice and leaves the thread active", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "row", project_id: "proj-a", title: "Row one" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("row")).not.toBeNull());
+
+    client.submit.mockImplementationOnce(async () => {
+      throw new Error("archive denied");
+    });
+    fireEvent.mouseEnter(card("row"));
+    await user.click(
+      within(card("row")).getByRole("button", { name: "Archive thread" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "archive denied",
+    );
+    await waitFor(() => expect(archiveNotice(root)).toBeNull());
+    expect(within(root).queryByRole("status")).toBeNull();
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="row"]',
+      ),
+    ).not.toBeNull();
+  });
+
+  it("keeps an existing archive notice when a later archive is rejected", async () => {
+    const user = userEvent.setup();
+    const client = projectionClient(createFakeClient().client);
+    client.store.setHostDescriptor(HOST_ID, descriptor());
+    client.http.listProjects.mockResolvedValue([project("proj-a", "Alpha")]);
+    seedRows(client, [
+      arranged({ thread_id: "a", project_id: "proj-a", title: "Alpha one" }),
+      arranged({ thread_id: "b", project_id: "proj-a", title: "Beta one" }),
+    ]);
+    renderApp(client);
+    const root = await sidebar();
+    await waitFor(() => expect(card("b")).not.toBeNull());
+
+    await archiveRow(user, client, "a");
+    let notice = await waitForArchiveNotice(root);
+    await waitFor(() => expect(notice).toHaveTextContent("Archived 1 thread"));
+
+    client.submit.mockImplementationOnce(async () => {
+      throw new Error("archive denied");
+    });
+    fireEvent.mouseEnter(card("b"));
+    await user.click(
+      within(card("b")).getByRole("button", { name: "Archive thread" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "archive denied",
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(notice).not.toBeNull();
+      expect(notice).toHaveTextContent("Archived 1 thread");
+      expect(notice).not.toHaveTextContent("Archiving");
+    });
+    expect(notice).not.toHaveTextContent("Archived 2 threads");
+    expect(
+      listScroller().querySelector(
+        '#sidebar-threads-list [data-thread-id="b"]',
+      ),
+    ).not.toBeNull();
+
+    await user.click(
+      within(notice).getByRole("button", {
+        name: "Click to expand archived list",
+      }),
+    );
+    await waitFor(() => {
+      notice = archiveNotice(root) as HTMLElement;
+      expect(archiveNoticeRows(notice)).toHaveLength(1);
+    });
+    expect(notice.querySelector('[data-archive-row="a"]')).not.toBeNull();
+    expect(notice.querySelector('[data-archive-row="b"]')).toBeNull();
   });
 });
 
