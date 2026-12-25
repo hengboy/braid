@@ -616,14 +616,16 @@ impl Actor {
                 }
                 sqlx::query(
                     "UPDATE proj_workspaces SET merge_conflict_target_branch = ?, \
-                     merge_conflict_at = ? WHERE workspace_id = ?",
+                     merge_conflict_at = ?, updated_at = ? WHERE workspace_id = ?",
                 )
                 .bind(&plan.target_branch)
+                .bind(plan.now)
                 .bind(plan.now)
                 .bind(&workspace_id)
                 .execute(&mut *transaction)
                 .await?;
                 let mut conflicted = plan.workspace.clone();
+                conflicted.updated_at = plan.now;
                 conflicted.merge_conflict = Some(MergeConflict {
                     target_branch: plan.target_branch.clone(),
                     at: plan.now,
@@ -654,18 +656,19 @@ impl Actor {
                         )
                         .await;
                 };
-                if merged_workspace.merge_conflict.is_some() {
-                    sqlx::query(
-                        "UPDATE proj_workspaces SET merge_conflict_target_branch = NULL, \
-                         merge_conflict_at = NULL, updated_at = ? WHERE workspace_id = ?",
-                    )
-                    .bind(plan.now)
-                    .bind(&workspace_id)
-                    .execute(&mut *transaction)
-                    .await?;
-                    merged_workspace.updated_at = plan.now;
-                    merged_workspace.merge_conflict = None;
-                }
+                // A successful merge is itself a workspace update: clear any conflict mark and
+                // advance `updated_at` so the emitted `workspace.updated` event has a fresh
+                // identity even when the merge changed no other workspace field.
+                sqlx::query(
+                    "UPDATE proj_workspaces SET merge_conflict_target_branch = NULL, \
+                     merge_conflict_at = NULL, updated_at = ? WHERE workspace_id = ?",
+                )
+                .bind(plan.now)
+                .bind(&workspace_id)
+                .execute(&mut *transaction)
+                .await?;
+                merged_workspace.updated_at = plan.now;
+                merged_workspace.merge_conflict = None;
                 let mut outcome = Outcome::accepted(&workspace_id);
                 outcome.notices.push(WorkspaceNotice {
                     workspace_id: workspace_id.clone(),
@@ -917,14 +920,16 @@ impl Actor {
             WorkspaceFinishExecution::Conflict(error) => {
                 sqlx::query(
                     "UPDATE proj_workspaces SET merge_conflict_target_branch = ?, \
-                     merge_conflict_at = ? WHERE workspace_id = ?",
+                     merge_conflict_at = ?, updated_at = ? WHERE workspace_id = ?",
                 )
                 .bind(&plan.target_branch)
+                .bind(plan.now)
                 .bind(plan.now)
                 .bind(&workspace_id)
                 .execute(&mut *transaction)
                 .await?;
                 let mut conflicted = plan.workspace.clone();
+                conflicted.updated_at = plan.now;
                 conflicted.merge_conflict = Some(MergeConflict {
                     target_branch: plan.target_branch.clone(),
                     at: plan.now,

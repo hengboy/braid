@@ -335,6 +335,96 @@ async fn checkout_hooks_reach_a_host_hook() {
     runtime.shutdown().await;
 }
 
+async fn spawn_hook_runtime(
+    dir: &Path,
+    hooks: Vec<HookSpec>,
+    outbox_poll_interval: Duration,
+) -> (braid_core::runtime::RuntimeHandle, Storage) {
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .expect("storage");
+    let provider = Arc::new(MockProvider::new("codex", ProviderCapabilities::default()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.join("blobs")),
+        RuntimeConfig {
+            hooks,
+            data_dir: dir.to_path_buf(),
+            host_id: Some("test-host".to_owned()),
+            outbox_poll_interval,
+            ..RuntimeConfig::default()
+        },
+    )
+    .await
+    .expect("runtime");
+    (runtime, storage)
+}
+
+async fn wait_for_file(path: &Path, predicate: impl Fn(&str) -> bool, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && predicate(&text)
+        {
+            return text;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_hook_json(
+    path: &Path,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+    timeout: Duration,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && predicate(&value)
+        {
+            return value;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a complete hook payload at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_hook_effect_status(storage: &Storage, expected: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM outbox_effects WHERE effect_type = 'run_hook' \
+             ORDER BY created_at DESC, effect_id DESC LIMIT 1",
+        )
+        .fetch_optional(storage.read_pool())
+        .await
+        .expect("hook status");
+        if status.as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for hook effect status {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_for_hook_event(
     receiver: &mut tokio::sync::broadcast::Receiver<HookEvent>,
     mut predicate: impl FnMut(&HookEvent) -> bool,
@@ -539,7 +629,10 @@ async fn detached_checkout_events_reach_builtin_subscribers_without_specs() {
         event.event == HookEventKind::ChangesCommitted
     })
     .await;
-    assert!(committed.event_id.starts_with("detached:"));
+    assert_eq!(
+        committed.event_id,
+        "workspace:ws-1:changes:committed:abc123"
+    );
     assert_eq!(committed.thread_id.as_deref(), Some("thread-1"));
     assert_eq!(committed.data["workspace_id"], "ws-1");
     assert_eq!(committed.data["branch"], "braid/thread-1");
@@ -553,7 +646,7 @@ async fn detached_checkout_events_reach_builtin_subscribers_without_specs() {
         event.event == HookEventKind::ChangesPushed
     })
     .await;
-    assert!(pushed.event_id.starts_with("detached:"));
+    assert_eq!(pushed.event_id, "workspace:ws-1:changes:pushed:abc123");
     assert_eq!(pushed.thread_id.as_deref(), Some("thread-1"));
     assert_eq!(pushed.data["workspace_id"], "ws-1");
     assert!(pushed.data.get("subject").is_none());
@@ -1138,5 +1231,317 @@ when = { workspace_id = "ws-2" }
     assert_eq!(pushed["event"], "changes.pushed");
     assert_eq!(pushed["data"]["workspace_id"], "ws-2");
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn enqueue_wakes_hook_worker_before_poll_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = HookSpec {
+        id: "capture-committed".to_owned(),
+        event: HookEventKind::ChangesCommitted.into(),
+        when: HookCondition::default(),
+        command: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "cat > committed.json".to_owned()],
+        cwd: HookCwd::Host,
+        timeout: Duration::from_secs(5),
+        env: BTreeMap::new(),
+        enabled: true,
+    };
+    let (runtime, _storage) =
+        spawn_hook_runtime(dir.path(), vec![spec], Duration::from_secs(30)).await;
+
+    let started = std::time::Instant::now();
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "abc123",
+            Some("Waking the worker"),
+        )
+        .await;
+    let captured = wait_for_hook_json(
+        &dir.path().join("committed.json"),
+        |value| {
+            value["event_id"] == "workspace:ws-1:changes:committed:abc123"
+                && value["event"] == "changes.committed"
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the hook must run before the 30s poll interval elapses"
+    );
+    assert_eq!(
+        captured["event_id"],
+        "workspace:ws-1:changes:committed:abc123"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn different_hooks_run_concurrently_without_blocking_actor_or_builtin_events() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let specs = vec![
+        HookSpec {
+            id: "slow-commit".to_owned(),
+            event: HookEventKind::ChangesCommitted.into(),
+            when: HookCondition::default(),
+            command: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf started > slow.started; sleep 3; printf done > slow.done".to_owned(),
+            ],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(10),
+            env: BTreeMap::new(),
+            enabled: true,
+        },
+        HookSpec {
+            id: "fast-push".to_owned(),
+            event: HookEventKind::ChangesPushed.into(),
+            when: HookCondition::default(),
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf done > fast.done".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(10),
+            env: BTreeMap::new(),
+            enabled: true,
+        },
+    ];
+    let (runtime, storage) = spawn_hook_runtime(dir.path(), specs, Duration::from_secs(30)).await;
+    let project = storage
+        .create_project("Hooks", &dir.path().to_string_lossy(), "main")
+        .await
+        .expect("project");
+    let mut events = runtime.subscribe_hook_events();
+
+    runtime
+        .notify_checkout_committed(
+            "ws-slow",
+            Some("thread-1"),
+            "braid/slow",
+            "slowhead",
+            Some("Slow hook"),
+        )
+        .await;
+    wait_for_file(
+        &dir.path().join("slow.started"),
+        |text| text == "started",
+        Duration::from_secs(3),
+    )
+    .await;
+    // Built-in subscribers observe the derived event before the external hook finishes.
+    let committed = wait_for_hook_event(&mut events, |event| {
+        event.event == HookEventKind::ChangesCommitted
+    })
+    .await;
+    assert_eq!(
+        committed.event_id,
+        "workspace:ws-slow:changes:committed:slowhead"
+    );
+    assert!(!dir.path().join("fast.done").exists());
+
+    // The serial actor keeps serving commands while the hook command sleeps.
+    let response = tokio::time::timeout(
+        Duration::from_millis(1500),
+        runtime.submit(CommandEnvelope {
+            command_id: "create-while-hook-runs".to_owned(),
+            command: Command::ThreadCreate(ThreadCreateParams {
+                project_id: project.project_id.clone(),
+                title: "While a hook sleeps".to_owned(),
+                provider: "codex".to_owned(),
+                model: "gpt-5".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        }),
+    )
+    .await
+    .expect("actor remains responsive while a hook sleeps")
+    .expect("create thread");
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    // A second hook id runs while the first hook is still sleeping.
+    runtime
+        .notify_checkout_pushed("ws-fast", Some("thread-1"), "braid/fast", "fasthead")
+        .await;
+    wait_for_file(
+        &dir.path().join("fast.done"),
+        |text| text == "done",
+        Duration::from_millis(1500),
+    )
+    .await;
+    assert!(
+        !dir.path().join("slow.done").exists(),
+        "the fast hook must complete while the slow hook is still running"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_hook_runs_in_order_without_duplicate_delivery() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let specs = parse_hooks(
+        r#"
+[[hooks]]
+id = "ordered"
+event = "changes.*"
+command = "/bin/sh"
+args = [
+  "-c",
+  "if [ \"$BRAID_EVENT\" = \"changes.committed\" ]; then sleep 0.4; fi; printf '%s %s\\n' \"$BRAID_EVENT\" \"$BRAID_EVENT_ID\" >> order.log",
+]
+cwd = "host"
+"#,
+        Path::new("hooks.toml"),
+    )
+    .expect("ordered hook parses");
+    let (runtime, storage) = spawn_hook_runtime(dir.path(), specs, Duration::from_secs(30)).await;
+
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "head1",
+            Some("First"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    runtime
+        .notify_checkout_pushed("ws-1", Some("thread-1"), "braid/thread-1", "head2")
+        .await;
+
+    let order = dir.path().join("order.log");
+    let contents = wait_for_file(
+        &order,
+        |text| text.lines().count() >= 2,
+        Duration::from_secs(3),
+    )
+    .await;
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "changes.committed workspace:ws-1:changes:committed:head1",
+            "changes.pushed workspace:ws-1:changes:pushed:head2",
+        ],
+        "the same hook id must run its events serially in outbox order"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let final_contents = std::fs::read_to_string(&order).expect("order log");
+    assert_eq!(
+        final_contents.lines().count(),
+        2,
+        "a single hook id must not receive duplicate deliveries"
+    );
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT dedupe_key FROM outbox_effects WHERE effect_type = 'run_hook' \
+         ORDER BY created_at, effect_id",
+    )
+    .fetch_all(storage.read_pool())
+    .await
+    .expect("dedupe keys");
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|key| key.starts_with("ordered:changes.")));
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn deterministic_checkout_id_dedupes_completed_retry_but_not_new_heads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = HookSpec {
+        id: "capture-committed".to_owned(),
+        event: HookEventKind::ChangesCommitted.into(),
+        when: HookCondition::default(),
+        command: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "printf x >> runs.log".to_owned()],
+        cwd: HookCwd::Host,
+        timeout: Duration::from_secs(5),
+        env: BTreeMap::new(),
+        enabled: true,
+    };
+    let (runtime, storage) =
+        spawn_hook_runtime(dir.path(), vec![spec], Duration::from_millis(10)).await;
+
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "abc123",
+            Some("First"),
+        )
+        .await;
+    wait_for_hook_effect_status(&storage, "done", Duration::from_secs(3)).await;
+    let runs = dir.path().join("runs.log");
+    assert_eq!(std::fs::read_to_string(&runs).expect("runs"), "x");
+
+    // Retrying the same identity after the effect is done reuses it instead of running again.
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "abc123",
+            Some("First"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(std::fs::read_to_string(&runs).expect("runs"), "x");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'run_hook'")
+            .fetch_one(storage.read_pool())
+            .await
+            .expect("count");
+    assert_eq!(count, 1);
+
+    // A different head is a distinct event with its own deterministic id.
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "def456",
+            Some("Second"),
+        )
+        .await;
+    wait_for_file(&runs, |text| text == "xx", Duration::from_secs(3)).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'run_hook'")
+            .fetch_one(storage.read_pool())
+            .await
+            .expect("count");
+    assert_eq!(count, 2);
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM outbox_effects WHERE effect_type = 'run_hook' \
+         ORDER BY created_at, effect_id",
+    )
+    .fetch_all(storage.read_pool())
+    .await
+    .expect("payloads");
+    let event_ids: Vec<String> = payloads
+        .iter()
+        .map(|payload| {
+            let value: serde_json::Value = serde_json::from_str(payload).expect("payload");
+            value["event"]["event_id"]
+                .as_str()
+                .expect("event id")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        event_ids,
+        vec![
+            "workspace:ws-1:changes:committed:abc123",
+            "workspace:ws-1:changes:committed:def456",
+        ]
+    );
     runtime.shutdown().await;
 }

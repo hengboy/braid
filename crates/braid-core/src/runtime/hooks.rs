@@ -20,6 +20,7 @@ use braid_protocol::domain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -33,6 +34,9 @@ pub const HOOK_VERSION: &str = "braid.hook.v1";
 
 /// Only this many host-level hooks are accepted.
 pub const MAX_HOOKS: usize = 32;
+
+/// Longest hook id accepted in a hooks document or replacement spec list.
+const MAX_HOOK_ID_LEN: usize = 64;
 
 /// Longest command, argument or environment value a hook may carry.
 const MAX_TEXT_BYTES: usize = 4096;
@@ -761,6 +765,8 @@ pub struct HookRegistry {
     host_id: Option<String>,
     data_dir: PathBuf,
     tracker: Mutex<HookTracker>,
+    /// Serializes a command's derive-to-commit tracker transaction with detached derivations.
+    tracker_gate: Arc<tokio::sync::Mutex<()>>,
     events: tokio::sync::broadcast::Sender<HookEvent>,
     proxy_env: crate::proxy::ProxyEnv,
 }
@@ -773,6 +779,7 @@ impl HookRegistry {
             host_id,
             data_dir,
             tracker: Mutex::new(HookTracker::default()),
+            tracker_gate: Arc::new(tokio::sync::Mutex::new(())),
             events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
             proxy_env: crate::proxy::ProxyEnv::default(),
         })
@@ -790,6 +797,7 @@ impl HookRegistry {
                 host_id: self.host_id.clone(),
                 data_dir: self.data_dir.clone(),
                 tracker: Mutex::new(HookTracker::default()),
+                tracker_gate: Arc::new(tokio::sync::Mutex::new(())),
                 events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
                 proxy_env,
             })
@@ -828,11 +836,9 @@ impl HookRegistry {
         }
         let mut seen = HashSet::with_capacity(specs.len());
         for spec in &specs {
-            if spec.id.trim().is_empty() {
-                return Err(CoreError::InvalidInput(
-                    "hook id must not be empty".to_owned(),
-                ));
-            }
+            validate_hook_spec(spec).map_err(|message| {
+                CoreError::InvalidInput(format!("hook `{}`: {message}", spec.id))
+            })?;
             if !seen.insert(spec.id.as_str()) {
                 return Err(CoreError::InvalidInput(format!(
                     "hook id `{}` is declared more than once",
@@ -867,7 +873,14 @@ impl HookRegistry {
         &self.data_dir
     }
 
-    /// Derive every hook event carried by one committed server event.
+    /// Derive every hook event carried by one server event.
+    ///
+    /// This convenience path commits the tracker update immediately and exists for unit tests that
+    /// exercise derivation without a database transaction. Production paths use
+    /// [`Self::begin_tracker_view`] with [`Self::enqueue_in_tx`] (or the serialized derive in
+    /// [`Self::enqueue_detached`]) and commit the view only after the database transaction
+    /// committed.
+    #[cfg(test)]
     pub(crate) fn derive_events(
         &self,
         event_id: &str,
@@ -875,6 +888,37 @@ impl HookRegistry {
         now: i64,
     ) -> Vec<HookEvent> {
         let mut tracker = self.tracker();
+        self.derive_events_on(&mut tracker, event_id, event, now)
+    }
+
+    /// Snapshot the transition tracker for a transaction that has not committed yet.
+    ///
+    /// The returned view owns the registry's derivation gate until it is committed or dropped, so a
+    /// concurrent detached derivation waits instead of writing an older snapshot over this
+    /// transaction's committed state. Dropping the view without committing (a rolled-back
+    /// transaction) releases the gate and leaves the shared tracker untouched.
+    pub(crate) async fn begin_tracker_view(&self) -> HookTrackerView {
+        let guard = self.tracker_gate.clone().lock_owned().await;
+        HookTrackerView {
+            tracker: self.tracker().clone(),
+            _guard: guard,
+        }
+    }
+
+    /// Publish a tracker view after its owning transaction committed.
+    pub(crate) fn commit_tracker_view(&self, view: HookTrackerView) {
+        let HookTrackerView { tracker, _guard } = view;
+        *self.tracker() = tracker;
+    }
+
+    /// Derive every hook event carried by one server event against a transaction-local tracker.
+    fn derive_events_on(
+        &self,
+        tracker: &mut HookTracker,
+        event_id: &str,
+        event: &ServerEvent,
+        now: i64,
+    ) -> Vec<HookEvent> {
         let mut derived = Vec::new();
         match event {
             ServerEvent::ThreadCreated { thread } => {
@@ -1354,13 +1398,14 @@ impl HookRegistry {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         outbox: &OutboxWorker,
+        tracker: &mut HookTrackerView,
         thread_id: &str,
         seq: i64,
         event: &ServerEvent,
         now: i64,
     ) -> Result<Vec<HookEvent>, CoreError> {
         let event_id = format!("{thread_id}:{seq}");
-        let derived = self.derive_events(&event_id, event, now);
+        let derived = self.derive_events_on(&mut tracker.tracker, &event_id, event, now);
         let specs = self.specs();
         for hook_event in &derived {
             for spec in specs.iter().filter(|spec| spec.matches(hook_event)) {
@@ -1387,15 +1432,24 @@ impl HookRegistry {
     /// Derive and enqueue hooks for a committed workspace-scoped event that has no thread stream.
     ///
     /// Notices are published after their command committed, so this delivery cannot share that
-    /// transaction. The synthetic event id still gives retries one stable dedupe key.
+    /// transaction. Events with a stable identity reuse that deterministic event id, so retries
+    /// dedupe against the same key; events that may legitimately repeat with identical fields keep
+    /// a fresh `detached:<uuid>` id instead of collapsing a new occurrence.
     pub(crate) async fn enqueue_detached(
         &self,
         outbox: &OutboxWorker,
         event: &ServerEvent,
         now: i64,
     ) -> Result<(), CoreError> {
-        let event_id = format!("detached:{}", uuid::Uuid::now_v7());
-        let derived = self.derive_events(&event_id, event, now);
+        let event_id = detached_event_id(event)
+            .unwrap_or_else(|| format!("detached:{}", uuid::Uuid::now_v7()));
+        // Serialize with a command's derive-to-commit transaction: the tracker view is advanced in
+        // memory and committed before this task yields, so a slow actor transaction cannot replace
+        // it afterwards with an older snapshot and a retried observer event cannot derive a
+        // duplicate transition.
+        let mut view = self.begin_tracker_view().await;
+        let derived = self.derive_events_on(&mut view.tracker, &event_id, event, now);
+        self.commit_tracker_view(view);
         let result = self.enqueue_detached_events(outbox, &derived).await;
         self.publish_events(&derived);
         result
@@ -1404,17 +1458,18 @@ impl HookRegistry {
     /// Derive and enqueue a detached event of one kind that no [`ServerEvent`] derives.
     ///
     /// Session checkout commits and pushes happen outside the actor, so they use the same
-    /// workspace-scoped delivery as [`Self::enqueue_detached`] with an explicitly built event.
+    /// workspace-scoped delivery as [`Self::enqueue_detached`] with an explicitly built event and
+    /// the caller's stable event id.
     pub(crate) async fn enqueue_detached_kind(
         &self,
         outbox: &OutboxWorker,
+        event_id: &str,
         kind: HookEventKind,
         thread_id: Option<&str>,
         data: Value,
         now: i64,
     ) -> Result<(), CoreError> {
-        let event_id = format!("detached:{}", uuid::Uuid::now_v7());
-        let event = self.event(kind, &event_id, thread_id, None, data, now);
+        let event = self.event(kind, event_id, thread_id, None, data, now);
         let result = self.enqueue_detached_events(outbox, &[event.clone()]).await;
         self.publish_events(&[event]);
         result
@@ -1443,6 +1498,7 @@ impl HookRegistry {
                         HOOK_RETRIES,
                     )
                     .await?;
+                outbox.wake();
             }
         }
         Ok(())
@@ -1607,19 +1663,7 @@ pub fn parse_hooks(contents: &str, path: &Path) -> Result<Vec<HookSpec>, CoreErr
     for (index, hook) in raw.hooks.into_iter().enumerate() {
         let label = format!("hook #{}", index + 1);
         let id = hook.id.trim().to_owned();
-        if id.is_empty() {
-            return Err(invalid(path, format!("{label} has an empty id")));
-        }
-        if id.len() > 64
-            || !id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        {
-            return Err(invalid(
-                path,
-                format!("{label} id `{id}` must use only letters, digits, `-` and `_`"),
-            ));
-        }
+        validate_hook_id(&id).map_err(|message| invalid(path, format!("{label} {message}")))?;
         if !seen.insert(id.clone()) {
             return Err(invalid(
                 path,
@@ -2295,6 +2339,61 @@ struct RawHookCondition {
     origin: Option<String>,
 }
 
+/// Validate the fields a constructed spec must carry, matching the hooks document parser.
+fn validate_hook_spec(spec: &HookSpec) -> Result<(), String> {
+    validate_hook_id(&spec.id)?;
+    if spec.command.trim().is_empty() {
+        return Err("has an empty command".to_owned());
+    }
+    if spec.command.len() > MAX_TEXT_BYTES || spec.command.contains('\0') {
+        return Err("command is too long or invalid".to_owned());
+    }
+    if spec.args.len() > MAX_ARGS {
+        return Err(format!("has more than {MAX_ARGS} args"));
+    }
+    for arg in &spec.args {
+        if arg.len() > MAX_TEXT_BYTES || arg.contains('\0') {
+            return Err("has an argument that is too long or invalid".to_owned());
+        }
+    }
+    if spec.env.len() > MAX_ENV {
+        return Err(format!("has more than {MAX_ENV} environment entries"));
+    }
+    for (key, value) in &spec.env {
+        if key.is_empty()
+            || key.len() > MAX_TEXT_BYTES
+            || key.contains('=')
+            || key.contains('\0')
+            || value.len() > MAX_TEXT_BYTES
+            || value.contains('\0')
+        {
+            return Err("has an invalid environment entry".to_owned());
+        }
+    }
+    if spec.timeout.is_zero() || spec.timeout > Duration::from_secs(MAX_HOOK_TIMEOUT_SECS) {
+        return Err(format!(
+            "timeout_secs must be between 1 and {MAX_HOOK_TIMEOUT_SECS}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hook_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("has an empty id".to_owned());
+    }
+    if id.len() > MAX_HOOK_ID_LEN
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(format!(
+            "id `{id}` must use only letters, digits, `-` and `_` and be at most {MAX_HOOK_ID_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_condition(
     path: &Path,
     label: &str,
@@ -2346,6 +2445,72 @@ fn clean_condition(
 
 fn invalid(path: &Path, message: String) -> CoreError {
     CoreError::InvalidInput(format!("hooks file `{}`: {message}", path.display()))
+}
+
+/// Stable event id for a detached event that carries enough identity to distinguish occurrences.
+///
+/// Returns `None` when the same event fields can legitimately repeat for a new occurrence, so the
+/// caller keeps a fresh unique id instead of deduplicating a real repeat away.
+/// Stable content digest used to distinguish detached events whose identifying fields changed
+/// without advancing a timestamp.
+fn stable_content_digest<T: Serialize>(value: &T) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+fn detached_event_id(event: &ServerEvent) -> Option<String> {
+    match event {
+        ServerEvent::WorkspaceUpdated { workspace } => Some(format!(
+            "workspace:{}:updated:{}:{}:{}",
+            workspace.workspace_id,
+            workspace.updated_at,
+            workspace.status.as_str(),
+            stable_content_digest(workspace)
+        )),
+        ServerEvent::ThreadUpdated { thread } => Some(format!(
+            "thread:{}:updated:{}:{}:{}:{}",
+            thread.thread_id,
+            thread.updated_at,
+            thread.status.as_str(),
+            if thread.archived_at.is_some() {
+                "archived"
+            } else {
+                "active"
+            },
+            stable_content_digest(thread)
+        )),
+        ServerEvent::TurnUpdated { turn } => turn.finished_at.or(turn.rolled_back_at).map(|at| {
+            format!(
+                "turn:{}:updated:{}:{}:{}",
+                turn.turn_id,
+                turn.status.as_str(),
+                at,
+                stable_content_digest(turn)
+            )
+        }),
+        ServerEvent::ActionApprovalRequested {
+            approval,
+            workspace_id,
+            ..
+        }
+        | ServerEvent::ActionApprovalResolved {
+            approval,
+            workspace_id,
+            ..
+        } => Some(format!(
+            "workspace:{workspace_id}:action_approval:{}:{}",
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::BrowserApprovalRequested { approval }
+        | ServerEvent::BrowserApprovalResolved { approval } => Some(format!(
+            "browser:{}:approval:{}:{}",
+            approval.session_id,
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        _ => None,
+    }
 }
 
 fn approval_event(kind: ApprovalKind, resolved: bool) -> HookEventKind {
@@ -2484,7 +2649,7 @@ pub async fn list_hook_runs_with_status(
 }
 
 /// Bounded string set used by the transition tracker.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BoundedSet {
     members: HashSet<String>,
     order: VecDeque<String>,
@@ -2518,6 +2683,7 @@ impl BoundedSet {
 }
 
 /// Bounded status map used by the transition tracker.
+#[derive(Clone)]
 struct BoundedStatuses<V: Copy> {
     values: HashMap<String, V>,
     order: VecDeque<String>,
@@ -2553,7 +2719,7 @@ impl<V: Copy> BoundedStatuses<V> {
 }
 
 /// Archived-flag set that reports true only when the flag changes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ArchivedSet {
     known: HashSet<String>,
     members: HashSet<String>,
@@ -2606,6 +2772,7 @@ impl ArchivedSet {
 }
 
 /// Last observed state of each thread.
+#[derive(Clone)]
 struct HookTracker {
     statuses: BoundedStatuses<ThreadStatus>,
     workspaces: BoundedStatuses<WorkspaceStatus>,
@@ -2630,6 +2797,19 @@ impl Default for HookTracker {
     }
 }
 
+/// Transaction-local copy of the transition tracker.
+///
+/// A command derives its events from this copy and advances it, but the shared tracker of the
+/// registry only changes once the command transaction committed. A rolled-back or failed
+/// transaction therefore leaves the previous observations untouched, so the same command can
+/// derive its transitions again when it is retried.
+pub(crate) struct HookTrackerView {
+    tracker: HookTracker,
+    /// Held from [`HookRegistry::begin_tracker_view`] until commit or drop, serializing this
+    /// transaction against detached derivations that could otherwise write a stale snapshot back.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2639,8 +2819,9 @@ mod tests {
     };
     use braid_protocol::domain::{
         ActionApproval, ActionApprovalStatus, Approval, ApprovalRequest, ApprovalStatus,
-        BackgroundTaskSummary, CheckpointRecord, RestoreMode, SubagentItem, SubagentItemKind,
-        SubagentRun, SubagentStatus, Thread, ToolCallProgress, Turn, Workspace,
+        BackgroundTaskSummary, CheckpointRecord, MergeConflict, RestoreMode, SubagentItem,
+        SubagentItemKind, SubagentRun, SubagentStatus, Thread, ToolCallProgress, Turn, Workspace,
+        WorkspaceSetupGate,
     };
     use braid_protocol::host::ProviderSummary;
     use braid_protocol::http::{PullRequestRecord, RemoteHostSummary};
@@ -2943,12 +3124,22 @@ cwd = "relative/path"
         };
         for seq in [1_i64, 1] {
             let mut transaction = storage.write_pool().begin().await.expect("transaction");
+            let mut tracker = registry.begin_tracker_view().await;
             let derived = registry
-                .enqueue_in_tx(&mut transaction, &outbox, "t1", seq, &event, 10)
+                .enqueue_in_tx(
+                    &mut transaction,
+                    &outbox,
+                    &mut tracker,
+                    "t1",
+                    seq,
+                    &event,
+                    10,
+                )
                 .await
                 .expect("enqueue");
             assert_eq!(derived.len(), 1);
             transaction.commit().await.expect("commit");
+            registry.commit_tracker_view(tracker);
         }
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM outbox_effects WHERE effect_type = 'run_hook'",
@@ -3041,6 +3232,24 @@ cwd = "relative/path"
 
         let duplicate_specs = vec![approval_waiting_spec("same"), approval_waiting_spec("same")];
         assert!(registry.replace_specs(duplicate_specs).is_err());
+        let mut invalid_id = approval_waiting_spec("ok");
+        invalid_id.id = "bad:id".to_owned();
+        assert!(
+            registry.replace_specs(vec![invalid_id]).is_err(),
+            "replace_specs must reject ids outside the hooks document charset"
+        );
+        let mut long_id = approval_waiting_spec("ok");
+        long_id.id = "x".repeat(MAX_HOOK_ID_LEN + 1);
+        assert!(
+            registry.replace_specs(vec![long_id]).is_err(),
+            "replace_specs must bound hook id length"
+        );
+        let mut empty_command = approval_waiting_spec("ok");
+        empty_command.command = "   ".to_owned();
+        assert!(
+            registry.replace_specs(vec![empty_command]).is_err(),
+            "replace_specs must reject an empty command"
+        );
         assert_eq!(
             registry.specs().len(),
             1,
@@ -3051,11 +3260,21 @@ cwd = "relative/path"
             approval: approval(ApprovalKind::ToolApproval),
         };
         let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
         let derived = registry
-            .enqueue_in_tx(&mut transaction, &outbox, "t1", 1, &requested, 40)
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                &mut tracker,
+                "t1",
+                1,
+                &requested,
+                40,
+            )
             .await
             .expect("enqueue");
         transaction.commit().await.expect("commit");
+        registry.commit_tracker_view(tracker);
         assert_eq!(derived.len(), 1);
         assert_eq!(derived[0].event, HookEventKind::ApprovalWaiting);
         assert!(
@@ -3074,11 +3293,21 @@ cwd = "relative/path"
             approval: approval(ApprovalKind::ToolApproval),
         };
         let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
         let derived = registry
-            .enqueue_in_tx(&mut transaction, &outbox, "t1", 2, &resolved, 50)
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                &mut tracker,
+                "t1",
+                2,
+                &resolved,
+                50,
+            )
             .await
             .expect("enqueue");
         transaction.commit().await.expect("commit");
+        registry.commit_tracker_view(tracker);
         assert_eq!(derived.len(), 1);
         registry.publish_events(&derived);
         assert_eq!(
@@ -3104,10 +3333,12 @@ cwd = "relative/path"
 
         let mut stalled = registry.subscribe_events();
         let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut working_view = registry.begin_tracker_view().await;
         let derived = registry
             .enqueue_in_tx(
                 &mut transaction,
                 &outbox,
+                &mut working_view,
                 "t1",
                 1,
                 &ServerEvent::ThreadUpdated {
@@ -3124,6 +3355,7 @@ cwd = "relative/path"
             .commit()
             .await
             .expect("commit succeeds with a stalled subscriber");
+        registry.commit_tracker_view(working_view);
         assert!(matches!(
             stalled.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
@@ -3131,10 +3363,12 @@ cwd = "relative/path"
 
         let mut rollback_subscriber = registry.subscribe_events();
         let mut rolled_back = storage.write_pool().begin().await.expect("transaction");
+        let mut rollback_view = registry.begin_tracker_view().await;
         let rolled_back_event = registry
             .enqueue_in_tx(
                 &mut rolled_back,
                 &outbox,
+                &mut rollback_view,
                 "t1",
                 2,
                 &ServerEvent::ThreadUpdated {
@@ -3145,16 +3379,45 @@ cwd = "relative/path"
             .await
             .expect("derive");
         rolled_back.rollback().await.expect("rollback");
+        drop(rollback_view);
         assert!(matches!(
             rollback_subscriber.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
 
+        // The rolled-back transition must stay derivable: the tracker only advances on commit.
+        let mut retried = storage.write_pool().begin().await.expect("transaction");
+        let mut retry_view = registry.begin_tracker_view().await;
+        let retried_event = registry
+            .enqueue_in_tx(
+                &mut retried,
+                &outbox,
+                &mut retry_view,
+                "t1",
+                2,
+                &ServerEvent::ThreadUpdated {
+                    thread: thread("t1", ThreadStatus::Idle),
+                },
+                25,
+            )
+            .await
+            .expect("derive retry");
+        retried.commit().await.expect("commit retry");
+        registry.commit_tracker_view(retry_view);
+        assert!(
+            retried_event
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadIdle),
+            "a rolled-back transaction must not suppress the retried derivation"
+        );
+
         let mut committed = storage.write_pool().begin().await.expect("transaction");
+        let mut approved_view = registry.begin_tracker_view().await;
         let approved = registry
             .enqueue_in_tx(
                 &mut committed,
                 &outbox,
+                &mut approved_view,
                 "t1",
                 3,
                 &ServerEvent::ApprovalRequested {
@@ -3165,6 +3428,7 @@ cwd = "relative/path"
             .await
             .expect("derive");
         committed.commit().await.expect("commit");
+        registry.commit_tracker_view(approved_view);
         let mut fresh = registry.subscribe_events();
         registry.publish_events(&approved);
         assert_eq!(
@@ -3175,6 +3439,478 @@ cwd = "relative/path"
             rolled_back_event[0].event,
             HookEventKind::ThreadStatusChanged
         );
+    }
+
+    #[test]
+    fn detached_event_ids_are_stable_per_identity_and_unique_for_repeats() {
+        let updated = workspace(WorkspaceStatus::Active);
+        let mut later = updated.clone();
+        later.updated_at = updated.updated_at + 1;
+        let first = ServerEvent::WorkspaceUpdated {
+            workspace: updated.clone(),
+        };
+        let repeat = ServerEvent::WorkspaceUpdated { workspace: updated };
+        let other = ServerEvent::WorkspaceUpdated { workspace: later };
+        let first_id = detached_event_id(&first).expect("workspace update id");
+        assert_eq!(
+            detached_event_id(&repeat).as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_ne!(
+            detached_event_id(&other).as_deref(),
+            Some(first_id.as_str())
+        );
+        assert!(first_id.starts_with("workspace:ws1:updated:"));
+
+        // Identity changes that do not advance `updated_at` or `status` still get a distinct id.
+        let base = workspace(WorkspaceStatus::Active);
+        let base_id = detached_event_id(&ServerEvent::WorkspaceUpdated {
+            workspace: base.clone(),
+        })
+        .expect("base workspace id");
+        let mut conflicted = base.clone();
+        conflicted.merge_conflict = Some(MergeConflict {
+            target_branch: "main".to_owned(),
+            at: 5,
+        });
+        let conflict_event = ServerEvent::WorkspaceUpdated {
+            workspace: conflicted.clone(),
+        };
+        let conflict_id = detached_event_id(&conflict_event).expect("conflict workspace id");
+        assert_ne!(
+            conflict_id, base_id,
+            "setting merge_conflict must be distinct"
+        );
+        let mut cleared = conflicted;
+        cleared.merge_conflict = None;
+        assert_ne!(
+            detached_event_id(&ServerEvent::WorkspaceUpdated { workspace: cleared }).as_deref(),
+            Some(conflict_id.as_str()),
+            "clearing merge_conflict must be distinct from the conflicted state"
+        );
+        let mut renamed_branch = base.clone();
+        renamed_branch.branch_name = "feature/renamed".to_owned();
+        assert_ne!(
+            detached_event_id(&ServerEvent::WorkspaceUpdated {
+                workspace: renamed_branch,
+            })
+            .as_deref(),
+            Some(base_id.as_str()),
+            "a branch rename at the same timestamp must be distinct"
+        );
+        let mut gated = base.clone();
+        gated.setup_gate = WorkspaceSetupGate::Waiting;
+        assert_ne!(
+            detached_event_id(&ServerEvent::WorkspaceUpdated { workspace: gated }).as_deref(),
+            Some(base_id.as_str()),
+            "a setup gate change at the same timestamp must be distinct"
+        );
+        let mut relocated = base;
+        relocated.worktree_path = "/tmp/relocated".to_owned();
+        relocated.base_branch = Some("release".to_owned());
+        assert_ne!(
+            detached_event_id(&ServerEvent::WorkspaceUpdated {
+                workspace: relocated,
+            })
+            .as_deref(),
+            Some(base_id.as_str()),
+            "a worktree or base branch change at the same timestamp must be distinct"
+        );
+
+        let mut thread = thread("t1", ThreadStatus::Idle);
+        thread.updated_at = 10;
+        let thread_event = ServerEvent::ThreadUpdated {
+            thread: thread.clone(),
+        };
+        let thread_id = detached_event_id(&thread_event).expect("thread update id");
+        thread.updated_at = 11;
+        assert_ne!(
+            detached_event_id(&ServerEvent::ThreadUpdated { thread }).as_deref(),
+            Some(thread_id.as_str())
+        );
+
+        let mut turn = Turn::default();
+        turn.turn_id = "turn1".to_owned();
+        turn.status = TurnStatus::Interrupted;
+        assert!(
+            detached_event_id(&ServerEvent::TurnUpdated { turn: turn.clone() }).is_none(),
+            "an active turn update carries no stable timestamp and keeps a unique id"
+        );
+        turn.finished_at = Some(99);
+        let turn_id = detached_event_id(&ServerEvent::TurnUpdated { turn: turn.clone() })
+            .expect("turn update id");
+        assert!(turn_id.contains("turn1"));
+        // A later rollback or outcome change keeps a distinct identity even with the same
+        // `finished_at` timestamp.
+        let mut rolled_back = turn;
+        rolled_back.rolled_back_at = Some(120);
+        assert_ne!(
+            detached_event_id(&ServerEvent::TurnUpdated { turn: rolled_back }).as_deref(),
+            Some(turn_id.as_str()),
+            "a rollback timestamp at the same finished_at must be distinct"
+        );
+
+        let approval = braid_protocol::domain::ActionApproval {
+            approval_id: "approval1".to_owned(),
+            status: braid_protocol::domain::ActionApprovalStatus::Pending,
+            ..Default::default()
+        };
+        let requested = ServerEvent::ActionApprovalRequested {
+            approval: approval.clone(),
+            workspace_id: "ws1".to_owned(),
+            pty_session_id: None,
+        };
+        let mut resolved_approval = approval;
+        resolved_approval.status = braid_protocol::domain::ActionApprovalStatus::AllowedOnce;
+        let resolved = ServerEvent::ActionApprovalResolved {
+            approval: resolved_approval,
+            workspace_id: "ws1".to_owned(),
+            pty_session_id: None,
+        };
+        assert_eq!(
+            detached_event_id(&requested),
+            Some("workspace:ws1:action_approval:approval1:pending".to_owned())
+        );
+        assert_ne!(detached_event_id(&requested), detached_event_id(&resolved));
+
+        let queue = ServerEvent::QueueChanged {
+            thread_id: "t1".to_owned(),
+            queue_held: true,
+            queued_turn_ids: vec!["turn1".to_owned()],
+        };
+        assert!(
+            detached_event_id(&queue).is_none(),
+            "queue state can legitimately repeat, so every occurrence keeps a unique id"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_deterministic_ids_dedupe_retries_but_keep_distinct_events() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(
+            vec![
+                spec_with(
+                    "workspace-updated",
+                    "workspace.updated",
+                    HookCondition::default(),
+                ),
+                spec_with("queue-changed", "queue.changed", HookCondition::default()),
+            ],
+            None,
+            dir.path().to_path_buf(),
+        );
+        let workspace_event = ServerEvent::WorkspaceUpdated {
+            workspace: workspace(WorkspaceStatus::Active),
+        };
+        registry
+            .enqueue_detached(&outbox, &workspace_event, 10)
+            .await
+            .expect("first detached event");
+        assert_eq!(run_hook_effect_count(&storage).await, 1);
+        // A pending retry dedupes against the same stable event id.
+        registry
+            .enqueue_detached(&outbox, &workspace_event, 11)
+            .await
+            .expect("pending retry");
+        assert_eq!(run_hook_effect_count(&storage).await, 1);
+        // Once the delivery is done, the same logical event still must not run again.
+        sqlx::query("UPDATE outbox_effects SET status = 'done' WHERE effect_type = 'run_hook'")
+            .execute(storage.write_pool())
+            .await
+            .expect("mark done");
+        registry
+            .enqueue_detached(&outbox, &workspace_event, 12)
+            .await
+            .expect("retry after done");
+        assert_eq!(run_hook_effect_count(&storage).await, 1);
+
+        // A different identity field is a different event, not a collision.
+        let mut updated = workspace(WorkspaceStatus::Active);
+        updated.updated_at = 25;
+        registry
+            .enqueue_detached(
+                &outbox,
+                &ServerEvent::WorkspaceUpdated { workspace: updated },
+                13,
+            )
+            .await
+            .expect("distinct workspace update");
+        assert_eq!(run_hook_effect_count(&storage).await, 2);
+
+        // A state-only event that can legitimately repeat keeps every occurrence.
+        let queue = ServerEvent::QueueChanged {
+            thread_id: "t1".to_owned(),
+            queue_held: true,
+            queued_turn_ids: Vec::new(),
+        };
+        for now in [20, 21] {
+            registry
+                .enqueue_detached(&outbox, &queue, now)
+                .await
+                .expect("repeated queue event");
+        }
+        assert_eq!(
+            run_hook_effect_count(&storage).await,
+            4,
+            "repeated queue state must not be collapsed by deterministic ids"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_identity_changes_at_one_timestamp_enqueue_separately_and_retry_idempotently()
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(
+            vec![spec_with(
+                "workspace-updated",
+                "workspace.updated",
+                HookCondition::default(),
+            )],
+            None,
+            dir.path().to_path_buf(),
+        );
+
+        let mut base = workspace(WorkspaceStatus::Active);
+        base.updated_at = 50;
+        let base_event = ServerEvent::WorkspaceUpdated {
+            workspace: base.clone(),
+        };
+
+        // Set merge_conflict without moving updated_at or status.
+        let mut conflicted = base.clone();
+        conflicted.merge_conflict = Some(MergeConflict {
+            target_branch: "main".to_owned(),
+            at: 51,
+        });
+        let conflict_event = ServerEvent::WorkspaceUpdated {
+            workspace: conflicted.clone(),
+        };
+
+        // Clearing the conflict advances updated_at on the real merge/dismiss paths.
+        let mut cleared = conflicted;
+        cleared.merge_conflict = None;
+        cleared.updated_at = 52;
+        let cleared_event = ServerEvent::WorkspaceUpdated { workspace: cleared };
+
+        // Branch, setup-gate and worktree/base-branch changes stay at the original timestamp.
+        let mut renamed = base.clone();
+        renamed.branch_name = "feature/renamed".to_owned();
+        let renamed_event = ServerEvent::WorkspaceUpdated { workspace: renamed };
+        let mut gated = base.clone();
+        gated.setup_gate = WorkspaceSetupGate::Waiting;
+        let gated_event = ServerEvent::WorkspaceUpdated { workspace: gated };
+        let mut relocated = base.clone();
+        relocated.worktree_path = "/tmp/relocated".to_owned();
+        relocated.base_branch = Some("release".to_owned());
+        let relocated_event = ServerEvent::WorkspaceUpdated {
+            workspace: relocated,
+        };
+
+        let events = [
+            ("base", base_event.clone()),
+            ("conflict", conflict_event),
+            ("cleared", cleared_event),
+            ("renamed", renamed_event),
+            ("gated", gated_event),
+            ("relocated", relocated_event),
+        ];
+        let mut ids = HashSet::new();
+        for (name, event) in &events {
+            let id = detached_event_id(event).expect("workspace id");
+            assert!(
+                ids.insert(id),
+                "{name} collided on a deterministic event id"
+            );
+            registry
+                .enqueue_detached(&outbox, event, 60)
+                .await
+                .expect("enqueue distinct workspace update");
+        }
+        assert_eq!(run_hook_effect_count(&storage).await, 6);
+
+        // Retrying one already completed event stays idempotent.
+        sqlx::query("UPDATE outbox_effects SET status = 'done' WHERE effect_type = 'run_hook'")
+            .execute(storage.write_pool())
+            .await
+            .expect("mark done");
+        registry
+            .enqueue_detached(&outbox, &base_event, 61)
+            .await
+            .expect("retry completed workspace update");
+        assert_eq!(run_hook_effect_count(&storage).await, 6);
+    }
+
+    #[tokio::test]
+    async fn detached_derivation_serializes_with_an_uncommitted_tracker_view() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(
+            vec![spec_with(
+                "task-started",
+                "background_task.started",
+                HookCondition::default(),
+            )],
+            None,
+            dir.path().to_path_buf(),
+        );
+        let first = ServerEvent::BackgroundTaskUpdated {
+            task: background_task("task1", BackgroundTaskStatus::Running),
+        };
+        let duplicate = ServerEvent::BackgroundTaskUpdated {
+            task: background_task("task1", BackgroundTaskStatus::Running),
+        };
+        let second = ServerEvent::BackgroundTaskUpdated {
+            task: background_task("task2", BackgroundTaskStatus::Running),
+        };
+
+        // Emulate a slow actor transaction that already derived task1's start but has not
+        // committed its tracker view yet.
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut actor_view = registry.begin_tracker_view().await;
+        let actor_derived = registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                &mut actor_view,
+                "t1",
+                1,
+                &first,
+                10,
+            )
+            .await
+            .expect("derive actor start");
+        assert_eq!(actor_derived.len(), 1);
+        assert_eq!(actor_derived[0].event, HookEventKind::BackgroundTaskStarted);
+
+        // External observer events arrive while the actor transaction is still open. They must
+        // wait for the actor's committed view instead of deriving duplicate/lost transitions.
+        let external = tokio::spawn({
+            let registry = registry.clone();
+            let outbox = outbox.clone();
+            async move {
+                registry.enqueue_detached(&outbox, &duplicate, 11).await?;
+                registry.enqueue_detached(&outbox, &second, 12).await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !external.is_finished(),
+            "a detached derivation must not commit while another tracker view is open"
+        );
+
+        transaction
+            .commit()
+            .await
+            .expect("commit actor transaction");
+        registry.commit_tracker_view(actor_view);
+        external
+            .await
+            .expect("external task")
+            .expect("external enqueue");
+
+        // Actor task1 start plus external task2 start; the duplicate task1 start was suppressed.
+        assert_eq!(run_hook_effect_count(&storage).await, 2);
+        // Both the actor's and the external observer's state survive the commit.
+        let later_duplicate = registry.derive_events(
+            "check:1",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: background_task("task1", BackgroundTaskStatus::Running),
+            },
+            20,
+        );
+        assert!(
+            later_duplicate.is_empty(),
+            "the actor's committed tracker state must not be overwritten"
+        );
+        let later_second = registry.derive_events(
+            "check:2",
+            &ServerEvent::BackgroundTaskUpdated {
+                task: background_task("task2", BackgroundTaskStatus::Running),
+            },
+            21,
+        );
+        assert!(
+            later_second.is_empty(),
+            "a detached derivation must not be lost behind an older actor view"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_rollback_keeps_transitions_derivable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let registry = HookRegistry::new(Vec::new(), None, dir.path().to_path_buf());
+
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
+        let working = registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                &mut tracker,
+                "t1",
+                1,
+                &ServerEvent::ThreadUpdated {
+                    thread: thread("t1", ThreadStatus::Working),
+                },
+                10,
+            )
+            .await
+            .expect("derive working");
+        assert!(
+            working
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadStatusChanged)
+        );
+        transaction.commit().await.expect("commit");
+        registry.commit_tracker_view(tracker);
+
+        let idle = ServerEvent::ThreadUpdated {
+            thread: thread("t1", ThreadStatus::Idle),
+        };
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
+        let rolled_back = registry
+            .enqueue_in_tx(&mut transaction, &outbox, &mut tracker, "t1", 2, &idle, 20)
+            .await
+            .expect("derive idle");
+        assert!(
+            rolled_back
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadIdle)
+        );
+        transaction.rollback().await.expect("rollback");
+        drop(tracker);
+
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut retry_tracker = registry.begin_tracker_view().await;
+        let retried = registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                &mut retry_tracker,
+                "t1",
+                2,
+                &idle,
+                21,
+            )
+            .await
+            .expect("retry idle");
+        transaction.commit().await.expect("commit retry");
+        registry.commit_tracker_view(retry_tracker);
+        assert!(
+            retried
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadIdle),
+            "a rolled-back transaction must not suppress the retried transition"
+        );
+        assert_eq!(run_hook_effect_count(&storage).await, 0);
     }
 
     fn background_task(task_id: &str, status: BackgroundTaskStatus) -> BackgroundTaskSummary {
@@ -5121,10 +5857,12 @@ filter = { status = "failed" }
             ..Turn::default()
         };
         let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
         registry
             .enqueue_in_tx(
                 &mut transaction,
                 &outbox,
+                &mut tracker,
                 "t1",
                 1,
                 &ServerEvent::TurnStarted {
@@ -5139,6 +5877,7 @@ filter = { status = "failed" }
             .enqueue_in_tx(
                 &mut transaction,
                 &outbox,
+                &mut tracker,
                 "t1",
                 2,
                 &ServerEvent::TurnCompleted {
@@ -5152,6 +5891,7 @@ filter = { status = "failed" }
             .enqueue_in_tx(
                 &mut transaction,
                 &outbox,
+                &mut tracker,
                 "t1",
                 3,
                 &ServerEvent::BackgroundTaskUpdated {
@@ -5162,6 +5902,7 @@ filter = { status = "failed" }
             .await
             .expect("enqueue task failed");
         transaction.commit().await.expect("commit");
+        registry.commit_tracker_view(tracker);
 
         let claude = Turn {
             turn_id: "turn2".to_owned(),
@@ -5172,10 +5913,12 @@ filter = { status = "failed" }
             ..Turn::default()
         };
         let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        let mut tracker = registry.begin_tracker_view().await;
         registry
             .enqueue_in_tx(
                 &mut transaction,
                 &outbox,
+                &mut tracker,
                 "t1",
                 4,
                 &ServerEvent::TurnCompleted { turn: claude },
@@ -5184,6 +5927,7 @@ filter = { status = "failed" }
             .await
             .expect("enqueue claude turn");
         transaction.commit().await.expect("commit");
+        registry.commit_tracker_view(tracker);
 
         let rows = sqlx::query(
             "SELECT payload_json, dedupe_key FROM outbox_effects WHERE effect_type = 'run_hook'",

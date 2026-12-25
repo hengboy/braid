@@ -8,7 +8,7 @@
 //! in-memory supervision of live turns on one ordered path.
 
 use crate::sync::MutexRecovery;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,7 @@ use braid_protocol::rpc::{
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
@@ -55,7 +56,9 @@ use crate::runtime::background_tasks::{self, TaskCandidate};
 use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
-use crate::runtime::hooks::{HookEvent, HookEventKind, HookRegistry, RunHookHandler};
+use crate::runtime::hooks::{
+    HookEvent, HookEventKind, HookRegistry, HookTrackerView, RunHookHandler,
+};
 use crate::runtime::hot_buffer::TerminalSealMode;
 use crate::runtime::subagents::{self, SubagentCursor};
 use crate::runtime::supervisor::{
@@ -96,6 +99,9 @@ mod workspaces;
 
 /// Lease held by the runtime's own outbox worker.
 const OUTBOX_LEASE: Duration = Duration::from_secs(30);
+
+/// Most hook effects the dedicated hook outbox runs at the same time.
+const HOOK_OUTBOX_CONCURRENCY: usize = 4;
 
 /// Placeholder every thread carries until a provider reports or generates a title.
 pub(crate) const NEW_THREAD_TITLE: &str = "New Thread";
@@ -282,7 +288,7 @@ impl Runtime {
             config.outbox_poll_interval,
             stop_rx.clone(),
         )));
-        background.push(tokio::spawn(run_outbox_loop(
+        background.push(tokio::spawn(run_hook_outbox_loop(
             hook_outbox.clone(),
             config.outbox_poll_interval,
             stop_rx.clone(),
@@ -334,19 +340,22 @@ impl BackgroundTasks {
     }
 }
 
-/// Poll the outbox on a fixed cadence until the runtime stops.
+/// Poll the outbox on a fixed cadence, or immediately when its producer wakes it.
 ///
-/// An empty poll is the steady state, so only a failed pass is reported.
+/// Only the hook outbox is woken on enqueue, so the main outbox keeps its periodic polling
+/// semantics while an empty poll stays the steady state and only a failed pass is reported.
 async fn run_outbox_loop(
     outbox: OutboxWorker,
     interval: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    let wake = outbox.wake_signal();
     let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
+            _ = wake.notified() => {}
             _ = stop.changed() => break,
         }
         if *stop.borrow() {
@@ -356,6 +365,102 @@ async fn run_outbox_loop(
             tracing::warn!(%error, "background outbox pass failed");
         }
     }
+}
+
+/// Run hook effects with bounded concurrency while keeping one hook id serial.
+///
+/// A hook id has at most one claimed effect at a time, so one hook observes events in outbox order
+/// (`created_at`, `effect_id`); distinct hook ids run concurrently, so a slow or timed-out command
+/// never delays another hook. The loop drains on the enqueue wake signal instead of waiting for the
+/// next poll interval, and the dedicated worker keeps both away from the serial actor and the
+/// built-in subscribers.
+async fn run_hook_outbox_loop(
+    outbox: OutboxWorker,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let wake = outbox.wake_signal();
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut in_flight = JoinSet::new();
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut task_hooks: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut stopping = false;
+    while !stopping {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = wake.notified() => {}
+            _ = stop.changed() => stopping = true,
+            Some(joined) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
+                handle_hook_completion(&mut busy, &mut task_hooks, joined);
+            }
+        }
+        if stopping || *stop.borrow() {
+            break;
+        }
+        while in_flight.len() < HOOK_OUTBOX_CONCURRENCY {
+            let excluded: Vec<String> = busy.iter().map(|id| format!("{id}:")).collect();
+            match outbox.claim_excluding(crate::now_ms(), &excluded).await {
+                Ok(Some(claimed)) => {
+                    let hook_id = hook_id_from_payload(&claimed.payload_json);
+                    busy.insert(hook_id.clone());
+                    let worker = outbox.clone();
+                    let task_hook_id = hook_id.clone();
+                    let abort = in_flight.spawn(async move {
+                        let result = worker.execute_claimed(claimed).await;
+                        (hook_id, result)
+                    });
+                    task_hooks.insert(abort.id(), task_hook_id);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "background hook outbox pass failed");
+                    break;
+                }
+            }
+        }
+    }
+    // Let claimed effects finish their terminal write before shutdown returns, matching the serial
+    // loop's guarantee that an in-flight effect can still complete.
+    while let Some(joined) = in_flight.join_next_with_id().await {
+        handle_hook_completion(&mut busy, &mut task_hooks, joined);
+    }
+}
+
+fn handle_hook_completion(
+    busy: &mut HashSet<String>,
+    task_hooks: &mut HashMap<tokio::task::Id, String>,
+    joined: Result<(tokio::task::Id, (String, Result<(), CoreError>)), tokio::task::JoinError>,
+) {
+    match joined {
+        Ok((task_id, (hook_id, result))) => {
+            task_hooks.remove(&task_id);
+            busy.remove(&hook_id);
+            if let Err(error) = result {
+                tracing::warn!(%error, "hook outbox pass failed");
+            }
+        }
+        Err(error) => {
+            // A panicked task never returns its hook id, so recover it from the task map; leaving
+            // the id in `busy` would permanently block every later effect of that hook.
+            if let Some(hook_id) = task_hooks.remove(&error.id()) {
+                busy.remove(&hook_id);
+            }
+            tracing::warn!(%error, "hook outbox task panicked");
+        }
+    }
+}
+
+fn hook_id_from_payload(payload_json: &str) -> String {
+    serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("hook_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 /// Run the storage maintenance pass on a fixed cadence until the runtime stops.
@@ -624,6 +729,7 @@ impl RuntimeHandle {
             .hooks
             .enqueue_detached_kind(
                 &self.hook_outbox,
+                &format!("workspace:{workspace_id}:changes:committed:{head}"),
                 HookEventKind::ChangesCommitted,
                 thread_id,
                 data,
@@ -659,6 +765,7 @@ impl RuntimeHandle {
             .hooks
             .enqueue_detached_kind(
                 &self.hook_outbox,
+                &format!("workspace:{workspace_id}:changes:pushed:{head}"),
                 HookEventKind::ChangesPushed,
                 thread_id,
                 data,
@@ -3129,6 +3236,7 @@ impl Actor {
     async fn dispatch_committed_event(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
+        tracker: &mut HookTrackerView,
         thread_id: &str,
         seq: i64,
         event: &ServerEvent,
@@ -3136,7 +3244,15 @@ impl Actor {
     ) -> Result<(Vec<HookEvent>, Vec<Action>), CoreError> {
         let derived = self
             .hooks
-            .enqueue_in_tx(transaction, &self.hook_outbox, thread_id, seq, event, now)
+            .enqueue_in_tx(
+                transaction,
+                &self.hook_outbox,
+                tracker,
+                thread_id,
+                seq,
+                event,
+                now,
+            )
             .await?;
         let actions = self
             .dispatch_builtin_subscribers(transaction, event, &derived, now)
@@ -3286,6 +3402,9 @@ impl Actor {
         let mut envelopes = Vec::with_capacity(events.len());
         let mut hook_events = Vec::new();
         let mut builtin_actions = Vec::new();
+        // Transition detection derives against a transaction-local tracker; the shared tracker is
+        // only replaced after the commit below, so a rolled-back command can derive again.
+        let mut tracker_view = self.hooks.begin_tracker_view().await;
         for (event_type, event) in events {
             // A child run's completion carries the files that run wrote. The items are read inside
             // the same transaction and keyed by `subagent_id`, so the persisted event replays with
@@ -3308,7 +3427,14 @@ impl Actor {
             };
             let seq = append_event(&mut transaction, thread_id, event_type, &event, now).await?;
             let (derived, actions) = self
-                .dispatch_committed_event(&mut transaction, thread_id, seq, &event, now)
+                .dispatch_committed_event(
+                    &mut transaction,
+                    &mut tracker_view,
+                    thread_id,
+                    seq,
+                    &event,
+                    now,
+                )
                 .await?;
             hook_events.extend(derived);
             builtin_actions.extend(actions);
@@ -3341,6 +3467,7 @@ impl Actor {
             .await?;
         }
         transaction.commit().await?;
+        self.hooks.commit_tracker_view(tracker_view);
 
         for envelope in envelopes {
             self.bus.set_committed_seq(thread_id, envelope.seq);
@@ -3349,6 +3476,7 @@ impl Actor {
         // Built-in subscribers observe derived hook events only after the command committed; a
         // rolled-back or failed transaction returns above without reaching this broadcast.
         self.hooks.publish_events(&hook_events);
+        self.hook_outbox.wake();
         self.apply_committed_turn_state(events);
         // Built-in post-commit actions can re-enter `finalize` through another event path, so the
         // call is boxed to keep the async future finite.
@@ -4154,6 +4282,27 @@ mod tests {
         hooks.register_background_notify("thread-d", "turn-d");
         hooks.clear_background_notify();
         assert!(!hooks.consume_background_notify("thread-d", "turn-d"));
+    }
+
+    #[tokio::test]
+    async fn hook_completion_releases_busy_id_after_a_panicked_task() {
+        let mut in_flight = JoinSet::new();
+        let mut busy = HashSet::from(["panicking".to_owned()]);
+        let mut task_hooks = HashMap::new();
+        let abort = in_flight.spawn(async { panic!("simulated hook task panic") });
+        task_hooks.insert(abort.id(), "panicking".to_owned());
+        let joined = in_flight
+            .join_next_with_id()
+            .await
+            .expect("joined task")
+            .map(|(task_id, ())| (task_id, ("panicking".to_owned(), Ok(()))));
+        assert!(joined.is_err());
+        handle_hook_completion(&mut busy, &mut task_hooks, joined);
+        assert!(
+            !busy.contains("panicking"),
+            "a panicked hook task must not keep its hook id busy forever"
+        );
+        assert!(task_hooks.is_empty());
     }
 
     #[test]
