@@ -403,6 +403,8 @@ impl Actor {
         task.updated_at = now;
         Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
         let event_task = task.clone();
+        let notify_task =
+            (task.wake_policy == BackgroundTaskWakePolicy::OnCompletion).then(|| task.clone());
         let data = json!({ "task": task });
         let receipt = serde_json::to_string(&data)?;
         self.finalize(
@@ -418,6 +420,10 @@ impl Actor {
         .await?;
         self.clear_provider_managed_background_task(&task_id);
         self.take_pending_background_job(&task_id);
+        if let Some(notify_task) = notify_task {
+            self.enqueue_background_task_notify_wake(&notify_task, now, true)
+                .await?;
+        }
         Ok(CommandResponse {
             command_id,
             status: CommandStatus::Accepted,

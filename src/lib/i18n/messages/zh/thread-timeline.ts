@@ -17,8 +17,8 @@ export const zhThreadTimeline: Record<string, string> = {
   "Back to thread": "返回会话",
   "Background task history": "后台任务历史",
   "Background Tasks": "后台任务",
-  "Background service failed · continued automatically":
-    "后台服务失败，已自动继续",
+  "Background task finished · continued automatically":
+    "后台任务已结束 · 已自动继续",
   "Browser is unavailable on this host.": "此主机不支持浏览器。",
   Braid: "Braid",
   Cancel: "取消",

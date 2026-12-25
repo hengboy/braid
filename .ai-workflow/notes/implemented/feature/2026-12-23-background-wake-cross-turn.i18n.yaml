@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 # ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/feature/2026-12-23-background-wake-cross-turn.md
-2026-12-23-background-wake-cross-turn.md: 76e91964b716583b982b3dad9b7a432e70ced9df
-2026-12-23-background-wake-cross-turn.zh.md: 4f1ba22b89e7791368edffc7f9c9e1ca7c52a826
+2026-12-23-background-wake-cross-turn.md: 41c79eb34bace135faf41a23e97596138e15e492
+2026-12-23-background-wake-cross-turn.zh.md: fe2eecfdb214f08a4b4d42c16943f6877545621e

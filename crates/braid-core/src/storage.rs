@@ -2925,6 +2925,34 @@ impl Storage {
         Ok(closed)
     }
 
+    /// Close every running armed background task not already handled by a per-turn close.
+    pub(crate) async fn close_running_armed_background_tasks_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        status: BackgroundTaskStatus,
+        now: i64,
+    ) -> Result<Vec<BackgroundTaskSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {BACKGROUND_TASK_COLUMNS} FROM proj_background_tasks \
+             WHERE status = ? AND wake_policy = ?"
+        );
+        let rows = sqlx::query(AssertSqlSafe(sql))
+            .bind(BackgroundTaskStatus::Running.as_str())
+            .bind(BackgroundTaskWakePolicy::OnCompletion.as_str())
+            .fetch_all(&mut **transaction)
+            .await?;
+        let mut closed = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let mut task = background_task_from_row(row)?;
+            task.status = status;
+            task.can_cancel = false;
+            task.finished_at = Some(task.finished_at.unwrap_or(now));
+            task.updated_at = now;
+            Self::upsert_background_task_in_tx(transaction, &task).await?;
+            closed.push(task);
+        }
+        Ok(closed)
+    }
+
     /// Close every waiting turn wait of one turn, recording `status` and `now` as its end.
     pub(crate) async fn close_turn_waits_in_tx(
         transaction: &mut Transaction<'_, Sqlite>,

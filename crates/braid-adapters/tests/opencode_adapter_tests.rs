@@ -6123,6 +6123,21 @@ async fn stream_close_during_post_turn_watch_converges_live_jobs_to_failed() {
             .is_some_and(|preview| preview.contains("stream closed")),
         "stream-close convergence must explain the lost event stream: {failed:?}"
     );
+    let closed_job = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Some(NormalizedAgentEvent::BackgroundJobStreamClosed { job_id }) => break job_id,
+                Some(_) => {}
+                None => panic!("sender closed before BackgroundJobStreamClosed arrived"),
+            }
+        }
+    })
+    .await
+    .expect("stream close should emit BackgroundJobStreamClosed");
+    assert_eq!(
+        closed_job, "job-1",
+        "the converged live job must emit its stream-closed event"
+    );
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     adapter.reap_idle_processes().await;

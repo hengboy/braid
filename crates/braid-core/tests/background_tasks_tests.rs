@@ -20,7 +20,7 @@ use braid_protocol::domain::{
     ApprovalDecision, BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource,
     BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, DeliveryIntent,
     DispatchMode, InteractionMode, PermissionMode, ServerEvent, ThreadStatus, ToolCallStatus,
-    TurnStatus, UserMessage,
+    TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -710,7 +710,7 @@ async fn run_in_background_plain_command_projects_provider_job_with_semantic_tit
     assert_eq!(task.badge.as_deref(), Some("Background"));
     assert_eq!(task.command.as_deref(), Some("sleep 600"));
     assert_eq!(task.class, BackgroundTaskClass::Task);
-    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     assert_eq!(task.service_url, None);
     assert!(!task.service_ready);
     assert_eq!(task.status, BackgroundTaskStatus::Completed);
@@ -929,7 +929,7 @@ async fn running_provider_job_is_promoted_after_the_admission_threshold() {
     assert_eq!(promoted.badge.as_deref(), Some("Background"));
     assert_eq!(promoted.command.as_deref(), Some("sleep 600"));
     assert_eq!(promoted.class, BackgroundTaskClass::Task);
-    assert_eq!(promoted.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(promoted.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     assert_eq!(promoted.output_preview.as_deref(), Some("started"));
     assert!(promoted.can_cancel);
     let turn = turn_id.clone();
@@ -1440,6 +1440,177 @@ async fn cancelled_turn_closes_running_background_tasks() {
 }
 
 #[tokio::test]
+async fn armed_task_closed_by_turn_cancel_creates_directed_wake() {
+    let rig = Rig::new(Some(MockTurnScript {
+        gate_start: true,
+        events: vec![NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-cancel".to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": "pnpm dev" }),
+        }],
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    let turn_id = rig.send().await;
+    rig.handle
+        .register_background_task_notify_hook(rig.thread_id.clone(), turn_id.clone())
+        .await
+        .expect("hook registers");
+    rig.provider.release_start();
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_background_tasks_by_thread(&thread)
+                    .await
+                    .is_ok_and(|tasks| {
+                        tasks.iter().any(|task| {
+                            task.task_id == "call-cancel"
+                                && task.status == BackgroundTaskStatus::Running
+                                && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                        })
+                    })
+            }
+        })
+        .await,
+        "the armed task must be running before the turn cancel"
+    );
+    let response = rig
+        .handle
+        .submit(envelope(
+            "turn-cancel-armed",
+            Command::TurnCancel {
+                thread_id: rig.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("turn cancel");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread = rig.thread_id.clone();
+            async move {
+                storage.list_turns(&thread).await.is_ok_and(|turns| {
+                    turns.len() == 2
+                        && turns.iter().any(|turn| {
+                            turn.origin == Some(TurnOrigin::DirectedWake)
+                                && turn.status == TurnStatus::Completed
+                        })
+                })
+            }
+        })
+        .await,
+        "an armed task closed by turn cancel must create one directed wake"
+    );
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    let directed = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("directed wake turn");
+    assert_eq!(directed.wake_of_turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(
+        directed.user_message.text,
+        "Background task finished: Service · dev\nStatus: cancelled"
+    );
+    let task = rig
+        .storage
+        .get_background_task("call-cancel")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, BackgroundTaskStatus::Cancelled);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn armed_task_user_cancel_creates_directed_wake() {
+    let rig = Rig::new(Some(MockTurnScript {
+        gate_start: true,
+        events: vec![NormalizedAgentEvent::ToolStarted {
+            tool_call_id: "call-stop".to_owned(),
+            name: "Bash".to_owned(),
+            input: json!({ "command": "pnpm dev" }),
+        }],
+        hold_until_cancel: true,
+        ..Default::default()
+    }))
+    .await;
+    rig.provider.set_can_cancel_background_tasks(true);
+    let turn_id = rig.send().await;
+    rig.handle
+        .register_background_task_notify_hook(rig.thread_id.clone(), turn_id.clone())
+        .await
+        .expect("hook registers");
+    rig.provider.release_start();
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_background_tasks_by_thread(&thread)
+                    .await
+                    .is_ok_and(|tasks| {
+                        tasks.iter().any(|task| {
+                            task.task_id == "call-stop"
+                                && task.status == BackgroundTaskStatus::Running
+                                && task.can_cancel
+                                && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                        })
+                    })
+            }
+        })
+        .await,
+        "the armed task must be running and cancellable"
+    );
+    let response = rig
+        .handle
+        .submit(envelope(
+            "task-cancel-armed",
+            Command::BackgroundTaskCancel {
+                thread_id: rig.thread_id.clone(),
+                task_id: "call-stop".to_owned(),
+            },
+        ))
+        .await
+        .expect("background task cancel");
+    assert_eq!(response.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread = rig.thread_id.clone();
+            async move {
+                storage.list_turns(&thread).await.is_ok_and(|turns| {
+                    turns.iter().any(|turn| {
+                        turn.origin == Some(TurnOrigin::DirectedWake)
+                            && turn.status == TurnStatus::Queued
+                    })
+                })
+            }
+        })
+        .await,
+        "cancelling an armed task must queue one directed wake behind the active turn"
+    );
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    let directed = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("directed wake turn");
+    assert_eq!(directed.wake_of_turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(
+        directed.user_message.text,
+        "Background task finished: Service · dev\nStatus: cancelled"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_service_tools_are_projected_with_service_kind_and_original_command() {
     let rig = Rig::new(Some(MockTurnScript {
         events: vec![
@@ -1597,7 +1768,7 @@ async fn local_service_tools_are_projected_with_service_kind_and_original_comman
     assert_eq!(run.kind, BackgroundTaskKind::CliDelegation);
     assert_eq!(run.title, "CLI · opencode");
     assert_eq!(run.class, BackgroundTaskClass::Task);
-    assert_eq!(run.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(run.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     rig.shutdown().await;
 }
 
@@ -1662,111 +1833,9 @@ async fn provider_jobs_classify_service_commands_and_extract_local_url() {
         .expect("plain provider job");
     assert_eq!(task.kind, BackgroundTaskKind::ProviderJob);
     assert_eq!(task.class, BackgroundTaskClass::Task);
-    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert_eq!(task.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     assert_eq!(task.service_url, None);
     assert!(!task.service_ready);
-    rig.shutdown().await;
-}
-
-#[tokio::test]
-async fn service_tasks_inherit_on_failure_wake_policy_when_configured() {
-    let rig = Rig::new_with_runtime_config(
-        Some(MockTurnScript {
-            events: vec![
-                NormalizedAgentEvent::ToolStarted {
-                    tool_call_id: "call-dev".to_owned(),
-                    name: "Bash".to_owned(),
-                    input: json!({ "command": "pnpm dev" }),
-                },
-                NormalizedAgentEvent::ToolCompleted {
-                    tool_call_id: "call-dev".to_owned(),
-                    status: ToolCallStatus::Completed,
-                    output_preview: Some("Local: http://localhost:5173/".to_owned()),
-                    exit_code: Some(0),
-                    metadata: None,
-                },
-                NormalizedAgentEvent::ToolStarted {
-                    tool_call_id: "call-run".to_owned(),
-                    name: "Bash".to_owned(),
-                    input: json!({ "command": "opencode run fix" }),
-                },
-                NormalizedAgentEvent::ToolCompleted {
-                    tool_call_id: "call-run".to_owned(),
-                    status: ToolCallStatus::Completed,
-                    output_preview: Some("done".to_owned()),
-                    exit_code: Some(0),
-                    metadata: None,
-                },
-                NormalizedAgentEvent::BackgroundJobUpdated {
-                    job_id: "job-service".to_owned(),
-                    title: Some("Dev server".to_owned()),
-                    command: Some("npm run dev".to_owned()),
-                    output_preview: Some("boom".to_owned()),
-                    status: BackgroundTaskStatus::Failed,
-                },
-                NormalizedAgentEvent::BackgroundJobUpdated {
-                    job_id: "job-task".to_owned(),
-                    title: Some("Verify".to_owned()),
-                    command: Some("pnpm verify".to_owned()),
-                    output_preview: Some("boom".to_owned()),
-                    status: BackgroundTaskStatus::Failed,
-                },
-            ],
-            ..Default::default()
-        }),
-        RuntimeConfig {
-            background_service_failure_wake: BackgroundTaskWakePolicy::OnFailure,
-            ..RuntimeConfig::default()
-        },
-    )
-    .await;
-    let turn_id = rig.send().await;
-    let storage = rig.storage.clone();
-    let turn = turn_id.clone();
-    assert!(
-        wait_until(|| {
-            let storage = storage.clone();
-            let turn = turn.clone();
-            async move {
-                storage
-                    .get_turn(&turn)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
-            }
-        })
-        .await,
-        "the first turn must complete"
-    );
-    let tasks = rig.tasks().await;
-    let dev = tasks
-        .iter()
-        .find(|task| task.task_id == "call-dev")
-        .expect("tool service task");
-    assert_eq!(dev.class, BackgroundTaskClass::Service);
-    assert_eq!(dev.wake_policy, BackgroundTaskWakePolicy::OnFailure);
-    let run = tasks
-        .iter()
-        .find(|task| task.task_id == "call-run")
-        .expect("one-shot tool task");
-    assert_eq!(run.class, BackgroundTaskClass::Task);
-    assert_eq!(run.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
-    let service_job = tasks
-        .iter()
-        .find(|task| task.task_id == "job-service")
-        .expect("service provider job");
-    assert_eq!(service_job.class, BackgroundTaskClass::Service);
-    assert_eq!(service_job.wake_policy, BackgroundTaskWakePolicy::OnFailure);
-    let plain_job = tasks
-        .iter()
-        .find(|task| task.task_id == "job-task")
-        .expect("one-shot provider job");
-    assert_eq!(plain_job.class, BackgroundTaskClass::Task);
-    assert_eq!(
-        plain_job.wake_policy,
-        BackgroundTaskWakePolicy::OnCompletion
-    );
     rig.shutdown().await;
 }
 
@@ -2540,6 +2609,56 @@ async fn migration_0016_adds_defaulted_can_cancel_and_prunes_legacy_kinds() {
         remaining.iter().all(|task| !task.can_cancel),
         "the added column must default existing rows to 0"
     );
+}
+
+#[tokio::test]
+async fn migration_0037_normalizes_legacy_wake_policies_to_notify_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(config(dir.path())).await.expect("storage");
+    assert_eq!(
+        storage
+            .read_scalar_i64(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 37 AND success = 1"
+            )
+            .await
+            .expect("migration row"),
+        1
+    );
+    for (task_id, policy) in [
+        ("legacy-armed", BackgroundTaskWakePolicy::OnCompletion),
+        ("legacy-failure", BackgroundTaskWakePolicy::OnFailure),
+        ("legacy-notify", BackgroundTaskWakePolicy::NotifyOnly),
+        ("host-never", BackgroundTaskWakePolicy::Never),
+    ] {
+        let mut task = task_summary(task_id, "thread-1", "turn-1");
+        task.wake_policy = policy;
+        storage.upsert_background_task(&task).await.expect("insert");
+    }
+    storage
+        .execute_write("DELETE FROM _sqlx_migrations WHERE version = 37")
+        .await
+        .expect("forget migration application");
+    drop(storage);
+
+    let reopened = Storage::open(config(dir.path()))
+        .await
+        .expect("reopen applies migration 0037");
+    let tasks = reopened
+        .list_background_tasks_by_thread("thread-1")
+        .await
+        .expect("list tasks");
+    for task in &tasks {
+        let expected = if task.task_id == "host-never" {
+            BackgroundTaskWakePolicy::Never
+        } else {
+            BackgroundTaskWakePolicy::NotifyOnly
+        };
+        assert_eq!(
+            task.wake_policy, expected,
+            "{} must normalize legacy wake policies",
+            task.task_id
+        );
+    }
 }
 
 #[tokio::test]

@@ -210,11 +210,10 @@ fn script_service(executable: &str, args: &[String]) -> Option<&'static str> {
 }
 
 /// Wake policy of a task derived from its command text.
-pub fn wake_policy_for_command(command: Option<&str>) -> BackgroundTaskWakePolicy {
-    match command {
-        Some(command) if command_is_service(command) => BackgroundTaskWakePolicy::NotifyOnly,
-        _ => BackgroundTaskWakePolicy::OnCompletion,
-    }
+///
+/// Every non-host task starts notify-only; only a consumed notify hook arms `on_completion`.
+pub fn wake_policy_for_command(_command: Option<&str>) -> BackgroundTaskWakePolicy {
+    BackgroundTaskWakePolicy::NotifyOnly
 }
 
 fn classify_facts(facts: &CommandFacts) -> Option<TaskCandidate> {
@@ -393,15 +392,9 @@ fn task_candidate(
     badge: Option<&str>,
     facts: &CommandFacts,
 ) -> TaskCandidate {
-    let (class, wake_policy) = match kind {
-        BackgroundTaskKind::LocalService => (
-            BackgroundTaskClass::Service,
-            BackgroundTaskWakePolicy::NotifyOnly,
-        ),
-        _ => (
-            BackgroundTaskClass::Task,
-            BackgroundTaskWakePolicy::OnCompletion,
-        ),
+    let class = match kind {
+        BackgroundTaskKind::LocalService => BackgroundTaskClass::Service,
+        _ => BackgroundTaskClass::Task,
     };
     TaskCandidate {
         kind,
@@ -410,7 +403,7 @@ fn task_candidate(
         command: Some(bounded_command(&facts.command).0),
         cwd: facts.cwd.clone(),
         class,
-        wake_policy,
+        wake_policy: BackgroundTaskWakePolicy::NotifyOnly,
     }
 }
 
@@ -1013,7 +1006,7 @@ mod tests {
 
         let cli = classify("codex exec 'build it'").unwrap();
         assert_eq!(cli.class, BackgroundTaskClass::Task);
-        assert_eq!(cli.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+        assert_eq!(cli.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
 
         let background = classify_tool_call(
             "bash",
@@ -1021,10 +1014,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(background.class, BackgroundTaskClass::Task);
-        assert_eq!(
-            background.wake_policy,
-            BackgroundTaskWakePolicy::OnCompletion
-        );
+        assert_eq!(background.wake_policy, BackgroundTaskWakePolicy::NotifyOnly);
     }
 
     #[test]
@@ -1040,12 +1030,12 @@ mod tests {
             assert!(!command_is_service(command), "{command}");
             assert_eq!(
                 wake_policy_for_command(Some(command)),
-                BackgroundTaskWakePolicy::OnCompletion
+                BackgroundTaskWakePolicy::NotifyOnly
             );
         }
         assert_eq!(
             wake_policy_for_command(None),
-            BackgroundTaskWakePolicy::OnCompletion
+            BackgroundTaskWakePolicy::NotifyOnly
         );
         let candidate = classify_command_text("pnpm verify", Some("/repo")).unwrap();
         assert_eq!(candidate.kind, BackgroundTaskKind::ProviderJob);

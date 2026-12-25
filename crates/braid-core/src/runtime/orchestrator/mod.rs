@@ -96,6 +96,7 @@ mod workspaces;
 
 /// Lease held by the runtime's own outbox worker.
 const OUTBOX_LEASE: Duration = Duration::from_secs(30);
+
 /// Placeholder every thread carries until a provider reports or generates a title.
 pub(crate) const NEW_THREAD_TITLE: &str = "New Thread";
 /// Retry budget of a title generation.
@@ -255,7 +256,6 @@ impl Runtime {
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
             host_id: config.host_id.clone(),
-            service_failure_wake: config.background_service_failure_wake,
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
             )),
@@ -264,6 +264,7 @@ impl Runtime {
             background_task_updates: std::sync::Mutex::new(HashMap::new()),
             provider_managed_tasks: std::sync::Mutex::new(HashMap::new()),
             pending_background_jobs: std::sync::Mutex::new(HashMap::new()),
+            pending_background_notify_hooks: std::sync::Mutex::new(HashMap::new()),
             pending_provider_wakes: std::sync::Mutex::new(HashMap::new()),
             tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(HashMap::new()),
@@ -698,6 +699,35 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
     }
 
+    /// Arm one one-shot completion wake hook for the next background task of `turn_id`.
+    ///
+    /// The turn must exist, belong to `thread_id` and still be non-terminal; the hook expires
+    /// unbound when that turn reaches a terminal state.
+    pub async fn register_background_task_notify_hook(
+        &self,
+        thread_id: String,
+        turn_id: String,
+    ) -> Result<(), CoreError> {
+        let (reply, response) = oneshot::channel();
+        if self
+            .tx
+            .send(RuntimeRequest::RegisterBackgroundTaskNotifyHook {
+                thread_id,
+                turn_id,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(CoreError::InvalidState(
+                "runtime is not accepting commands".to_owned(),
+            ));
+        }
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
     /// Converge one host-owned preview service task to `Completed` or `Cancelled`.
     ///
     /// Finishing an already terminal task is a no-op that returns `Ok(None)` without publishing a
@@ -761,6 +791,21 @@ impl RuntimeHandle {
         response
             .await
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
+        if !report.armed_closed_tasks.is_empty() {
+            let (reply, response) = oneshot::channel();
+            self.tx
+                .send(RuntimeRequest::NotifyClosedBackgroundTasks {
+                    tasks: report.armed_closed_tasks.clone(),
+                    reply,
+                })
+                .await
+                .map_err(|_| {
+                    CoreError::InvalidState("runtime is not accepting commands".to_owned())
+                })?;
+            response.await.map_err(|_| {
+                CoreError::InvalidState("runtime stopped before replying".to_owned())
+            })??;
+        }
         let (reply, response) = oneshot::channel();
         self.tx
             .send(RuntimeRequest::RecoverSetupGates { reply })
@@ -904,9 +949,20 @@ enum RuntimeRequest {
         status: BackgroundTaskStatus,
         reply: oneshot::Sender<Result<Option<BackgroundTaskSummary>, CoreError>>,
     },
+    /// Arm one one-shot completion wake hook for the next background task of a turn.
+    RegisterBackgroundTaskNotifyHook {
+        thread_id: String,
+        turn_id: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// Restart the newest interrupted turn of every eligible thread.
     ResumeInterruptedTurns {
         reply: oneshot::Sender<Result<usize, CoreError>>,
+    },
+    /// Fire host-directed notification wakes for armed tasks closed by startup reconciliation.
+    NotifyClosedBackgroundTasks {
+        tasks: Vec<BackgroundTaskSummary>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Dispatch legacy idle threads whose persisted queue is unheld and non-empty.
     NormalizeQueuedThreads {
@@ -1241,6 +1297,11 @@ enum Action {
     DrainCollabQueue {
         thread_id: String,
     },
+    /// Continue the main session for an armed background task that reached a terminal state.
+    NotifyBackgroundTask {
+        task: Box<BackgroundTaskSummary>,
+        force: bool,
+    },
 }
 
 /// A workspace-scoped event published after its command committed.
@@ -1381,6 +1442,8 @@ struct PendingBackgroundJob {
     output_truncated: bool,
     started_at: i64,
     updated_at: i64,
+    /// Whether the hook consumed when this candidate was created armed it for completion wake.
+    notify_on_completion: bool,
     /// Abort handle of the one admission timer armed for this candidate.
     timer: tokio::task::AbortHandle,
 }
@@ -1417,8 +1480,6 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
-    /// Wake policy applied to newly classified background service tasks.
-    service_failure_wake: BackgroundTaskWakePolicy,
     /// Stable host identity addressed by host-scoped events.
     host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
@@ -1434,6 +1495,8 @@ struct Actor {
     provider_managed_tasks: std::sync::Mutex<HashMap<String, String>>,
     /// Provider jobs waiting out the admission threshold, keyed by job id.
     pending_background_jobs: std::sync::Mutex<HashMap<String, PendingBackgroundJob>>,
+    /// Unbound completion wake hooks, keyed by `(thread_id, turn_id)`, counting queued hooks.
+    pending_background_notify_hooks: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Provider wakes waiting for their thread's active turn, keyed by thread id in arrival order.
     pending_provider_wakes: std::sync::Mutex<HashMap<String, Vec<PendingProviderWake>>>,
     /// Last persisted streamed output of each tool call, keyed by thread and tool call id.
@@ -1445,14 +1508,6 @@ struct Actor {
 }
 
 impl Actor {
-    /// Wake policy assigned to a background service task created under this actor.
-    fn service_wake_policy(&self) -> BackgroundTaskWakePolicy {
-        match self.service_failure_wake {
-            BackgroundTaskWakePolicy::OnFailure => BackgroundTaskWakePolicy::OnFailure,
-            _ => BackgroundTaskWakePolicy::NotifyOnly,
-        }
-    }
-
     fn insert_pending_provider_wake(&self, wake: PendingProviderWake) {
         let thread_id = wake.source_turn.thread_id.clone();
         self.pending_provider_wakes
@@ -1560,6 +1615,8 @@ impl Actor {
 
     async fn run(self, mut requests: mpsc::Receiver<RuntimeRequest>) {
         while let Some(request) = requests.recv().await {
+            // Every awaited handler is boxed so the actor loop's debug poll frame stays inside the
+            // default thread stack budget while all commands remain on one serial path.
             match request {
                 RuntimeRequest::Command {
                     envelope,
@@ -1573,7 +1630,7 @@ impl Actor {
                     let command_id = envelope.command_id;
                     match envelope.command {
                         Command::ThreadFork { thread_id } => {
-                            self.handle_thread_fork_command(command_id, thread_id, reply)
+                            Box::pin(self.handle_thread_fork_command(command_id, thread_id, reply))
                                 .await;
                         }
                         Command::SubagentSteer {
@@ -1581,76 +1638,86 @@ impl Actor {
                             subagent_id,
                             text,
                         } => {
-                            self.handle_subagent_control_command(
+                            Box::pin(self.handle_subagent_control_command(
                                 command_id,
                                 thread_id,
                                 subagent_id,
                                 Some(text),
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::SubagentCancel {
                             thread_id,
                             subagent_id,
                         } => {
-                            self.handle_subagent_control_command(
+                            Box::pin(self.handle_subagent_control_command(
                                 command_id,
                                 thread_id,
                                 subagent_id,
                                 None,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::BackgroundTaskCancel { thread_id, task_id } => {
-                            self.handle_background_task_cancel_command(
+                            Box::pin(self.handle_background_task_cancel_command(
                                 command_id, thread_id, task_id, reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::ThreadCreate(params) => {
-                            self.handle_thread_create_command(command_id, params, reply)
+                            Box::pin(self.handle_thread_create_command(command_id, params, reply))
                                 .await;
                         }
                         Command::ThreadIsolate { thread_id } => {
-                            self.handle_thread_isolate_command(command_id, thread_id, reply)
-                                .await;
+                            Box::pin(
+                                self.handle_thread_isolate_command(command_id, thread_id, reply),
+                            )
+                            .await;
                         }
                         Command::MessageSubmit(params) => {
-                            self.handle_message_submit_command(command_id, params, reply)
+                            Box::pin(self.handle_message_submit_command(command_id, params, reply))
                                 .await;
                         }
                         Command::CollabWorktreeMerge(params) => {
-                            self.handle_collab_worktree_merge_command(command_id, params, reply)
-                                .await;
+                            Box::pin(
+                                self.handle_collab_worktree_merge_command(
+                                    command_id, params, reply,
+                                ),
+                            )
+                            .await;
                         }
                         Command::CollabWorktreeDiscard(params) => {
-                            self.handle_collab_worktree_discard_command(command_id, params, reply)
-                                .await;
+                            Box::pin(
+                                self.handle_collab_worktree_discard_command(
+                                    command_id, params, reply,
+                                ),
+                            )
+                            .await;
                         }
                         Command::WorkspaceReopen {
                             project_id,
                             workspace_id,
                         } => {
-                            self.handle_workspace_reopen_command(
+                            Box::pin(self.handle_workspace_reopen_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspaceSetupRetry {
                             project_id,
                             workspace_id,
                         } => {
-                            self.handle_workspace_setup_retry_command(
+                            Box::pin(self.handle_workspace_setup_retry_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspaceMerge {
@@ -1658,13 +1725,13 @@ impl Actor {
                             workspace_id,
                             merge_target_branch,
                         } => {
-                            self.handle_workspace_merge_command(
+                            Box::pin(self.handle_workspace_merge_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 merge_target_branch,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspaceClean {
@@ -1672,25 +1739,25 @@ impl Actor {
                             workspace_id,
                             force,
                         } => {
-                            self.handle_workspace_clean_command(
+                            Box::pin(self.handle_workspace_clean_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 force,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspaceFinish {
                             project_id,
                             workspace_id,
                         } => {
-                            self.handle_workspace_finish_command(
+                            Box::pin(self.handle_workspace_finish_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspaceCommit {
@@ -1698,25 +1765,25 @@ impl Actor {
                             workspace_id,
                             message,
                         } => {
-                            self.handle_workspace_commit_command(
+                            Box::pin(self.handle_workspace_commit_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 message,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::WorkspacePush {
                             project_id,
                             workspace_id,
                         } => {
-                            self.handle_workspace_push_command(
+                            Box::pin(self.handle_workspace_push_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::CheckpointRestore {
@@ -1726,7 +1793,7 @@ impl Actor {
                             checkpoint_id,
                             confirm_skipped_files,
                         } => {
-                            self.handle_checkpoint_restore_command(
+                            Box::pin(self.handle_checkpoint_restore_command(
                                 command_id,
                                 thread_id,
                                 target_turn_id,
@@ -1734,12 +1801,14 @@ impl Actor {
                                 checkpoint_id,
                                 confirm_skipped_files,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::CheckpointUndoRestore { thread_id } => {
-                            self.handle_checkpoint_undo_command(command_id, thread_id, reply)
-                                .await;
+                            Box::pin(
+                                self.handle_checkpoint_undo_command(command_id, thread_id, reply),
+                            )
+                            .await;
                         }
                         Command::QuickActionRun {
                             project_id,
@@ -1747,46 +1816,45 @@ impl Actor {
                             thread_id,
                             action_id,
                         } => {
-                            self.handle_quick_action_run_command(
+                            Box::pin(self.handle_quick_action_run_command(
                                 command_id,
                                 project_id,
                                 workspace_id,
                                 thread_id,
                                 action_id,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         Command::ActionApprovalRespond {
                             approval_id,
                             outcome,
                         } => {
-                            self.handle_action_approval_respond_command(
+                            Box::pin(self.handle_action_approval_respond_command(
                                 command_id,
                                 approval_id,
                                 outcome,
                                 reply,
-                            )
+                            ))
                             .await;
                         }
                         command => {
-                            let result = self
-                                .handle_command(CommandEnvelope {
-                                    command_id,
-                                    command,
-                                })
-                                .await;
+                            let result = Box::pin(self.handle_command(CommandEnvelope {
+                                command_id,
+                                command,
+                            }))
+                            .await;
                             let _ = reply.send(result);
                         }
                     }
                 }
                 RuntimeRequest::Agent { turn_id, event } => {
-                    if let Err(error) = self.handle_agent(turn_id, event).await {
+                    if let Err(error) = Box::pin(self.handle_agent(turn_id, event)).await {
                         tracing::warn!(%error, "agent event was not applied");
                     }
                 }
                 RuntimeRequest::CollabAgent { run_id, event } => {
-                    if let Err(error) = self.handle_collab_agent(run_id, event).await {
+                    if let Err(error) = Box::pin(self.handle_collab_agent(run_id, event)).await {
                         tracing::warn!(%error, "collab agent event was not applied");
                     }
                 }
@@ -1794,9 +1862,8 @@ impl Actor {
                     parent_thread_id,
                     run_id,
                 } => {
-                    if let Err(error) = self
-                        .handle_collab_slot_released(&parent_thread_id, &run_id)
-                        .await
+                    if let Err(error) =
+                        Box::pin(self.handle_collab_slot_released(&parent_thread_id, &run_id)).await
                     {
                         tracing::warn!(
                             %parent_thread_id,
@@ -1807,7 +1874,7 @@ impl Actor {
                     }
                 }
                 RuntimeRequest::HandoffSettled { handoff, reply } => {
-                    let accepted = match self.persist_settled_handoff(handoff).await {
+                    let accepted = match Box::pin(self.persist_settled_handoff(handoff)).await {
                         Ok(accepted) => accepted,
                         Err(error) => {
                             tracing::warn!(%error, "persisting a settled handoff activity failed");
@@ -1824,9 +1891,10 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_thread_fork(command_id, thread_id, now, provider, result)
-                        .await;
+                    let response = Box::pin(
+                        self.finish_thread_fork(command_id, thread_id, now, provider, result),
+                    )
+                    .await;
                     let _ = reply.send(response);
                 }
                 RuntimeRequest::SubagentControlReady {
@@ -1837,9 +1905,14 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_subagent_control(command_id, thread_id, subagent_id, text, result)
-                        .await;
+                    let response = Box::pin(self.finish_subagent_control(
+                        command_id,
+                        thread_id,
+                        subagent_id,
+                        text,
+                        result,
+                    ))
+                    .await;
                     let _ = reply.send(response);
                 }
                 RuntimeRequest::BackgroundTaskCancelReady {
@@ -1849,13 +1922,14 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_background_task_cancel(command_id, thread_id, task_id, result)
-                        .await;
+                    let response = Box::pin(
+                        self.finish_background_task_cancel(command_id, thread_id, task_id, result),
+                    )
+                    .await;
                     let _ = reply.send(response);
                 }
                 RuntimeRequest::PromoteBackgroundJob { job_id } => {
-                    if let Err(error) = self.promote_background_job(job_id).await {
+                    if let Err(error) = Box::pin(self.promote_background_job(job_id)).await {
                         tracing::warn!(%error, "promoting a provider background job failed");
                     }
                 }
@@ -1864,9 +1938,10 @@ impl Actor {
                     proposed_branch,
                     reply,
                 } => {
-                    let result = self
-                        .apply_generated_worktree_branch(&thread_id, &proposed_branch)
-                        .await;
+                    let result = Box::pin(
+                        self.apply_generated_worktree_branch(&thread_id, &proposed_branch),
+                    )
+                    .await;
                     if let Err(error) = &result {
                         tracing::warn!(
                             %thread_id,
@@ -1882,9 +1957,8 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_thread_create(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_thread_create(command_id.clone(), plan, result)).await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1894,9 +1968,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_thread_isolate(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_thread_isolate(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1908,9 +1982,14 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_message_submit_ready(command_id.clone(), params, now, plan, result)
-                        .await;
+                    let response = Box::pin(self.finish_message_submit_ready(
+                        command_id.clone(),
+                        params,
+                        now,
+                        plan,
+                        result,
+                    ))
+                    .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1932,9 +2011,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_reopen(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_reopen(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1944,9 +2023,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_merge(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_merge(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1956,9 +2035,12 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_collab_worktree_merge(command_id.clone(), plan, result)
-                        .await;
+                    let response = Box::pin(self.finish_collab_worktree_merge(
+                        command_id.clone(),
+                        plan,
+                        result,
+                    ))
+                    .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1968,9 +2050,12 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_collab_worktree_discard(command_id.clone(), plan, result)
-                        .await;
+                    let response = Box::pin(self.finish_collab_worktree_discard(
+                        command_id.clone(),
+                        plan,
+                        result,
+                    ))
+                    .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1980,9 +2065,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_clean(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_clean(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -1992,9 +2077,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_finish(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_finish(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2004,9 +2089,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_commit(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_commit(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2016,9 +2101,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_push(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_workspace_push(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2028,9 +2113,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_checkpoint_restore(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_checkpoint_restore(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2040,9 +2125,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_checkpoint_undo(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_checkpoint_undo(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2052,9 +2137,9 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_quick_action_run(command_id.clone(), plan, result)
-                        .await;
+                    let response =
+                        Box::pin(self.finish_quick_action_run(command_id.clone(), plan, result))
+                            .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2064,9 +2149,12 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_action_approval_respond(command_id.clone(), plan, result)
-                        .await;
+                    let response = Box::pin(self.finish_action_approval_respond(
+                        command_id.clone(),
+                        plan,
+                        result,
+                    ))
+                    .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
@@ -2077,9 +2165,8 @@ impl Actor {
                     expected_title,
                     reply,
                 } => {
-                    let result = self
-                        .rename_thread(thread_id, title, auto, expected_title)
-                        .await;
+                    let result =
+                        Box::pin(self.rename_thread(thread_id, title, auto, expected_title)).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::PersistCheckpoint {
@@ -2089,9 +2176,13 @@ impl Actor {
                     snapshot,
                     reply,
                 } => {
-                    let result = self
-                        .persist_checkpoint(thread_id, turn_id, checkpoint_id, snapshot)
-                        .await;
+                    let result = Box::pin(self.persist_checkpoint(
+                        thread_id,
+                        turn_id,
+                        checkpoint_id,
+                        snapshot,
+                    ))
+                    .await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::PersistPullRequests {
@@ -2099,7 +2190,8 @@ impl Actor {
                     pull_requests,
                     reply,
                 } => {
-                    let result = self.persist_pull_requests(thread_id, pull_requests).await;
+                    let result =
+                        Box::pin(self.persist_pull_requests(thread_id, pull_requests)).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::RegisterHostServiceTask {
@@ -2108,9 +2200,19 @@ impl Actor {
                     service_url,
                     reply,
                 } => {
-                    let result = self
-                        .register_host_service_task(thread_id, title, service_url)
-                        .await;
+                    let result =
+                        Box::pin(self.register_host_service_task(thread_id, title, service_url))
+                            .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::RegisterBackgroundTaskNotifyHook {
+                    thread_id,
+                    turn_id,
+                    reply,
+                } => {
+                    let result =
+                        Box::pin(self.register_background_task_notify_hook(&thread_id, &turn_id))
+                            .await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::FinishHostServiceTask {
@@ -2118,23 +2220,46 @@ impl Actor {
                     status,
                     reply,
                 } => {
-                    let result = self.finish_host_service_task(task_id, status).await;
+                    let result = Box::pin(self.finish_host_service_task(task_id, status)).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::ResumeInterruptedTurns { reply } => {
-                    let result = self.resume_interrupted_turns().await;
+                    let result = Box::pin(self.resume_interrupted_turns()).await;
                     let _ = reply.send(result);
                 }
+                RuntimeRequest::NotifyClosedBackgroundTasks { tasks, reply } => {
+                    let now = crate::now_ms();
+                    let mut first_error = None;
+                    for task in &tasks {
+                        if let Err(error) = self
+                            .enqueue_background_task_notify_wake(task, now, true)
+                            .await
+                        {
+                            tracing::warn!(
+                                task_id = %task.task_id,
+                                %error,
+                                "enqueueing a startup background task notification wake failed"
+                            );
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                    let _ = reply.send(match first_error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    });
+                }
                 RuntimeRequest::NormalizeQueuedThreads { reply } => {
-                    let result = self.normalize_idle_queued_threads().await;
+                    let result = Box::pin(self.normalize_idle_queued_threads()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::ScheduleQueuedCollabRuns { reply } => {
-                    let result = self.schedule_queued_collab_runs().await;
+                    let result = Box::pin(self.schedule_queued_collab_runs()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::TurnSlotReleased { thread_id } => {
-                    if let Err(error) = self.drain_idle_thread_queue(&thread_id).await {
+                    if let Err(error) = Box::pin(self.drain_idle_thread_queue(&thread_id)).await {
                         tracing::warn!(
                             %thread_id,
                             %error,
@@ -2143,7 +2268,9 @@ impl Actor {
                     }
                 }
                 RuntimeRequest::WorkspaceSetupSettled { workspace_id } => {
-                    if let Err(error) = self.settle_workspace_setup_gate(&workspace_id).await {
+                    if let Err(error) =
+                        Box::pin(self.settle_workspace_setup_gate(&workspace_id)).await
+                    {
                         tracing::warn!(
                             %workspace_id,
                             %error,
@@ -2157,18 +2284,21 @@ impl Actor {
                     result,
                     reply,
                 } => {
-                    let response = self
-                        .finish_workspace_setup_retry(command_id.clone(), plan, result)
-                        .await;
+                    let response = Box::pin(self.finish_workspace_setup_retry(
+                        command_id.clone(),
+                        plan,
+                        result,
+                    ))
+                    .await;
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
                 RuntimeRequest::RecoverSetupGates { reply } => {
-                    let result = self.recover_workspace_setup_gates().await;
+                    let result = Box::pin(self.recover_workspace_setup_gates()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::ReconcileRemovedWorkspaces { reply } => {
-                    let result = self.reconcile_removed_workspaces().await;
+                    let result = Box::pin(self.reconcile_removed_workspaces()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::Shutdown { reply } => {
@@ -2181,6 +2311,7 @@ impl Actor {
                         let _ = task.await;
                     }
                     self.clear_all_pending_background_jobs();
+                    self.clear_all_background_notify_hooks();
                     let wakes = self.take_all_pending_provider_wakes();
                     self.cancel_provider_wakes(wakes);
                     let _ = reply.send(());
@@ -2504,14 +2635,14 @@ impl Actor {
         let mut responded_approval: Option<String> = None;
         let mut outcome = match envelope.command {
             Command::MessageSubmit(params) => {
-                self.plan_message_submit(
+                Box::pin(self.plan_message_submit(
                     &mut transaction,
                     params,
                     now,
                     prepared_handoff,
                     prepared_restart,
                     None,
-                )
+                ))
                 .await?
             }
             Command::TurnCancel {
@@ -3077,6 +3208,7 @@ impl Actor {
             }
         }
         for (turn_id, status) in ended_turns {
+            self.clear_background_notify_hooks_for_turn(&turn_id);
             if matches!(status, TurnStatus::Completed | TurnStatus::Failed) {
                 // A completed or failed turn releases only its provider-managed ownership: pending
                 // provider-job candidates outlive the turn so an in-flight job can still be admitted.
@@ -3089,14 +3221,17 @@ impl Actor {
         let mut cancelled_wakes = Vec::new();
         for thread_id in deleted_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
+            self.clear_background_notify_hooks_for_thread(&thread_id);
             cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         for thread_id in archived_threads {
             self.clear_pending_background_jobs_for_thread(&thread_id);
+            self.clear_background_notify_hooks_for_thread(&thread_id);
             cancelled_wakes.extend(self.take_pending_provider_wakes_for_thread(&thread_id));
         }
         if clear_all {
             self.clear_all_pending_background_jobs();
+            self.clear_all_background_notify_hooks();
             cancelled_wakes.extend(self.take_all_pending_provider_wakes());
             self.provider_managed_tasks.lock_or_recover().clear();
         }
@@ -3359,6 +3494,76 @@ impl Actor {
         )];
         self.finalize(transaction, &thread_id, &events, None, now)
             .await
+    }
+
+    /// Validate one notify-hook registration and queue it for its turn.
+    pub(super) async fn register_background_task_notify_hook(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<(), CoreError> {
+        if self.storage.get_thread(thread_id).await?.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        let Some(turn) = self.storage.get_turn(turn_id).await? else {
+            return Err(CoreError::NotFound);
+        };
+        if turn.thread_id != thread_id {
+            return Err(CoreError::InvalidState(format!(
+                "turn `{turn_id}` does not belong to thread `{thread_id}`"
+            )));
+        }
+        if is_terminal(turn.status) {
+            return Err(CoreError::InvalidState(format!(
+                "turn `{turn_id}` is already terminal"
+            )));
+        }
+        *self
+            .pending_background_notify_hooks
+            .lock_or_recover()
+            .entry((thread_id.to_owned(), turn_id.to_owned()))
+            .or_default() += 1;
+        Ok(())
+    }
+
+    /// Consume one queued notify hook of a turn, reporting whether a task was armed.
+    pub(super) fn consume_background_task_notify_hook(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> bool {
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        let mut hooks = self.pending_background_notify_hooks.lock_or_recover();
+        let Some(count) = hooks.get_mut(&key) else {
+            return false;
+        };
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            hooks.remove(&key);
+        }
+        true
+    }
+
+    /// Drop every unbound hook of a turn that reached a terminal state.
+    pub(super) fn clear_background_notify_hooks_for_turn(&self, turn_id: &str) {
+        self.pending_background_notify_hooks
+            .lock_or_recover()
+            .retain(|(_, owner), _| owner != turn_id);
+    }
+
+    /// Drop every unbound hook of an archived or deleted thread.
+    pub(super) fn clear_background_notify_hooks_for_thread(&self, thread_id: &str) {
+        self.pending_background_notify_hooks
+            .lock_or_recover()
+            .retain(|(owner, _), _| owner != thread_id);
+    }
+
+    /// Drop every unbound hook on host shutdown.
+    pub(super) fn clear_all_background_notify_hooks(&self) {
+        self.pending_background_notify_hooks
+            .lock_or_recover()
+            .clear();
     }
 
     /// Persist and publish one host-owned preview service task for an existing thread.
@@ -3723,6 +3928,18 @@ impl Actor {
                             %thread_id,
                             %error,
                             "promoting queued collaborative child runs failed"
+                        );
+                    }
+                }
+                Action::NotifyBackgroundTask { task, force } => {
+                    if let Err(error) = self
+                        .enqueue_background_task_notify_wake(&task, crate::now_ms(), force)
+                        .await
+                    {
+                        tracing::warn!(
+                            task_id = %task.task_id,
+                            %error,
+                            "enqueueing a background task notification wake failed"
                         );
                     }
                 }

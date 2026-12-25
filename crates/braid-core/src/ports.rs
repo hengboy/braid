@@ -166,6 +166,11 @@ pub enum NormalizedAgentEvent {
         output_preview: Option<String>,
         status: BackgroundTaskStatus,
     },
+    /// A provider job's event stream closed before the job reported a terminal state.
+    ///
+    /// Emitted after the converged failed [`NormalizedAgentEvent::BackgroundJobUpdated`] so the
+    /// host can still wake an armed task when no provider-native wake can attach.
+    BackgroundJobStreamClosed { job_id: String },
     /// The provider entered a bounded wait on provider-managed background work.
     ///
     /// The adapter holds a watchdog lease for the same wait, so the silence budgets are suspended

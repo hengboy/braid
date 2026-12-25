@@ -415,7 +415,15 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-main"), false).await;
     let names = tool_names(&rig, &token).await;
-    assert_eq!(names.len(), 24, "17 browser tools plus 7 collab tools");
+    assert_eq!(
+        names.len(),
+        26,
+        "18 browser tools plus 7 collab tools plus background_task_notify"
+    );
+    assert!(
+        names.contains(&"background_task_notify".to_owned()),
+        "main-session controller tools must list background_task_notify"
+    );
     for expected in [
         "collab_list_roles",
         "collab_spawn",
@@ -547,8 +555,15 @@ async fn collab_leaf_token_hides_collab_tools_and_rejects_direct_calls() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-leaf"), true).await;
     let names = tool_names(&rig, &token).await;
-    assert_eq!(names.len(), 17);
-    assert!(names.iter().all(|name| !name.starts_with("collab_")));
+    assert_eq!(names.len(), 18, "18 browser tools only");
+    assert!(
+        names.iter().all(|name| !name.starts_with("collab_")),
+        "collab tools are hidden from a collab_leaf token"
+    );
+    assert!(
+        !names.contains(&"background_task_notify".to_owned()),
+        "background_task_notify is hidden from a collab_leaf token"
+    );
 
     for tool in [
         "collab_list_roles",

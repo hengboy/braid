@@ -758,6 +758,25 @@ async fn call_tool(
     name: &str,
     arguments: Value,
 ) -> Result<Value, ToolFailure> {
+    if name == "background_task_notify" {
+        if token.collab_leaf || token.role != "controller" {
+            return Err(forbidden(
+                "background_task_notify is available only to a main-session controller token",
+            ));
+        }
+        let thread_id = token_thread(token)?;
+        let turn_id = token_turn(token)?;
+        let runtime = gateway_runtime(gateway)?;
+        runtime
+            .register_background_task_notify_hook(thread_id.to_owned(), turn_id.to_owned())
+            .await
+            .map_err(ToolFailure::from)?;
+        return Ok(json!({
+            "registered": true,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+        }));
+    }
     if name.starts_with("collab_") {
         if token.collab_leaf || token.role != "controller" {
             return Err(forbidden(
@@ -1408,13 +1427,22 @@ fn token_thread(token: &ScopedToken) -> Result<&str, ToolFailure> {
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| forbidden("collab tools require a thread-scoped controller token"))
+        .ok_or_else(|| forbidden("tool requires a thread-scoped controller token"))
+}
+
+fn token_turn(token: &ScopedToken) -> Result<&str, ToolFailure> {
+    token
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| forbidden("background_task_notify requires a turn-scoped controller token"))
 }
 
 fn gateway_runtime(gateway: &BrowserGateway) -> Result<&RuntimeHandle, ToolFailure> {
     gateway.runtime.as_ref().ok_or_else(|| ToolFailure {
         code: "internal".to_owned(),
-        message: "collab runtime is unavailable".to_owned(),
+        message: "runtime is unavailable".to_owned(),
     })
 }
 
@@ -1816,7 +1844,29 @@ fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
     if token.role == "controller" && !token.collab_leaf && token.thread_id.is_some() {
         tools.extend(collab_tool_definitions());
     }
+    if token.role == "controller"
+        && !token.collab_leaf
+        && token_has_scope(token.thread_id.as_deref())
+        && token_has_scope(token.turn_id.as_deref())
+    {
+        tools.push(background_task_notify_tool_definition());
+    }
     tools
+}
+
+fn token_has_scope(value: Option<&str>) -> bool {
+    value.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Definition of the main-session background task completion wake hook tool.
+fn background_task_notify_tool_definition() -> Value {
+    tool(
+        "background_task_notify",
+        "Arm one one-shot completion wake hook for the next background task launched in this turn. \
+         Call it before launching that task; when the task finishes the main session is woken \
+         once. Each call arms one task and unused hooks expire when the turn ends.",
+        json!({ "type": "object", "properties": {} }),
+    )
 }
 
 /// Compact definitions of every browser MCP tool exposed at `/mcp`.
