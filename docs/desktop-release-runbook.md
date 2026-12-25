@@ -40,10 +40,9 @@ troubleshooting. It is the operator-facing authority for `desktop/` and
   `~/.braid/desktop-ui-state.migrated.json`, and deletes the source export.
 - A valid file with all keys already present still completes and deletes the
   source. A corrupt/unsupported export shows an explicit "UI preferences were
-  not migrated" notice and leaves the file in place for diagnosis. An
-  operator who skipped the bridge release (existing `~/.braid/braid.db` with no
-  export and no marker) gets the explicit skipped-bridge notice; interface
-  preferences start fresh while host data stays intact.
+  not migrated" notice and leaves the file in place for diagnosis. When no
+  export exists, interface preferences start fresh silently while host data
+  stays intact.
 - `~/.braid/electron` is the fixed Chromium `userData` directory. Never change
   it or `app://braid` after release: together they are the localStorage key
   namespace.

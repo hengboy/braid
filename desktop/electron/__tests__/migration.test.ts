@@ -6,7 +6,6 @@ import {
   bootstrapMigration,
   completeMigration,
   hasCompletedMigration,
-  needsSkippedBridgeNotice,
   parseDesktopUiState,
   planUiStateImport,
   readMigrationFile,
@@ -107,13 +106,11 @@ describe("desktop UI state migration", () => {
     expect(readMigrationFile(dir).status).toBe("absent");
   });
 
-  it("distinguishes fresh installs from skipped bridge upgrades", () => {
+  it("treats a missing export as absent even when host data exists", () => {
     const fresh = tempDir();
-    expect(needsSkippedBridgeNotice(fresh)).toBe(false);
-    const skipped = tempDir();
-    fs.writeFileSync(path.join(skipped, "braid.db"), "sqlite");
-    expect(needsSkippedBridgeNotice(skipped)).toBe(true);
-    completeMigration(skipped, { imported: [], skipped: [] });
-    expect(needsSkippedBridgeNotice(skipped)).toBe(false);
+    expect(readMigrationFile(fresh).status).toBe("absent");
+    const existing = tempDir();
+    fs.writeFileSync(path.join(existing, "braid.db"), "sqlite");
+    expect(readMigrationFile(existing).status).toBe("absent");
   });
 });

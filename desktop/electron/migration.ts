@@ -152,19 +152,6 @@ export function completeMigration(
   }
 }
 
-/**
- * Whether the machine has old Braid host data but no bridge export and no
- * completion marker, which is the explicit "UI preferences were not migrated"
- * path when the bridge release was skipped.
- */
-export function needsSkippedBridgeNotice(dataDir: string): boolean {
-  return (
-    fs.existsSync(path.join(dataDir, "braid.db")) &&
-    !hasCompletedMigration(dataDir) &&
-    readMigrationFile(dataDir).status === "absent"
-  );
-}
-
 export type BootstrapResult = {
   status: "none" | "corrupt" | "valid";
   entries: Record<string, string>;

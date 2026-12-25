@@ -512,7 +512,7 @@ with `trafficLightPosition` 12/14 and `data-drag-region="deep"` regions mapped t
 The one-time bridge-release UI-state import runs through `public/desktop-migration.js`, importing
 only absent `braid.*` keys from `~/.braid/desktop-ui-state.json` into `app://braid` localStorage
 before the module script starts, writing `~/.braid/desktop-ui-state.migrated.json` and deleting the
-source, and showing an explicit notice when the export is corrupt or the bridge release was skipped.
+source, and showing an explicit notice when the export is corrupt.
 Release, signing, feed cutover, rollback and uninstall live in `docs/desktop-release-runbook.md`.
 
 ```bash

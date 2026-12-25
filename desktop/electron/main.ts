@@ -29,7 +29,6 @@ import {
 import {
   bootstrapMigration,
   completeMigration,
-  needsSkippedBridgeNotice,
   readMigrationFile,
 } from "./migration";
 import { applyBypassSwitches, configureSessionProxy } from "./net-proxy";
@@ -408,17 +407,12 @@ async function start(): Promise<void> {
     if (!win.isDestroyed()) {
       win.show();
     }
-    const skippedBridge = needsSkippedBridgeNotice(dataDir());
-    if (migrationStatus.status === "corrupt" || skippedBridge) {
-      const detail =
-        migrationStatus.status === "corrupt"
-          ? `The exported UI state file could not be read (${migrationStatus.reason}), so interface preferences were not migrated.`
-          : "No bridge-release UI-state export was found. Interface preferences start fresh, while all ~/.braid host data stays intact.";
+    if (migrationStatus.status === "corrupt") {
       void dialog.showMessageBox(win, {
         type: "warning",
         title: "Braid",
         message: "UI preferences were not migrated",
-        detail,
+        detail: `The exported UI state file could not be read (${migrationStatus.reason}), so interface preferences were not migrated.`,
         buttons: ["OK"],
         noLink: true,
       });
