@@ -45,7 +45,7 @@ import { AppProviders } from "../../app/providers";
 import { makeHostDescriptor } from "../host-fixtures";
 
 const platformHarness = vi.hoisted(() => ({
-  mode: "web" as "tauri" | "web",
+  mode: "web" as "desktop" | "web",
   pickDirectory: vi.fn(async (): Promise<string | null> => null),
 }));
 
@@ -1562,9 +1562,9 @@ async function importWorkbench(
     }),
   }));
   vi.doMock("../../platform", () => ({
-    platformMode: "tauri",
+    platformMode: "desktop",
     getPlatform: vi.fn(async () => ({
-      mode: "tauri",
+      mode: "desktop",
       getLocalHostEndpoint: vi.fn(async () => ({
         host_id: "local-host",
         base_url: "http://127.0.0.1:1",

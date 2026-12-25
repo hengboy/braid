@@ -23,7 +23,7 @@ Rule-check incident:
 ```json
 {
   "name": "native IPC call without a Rust command",
-  "check": "tauri-command-registry",
+  "check": "electron-ipc-contract",
   "files": {
     "src/features/example/view.tsx": "invoke(\"missing_command\");\n"
   },

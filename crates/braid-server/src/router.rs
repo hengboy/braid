@@ -1,11 +1,10 @@
 //! Router assembly, middleware stack, listener lifecycle and the shared HTTP error shape.
 //!
 //! Static Web HTML responses carry a strict Content-Security-Policy whose `connect-src` lists
-//! only this listener and the enabled peer hosts registered with it. The Tauri desktop shell keeps
-//! its own static CSP in `src-tauri/tauri.conf.json` because its webview also needs the IPC
-//! schemes and arbitrary allowed origins; tightening that file requires updating
-//! `ipc_and_embedded_host_tests.rs`, so it stays a recorded trade-off rather than a per-listener
-//! policy.
+//! only this listener and the enabled peer hosts registered with it. The Electron desktop shell
+//! serves its own strict static CSP from the `app://braid` protocol handler because its renderer
+//! allows arbitrary configured peer origins; tightening that policy requires updating
+//! `desktop-host/tests/ipc_and_embedded_host_tests.rs` and the Electron CSP tests.
 
 use braid_core::sync::MutexRecovery;
 use std::collections::HashMap;

@@ -1,23 +1,26 @@
 {
   "name": "braid",
   "private": true,
+  "version": "0.1.0",
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && pnpm --dir desktop build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "node scripts/verify-browser-e2e.js",
     "test:e2e:unit": "node --test scripts/e2e/__tests__/*.test.js",
     "test:e2e:coverage": "node scripts/check-e2e-coverage.js",
+    "test:e2e:electron": "node desktop/e2e/runner.mjs",
     "verify": "node scripts/verify.js",
     "verify:fast": "node scripts/verify.js --fast",
     "verify:diff": "node scripts/verify.js --diff",
     "hooks:install": "git config core.hooksPath .githooks",
-    "typecheck": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json",
-    "lint": "biome check .",
-    "tauri": "tauri"
+    "typecheck": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && pnpm --dir desktop typecheck",
+    "desktop:build": "pnpm --dir desktop build",
+    "desktop:test": "pnpm --dir desktop test",
+    "lint": "biome check ."
   },
   "dependencies": {
     "@braid/client-runtime": "workspace:*",
@@ -26,9 +29,6 @@
     "@pierre/diffs": "catalog:",
     "@tanstack/react-query": "catalog:",
     "@tanstack/react-virtual": "catalog:",
-    "@tauri-apps/api": "catalog:",
-    "@tauri-apps/plugin-process": "catalog:",
-    "@tauri-apps/plugin-updater": "catalog:",
     "lucide-react": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
@@ -41,7 +41,6 @@
   "devDependencies": {
     "@biomejs/biome": "catalog:",
     "@tailwindcss/vite": "catalog:",
-    "@tauri-apps/cli": "^2.13.1",
     "@testing-library/jest-dom": "catalog:",
     "@testing-library/react": "catalog:",
     "@testing-library/user-event": "catalog:",

@@ -1,0 +1,29 @@
+{
+  "name": "@braid/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Braid desktop shell (Electron)",
+  "author": "Braid",
+  "license": "MIT",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/validate-preload.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "pnpm build && electron dist/main.js",
+    "test": "vitest run --config vitest.config.ts",
+    "prepare:pack": "node scripts/prepare-pack.mjs",
+    "pack:mac": "electron-builder --mac --arm64 --publish never",
+    "pack:win": "electron-builder --win nsis --x64 --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "@electron/fuses": "catalog:",
+    "@types/node": "catalog:",
+    "electron": "catalog:",
+    "electron-builder": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

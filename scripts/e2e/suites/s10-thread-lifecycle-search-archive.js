@@ -79,14 +79,14 @@ async function clipboardText(page) {
 async function ensureArchivedExpanded(page) {
   const archived = page.locator('section[aria-label="Archived"]');
   await archived.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-  const header = archived.locator("xpath=./button");
+  const header = archived.locator("button[aria-expanded]").first();
   if ((await header.getAttribute("aria-expanded")) !== "true") {
     await header.click();
   }
   await page.waitForFunction(
     () =>
       document
-        .querySelector('section[aria-label="Archived"] > button')
+        .querySelector('section[aria-label="Archived"] button[aria-expanded]')
         ?.getAttribute("aria-expanded") === "true",
     undefined,
     { timeout: DEFAULT_TIMEOUT },
@@ -98,7 +98,7 @@ async function ensureArchivedExpanded(page) {
 async function archivedHeaderY(archived) {
   return archived.evaluate((section) =>
     Math.round(
-      section.querySelector(":scope > button").getBoundingClientRect().y,
+      section.querySelector("button[aria-expanded]").getBoundingClientRect().y,
     ),
   );
 }
@@ -472,11 +472,18 @@ export default defineSuite({
           "S10-C02-S04",
           "Archive a thread into the Archived section",
           async ({ check }) => {
+            // Expand Archived before archiving so the transient undo card does
+            // not intercept the header click while it overlays the sidebar.
+            await ensureArchivedExpanded(page);
             const card = cardById(page, archiveId);
-            await card.hover();
-            await card
-              .getByRole("button", { name: "Archive thread", exact: true })
-              .click();
+            // Focus the hover-revealed action first so the row keeps its
+            // overlay interactive even if Playwright scrolls it into view.
+            const archiveButton = card.getByRole("button", {
+              name: "Archive thread",
+              exact: true,
+            });
+            await archiveButton.focus();
+            await archiveButton.click();
             const archived = await ensureArchivedExpanded(page);
             await archived
               .locator(`[data-thread-card][data-thread-id="${archiveId}"]`)
@@ -578,7 +585,9 @@ export default defineSuite({
             await page.waitForFunction(
               () =>
                 document
-                  .querySelector('section[aria-label="Archived"] > button')
+                  .querySelector(
+                    'section[aria-label="Archived"] button[aria-expanded]',
+                  )
                   ?.textContent?.includes("36") === true,
               undefined,
               { timeout: DEFAULT_TIMEOUT },
@@ -606,7 +615,16 @@ export default defineSuite({
           async ({ check }) => {
             const archived = page.locator('section[aria-label="Archived"]');
             const anchored = await archivedHeaderY(archived);
-            await archived.getByRole("button", { name: "Show more" }).click();
+            const showMore = archived.getByRole("button", {
+              name: "Show more",
+            });
+            await showMore.waitFor({
+              state: "attached",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            // Trigger the pagination without Playwright scrolling the outer
+            // sidebar to expose the inner list's bottom control.
+            await showMore.evaluate((button) => button.click());
             await page.waitForFunction(
               () =>
                 document.querySelectorAll(
@@ -619,7 +637,9 @@ export default defineSuite({
               Math.abs((await archivedHeaderY(archived)) - anchored) <= 2,
               "Show more moved the Archived header.",
             );
-            await archived.getByRole("button", { name: "Show more" }).click();
+            await archived
+              .getByRole("button", { name: "Show more" })
+              .evaluate((button) => button.click());
             await page.waitForFunction(
               () =>
                 document.querySelectorAll(
@@ -628,12 +648,14 @@ export default defineSuite({
               undefined,
               { timeout: DEFAULT_TIMEOUT },
             );
-            const header = archived.locator("xpath=./button");
+            const header = archived.locator("button[aria-expanded]").first();
             await header.click();
             await page.waitForFunction(
               () =>
                 document
-                  .querySelector('section[aria-label="Archived"] > button')
+                  .querySelector(
+                    'section[aria-label="Archived"] button[aria-expanded]',
+                  )
                   ?.getAttribute("aria-expanded") === "false",
               undefined,
               { timeout: DEFAULT_TIMEOUT },
@@ -646,7 +668,9 @@ export default defineSuite({
             await page.waitForFunction(
               () =>
                 document
-                  .querySelector('section[aria-label="Archived"] > button')
+                  .querySelector(
+                    'section[aria-label="Archived"] button[aria-expanded]',
+                  )
                   ?.getAttribute("aria-expanded") === "true" &&
                 document.querySelectorAll(
                   'section[aria-label="Archived"] [data-thread-card]',

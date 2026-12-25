@@ -219,6 +219,22 @@ function failureMessage(cause: unknown): string {
     : "credential exchange failed";
 }
 
+/** Actionable guidance when a remote peer appears to reject the desktop origin. */
+export function formatRemoteFailure(message: string): string {
+  const lower = message.toLowerCase();
+  const looksLikeOriginRejection =
+    lower.includes("origin") ||
+    lower.includes("403") ||
+    lower.includes("forbidden") ||
+    lower.includes("failed to fetch") ||
+    lower.includes("socket error") ||
+    lower.includes("connection closed");
+  if (!looksLikeOriginRejection) {
+    return message;
+  }
+  return `${message}. If this is a remote host, add app://braid to allowed_origins in its config.toml and restart it.`;
+}
+
 /**
  * Connection pool over every host the workbench can reach. Each host owns an
  * isolated `RpcClient` and `HttpClient`, so a failure, a reconnect or a version
@@ -580,9 +596,20 @@ export class HostManager {
   private async connectHost(connection: HostConnection): Promise<void> {
     try {
       connection.descriptor = await connection.rpc.connect();
-    } catch {
+    } catch (cause) {
       // The status listener already reports a failed or incompatible attempt.
+      const registration = this.registrations.get(connection.hostId);
+      if (registration !== undefined && connection.summary !== undefined) {
+        registration.credentialError = formatRemoteFailure(
+          failureMessage(cause),
+        );
+        this.notify();
+      }
       return;
+    }
+    const registration = this.registrations.get(connection.hostId);
+    if (registration !== undefined) {
+      registration.credentialError = null;
     }
     await this.subscribeGlobal(connection);
     await this.probeLatency(connection);

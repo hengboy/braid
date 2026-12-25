@@ -217,7 +217,7 @@ export function ProjectSidebar({
     hostKind === "remote_headless" &&
     capabilities?.supports_remote_fs === true &&
     remoteFs !== undefined;
-  const nativeBrowsing = hostKind !== "remote_headless" && mode === "tauri";
+  const nativeBrowsing = hostKind !== "remote_headless" && mode === "desktop";
 
   const browse = async () => {
     if (remoteBrowsing) {
@@ -373,7 +373,9 @@ export function ProjectSidebar({
         onRevealProject={onRevealProject}
         // A local desktop host owns the checkout on this machine; a browser
         // session and a remote host have no file manager to open it in.
-        showRevealInFinder={mode === "tauri" && hostKind !== "remote_headless"}
+        showRevealInFinder={
+          mode === "desktop" && hostKind !== "remote_headless"
+        }
         collapsedProjectIds={collapsedProjectIds}
         onToggleProjectCollapsed={onToggleProjectCollapsed}
         projectsHeading={projectsHeading}

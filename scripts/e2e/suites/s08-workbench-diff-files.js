@@ -106,13 +106,6 @@ async function openWorktreeThread(page, projectId) {
   await selectCodexModel(page);
   await submitViaForm(page, "seed the worktree diff");
   const thread = await waitForNewThread(page, projectId, known);
-  const workspaces = await workspacesOf(page, projectId);
-  const workspace = workspaces.find(
-    (row) => row.workspace_id === thread.workspace_id,
-  );
-  if (!workspace) {
-    throw new Error(`Thread ${thread.thread_id} bound no workspace.`);
-  }
   await page
     .locator('[data-testid="session-context-panel"]')
     .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
@@ -127,6 +120,15 @@ async function openWorktreeThread(page, projectId) {
   );
   await waitHello(page, before + 1);
   await waitForThreadIdle(page);
+  // The first message renames the placeholder worktree to the model-generated
+  // branch before dispatch; read the workspace after the turn settles.
+  const workspaces = await workspacesOf(page, projectId);
+  const workspace = workspaces.find(
+    (row) => row.workspace_id === thread.workspace_id,
+  );
+  if (!workspace) {
+    throw new Error(`Thread ${thread.thread_id} bound no workspace.`);
+  }
   // Reload so the project's workspaces query hydrates the newly created worktree,
   // and let the initial RPC reconnect settle before subscribing the thread.
   await page.reload({ waitUntil: "networkidle" });

@@ -1,0 +1,75 @@
+appId: dev.braid.app
+productName: Braid
+copyright: Copyright © Braid
+directories:
+  app: .
+  buildResources: build
+  output: release
+files:
+  - dist/**/*
+  - package.json
+asar: true
+extraResources:
+  - from: ../dist
+    to: renderer
+    filter:
+      - "**/*"
+  - from: build/sidecar
+    to: bin
+    filter:
+      - "braid-desktop-host*"
+beforePack: scripts/before-pack.cjs
+afterPack: scripts/after-pack.cjs
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+  minimumSystemVersion: "13.0"
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  binaries:
+    - build/sidecar/braid-desktop-host
+  icon: build/icons/icon.icns
+  extendInfo:
+    CFBundleIdentifier: dev.braid.app
+    LSMinimumSystemVersion: "13.0"
+    NSLocalNetworkUsageDescription: Braid uses the local network to connect to paired remote Braid hosts and local agent tools.
+dmg:
+  title: Braid
+  artifactName: Braid-${version}-${arch}.${ext}
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icons/icon.ico
+  signtoolOptions:
+    sign: scripts/sign-windows.cjs
+    publisherName:
+      - Braid
+  artifactName: Braid-Setup-${version}.${ext}
+  verifyUpdateCodeSignature: true
+nsis:
+  oneClick: false
+  perMachine: true
+  allowElevation: true
+  allowToChangeInstallationDirectory: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Braid
+  uninstallDisplayName: Braid
+  menuCategory: Braid
+  guid: dev.braid.app
+  artifactName: Braid-Setup-${version}.${ext}
+publish:
+  provider: github
+  owner: hengboy
+  repo: braid
+  releaseType: release

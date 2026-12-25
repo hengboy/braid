@@ -24,21 +24,20 @@ use braid_core::runtime::hooks::ObserverEventPublisher;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApproval,
-    BrowserApprovalRespondRequest, BrowserApprovalStatus, BrowserCapabilities,
-    BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
-    BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode, BrowserDownloadStatus,
-    BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
-    BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse, BrowserHostFacts,
-    BrowserIdentityRequest, BrowserInputEvent, BrowserNavigationErrorKind, BrowserPagePrompt,
-    BrowserPolicy, BrowserProfileScope, BrowserPromptKind, BrowserPromptRespondRequest,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
-    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSubagentAction,
-    BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUserAgentMode,
-    BrowserViewportRequest, BrowserZoomRequest, CreateBrowserSpaceRequest, HostToClient,
-    LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
-    SaveBrowserPasswordRequest, StartBrowserSubagentRequest, ToggleBrowserExtensionRequest,
-    UpdateBrowserPolicyRequest,
+    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
+    BrowserApprovalStatus, BrowserCapabilities, BrowserClearCookiesRequest, BrowserConsoleEntry,
+    BrowserConsoleLevel, BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode,
+    BrowserDownloadStatus, BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
+    BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse,
+    BrowserHostFacts, BrowserIdentityRequest, BrowserInputEvent, BrowserNavigationErrorKind,
+    BrowserPagePrompt, BrowserPolicy, BrowserProfileScope, BrowserPromptKind,
+    BrowserPromptRespondRequest, BrowserScreenshotRequest, BrowserScreenshotResponse,
+    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
+    BrowserSnapshotNode, BrowserSubagentAction, BrowserUploadStageRequest,
+    BrowserUploadSubmitRequest, BrowserUserAgentMode, BrowserViewportRequest, BrowserZoomRequest,
+    CreateBrowserSpaceRequest, HostToClient, LoadBrowserExtensionRequest, NavigateBrowserRequest,
+    OpenBrowserSessionRequest, PolicyDecision, SaveBrowserPasswordRequest,
+    StartBrowserSubagentRequest, ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
 };
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::EventEnvelope;
@@ -3695,18 +3694,20 @@ async fn browser_events_route_through_observer_publisher_and_keep_wire_frames() 
     });
     let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let recorded = publisher.events.lock_or_recover();
-            if let Some(BrowserApproval {
-                approval_id,
-                status: BrowserApprovalStatus::Pending,
-                ..
-            }) = recorded.iter().find_map(|event| match event {
-                ServerEvent::BrowserApprovalRequested { approval } => Some(approval.clone()),
-                _ => None,
-            }) {
+            let pending = {
+                let recorded = publisher.events.lock_or_recover();
+                recorded.iter().find_map(|event| match event {
+                    ServerEvent::BrowserApprovalRequested { approval }
+                        if approval.status == BrowserApprovalStatus::Pending =>
+                    {
+                        Some(approval.approval_id.clone())
+                    }
+                    _ => None,
+                })
+            };
+            if let Some(approval_id) = pending {
                 return approval_id;
             }
-            drop(recorded);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

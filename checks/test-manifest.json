@@ -4,11 +4,11 @@
     "max_ignored": 8
   },
   "rust_desktop": {
-    "min_total": 81,
+    "min_total": 63,
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 1395,
+    "min_total": 1630,
     "max_pending": 0
   },
   "vitest_client_runtime": {
@@ -33,9 +33,6 @@
     "arch-boundaries": {
       "min_cases": 2
     },
-    "tauri-command-registry": {
-      "min_cases": 15
-    },
     "suppressions": {
       "min_cases": 6
     },
@@ -56,6 +53,9 @@
     },
     "inline-host-descriptor": {
       "min_cases": 3
+    },
+    "electron-ipc-contract": {
+      "min_cases": 14
     }
   },
   "min_incidents": 6

@@ -1,0 +1,177 @@
+{
+  "cases": [
+    {
+      "name": "clean Electron IPC contract passes",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "preload invoke without ipcMain handler is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  ghost: () => ipcRenderer.invoke(\"braid:ghost\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n  return bridge().ghost();\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["missing-handler"]
+      }
+    },
+    {
+      "name": "orphan ipcMain handler is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\nipcMain.handle(\"braid:extra\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["orphan-handler"]
+      }
+    },
+    {
+      "name": "adapter calling an undefined bridge method is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n  return bridge().ghost();\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["missing-bridge-method"]
+      }
+    },
+    {
+      "name": "unused preload bridge method is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  beta: () => ipcRenderer.invoke(\"braid:beta\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\nipcMain.handle(\"braid:beta\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["unused-bridge-method"]
+      }
+    },
+    {
+      "name": "exposing ipcRenderer through contextBridge is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\ncontextBridge.exposeInMainWorld(\"ipcRenderer\", ipcRenderer);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["exposed-ipc-renderer"]
+      }
+    },
+    {
+      "name": "renderer importing electron directly is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n",
+        "src/platform/bad.ts": "import { app } from \"electron\";\nexport const name = app.name;\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["renderer-electron-import"]
+      }
+    },
+    {
+      "name": "dynamic invoke channel is a blind spot rather than a finding",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\nexport function dynamic(name: string) { return ipcRenderer.invoke(name); }\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "dynamic bridge access is a blind spot rather than a finding",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\nexport function dynamic(name: string) { return (bridge() as any)[name](); }\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "empty changed set yields no findings",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  ghost: () => ipcRenderer.invoke(\"braid:ghost\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n  return bridge().ghost();\n}\n"
+      },
+      "changed": [],
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "diff mode reports a missing handler for a changed preload",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  ghost: () => ipcRenderer.invoke(\"braid:ghost\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n  return bridge().ghost();\n}\n"
+      },
+      "changed": ["desktop/electron/preload.cts"],
+      "expect": {
+        "exit": 1,
+        "findings": ["missing-handler"]
+      }
+    },
+    {
+      "name": "bootstrap-only sync bridge method counts as used",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  migrationBootstrap: () => ipcRenderer.invoke(\"braid:migration:bootstrap\"),\n};\nexport function bootstrap() { return ipcRenderer.sendSync(\"braid:migration:bootstrap\"); }\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\nimport { ipcMain } from \"electron\";\nipcMain.on(\"braid:migration:bootstrap\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n",
+        "public/desktop-migration.js": "function run(bridge) { return bridge.migrationBootstrap(); }\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "commented channel calls do not produce findings",
+      "files": {
+        "desktop/electron/preload.cts": "// ipcRenderer.invoke(\"braid:ghost\");\nconst { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "// ipcMain.handle(\"braid:commented\", () => null);\nimport { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n"
+      },
+      "expect": {
+        "exit": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "missing sendSync handler is reported",
+      "files": {
+        "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  alpha: () => ipcRenderer.invoke(\"braid:alpha\"),\n  migrationComplete: (summary: unknown) => ipcRenderer.sendSync(\"braid:migration:complete\", summary),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+        "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:alpha\", () => null);\n",
+        "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().alpha();\n}\n",
+        "public/desktop-migration.js": "function run(bridge) { return bridge.migrationComplete({}); }\n"
+      },
+      "expect": {
+        "exit": 1,
+        "findings": ["missing-handler"]
+      }
+    }
+  ]
+}

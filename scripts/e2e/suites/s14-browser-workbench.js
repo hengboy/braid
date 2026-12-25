@@ -58,6 +58,8 @@ const BROWSER_TOOLS = [
   "browser_subagent_message",
   "browser_subagent_status",
   "browser_subagent_stop",
+  "hooks_events_list",
+  "hooks_events_follow",
 ];
 
 /** Runs one SQL seed against the host's SQLite database with busy retries. */

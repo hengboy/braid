@@ -207,7 +207,7 @@ export function useApprovalPopover(input: {
   const pendingKey = entries.map((entry) => entry.approvalId).join("\n");
 
   useEffect(() => {
-    if (platformMode !== "tauri" || !manager) {
+    if (platformMode !== "desktop" || !manager) {
       return;
     }
     // Resolving the last approval retires the card instead of leaving a stale

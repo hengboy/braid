@@ -40,7 +40,7 @@ export function HostHeader({
           "relative flex items-center justify-end gap-1.5 px-2 py-1",
           macTitlebar && "h-12 flex-nowrap gap-0 py-0 pr-2 select-none",
         )}
-        data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+        data-drag-region={macTitlebar ? "deep" : undefined}
         data-traffic-light-inset={macTitlebar ? "" : undefined}
         style={macTitlebar ? { paddingLeft: "88px" } : undefined}
       >

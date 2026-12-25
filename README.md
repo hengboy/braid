@@ -11,10 +11,10 @@ coding-agent harnesses already installed on your machine, carries work across th
 handoffs, persists everything in a single SQLite database, and serves a React workbench over a
 loopback HTTP and WebSocket surface.
 
-- **One host, two entries.** The headless `braid` binary and the Tauri desktop shell assemble the
-  same core runtime and the same HTTP/WebSocket router. Neither reimplements persistence,
-  scheduling or the wire protocol, and the headless binary can embed the workbench so one file
-  runs with no `dist/`, Node or Bun beside it.
+- **One host, two entries.** The headless `braid` binary and the `braid-desktop-host` sidecar behind
+  the Electron desktop shell assemble the same core runtime and the same HTTP/WebSocket router.
+  Neither reimplements persistence, scheduling or the wire protocol, and the headless binary can
+  embed the workbench so one file runs with no `dist/`, Node or Bun beside it.
 - **Federated peers.** The desktop shell registers other Braid hosts as peers, switches between
   them, aggregates their pending approvals and mirrors the total onto the tray badge. Peer tokens
   live in the OS keychain or the host secret file, never in browser storage, and a browser build
@@ -68,17 +68,18 @@ frontend stacks the same way.
 | L3c terminal | `crates/braid-pty` | bounded interactive and Quick Action terminal sessions |
 | L4 server | `crates/braid-server` | `axum` router, `/ws/rpc`, `/api` including the confined workspace-file preview, static hosting, Origin and pairing enforcement |
 | L5 entry | `crates/braid-cli` | headless `serve`, `pair`, `auth` and `tools` commands, embedded web client |
-| L5b desktop shell | `src-tauri` | Tauri 2 window, embedded host, peer administration, native IPC, OS keyring credentials |
+| L5b desktop shell | `desktop/` + `desktop-host/` | Electron 45.8.2 main process, sandboxed preload and React renderer at `app://braid`; `braid-desktop-host` sidecar with embedded host, peer administration, native helpers and keyring credentials |
 | S1 optional sidecar | `sidecars/sdk-bridge` | Bun/TypeScript bridge over the Claude Agent SDK, only when enabled |
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
 | F2 client runtime | `packages/client-runtime` | per-host state store with subagent projections, multi-host pool, JSON-RPC, HTTP and PTY clients, query keys |
-| F3 platform | `src/platform` | environment boundary: browser adapter, Tauri adapter, endpoint contracts |
+| F3 platform | `src/platform` | `desktop`/`web` mode boundary: browser adapter, Electron adapter over `window.braidDesktop`, endpoint contracts |
 | F4 workbench | `src/` | React app, feature views, session detail, composer host switcher, persisted composer defaults, approval inbox, shared components |
 
-`braid-protocol` declares zero `braid-*` dependencies. `crates/*` must not declare `tauri`,
-`tauri-build` or `tauri-plugin-*`; the desktop shell is the only Tauri consumer.
-`packages/client-runtime` must not declare `react`, `react-dom` or `@tauri-apps/*`, and
-`@tauri-apps/*` imports are allowed only in `src/platform/tauri-adapter.ts`. A headless host needs
+`braid-protocol` declares zero `braid-*` dependencies. `desktop-host` depends only on the shared
+host crates, and no workspace crate or manifest declares a Tauri dependency; the legacy Tauri
+shell is deleted. `packages/client-runtime` must not declare `react`, `react-dom`, `electron` or
+`@tauri-apps/*`, and the renderer never imports Electron or `@tauri-apps/*`: desktop access goes
+only through `window.braidDesktop` and `src/platform/electron-adapter.ts`. A headless host needs
 no Node, Bun or `dist/` directory at runtime: only the optional SDK bridge child uses a JavaScript
 runtime, and the desktop shell still loads its bundled client.
 
@@ -86,7 +87,7 @@ runtime, and the desktop shell still loads its bundled client.
 
 Braid is one host per machine, and a desktop workbench can federate several of those hosts without
 merging their state. A single Rust process owns the database, the agent subprocesses and the
-schedule; a browser or a webview only ever reaches it through the HTTP and WebSocket surfaces. That
+schedule; a browser or the Electron renderer only ever reaches it through the HTTP and WebSocket surfaces. That
 shape follows from five constraints:
 
 | Constraint | Where it lands |
@@ -104,8 +105,10 @@ runtime, reconcile the turns that survived a crash, then bind the listener. Only
 the listener differs.
 
 ```text
-  braid serve | pair | auth           src-tauri (Tauri 2)
-  \                                   /
+  braid serve | pair | auth        desktop-host (braid-desktop-host sidecar)
+  \                                  ^
+  \                         NDJSON stdio | from desktop/ (Electron 45)
+  \                                  /
       `--------- same assembly path ---------'
                        |
                       braid-server
@@ -123,8 +126,9 @@ the listener differs.
 ```
 
 The headless binary takes its credential from `BRAID_AUTH_TOKEN` or the `secret` document. The
-desktop shell instead generates a per-process 256-bit token, keeps it in process memory and hands
-it to the webview through one native IPC command, so it never reaches disk.
+desktop sidecar instead generates a per-process 256-bit token, keeps it in process memory and
+returns it to Electron main over the ready handshake pipe; the sandboxed preload hands the
+endpoint to the renderer, so the token never reaches disk, argv or the environment.
 
 ### Runtime components
 
@@ -166,11 +170,12 @@ the SQLite level if a read path ever tries to write.
 - `braid-core` depends on the wire crate only: no adapter, no transport, no desktop shell.
 - `braid-adapters` may call `braid-core` ports but never opens the database.
 - `braid-server` may read core APIs but holds no durable state of its own.
-- `src-tauri` keeps native IPC groups only (endpoint, directory and editor, window control, tray
-  badge and status menu, approval popover, notification preferences); business logic stays behind
+- `desktop/` and `desktop-host/` keep native shell and IPC responsibilities only (window, tray
+  status menu, approval popover, updater, notification display, endpoint and environment,
+  dialogs, editor and file-manager launch, notification preferences); business logic stays behind
   the HTTP and WebSocket surfaces, so peer administration adds no native command.
-- `packages/client-runtime` keeps one isolated store per host id, imports no React and no Tauri
-  package, and never writes a host token to browser storage.
+- `packages/client-runtime` keeps one isolated store per host id, imports no React, Electron or
+  Tauri package, and never writes a host token to browser storage.
 
 ### Federation, adapters and generated text
 
@@ -217,7 +222,7 @@ Assistant Markdown keeps its inert raw-HTML rule, with one narrow exception: a s
 stays text. Code blocks share one on-demand highlighter with copy and wrap controls, images open a
 shared lightbox, and a user message above 800 characters collapses. An `http`/`https` image loads
 with `referrerPolicy="no-referrer"` under the desktop `img-src 'self' data: blob: https:` policy;
-the desktop WebView routes through the host's loopback network relay, so the remote origin sees
+the desktop Electron renderer routes through the host's loopback network relay, so the remote origin sees
 the proxy's request without a referrer (browser mode follows the browser's own proxy policy). A structured question answers one field at a time, each offered option on its own numbered row
 with a recommendation mark and a final custom-answer row, and a resolved question becomes the reader's
 own reply bubble at the end of that turn, below the assistant output, so it stays where the reader
@@ -256,7 +261,7 @@ them apart is what stops a 4 MiB tool output from delaying an approval decision.
 | `/ws/rpc` | JSON-RPC 2.0 over WebSocket | bidirectional | commands, thread and host-wide subscriptions, subagent and session-boundary events, committed and transient events |
 | `/api/*` | HTTP/JSON | request/response | identity, pairing, device administration, read projections, recent-thread reads, peer registry, directory listing, diagnostics, pull requests, commit messages, confined workspace-file previews, blob bytes |
 | static | HTTP | request/response | the built workbench (`dist/`) or the copy compiled into the binary |
-| Tauri IPC | `invoke` | webview → shell | endpoint, directory and editor, window control, tray badge and status menu |
+| Electron IPC | preload whitelist (`invoke` / `sendSync`) | renderer → Electron main → sidecar | endpoint, directory/path/editor/URL launches, window control, tray badge and status menu, approval popover, notification preferences, updater |
 
 Only `/api/health` and `/api/auth/pair` are unauthenticated; every other `/api` route and `/ws/rpc`
 requires a valid credential — the in-memory host token, a paired device token or a same-origin
@@ -432,7 +437,7 @@ speaks and stops retrying that host, while additive fields and unknown enum stri
 | `codex`, `claude` | any authenticated build | optional at runtime, required by the live suite |
 | `gh` | any authenticated build | optional; pull-request stacks stay empty without it |
 | Bun | 1.x | only to build or test the optional `sidecars/sdk-bridge` |
-| Tauri CLI | 2.x | only for building or bundling the desktop shell |
+| Electron + electron-builder | 45.8.2 / 26.18 | workspace dev dependencies; only needed to run, build or package `desktop/` |
 
 The Rust crates are the only thing you need to run the host. The frontend bundle is a static
 directory that the host can serve.
@@ -481,29 +486,47 @@ overrides it. `braid tools list|install|remove` manages registry tools under `~/
 
 ### Desktop shell
 
-The desktop shell reads `src-tauri/tauri.conf.json`: a debug build loads the Vite dev server from
-`build.devUrl` (`http://localhost:5173`), so `pnpm dev` must run beside the debug `cargo run`, while
-a bundled build embeds `../dist` through `build.frontendDist`, so `pnpm build` precedes
-`cargo tauri build`. It starts the same embedded server on an ephemeral loopback port, generates a
-per-process token that never touches disk, registers an OS-keyring-backed secret store
-(`keyring-core`: Apple Keychain, Windows Credential Manager, Linux keyutils), owns the peer
-registry and mirrors the aggregated pending-approval count onto the tray badge. Closing the main
-window hides it instead of exiting, so the embedded host, running turns and live terminals keep
-working; the status menu's **Open Braid**, the Dock icon and an app reopen show, unminimize and focus
-the same window. Automated tests use the in-memory mock store, so they never trigger a keychain
-prompt. The window grants `core:window:allow-start-dragging`, and on macOS the sidebar top bar, the
-workspace top bar and the collapsed-sidebar strip are deep drag regions while the sidebar bar
-reserves the traffic-light inset; a browser tab or a non-macOS shell renders neither and keeps the
-native window chrome.
+The desktop shell is `desktop/` (Electron 45.8.2 main process, sandboxed CommonJS preload and React
+renderer) around `desktop-host/`, the Rust `braid-desktop-host` sidecar that runs the same embedded
+host on an ephemeral loopback port. Electron main spawns the sidecar and speaks NDJSON over
+stdin/stdout: the ready handshake returns the endpoint, host descriptor, desktop environment and
+notification preferences, and the per-process 256-bit token lives only in process memory and the
+pipe — never on disk, argv or environment. The renderer is served only at `app://braid` from the
+built `dist/` under a strict content policy (`default-src 'self'; script-src 'self';
+object-src 'none'; base-uri 'none'; connect-src 'self' http: https: ws: wss:;
+img-src 'self' data: blob: https:; font-src 'self' data:; style-src 'self' 'unsafe-inline'`);
+the sandboxed preload exposes only `window.braidDesktop` method whitelists and every IPC handler
+validates sender origin and window. The default session allows only sanitized clipboard writes for
+the app origin, blocks new windows, foreign navigation, webviews and `file:` requests, saves
+downloads under `~/.braid/downloads`, and fixes Chromium `userData` at `~/.braid/electron`; the
+renderer session and updater partition route through the host relay with loopback bypass and
+QUIC/WebRTC/preconnect disabled. The sidecar registers `keyring-core` (Apple Keychain, Windows
+Credential Manager, Linux keyutils; tests use the in-memory mock store), owns the peer registry,
+plans and dedupes notifications, and is the single writer of
+`~/.braid/desktop-preferences.json`. Closing the main window hides it to the tray instead of
+exiting, so the host, running turns and live terminals keep working; the tray's **Open Braid**, the
+Dock icon and an app reopen show, unminimize and focus the same window, and an active turn or live
+terminal triggers one native confirmation before a menu or tray quit. macOS uses a hidden title bar
+with `trafficLightPosition` 12/14 and `data-drag-region="deep"` regions mapped to
+`-webkit-app-region`; a browser tab or non-macOS shell renders neither and keeps native chrome.
+The one-time bridge-release UI-state import runs through `public/desktop-migration.js`, importing
+only absent `braid.*` keys from `~/.braid/desktop-ui-state.json` into `app://braid` localStorage
+before the module script starts, writing `~/.braid/desktop-ui-state.migrated.json` and deleting the
+source, and showing an explicit notice when the export is corrupt or the bridge release was skipped.
+Release, signing, feed cutover, rollback and uninstall live in `docs/desktop-release-runbook.md`.
 
 ```bash
-# debug: both terminals are required
-pnpm dev                                         # terminal 1: serves build.devUrl
-cargo run --manifest-path src-tauri/Cargo.toml   # terminal 2: debug shell
-
-# bundle: embeds ../dist
+# build the renderer, Electron main/preload and sidecar
 pnpm build
-cargo tauri build                                # needs the Tauri CLI
+cargo build -p braid-desktop-host --locked
+
+# run the desktop shell in development (optionally with BRAID_ELECTRON_DEV_URL=http://localhost:5173)
+pnpm dev
+pnpm --dir desktop start
+
+# package installers
+pnpm --dir desktop pack:mac   # macOS arm64 dmg/zip
+pnpm --dir desktop pack:win   # Windows x64 NSIS
 ```
 
 ### Tray status menu
@@ -512,20 +535,20 @@ The tray icon carries a status menu built from a bounded, credential-free model 
 publishes; its native entries keep working while the window is hidden.
 
 - **Host header** names the active host; **Open Braid** reveals, unminimizes and focuses the window.
-- **Approvals** shows the cross-host total and each host's count; **Open Inbox** opens the aggregate
-  without switching host.
 - **Hosts** marks the active host with a check mark, keeps a failed peer listed but disabled, and
   offers **Add Remote Host…**, which opens Settings on Hosts beside the Add remote host dialog.
 - **Recent Threads** lists at most eight threads across the active host's projects, read through the
   additive `GET /api/recent-threads?limit=<n>` route (default 8, clamped to `1..=20`). A peer that
   predates the route shows an empty section instead of an error.
 - **Settings…**, **About Braid** (a native dialog with the app version, protocol version and host
-  identity) and **Quit Braid**, which shares the quit confirmation used by macOS Cmd+Q and shuts
-  the embedded host down before exiting.
+  identity) and **Quit Braid**, which shares the quit confirmation used by macOS Cmd+Q and stops
+  the sidecar before exiting.
 
-The workbench publishes at most 12 hosts and 8 recent threads with labels clamped to 60 characters,
-publishes only a changed signature so an unchanged menu is never rebuilt, and routes a selected entry
-either through the two-command tray IPC group (`update_tray_badge`, `update_tray_menu`) or the
+The tray badge (macOS menu-bar title and tooltip) and the Dock tile mirror the aggregated
+pending-approval count. The workbench publishes at most 12 hosts and 8 recent threads with labels
+clamped to 60 characters, publishes only a changed signature through `Platform.updateTrayMenu`
+(preload `updateTrayMenu`, IPC `braid:update-tray-menu`), mirrors the count through
+`Platform.updateTrayBadge` (`braid:update-tray-badge`), and receives selected entries through the
 `braid://tray-action` event. The native shell receives labels, ids and counts only — never an
 endpoint or a credential.
 
@@ -639,41 +662,48 @@ Archived section above the footer.
   one host-wide slot runs at most one job, bounded to fifteen minutes with a 16 KiB output tail, and
   success is reported only after a post-update health probe reaches at least the expected latest
   version. ACP agents and the Claude Agent SDK bridge have no descriptor and report unsupported.
-- **Desktop update.** The desktop shell registers the Tauri updater and process plugins, grants
-  `updater:default` and `process:allow-restart`, and reports OS, architecture and the Apple-Silicon
-  hardware flag through `desktop_environment`. Braid's own app-update check, install and restart
-  controls render in Settings → About & Diagnostics and in the sidebar Updates popover on desktop
-  only; a browser build hides the Braid app row while still showing Agent CLI provider updates.
-  Settings → Providers shows provider versions, state, command confirmation, job output and
-  unsupported rows.
+- **Desktop update.** The desktop shell reports OS, architecture and the Apple-Silicon hardware
+  flag through `desktop_environment`, and runs Braid's own app-update check, download and restart
+  through `electron-updater` on a fixed `idle → checking → up_to_date | available → downloading →
+  restart | error` state machine with `autoDownload=false` and `autoInstallOnAppQuit=false`; the
+  restart action stops the sidecar before `quitAndInstall(false, true)`. The controls render in
+  Settings → About & Diagnostics and in the sidebar Updates popover on desktop only; a browser
+  build hides the Braid app row while still showing Agent CLI provider updates. Settings → Providers
+  shows provider versions, state, command confirmation, job output and unsupported rows. Release,
+  signing and feed details live in `docs/desktop-release-runbook.md`.
 
 ## Desktop notifications
 
-The desktop shell posts native OS notifications for the local embedded host: authentication
-failures and terminal turn outcomes. A banner names the action and the project and thread; the host
-display name is never included. Tool approvals and structured questions stay in the menu-bar
-approval popover, and browser approvals stay in their thread-scoped browser card; neither posts a
-desktop banner. Completed, interrupted and cancelled turns post a silent banner, while
-authentication failures and failed turns use the alert sound. Clicking a banner reveals and focuses
-the Braid window. macOS asks for notification permission on first launch.
+The `braid-desktop-host` sidecar plans and filters native OS notifications for the local embedded
+host and Electron main displays them: authentication failures and terminal turn outcomes. A banner
+names the action and the project and thread; the host display name is never included. Tool
+approvals and structured questions stay in the menu-bar approval popover, and browser approvals
+stay in their thread-scoped browser card; neither posts a desktop banner. Completed, interrupted
+and cancelled turns post a silent banner, while authentication failures and failed turns use the
+alert sound. Clicking a banner reveals and focuses the Braid window. macOS asks for notification
+permission on first launch.
 
 Settings → Notifications edits the persisted preferences — banners, alert sound and quiet while
-Braid is focused — stored at `<data_dir>/desktop-preferences.json` (banners on, sound on, quiet
-while focused off by default) and exposed through the `get_notification_preferences` and
-`set_notification_preferences` commands; a browser build shows a desktop-only notice instead.
-Turning banners off suppresses every native notification, turning sound off keeps the banner and
-drops its sound, and quiet-while-focused suppresses banners only while the main window is focused.
+Braid is focused — stored as camelCase JSON at `~/.braid/desktop-preferences.json` (banners on,
+sound on, quiet while focused off by default) and read or written through the sidecar's
+`get_desktop_preferences`/`set_desktop_preferences` commands, exposed to the workbench as
+`getNotificationPreferences`/`setNotificationPreferences`; the sidecar is the single writer and
+also receives window focus through `set_window_focused`. A browser build shows a desktop-only
+notice instead. Turning banners off suppresses every native notification, turning sound off keeps
+the banner and drops its sound, and quiet-while-focused suppresses banners only while the main
+window is focused.
 
 Notifications describe the local host only. A remote headless host does not post banners on the
 desktop machine: remote and browser clients receive the same notifiable observation events on the
 host event stream and fold them into the client runtime's bounded attention stream, while native
-desktop banners and the approval popover stay local. The desktop notification consumer is a
-built-in subscriber of the host's unified
-hook event stream (`RuntimeHandle::subscribe_hook_events()`): `auth.required` and `turn.ended`
-drive banners and sounds while the preferences stay at `<data_dir>/desktop-preferences.json`;
-waiting tool approvals and structured questions stay in the menu-bar popover and browser approvals
-stay in their thread-scoped browser card, with no desktop banner for either. Host-level hooks
-remain the right tool for headless automation.
+desktop banners and the approval popover stay local. The sidecar's notification consumer is a
+built-in subscriber of the host's unified hook event stream
+(`RuntimeHandle::subscribe_hook_events()`): it plans, filters and deduplicates `auth.required` and
+`turn.ended` drafts while reading its preferences from `~/.braid/desktop-preferences.json`, and
+Electron main shows each accepted draft as a native `Notification`; waiting tool approvals and
+structured questions stay in the menu-bar popover and browser approvals stay in their
+thread-scoped browser card, with no desktop banner for either. Host-level hooks remain the right
+tool for headless automation.
 
 ## Session hooks
 
@@ -789,10 +819,17 @@ Everything a host persists lives under `~/.braid` (created with owner-only permi
 | `tools/` | installed registry tools, each verified and extracted atomically |
 | `trusted_actions.json` | `0600` action digests, locked and replaced atomically |
 | `network-proxy.json` | `0600` outbound network proxy mode and optional manual proxy URL (auto by default) |
+| `desktop-preferences.json` | desktop notification preferences as camelCase JSON, written by the sidecar |
+| `electron/` | fixed Chromium `userData` directory; with `app://braid` it is the `localStorage` namespace and must not change |
+| `downloads/` | default Electron download directory |
+| `desktop-ui-state.json` | one-time bridge-release UI-state export, deleted after import |
+| `desktop-ui-state.migrated.json` | `0600` marker recording the completed one-time UI-state import |
 
 Runtime state never enters Git. The headless host reads its credential from `BRAID_AUTH_TOKEN` for
-a single run, falling back to the `secret` document; the desktop shell keeps its session token in
-process memory, stores peer device tokens in the OS keychain and provider credentials there too.
+a single run, falling back to the `secret` document; the desktop sidecar keeps its session token in
+process memory (never on disk, argv or environment) and hands it to Electron main over the stdio
+pipe, while peer device tokens and provider credentials live in the OS keychain under service
+`dev.braid.app`.
 
 ## Development commands
 
@@ -801,7 +838,11 @@ process memory, stores peer device tokens in the OS keychain and provider creden
 | Rust build check | `cargo check` |
 | Full Rust tests | `cargo test --locked` |
 | One crate's tests | `cargo test -p braid-core --test hot_buffer_and_subscribe_tests` |
-| Desktop shell tests | `cargo test --manifest-path src-tauri/Cargo.toml` |
+| Desktop sidecar tests | `cargo test --manifest-path desktop-host/Cargo.toml` |
+| Desktop shell build | `pnpm --dir desktop build` (root `pnpm build` also builds the Vite renderer) |
+| Electron main unit tests | `pnpm --dir desktop test` |
+| Electron E2E | `pnpm test:e2e:electron` (flags `--suite`, `--build`) |
+| Package desktop | `pnpm --dir desktop pack:mac` or `pnpm --dir desktop pack:win` |
 | Frontend tests | `pnpm test` |
 | Client runtime tests | `pnpm --filter @braid/client-runtime test` |
 | Types | `pnpm typecheck` |
@@ -948,14 +989,12 @@ site; the client-runtime regression test enumerates every prototype method of al
 - Provider updates execute a real, compiled command against a globally installed CLI and are
   reported, never rolled back; ACP agents and the Claude Agent SDK bridge stay unsupported because
   they have no update descriptor.
-- The signed desktop update path renders in Settings → About & Diagnostics and the sidebar Updates
-  popover on desktop, which check, install and relaunch a signed build; a browser build hides the
-  Braid app row while still showing Agent CLI provider updates. The committed desktop config
-  points the updater at `https://github.com/hengboy/braid/releases/latest/download/latest.json`
-  with its public minisign key and enables signed updater artifacts; tagged releases are published
-  by `.github/workflows/release.yml` from repository signing secrets, while nightly builds stay
-  prereleases outside `releases/latest`. `src-tauri/tauri.updater.example.json` documents the
-  shape for another release host.
+- The Electron desktop update path renders in Settings → About & Diagnostics and the sidebar
+  Updates popover on desktop, which check, download and restart a signed build; a browser build
+  hides the Braid app row while still showing Agent CLI provider updates. `electron-updater` never
+  downloads or installs on its own, and tagged releases publish `latest-mac.yml`/`latest.yml` with
+  blockmaps from `.github/workflows/release.yml` while nightly builds stay prereleases. Packaging,
+  signing, feed cutover, rollback and uninstall live in `docs/desktop-release-runbook.md`.
 - Sidebar search is a bounded `LIKE` read over titles and persisted turn text (at most 50 rows); it
   is not full-text search. Usage covers at most the trailing 365 days. Pull-request and issue pages
   need an authenticated `gh` and a GitHub remote, and otherwise show their explicit unavailable state.
@@ -965,7 +1004,8 @@ site; the client-runtime regression test enumerates every prototype method of al
   started turn one continuation prompt and a never-started turn its original message. Archived
   threads, inactive workspaces, rolled-back turns and older superseded turns stay `interrupted`
   until the operator acts.
-- `src-tauri/gen/` is generated at build time and is not tracked.
+- `desktop/dist/`, `desktop/release/` and `desktop/build/sidecar/` are generated at build and
+  package time and are not tracked.
 
 ## Documentation map
 

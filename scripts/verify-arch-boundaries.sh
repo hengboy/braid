@@ -118,50 +118,77 @@ check_crate braid-browser braid-protocol braid-core
 check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser
 check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
 
-echo "== src-tauri L5 dependencies stay within the shared host stack"
-check_manifest src-tauri/Cargo.toml braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
+echo "== desktop-host depends only on shared host crates"
+check_manifest desktop-host/Cargo.toml braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-server
 
-echo "== No tauri dependencies in crates/*"
-tauri_deps=$(grep -rnE '^[[:space:]]*(tauri|tauri-build|tauri-plugin[a-z0-9_-]*)[[:space:]]*=' crates/*/Cargo.toml 2>/dev/null || true)
-tauri_tables=$(grep -rnE '^[[:space:]]*\[[^]]*dependencies\.tauri' crates/*/Cargo.toml 2>/dev/null || true)
+echo "== No Tauri dependencies in any workspace crate or manifest"
+tauri_deps=$(grep -rnE '^[[:space:]]*(tauri|tauri-build|tauri-plugin[a-z0-9_-]*)[[:space:]]*=' crates/*/Cargo.toml desktop-host/Cargo.toml Cargo.toml 2>/dev/null || true)
+tauri_tables=$(grep -rnE '^[[:space:]]*\[[^]]*dependencies\.tauri' crates/*/Cargo.toml desktop-host/Cargo.toml Cargo.toml 2>/dev/null || true)
 if [ -n "$tauri_deps" ]; then
   while IFS= read -r line; do
-    fail "tauri dependency in a crates/ manifest: $line"
+    fail "tauri dependency in workspace manifest: $line"
   done <<<"$tauri_deps"
 elif [ -n "$tauri_tables" ]; then
   while IFS= read -r line; do
-    fail "tauri dependency in a crates/ manifest: $line"
+    fail "tauri dependency in workspace manifest: $line"
   done <<<"$tauri_tables"
 else
-  pass "crates/* contain zero tauri dependencies"
+  pass "crates/*, desktop-host and root Cargo.toml contain zero tauri dependencies"
 fi
 
-echo "== packages/client-runtime stays UI and Tauri free"
+echo "== packages/client-runtime stays UI, Electron and Tauri free"
 if [ -f packages/client-runtime/package.json ]; then
-  if grep -qE '"(react|react-dom|@tauri-apps/[^"]*)"[[:space:]]*:' packages/client-runtime/package.json; then
-    fail "packages/client-runtime/package.json declares react or @tauri-apps dependencies"
+  if grep -qE '"(react|react-dom|electron|electron-updater|@tauri-apps/[^"]*)"[[:space:]]*:' packages/client-runtime/package.json; then
+    fail "packages/client-runtime/package.json declares react, electron or @tauri-apps dependencies"
   else
-    pass "client-runtime declares no react or @tauri-apps dependencies"
+    pass "client-runtime declares no react, electron or @tauri-apps dependencies"
   fi
 else
   echo "skip: packages/client-runtime/package.json absent (incremental mode)"
 fi
 
-echo "== @tauri-apps/* confined to src/platform/tauri-adapter.ts"
+echo "== src/ never imports electron or @tauri-apps"
 if [ -d src ]; then
-  tauri_importers=0
+  bad_imports=0
   while IFS= read -r file; do
     [ -z "$file" ] && continue
-    tauri_importers=$((tauri_importers + 1))
-    if [ "$file" != "src/platform/tauri-adapter.ts" ]; then
-      fail "@tauri-apps/* imported outside src/platform/tauri-adapter.ts: $file"
-    fi
-  done < <(grep -rlF "@tauri-apps/" src 2>/dev/null || true)
-  if [ "$tauri_importers" -eq 0 ]; then
-    pass "no @tauri-apps/* imports under src/"
+    bad_imports=$((bad_imports + 1))
+    fail "renderer source imports electron or @tauri-apps: $file"
+  done < <(grep -rlE "(from[[:space:]]+['\"](electron|@tauri-apps/[^'\"]+)['\"]|require\(['\"](electron|@tauri-apps/[^'\"]+)['\"]\)|import\(['\"](electron|@tauri-apps/[^'\"]+)['\"]\))" src 2>/dev/null || true)
+  if [ "$bad_imports" -eq 0 ]; then
+    pass "no electron or @tauri-apps imports under src/"
   fi
 else
   echo "skip: src/ absent (incremental mode)"
+fi
+
+echo "== Vite entry has no Tauri or Electron preload leakage"
+if [ -f index.html ]; then
+  if grep -qE '(src-tauri|@tauri-apps|tauri://)' index.html; then
+    fail "index.html references Tauri"
+  else
+    pass "index.html has no Tauri references"
+  fi
+fi
+
+echo "== No Tauri packages or legacy shell pointers in package manifests"
+for pkg in package.json pnpm-workspace.yaml desktop/package.json packages/*/package.json sidecars/*/package.json; do
+  [ -f "$pkg" ] || continue
+  if grep -qE '(@tauri-apps/|"tauri"[[:space:]]*:)' "$pkg"; then
+    fail "$pkg still declares a Tauri dependency or script"
+  fi
+done
+pass "no package manifest declares Tauri dependencies"
+
+echo "== desktop/ may import electron, src/ must not"
+if [ -d desktop/electron ]; then
+  if grep -rqE "(from[[:space:]]+['\"]electron['\"]|require\(['\"]electron['\"]\))" desktop/electron 2>/dev/null; then
+    pass "desktop/electron uses the Electron main/preload APIs"
+  else
+    fail "desktop/electron does not import electron"
+  fi
+else
+  echo "skip: desktop/electron absent (incremental mode)"
 fi
 
 echo "== No deep cross-feature imports under src/features"
@@ -173,6 +200,9 @@ if [ -d src/features ]; then
     specs=$(grep -oE "['\"]\.\./[^'\"]+['\"]" "$file" 2>/dev/null | tr -d "\"'" || true)
     for spec in $specs; do
       rel=${spec#../}
+      case "$rel" in
+        /*|../*|..) continue ;;
+      esac
       target=${rel%%/*}
       [ -d "src/features/$target" ] || continue
       [ "$target" = "$feature" ] && continue
@@ -191,7 +221,7 @@ else
 fi
 
 echo "== No Vercel AI SDK dependencies"
-for pkg in package.json packages/*/package.json; do
+for pkg in package.json desktop/package.json packages/*/package.json sidecars/*/package.json; do
   [ -f "$pkg" ] || continue
   if grep -qE '"(ai|@ai-sdk/[^"]*|@vercel/ai)"[[:space:]]*:' "$pkg"; then
     fail "$pkg declares a Vercel AI SDK dependency"
@@ -215,10 +245,24 @@ if [ "$strict_final" -eq 1 ]; then
       fail "strict-final: crates/$crate/$entry missing"
     fi
   done
-  [ -d src-tauri ] || fail "strict-final: src-tauri/ missing"
+  [ -f desktop-host/Cargo.toml ] || fail "strict-final: desktop-host/Cargo.toml missing"
+  [ -f desktop-host/src/lib.rs ] || fail "strict-final: desktop-host/src/lib.rs missing"
+  [ -f desktop-host/src/main.rs ] || fail "strict-final: desktop-host/src/main.rs missing"
+  [ -f desktop/package.json ] || fail "strict-final: desktop/package.json missing"
+  [ -f desktop/electron/main.ts ] || fail "strict-final: desktop/electron/main.ts missing"
+  [ -f desktop/electron/preload.cts ] || fail "strict-final: desktop/electron/preload.cts missing"
+  [ -f desktop/electron-builder.yml ] || fail "strict-final: desktop/electron-builder.yml missing"
+  [ -f src/platform/electron-adapter.ts ] || fail "strict-final: src/platform/electron-adapter.ts missing"
   [ -d packages/client-runtime ] || fail "strict-final: packages/client-runtime/ missing"
-  [ -f src/platform/tauri-adapter.ts ] || fail "strict-final: src/platform/tauri-adapter.ts missing"
-  [ -d dist ] || fail "strict-final: dist/ missing"
+  [ -f dist/index.html ] || fail "strict-final: dist/index.html missing"
+  [ -f desktop/dist/main.js ] || fail "strict-final: desktop/dist/main.js missing"
+  [ -f desktop/dist/preload.cjs ] || fail "strict-final: desktop/dist/preload.cjs missing"
+  if [ -e src-tauri ]; then
+    fail "strict-final: legacy src-tauri/ still exists"
+  fi
+  if [ -f src/platform/tauri-adapter.ts ]; then
+    fail "strict-final: legacy src/platform/tauri-adapter.ts still exists"
+  fi
 fi
 
 if [ "$failures" -ne 0 ]; then

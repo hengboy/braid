@@ -202,6 +202,19 @@ describe("WorkbenchPanel App integration (Step 4)", () => {
       seedThread(client, t1);
       client.store.setThreads(client.hostId, p.project_id, [t1]);
     });
+    // A thread workspace lists its worktree checkout, not the project root.
+    client.http.listFs = vi.fn(async () => ({
+      current_path: "/worktrees/braid/review",
+      parent_path: null,
+      roots: ["/worktrees/braid/review"],
+      entries: [
+        {
+          name: "README.md",
+          path: "/worktrees/braid/review/README.md",
+          kind: "file",
+        },
+      ],
+    }));
     await user.click(await screen.findByRole("button", { name: "One" }));
     // Thread One starts with no open tabs; open Files dynamically.
     expect(

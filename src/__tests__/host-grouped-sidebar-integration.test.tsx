@@ -310,7 +310,7 @@ function hostB(): HostFixture {
 
 beforeEach(() => {
   localStorage.clear();
-  platformHarness.mode = "tauri";
+  platformHarness.mode = "desktop";
 });
 
 describe("host-grouped sidebar integration", () => {

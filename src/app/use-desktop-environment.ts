@@ -21,8 +21,28 @@ export function useDesktopEnvironment(
   const [environment, setEnvironment] = useState<DesktopEnvironment | null>(
     null,
   );
+  const [, setWindowVisible] = useState(true);
   useEffect(() => {
-    if (platformMode !== "tauri") {
+    if (platformMode !== "desktop") {
+      return;
+    }
+    // Electron keeps the renderer alive while hidden and disables background
+    // throttling, so `document.hidden` does not reflect the real window state.
+    // The preload mirrors the main process visibility onto the root dataset
+    // and dispatches this event; mirror it back into React state here only so
+    // future effects can depend on it, while CSS/animations read the dataset.
+    const root = document.documentElement;
+    const sync = () => {
+      setWindowVisible(root.dataset.windowVisible !== "false");
+    };
+    sync();
+    window.addEventListener("braid:window-visibility", sync);
+    return () => {
+      window.removeEventListener("braid:window-visibility", sync);
+    };
+  }, []);
+  useEffect(() => {
+    if (platformMode !== "desktop") {
       return;
     }
     let active = true;
@@ -49,7 +69,7 @@ export function useDesktopEnvironment(
   // The tray badge mirrors the aggregated pending approval count and clears
   // when nothing waits. A browser build has no tray to update.
   useEffect(() => {
-    if (!manager || platformMode !== "tauri") {
+    if (!manager || platformMode !== "desktop") {
       return;
     }
     let active = true;
@@ -70,6 +90,6 @@ export function useDesktopEnvironment(
   }, [manager, totalPendingApprovals]);
 
   return {
-    macTitlebar: platformMode === "tauri" && environment?.os === "macos",
+    macTitlebar: platformMode === "desktop" && environment?.os === "macos",
   };
 }

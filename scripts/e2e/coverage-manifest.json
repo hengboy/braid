@@ -9,14 +9,23 @@
     "src/features/agent-setup": ["S15"],
     "src/features/approval-popover": ["S13"],
     "src/features/browser": ["S14"],
+    "src/features/collab": ["S07", "S13"],
     "src/features/command-palette": ["S11"],
     "src/features/host-status": ["S13"],
     "src/features/hosts": ["S13"],
+    "src/features/notifications": ["S06", "S13"],
     "src/features/pairing": ["S01"],
     "src/features/projects": ["S02"],
     "src/features/provider-quota": ["S12"],
     "src/features/review": ["S08"],
     "src/features/thread": ["S03", "S04", "S05", "S06", "S07", "S09", "S10"],
     "src/features/tools": ["S12"]
+  },
+  "desktop": {
+    "suites": ["core", "proxy", "native", "upgrade"],
+    "minimums": {
+      "suites": 4,
+      "checks": 80
+    }
   }
 }

@@ -31,7 +31,9 @@ import {
 } from "../features/thread/thread-sections";
 import { makeHostDescriptor } from "./host-fixtures";
 
-const platformHarness = vi.hoisted(() => ({ mode: "web" as "tauri" | "web" }));
+const platformHarness = vi.hoisted(() => ({
+  mode: "web" as "desktop" | "web",
+}));
 
 vi.mock("../platform", () => ({
   get platformMode() {

@@ -44,16 +44,6 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # `src-tauri` links GTK, webkit2gtk and libappindicator; a bare ubuntu runner has none.
-      - name: Install desktop shell system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
       # The locked graph needs this toolchain: `sqlx 0.9.1` declares `rust-version = "1.94"`,
       # which is newer than the workspace MSRV of 1.91. `rust-toolchain.toml` pins the same channel.
       - uses: dtolnay/rust-toolchain@stable

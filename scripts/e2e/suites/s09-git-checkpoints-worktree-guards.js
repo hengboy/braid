@@ -78,12 +78,6 @@ async function startWorktreeThread(page, projectId, prompt) {
   const before = await helloCount(page);
   await submitViaForm(page, prompt);
   const thread = await waitForNewThread(page, projectId, known);
-  const workspaces = await workspacesOf(page, projectId);
-  const workspace = workspaces.find(
-    (row) => row.workspace_id === thread.workspace_id,
-  );
-  if (!workspace)
-    throw new Error(`Thread ${thread.thread_id} bound no workspace.`);
   await page
     .locator('[data-testid="session-context-panel"]')
     .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
@@ -99,6 +93,14 @@ async function startWorktreeThread(page, projectId, prompt) {
   await waitHello(page, before + 1);
   await waitForThreadIdle(page);
   await waitThreadCheckpoint(page, thread.thread_id);
+  // The first message renames the placeholder worktree to the generated branch
+  // before dispatch; read the current workspace row after it settles.
+  const workspaces = await workspacesOf(page, projectId);
+  const workspace = workspaces.find(
+    (row) => row.workspace_id === thread.workspace_id,
+  );
+  if (!workspace)
+    throw new Error(`Thread ${thread.thread_id} bound no workspace.`);
   // Reload so the project's workspaces query hydrates the newly created worktree.
   await page.reload({ waitUntil: "networkidle" });
   const card = page.locator(

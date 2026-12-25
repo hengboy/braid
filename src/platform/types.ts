@@ -1,5 +1,5 @@
 /** How the workbench reaches its host. */
-export type PlatformMode = "tauri" | "web";
+export type PlatformMode = "desktop" | "web";
 
 /** Native window operations exposed by the desktop shell. */
 export type WindowControlAction = "minimize" | "maximize" | "close" | "reload";
@@ -123,13 +123,6 @@ export type SaveTextFileRequest = {
   content: string;
 };
 
-/** Exported `braid.*` localStorage state the Tauri bridge writes for Electron. */
-export type DesktopUiState = {
-  schemaVersion: 1;
-  exportedAt: number;
-  entries: Record<string, string>;
-};
-
 /** Persisted desktop notification preferences. */
 export type NotificationPreferences = {
   banners: boolean;
@@ -139,7 +132,7 @@ export type NotificationPreferences = {
 
 /**
  * Platform boundary between the workbench and its host environment. Native
- * desktop IPC stays behind the Tauri adapter.
+ * desktop IPC stays behind the Electron adapter.
  */
 export interface Platform {
   readonly mode: PlatformMode;
@@ -211,6 +204,4 @@ export interface Platform {
   setNotificationPreferences?(
     preferences: NotificationPreferences,
   ): Promise<NotificationPreferences>;
-  /** Bridge-only export of local UI state for the Electron migration. */
-  exportDesktopUiState?(state: DesktopUiState): Promise<void>;
 }

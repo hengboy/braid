@@ -447,6 +447,7 @@ export default defineSuite({
         let threadId = "";
         let worktreePath = "";
         let branchName = "";
+        let artifactPath = "";
 
         await ctx.step(
           "S07-C02-S01",
@@ -475,6 +476,16 @@ export default defineSuite({
             );
             worktreePath = workspace.worktree_path;
             branchName = workspace.branch_name;
+            artifactPath = path.join(
+              ctx.sandbox.root,
+              "session-artifacts",
+              "artifact.md",
+            );
+            mkdirSync(path.dirname(artifactPath), { recursive: true });
+            writeFileSync(
+              artifactPath,
+              "# Session artifact\n\nWritten by the seeded turn.\n",
+            );
             // The push preview compares against the branch's upstream, then
             // `origin/<branch>`, then `origin/HEAD`. A fresh worktree branch has
             // none of those, so the fixture names the main line as its upstream
@@ -509,7 +520,7 @@ export default defineSuite({
                 ]),
                 writeToolCall(
                   "call-artifact",
-                  "docs/artifact.md",
+                  artifactPath,
                   "# Session artifact\n\nWritten by the seeded turn.\n",
                 ),
               ],
@@ -642,7 +653,7 @@ export default defineSuite({
             );
             await page.getByTestId("session-context-artifacts-toggle").click();
             await page
-              .locator('[data-session-context-artifact="docs/artifact.md"]')
+              .locator(`[data-session-context-artifact="${artifactPath}"]`)
               .click();
             const pane = page.locator('[data-testid="file-viewer-pane"]');
             await pane.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
@@ -653,8 +664,8 @@ export default defineSuite({
               { timeout: DEFAULT_TIMEOUT },
             );
             check(
-              ((await pane.textContent()) ?? "").includes("docs/artifact.md"),
-              "The artifact tab must name the workspace path.",
+              ((await pane.textContent()) ?? "").includes(artifactPath),
+              "The artifact tab must name the out-of-workspace path.",
             );
             await closeReview(page);
           },
@@ -674,7 +685,7 @@ export default defineSuite({
             await preview.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             check(
               ((await preview
-                .locator('[data-preview-field="branch"]')
+                .locator('[data-preview-field="branch"] dd')
                 .textContent()) ?? "") === branchName,
               `The hover preview must name the worktree branch, saw ${branchName}.`,
             );
@@ -686,7 +697,8 @@ export default defineSuite({
               "The hover preview must show the worktree's source branch.",
             );
             check(
-              ((await baseBranch.textContent()) ?? "").trim() === "From main",
+              ((await baseBranch.locator("dd").textContent()) ?? "").trim() ===
+                "From main",
               "The hover preview must name the branch the worktree grew from.",
             );
             check(existsSync(worktreePath), "The worktree must stay on disk.");

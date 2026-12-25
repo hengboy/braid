@@ -7,7 +7,7 @@
  * globs against the budgeted allowlist in `checks/suppressions.json`.
  *
  * Intentionally scans product, package, script and rule sources only
- * (`crates`, `src-tauri/src`, `src-tauri/tests`, `src`, `packages`, `scripts`,
+ * (`crates`, `desktop-host/src`, `desktop-host/tests`, `src`, `packages`, `scripts`,
  * `checks/rules`). `checks/fixtures`, `checks/incidents` and `checks/tests` are
  * excluded because they store deliberate violation corpora and unit test
  * literals.
@@ -41,13 +41,16 @@ const SKIPPED_DIRS = new Set([
   ".vitest",
 ]);
 
-const RUST_SCAN_ROOTS = ["crates", "src-tauri/src", "src-tauri/tests"];
+const RUST_SCAN_ROOTS = ["crates", "desktop-host/src", "desktop-host/tests"];
 const RUST_EXTENSIONS = new Set([".rs"]);
 
 const JS_SCAN_ROOTS = [
   { dir: "src", extensions: new Set([".ts", ".tsx", ".js", ".jsx"]) },
   { dir: "packages", extensions: new Set([".ts", ".tsx", ".js", ".jsx"]) },
   { dir: "scripts", extensions: new Set([".js", ".mjs"]) },
+  { dir: "desktop/electron", extensions: new Set([".ts", ".cts"]) },
+  { dir: "desktop/e2e", extensions: new Set([".mjs"]) },
+  { dir: "desktop/scripts", extensions: new Set([".mjs", ".cjs"]) },
   { dir: "checks/rules", extensions: new Set([".js"]) },
 ];
 

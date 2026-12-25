@@ -331,7 +331,7 @@ async fn branch_and_directory_embed_the_full_thread_id_verbatim() {
     req.thread_id = thread_id.to_owned();
 
     let wt = ws.create_worktree(req).await.expect("create worktree");
-    let expected_branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id);
+    let expected_branch = braid_core::worktree_naming::placeholder_branch_name(thread_id);
     assert_eq!(wt.branch_name, expected_branch);
     assert_eq!(
         wt.branch_name,
@@ -416,7 +416,7 @@ async fn concurrent_untitled_worktrees_get_distinct_branches_and_directories() {
     );
 
     for (checkout, thread_id) in checkouts.iter().zip(ids.iter()) {
-        let expected_branch = braid_core::worktree_naming::placeholder_branch_name(&thread_id);
+        let expected_branch = braid_core::worktree_naming::placeholder_branch_name(thread_id);
         assert_eq!(
             checkout.branch_name, expected_branch,
             "branch is the braid namespace plus the full thread id"

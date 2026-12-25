@@ -1238,7 +1238,7 @@ export function ThreadWorkspace({
           {projectName || macTitlebar ? (
             <div
               className="flex items-center gap-1.5 border-b border-border py-2 pr-4 pl-2"
-              data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+              data-drag-region={macTitlebar ? "deep" : undefined}
               style={macTitlebarInset ? { paddingLeft: "88px" } : undefined}
             >
               {projectName ? (
@@ -1631,7 +1631,7 @@ export function ThreadWorkspace({
       >
         <div
           className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border py-2 pr-4 pl-2"
-          data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+          data-drag-region={macTitlebar ? "deep" : undefined}
           style={macTitlebarInset ? { paddingLeft: "88px" } : undefined}
         >
           <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 min-[901px]:basis-auto">

@@ -478,7 +478,7 @@ function main() {
     observed.rust_workspace = collectCargoSuite(options.root, []);
     observed.rust_desktop = collectCargoSuite(options.root, [
       "--manifest-path",
-      "src-tauri/Cargo.toml",
+      "desktop-host/Cargo.toml",
     ]);
     observed.vitest_root = collectVitestSuite(options.root, []);
     observed.vitest_client_runtime = collectVitestSuite(options.root, [

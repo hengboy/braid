@@ -134,10 +134,16 @@ export default defineSuite({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,
             });
-            await projectFolder(target, "e2e-repo").waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            // Empty projects stay hidden in the sidebar until they have a
+            // conversation; the composer selection proves registration.
+            await target.waitForFunction(
+              () =>
+                document
+                  .querySelector('button[aria-label="Project"]')
+                  ?.textContent?.trim() === "e2e-repo",
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             const project = await projectByName(target, "e2e-repo");
             check(Boolean(project), "e2e-repo was not persisted.");
             check(
@@ -172,11 +178,23 @@ export default defineSuite({
               "e2e-plain",
               ctx.sandbox.plainRoot,
             );
+            const project = await projectByName(target, "e2e-plain");
+            const repoProject = await projectByName(target, "e2e-repo");
+            await createThreadViaRpc(
+              target,
+              repoProject.project_id,
+              "S02 filter repo seed",
+            );
+            await createThreadViaRpc(
+              target,
+              project.project_id,
+              "S02 filter plain seed",
+            );
+            await target.reload({ waitUntil: "networkidle" });
             await projectFolder(target, "e2e-plain").waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
-            const project = await projectByName(target, "e2e-plain");
             check(Boolean(project), "e2e-plain was not persisted.");
             check(
               project.root_path === realpathSync(ctx.sandbox.plainRoot),
@@ -201,7 +219,8 @@ export default defineSuite({
               timeout: DEFAULT_TIMEOUT,
             });
             await filter
-              .getByRole("option", { name: "e2e-plain", exact: true })
+              .getByRole("button", { name: /e2e-plain/ })
+              .first()
               .click();
             await target.waitForFunction(
               () =>
@@ -228,7 +247,7 @@ export default defineSuite({
               "The Archived footer must stay fixed while the filter is active.",
             );
             await filter
-              .getByRole("option", { name: "All projects", exact: true })
+              .getByRole("button", { name: "All projects", exact: true })
               .click();
             await target.waitForFunction(
               () =>
@@ -372,10 +391,6 @@ export default defineSuite({
               undefined,
               { timeout: DEFAULT_TIMEOUT },
             );
-            await projectFolder(target, "composer-project").waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
             const project = await projectByName(target, "composer-project");
             check(Boolean(project), "The composer project was not persisted.");
             check(

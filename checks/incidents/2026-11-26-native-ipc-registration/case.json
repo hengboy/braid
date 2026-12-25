@@ -1,10 +1,12 @@
 {
-  "name": "tray badge command defined but absent from the native handler",
-  "check": "tauri-command-registry",
+  "name": "Electron preload invoke defined but absent from ipcMain handlers",
+  "check": "electron-ipc-contract",
   "files": {
-    "src/platform/tauri-adapter.ts": "import { invoke } from \"@tauri-apps/api/core\";\n\nexport async function updateTrayBadge(): Promise<void> {\n  await invoke(\"update_tray_badge\");\n}\n",
-    "src-tauri/src/commands/mod.rs": "#[tauri::command]\npub fn update_tray_badge() {}\n",
-    "src-tauri/src/lib.rs": "pub fn build() {\n    tauri::generate_handler![];\n}\n"
+    "desktop/electron/preload.cts": "const { contextBridge, ipcRenderer } = require(\"electron\");\n\nconst bridge = {\n  updateTrayBadge: () => ipcRenderer.invoke(\"braid:update-tray-badge\"),\n};\ncontextBridge.exposeInMainWorld(\"braidDesktop\", bridge);\n",
+    "desktop/electron/commands.ts": "import { ipcMain } from \"electron\";\n\nipcMain.handle(\"braid:other\", () => null);\n",
+    "src/platform/electron-adapter.ts": "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;\n\nexport function calls() {\n  return bridge().updateTrayBadge();\n}\n"
   },
-  "expect": { "findings": ["unregistered-command"] }
+  "expect": {
+    "findings": ["missing-handler", "orphan-handler"]
+  }
 }

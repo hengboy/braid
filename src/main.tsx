@@ -23,7 +23,6 @@ import { createEventBatcher, shouldAcceptHostFrame } from "./app/event-batcher";
 import { AppProviders } from "./app/providers";
 import { ApprovalPopover } from "./features/approval-popover";
 import type { HostConnectionStatus, HostSwitcherHost } from "./features/hosts";
-import { mountDesktopUiExporter } from "./lib/desktop-ui-export";
 import { I18nProvider, readStoredLanguage, translate } from "./lib/i18n";
 import { initializeTheme, ThemeProvider } from "./lib/theme";
 import { getPlatform, type Platform } from "./platform";
@@ -101,7 +100,7 @@ function installGlobalRecoveryHandlers(platform: Platform): void {
   window.addEventListener("unhandledrejection", (event) => {
     reportWorkbenchError(platform, "window.unhandledrejection", event.reason);
   });
-  if (platform.mode === "tauri") {
+  if (platform.mode === "desktop") {
     window.addEventListener("keydown", (event) => {
       if (
         (event.metaKey || event.ctrlKey) &&
@@ -236,13 +235,12 @@ async function bootstrap(): Promise<void> {
   }
 
   const platform = await getPlatform();
-  mountDesktopUiExporter(platform);
   const endpoint = await platform.getLocalHostEndpoint();
   const localHostId = endpoint.host_id ?? "local";
   const store = createBraidStore();
 
   const manager = new HostManager({
-    platformMode: platform.mode === "tauri" ? "desktop" : "web",
+    platformMode: platform.mode === "desktop" ? "desktop" : "web",
     local: {
       hostId: localHostId,
       httpUrl: endpoint.base_url,
@@ -508,6 +506,11 @@ async function bootstrap(): Promise<void> {
     pendingApprovals: pendingForHost(connection.hostId),
     enabled: connection.summary?.enabled ?? true,
     baseUrl: connection.summary?.base_url,
+    credentialError:
+      manager
+        .registeredRemoteHosts?.()
+        .find((registered) => registered.hostId === connection.hostId)
+        ?.credentialError ?? null,
   });
 
   const adapter: AppHostManager = {
