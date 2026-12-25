@@ -2956,3 +2956,98 @@ async fn terminal_task_updated_emits_status_and_drops_the_mapping() {
         "a finished task must not write a stop_task control request"
     );
 }
+
+// A resumed CLI replays a queued background-task notification as an internal turn: it emits
+// `task_notification`, a fresh init and an empty success `result` before it starts the requested
+// user turn. The replay result must not seal the real turn as an empty answer.
+const REPLAY_FIXTURE: &str = r#"import { createInterface } from "node:readline";
+
+const SESSION = "session-replay";
+
+function emit(frame) {
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
+process.on("SIGTERM", () => process.exit(0));
+process.on("SIGINT", () => process.exit(0));
+
+let seen = false;
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("line", (line) => {
+  let frame;
+  try {
+    frame = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (frame?.type !== "user" || seen) return;
+  seen = true;
+  emit({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "stale-cli-task",
+    task_type: "local_bash",
+    status: "completed",
+    summary: "Background command completed (exit code 0)",
+  });
+  emit({ type: "system", subtype: "init", session_id: SESSION });
+  emit({ type: "result", subtype: "success", result: "", session_id: SESSION });
+  emit({ type: "system", subtype: "init", session_id: SESSION });
+  emit({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "continued after replay" }] },
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "continued after replay",
+    session_id: SESSION,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  });
+  setTimeout(() => process.exit(0), 20);
+});
+"#;
+
+#[tokio::test]
+async fn resumed_cli_replayed_task_notification_does_not_seal_the_turn_empty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("fake_claude_replay.mjs");
+    std::fs::write(&fixture_path, REPLAY_FIXTURE).expect("write replay fixture");
+    let cli =
+        ClaudeCliAdapter::with_command("node", vec![fixture_path.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), Some("session-replay")), tx)
+        .await
+        .expect("start resumed replay turn");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let started = events
+        .iter()
+        .filter(|event| matches!(event, NormalizedAgentEvent::TurnStarted { .. }))
+        .count();
+    let completed = events
+        .iter()
+        .filter(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .count();
+    assert_eq!(
+        started, 1,
+        "only the real execution starts the turn: {events:?}"
+    );
+    assert_eq!(
+        completed, 1,
+        "turn completes once after the real result: {events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, NormalizedAgentEvent::TextDelta { text, .. }
+                if text == "continued after replay")
+        ),
+        "the real execution output must stream: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::BackgroundJobUpdated { .. })),
+        "an unmapped replayed notification must not update a background task: {events:?}"
+    );
+}

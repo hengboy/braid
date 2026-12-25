@@ -15,6 +15,7 @@ Status: implemented
 - 迁移 `0037_background_task_wake_hook.sql` 会把历史遗留的 `on_completion` 与 `on_failure` 任务行规范化为 `notify_only`，因此钩子上线前已持久化的任务在升级后不会自动唤醒。
 - 已武装任务的任意终态（`completed`、`failed`、`cancelled`）只会通知一次，来源包括工具完成、provider 更新、单任务取消、turn 取消、认证、被拒绝的归档与启动对账关闭，以及 OpenCode 流关闭兜底；关闭路径强制使用宿主定向唤醒，因为此时没有可 attach 的 provider 唤醒，且晚到的 `running` 投影会保留首次 `finished_at`。宿主会入队一个 `origin = directed_wake` turn，wake key 为 `background-task-notify:<task_id>:<finished_at|updated_at>`，消息为 `Background task finished: <title>` 并携带状态、存在时的 exit code 和有界输出预览，在活跃或暂停队列时排到普通队列尾部，空闲且未暂停时立即派发；同一完成时间戳的重复终态投影保持惰性。启动对账会关闭所有仍在运行的已武装任务（包括已完成 turn 的任务），提交后再通过一次 actor 请求触发这些唤醒；进程清理失败导致归档被拒绝时仍通知其已关闭的已武装任务，而成功提交的归档会跳过通知。
 - 在 class `task` 中到达 `completed` 或 `failed` 的 OpenCode provider job 保留 provider 原生的 `WakeRequested` → `attach_wake` 路径。只要源 turn 拥有任意已武装的终态 class `task` provider-job 任务（`completed` 或 `failed`），宿主就接受 `WakeRequested`，否则取消该唤醒。当分离 watcher 流关闭并把 live job 收敛为 `failed`、已无 provider 执行可 attach 时，adapter 在失败更新之后发送 `BackgroundJobStreamClosed { job_id }`，宿主为已武装任务强制创建定向通知唤醒。
+- Claude CLI 进程在带有排队后台任务通知的情况下恢复时，CLI 会先把该通知作为内部 turn 重放，并在处理请求的用户 turn 前发出一个空的 success result。Claude adapter 会丢弃该重放通知直到对应 result 的帧，因此宿主定向唤醒 turn 会正常流式返回续跑结果，而不会以 `empty_response` 失败。
 - 旧的 `background_service_failure_wake` 宿主配置、其 `RuntimeConfig` 字段以及 service 失败定向唤醒均已移除；service 任务与其他非宿主任务遵循相同的钩子门控通知路径，而宿主预览 `host_service` 任务保持 `never`。
 - 工作台 `directed_wake` 提示在两种语言中统一使用通用文案：`Background task finished · continued automatically`。
 
