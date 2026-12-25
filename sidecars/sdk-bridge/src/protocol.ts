@@ -21,8 +21,6 @@ export interface TurnParams {
   claude_path?: string;
   /** Run the CLI bundled with the sidecar instead of a host binary. */
   use_bundled_cli?: boolean;
-  /** Hook registrations keyed by SDK hook event name. */
-  hooks?: Record<string, unknown>;
   /** Host instruction appended to the SDK system prompt for a fresh provider session. */
   session_instructions?: string;
 }

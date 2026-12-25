@@ -7678,6 +7678,10 @@ async fn managed_server_receives_the_configured_mcp_policy() {
             Some(&json!(true)),
             "`{name}` must enable the todowrite tool: {recorded}"
         );
+        assert!(
+            document.pointer("/experimental/hook").is_none(),
+            "`{name}` must not inject provider hook interception configuration: {recorded}"
+        );
         match policy {
             OpenCodeMcpPolicy::Inherit => assert!(
                 document.get("mcp").is_none(),
@@ -7735,6 +7739,10 @@ async fn managed_server_receives_the_configured_mcp_policy() {
             document.pointer("/experimental/todo"),
             Some(&json!(true)),
             "a managed server without an extension home still enables todowrite: {recorded}"
+        );
+        assert!(
+            document.pointer("/experimental/hook").is_none(),
+            "a managed server without an extension home injects no provider hook config: {recorded}"
         );
         drop(adapter);
     }

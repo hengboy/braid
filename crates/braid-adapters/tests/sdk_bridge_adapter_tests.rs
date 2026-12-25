@@ -372,6 +372,52 @@ async fn bridge_runs_concurrent_turns_and_cancels_one() {
     );
 }
 
+/// True when any object key in `value` names a hook configuration field.
+#[cfg(unix)]
+fn has_hook_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| key.to_ascii_lowercase().contains("hook") || has_hook_key(child)),
+        Value::Array(items) => items.iter().any(has_hook_key),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_start_params_never_carry_provider_hook_configuration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("hook-boundary.log");
+    let exit_marker = dir.path().join("hook-boundary.exit");
+    let adapter = bridge_adapter(&log, &exit_marker);
+    let (tx, mut rx) = mpsc::channel(32);
+    let _handle = adapter
+        .start_turn(ctx(dir.path(), "turn-hook-bound", Vec::new()), tx)
+        .await
+        .expect("start hook boundary turn");
+    drain_to_completion(&mut rx, "hook-bound").await;
+
+    let lines = log_lines(&log);
+    let params = start_params(&lines, "turn-hook-bound");
+    assert!(
+        params.pointer("/params/hooks").is_none(),
+        "turn.start must never carry provider hooks: {params:?}"
+    );
+    assert!(
+        !has_hook_key(params),
+        "no hook configuration key may reach the sidecar: {params:?}"
+    );
+    let requests: Vec<&Value> = lines
+        .iter()
+        .filter(|entry| entry.get("event").and_then(Value::as_str) == Some("request"))
+        .collect();
+    assert!(
+        requests.iter().all(|entry| !has_hook_key(entry)),
+        "no request frame may configure provider hooks: {requests:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bridge_forwards_host_cli_and_bundled_flag() {

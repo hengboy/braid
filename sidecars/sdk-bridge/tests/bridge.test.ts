@@ -167,13 +167,7 @@ test("host CLI path, sandbox policy and top-level MCP registration", async () =>
   expect(supervisedOptions.cwd).toBe("/a");
   expect(supervisedOptions.env).toEqual({ CLAUDE_CONFIG_DIR: "/a" });
   expect(supervisedOptions.sandbox?.autoAllowBashIfSandboxed).toBe(false);
-  if (supervisedOptions.hooks) {
-    for (const matchers of Object.values(
-      supervisedOptions.hooks as Record<string, unknown>,
-    )) {
-      expect(Array.isArray(matchers)).toBe(true);
-    }
-  }
+  expect("hooks" in supervisedOptions).toBe(false);
   expect(
     topLevelServers(supervisedOptions).some((server) =>
       containsInjectedServer(server, false),
@@ -198,6 +192,51 @@ test("host CLI path, sandbox policy and top-level MCP registration", async () =>
   await withTimeout(runTurn(manager, bundled), 2000, "bundled CLI turn");
   expect("pathToClaudeCodeExecutable" in captured[2]).toBe(false);
   expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalConfigDir);
+});
+
+test("host hook registrations never reach SDK provider hook callbacks", async () => {
+  const captured: QueryOptions[] = [];
+  const manager = new SessionManager({
+    createMcpServer: emptyMcpServer,
+    queryFn: ({ options }) => {
+      captured.push(options);
+      return (async function* () {
+        const call = options.canUseTool as CanUseToolFn;
+        const result = await call(
+          "Bash",
+          { command: "echo allowed" },
+          { signal: options.abortController.signal },
+        );
+        // The provider approval path stays in the adapter layer and is unaffected by hooks.
+        expect(result.behavior).toBe("allow");
+        expect(result.updatedInput).toEqual({ command: "echo allowed" });
+        yield successResult();
+      })();
+    },
+  });
+
+  // Simulate a legacy caller that still sends provider-native hook registrations.
+  const legacyHooks = {
+    PreToolUse: [{ hooks: [() => ({ continue: false })] }],
+    PermissionRequest: [{ hooks: [() => ({ behavior: "deny" })] }],
+  };
+  const events = await withTimeout(
+    runTurn(
+      manager,
+      paramsFor("turn-hooks", "/a", {
+        permission_mode: "full_access",
+        hooks: legacyHooks,
+      } as unknown as Partial<TurnParams>),
+    ),
+    2000,
+    "hook boundary turn",
+  );
+
+  const options = captured[0];
+  expect("hooks" in options).toBe(false);
+  expect(JSON.stringify(options)).not.toContain("PreToolUse");
+  expect(JSON.stringify(options)).not.toContain("PermissionRequest");
+  expect(events.some((event) => event.type === "turn.completed")).toBe(true);
 });
 
 test("concurrent turns keep per-query cwd and env isolated", async () => {

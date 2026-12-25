@@ -9,6 +9,12 @@
 //! The child is spawned lazily on the first turn and reused until it exits or the session closes.
 //! A dedicated writer task owns the child's stdin so concurrent `start_turn` calls never interleave
 //! frames, and a reader task dispatches each notification to the channel of its own turn.
+//!
+//! Provider-native SDK hook callbacks (`options.hooks`, such as `PreToolUse` or `PermissionRequest`)
+//! are interception/decision callbacks that belong to the provider adapter layer and never enter
+//! the observation-only host `hooks.toml`. Host observation events come from the sidecar's
+//! normalized notification stream, so `turn.start` intentionally carries no `hooks` field and the
+//! adapter exposes no provider-hook configuration.
 
 use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
@@ -443,7 +449,9 @@ impl ClaudeSdkBridgeAdapter {
     ///
     /// Environment variables and the working directory stay per turn because the sidecar applies
     /// them to its own Claude query without touching its process environment. A bundled sidecar
-    /// carries no `claude_path`, so it cannot be pointed at a host binary by accident.
+    /// carries no `claude_path`, so it cannot be pointed at a host binary by accident. No `hooks`
+    /// field is ever sent: provider hook callbacks are interception callbacks owned by the adapter
+    /// layer, never host observation configuration.
     fn start_params(&self, ctx: &TurnContext) -> Value {
         let mut env = Map::new();
         for (key, value) in &ctx.env {
@@ -473,6 +481,8 @@ impl ClaudeSdkBridgeAdapter {
         {
             params["session_instructions"] = json!(instruction);
         }
+        // Provider hook callbacks are never host-configurable: `hooks.toml` is observation-only.
+        debug_assert!(params.get("hooks").is_none());
         params
     }
 }

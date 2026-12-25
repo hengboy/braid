@@ -199,6 +199,42 @@ async fn collect_until_completed(
     events
 }
 
+/// True when any object key in `value` names a hook configuration field.
+fn has_hook_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| key.to_ascii_lowercase().contains("hook") || has_hook_key(child)),
+        Value::Array(items) => items.iter().any(has_hook_key),
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn provider_wire_frames_never_carry_hook_configuration() {
+    let dir = temp_dir("hook-boundary");
+    let log = dir.join("codex.log");
+    let codex = adapter(&log);
+    let (_handle, mut rx) = start(&codex, &dir, None).await;
+    let events = collect_until_completed(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn should complete: {events:?}"
+    );
+
+    let frames = log_frames(&log);
+    for method in ["initialize", "thread/start", "turn/start"] {
+        let frame = frame_for(&frames, method)
+            .unwrap_or_else(|| panic!("missing {method} frame: {frames:?}"));
+        assert!(
+            !has_hook_key(frame),
+            "Codex app-server {method} must not carry provider hook configuration: {frame}"
+        );
+    }
+}
+
 fn log_frames(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap_or_default()

@@ -239,6 +239,31 @@ async fn probe_health_reports_installed_authenticated_fake() {
 }
 
 #[tokio::test]
+async fn model_discovery_isolates_user_hooks_with_bare() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("discovery-bare.log");
+    let models = adapter(&log).list_models().await.expect("list models");
+    assert!(!models.is_empty(), "model list must not be empty");
+
+    let lines = log_lines(&log);
+    let argv = argv_of(&lines);
+    assert!(
+        has_arg(&argv, "--bare"),
+        "catalog discovery must keep user hooks and plugins out with --bare: {argv:?}"
+    );
+    assert!(
+        has_arg(&argv, "--output-format") && has_arg(&argv, "stream-json"),
+        "discovery still reads the catalog over stream-json: {argv:?}"
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("hook")),
+        "discovery must not configure provider hooks: {argv:?}"
+    );
+}
+
+#[tokio::test]
 async fn start_turn_spawns_stream_json_with_required_flags_and_isolated_config_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().join("claude-config");

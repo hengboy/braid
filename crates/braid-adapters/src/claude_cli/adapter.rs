@@ -12,6 +12,12 @@
 //! partial deltas is not repeated, because each final part is consumed from the unstreamed
 //! remainder of its own stream in order. All per-session environment values, notably
 //! `CLAUDE_CONFIG_DIR`, are applied to the child only.
+//!
+//! Provider-native hooks are provider-owned interception callbacks and stay out of the host's
+//! observation-only `hooks.toml`; this adapter never registers or forwards hook configuration.
+//! Observation events come only from the normalized `stream-json` frames, `--bare` keeps an
+//! installed CLI's user hooks and plugins out of catalog discovery, and permission prompts stay on
+//! the adapter's own `control_request` approval path.
 
 use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
@@ -61,7 +67,9 @@ const BASE_ARGS: [&str; 8] = [
 ];
 
 /// Discovery flags: `--bare` keeps the installed CLI from loading user hooks and plugins while the
-/// model catalog is read over the control channel.
+/// model catalog is read over the control channel. Discovery is the only place `--bare` is used;
+/// turns keep the provider's own hooks/plugins in the provider layer and never receive host hook
+/// configuration.
 const DISCOVERY_ARGS: [&str; 7] = [
     "--bare",
     "-p",
@@ -666,6 +674,8 @@ impl ClaudeCliAdapter {
             args.push(instruction.to_owned());
         }
         push_permission_args(&mut args, ctx.permission_mode, ctx.interaction_mode);
+        // No hook registration flags are appended: provider hooks are provider-owned interception
+        // callbacks, while host observation hooks stay host-side.
         args
     }
 }
