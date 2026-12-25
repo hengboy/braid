@@ -173,6 +173,53 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+/// Read the pixel dimensions from a JPEG SOF segment, returning `None` for non-JPEG bytes.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2;
+    while index < bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        let marker = *bytes.get(index)?;
+        index += 1;
+        match marker {
+            0x00 => return None,
+            0x01 | 0xD0..=0xD7 | 0xD8 => continue,
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+        let length_bytes = bytes.get(index..index + 2)?;
+        let segment_len = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+        if segment_len < 2 || index + segment_len > bytes.len() {
+            return None;
+        }
+        let data = &bytes[index + 2..index + segment_len];
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if data.len() < 5 {
+                return None;
+            }
+            let height = u32::from(u16::from_be_bytes([data[1], data[2]]));
+            let width = u32::from(u16::from_be_bytes([data[3], data[4]]));
+            if width == 0 || height == 0 {
+                return None;
+            }
+            return Some((width, height));
+        }
+        index += segment_len;
+    }
+    None
+}
+
 /// Build a solid-color masked screenshot response together with its PNG bytes.
 pub fn masked_screenshot_capture(
     width: u32,
@@ -380,6 +427,47 @@ struct ScreencastState {
     seq: u64,
     capture_width: u32,
     capture_height: u32,
+}
+
+/// Derive capture dimensions from CDP screencast frame metadata and the configured DPR.
+fn metadata_capture_dimensions(metadata: &Value, config: &ScreencastConfig) -> (u32, u32) {
+    let device_width = metadata
+        .get("deviceWidth")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let device_height = metadata
+        .get("deviceHeight")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let width = if device_width > 0.0 {
+        (device_width * f64::from(config.dpr_x100) / 100.0)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    } else {
+        config.max_width.max(1)
+    };
+    let height = if device_height > 0.0 {
+        (device_height * f64::from(config.dpr_x100) / 100.0)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    } else {
+        config.max_height.max(1)
+    };
+    (width, height)
+}
+
+/// Choose the header/capture dimensions for one incoming screencast frame.
+fn incoming_frame_dimensions(
+    payload_dims: Option<(u32, u32)>,
+    metadata: &Value,
+    config: &ScreencastConfig,
+    sensitive: bool,
+) -> (u32, u32) {
+    let fallback = metadata_capture_dimensions(metadata, config);
+    if sensitive {
+        return fallback;
+    }
+    payload_dims.unwrap_or(fallback)
 }
 
 struct SpaceRuntime {
@@ -1335,46 +1423,38 @@ impl ChromiumEngine {
                         };
                         if let Some((session_id, session_url)) = our_session {
                             let sensitive = PolicyEngine::new().is_sensitive_host(&session_url);
-                            let device_width = metadata
-                                .get("deviceWidth")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0);
-                            let device_height = metadata
-                                .get("deviceHeight")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0);
-                            let screencast_state = {
-                                let mut guard = state.lock().await;
-                                guard.screencasts.get_mut(&session_id).map(|screencast| {
-                                    let width = if device_width > 0.0 {
-                                        (device_width * f64::from(screencast.config.dpr_x100)
-                                            / 100.0)
-                                            .round()
-                                            .clamp(1.0, f64::from(u32::MAX))
-                                            as u32
-                                    } else {
-                                        screencast.config.max_width.max(1)
-                                    };
-                                    let height = if device_height > 0.0 {
-                                        (device_height * f64::from(screencast.config.dpr_x100)
-                                            / 100.0)
-                                            .round()
-                                            .clamp(1.0, f64::from(u32::MAX))
-                                            as u32
-                                    } else {
-                                        screencast.config.max_height.max(1)
-                                    };
-                                    screencast.seq = screencast.seq.saturating_add(1);
-                                    screencast.capture_width = width;
-                                    screencast.capture_height = height;
-                                    (screencast.config, screencast.seq, width, height)
-                                })
-                            };
                             // Sensitive pages never leak raw pixels into the frame broadcaster.
                             let payload = if sensitive {
                                 Ok(MASKED_SCREENCAST_JPEG.clone())
                             } else {
                                 base64_decode(encoded)
+                            };
+                            let screencast_state = {
+                                let mut guard = state.lock().await;
+                                guard.screencasts.get_mut(&session_id).map(|screencast| {
+                                    // Prefer the actual payload dimensions so anomalous CDP
+                                    // metadata cannot corrupt the frame header. Masked sensitive
+                                    // frames keep the metadata-derived dimensions because the
+                                    // placeholder payload is a fixed-size solid color.
+                                    let payload_dims = if sensitive {
+                                        None
+                                    } else {
+                                        payload
+                                            .as_ref()
+                                            .ok()
+                                            .and_then(|bytes| jpeg_dimensions(bytes))
+                                    };
+                                    let (width, height) = incoming_frame_dimensions(
+                                        payload_dims,
+                                        &metadata,
+                                        &screencast.config,
+                                        sensitive,
+                                    );
+                                    screencast.seq = screencast.seq.saturating_add(1);
+                                    screencast.capture_width = width;
+                                    screencast.capture_height = height;
+                                    (screencast.config, screencast.seq, width, height)
+                                })
                             };
                             if let Some((config, seq, width, height)) = screencast_state
                                 && let Ok(payload) = payload
@@ -1450,7 +1530,7 @@ impl ChromiumEngine {
                                             return;
                                         };
                                         let png_dims = png_dimensions(&png);
-                                        let (header, bytes) = {
+                                        let frame = {
                                             let mut guard = png_state.lock().await;
                                             if guard.sessions.get(&png_session_id).is_some_and(
                                                 |session| {
@@ -1458,56 +1538,62 @@ impl ChromiumEngine {
                                                         .is_sensitive_host(&session.url)
                                                 },
                                             ) {
-                                                return;
-                                            }
-                                            let Some(screencast) =
+                                                None
+                                            } else if let Some(screencast) =
                                                 guard.screencasts.get_mut(&png_session_id)
-                                            else {
-                                                return;
-                                            };
-                                            if screencast.seq != seq {
-                                                return;
+                                            {
+                                                if screencast.seq != seq {
+                                                    None
+                                                } else {
+                                                    let config = screencast.config;
+                                                    let width = png_dims
+                                                        .map(|(width, _)| width)
+                                                        .or_else(|| {
+                                                            (screencast.capture_width > 0)
+                                                                .then_some(screencast.capture_width)
+                                                        })
+                                                        .unwrap_or(config.max_width.max(1));
+                                                    let height = png_dims
+                                                        .map(|(_, height)| height)
+                                                        .or_else(|| {
+                                                            (screencast.capture_height > 0)
+                                                                .then_some(
+                                                                    screencast.capture_height,
+                                                                )
+                                                        })
+                                                        .unwrap_or(config.max_height.max(1));
+                                                    screencast.seq =
+                                                        screencast.seq.saturating_add(1);
+                                                    let png_seq = screencast.seq;
+                                                    let bytes = build_screencast_frame(
+                                                        png_seq,
+                                                        &config,
+                                                        width,
+                                                        height,
+                                                        SCREENCAST_FRAME_FORMAT_PNG,
+                                                        &png,
+                                                    );
+                                                    let header = screencast_header(
+                                                        png_seq,
+                                                        &config,
+                                                        width,
+                                                        height,
+                                                        SCREENCAST_FRAME_FORMAT_PNG,
+                                                        png.len(),
+                                                    );
+                                                    Some((header, bytes))
+                                                }
+                                            } else {
+                                                None
                                             }
-                                            let config = screencast.config;
-                                            let width = if screencast.capture_width > 0 {
-                                                screencast.capture_width
-                                            } else {
-                                                png_dims
-                                                    .map(|(width, _)| width)
-                                                    .unwrap_or(config.max_width.max(1))
-                                            };
-                                            let height = if screencast.capture_height > 0 {
-                                                screencast.capture_height
-                                            } else {
-                                                png_dims
-                                                    .map(|(_, height)| height)
-                                                    .unwrap_or(config.max_height.max(1))
-                                            };
-                                            screencast.seq = screencast.seq.saturating_add(1);
-                                            let png_seq = screencast.seq;
-                                            let bytes = build_screencast_frame(
-                                                png_seq,
-                                                &config,
-                                                width,
-                                                height,
-                                                SCREENCAST_FRAME_FORMAT_PNG,
-                                                &png,
-                                            );
-                                            let header = screencast_header(
-                                                png_seq,
-                                                &config,
-                                                width,
-                                                height,
-                                                SCREENCAST_FRAME_FORMAT_PNG,
-                                                png.len(),
-                                            );
-                                            (header, bytes)
                                         };
-                                        let _ = png_tx.send(Arc::new(ScreencastFrame {
-                                            session_id: png_session_id,
-                                            header,
-                                            bytes,
-                                        }));
+                                        if let Some((header, bytes)) = frame {
+                                            let _ = png_tx.send(Arc::new(ScreencastFrame {
+                                                session_id: png_session_id,
+                                                header,
+                                                bytes,
+                                            }));
+                                        }
                                     });
                                 }
                             }
@@ -5962,6 +6048,70 @@ mod input_and_action_helper_tests {
         assert_eq!(png_dimensions(&png), Some((12, 7)));
         assert_eq!(png_dimensions(b"not a png"), None);
         assert_eq!(png_dimensions(&png[..16]), None);
+    }
+
+    fn jpeg_with_sof(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8];
+        // APP0 segment (length 16 includes the 2 length bytes).
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        bytes.extend_from_slice(&[0u8; 14]);
+        // SOF segment (length 17 includes the 2 length bytes).
+        bytes.extend_from_slice(&[0xFF, marker, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        bytes
+    }
+
+    #[test]
+    fn jpeg_dimensions_reads_sof_and_rejects_malformed_input() {
+        for marker in [0xC0u8, 0xC1, 0xC2, 0xC3, 0xC5, 0xC9, 0xCA] {
+            assert_eq!(
+                jpeg_dimensions(&jpeg_with_sof(marker, 800, 600)),
+                Some((800, 600)),
+                "SOF marker {marker:#x}"
+            );
+        }
+        assert_eq!(jpeg_dimensions(&MASKED_SCREENCAST_JPEG), Some((16, 16)));
+        assert_eq!(jpeg_dimensions(b""), None);
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
+        assert_eq!(jpeg_dimensions(&[0xFF, 0xD8]), None);
+        assert_eq!(jpeg_dimensions(&jpeg_with_sof(0xC0, 0, 600)), None);
+        assert_eq!(jpeg_dimensions(&jpeg_with_sof(0xC0, 800, 0)), None);
+        let truncated = jpeg_with_sof(0xC0, 800, 600);
+        assert_eq!(jpeg_dimensions(&truncated[..20]), None);
+        // Bad segment length must not panic or read past the buffer.
+        assert_eq!(
+            jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0xFF, 0xFF, 0x08]),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_dimensions_prefer_payload_over_anomalous_metadata() {
+        let config = ScreencastConfig {
+            dpr_x100: 200,
+            ..ScreencastConfig::default()
+        };
+        let anomalous = json!({ "deviceWidth": 533.0, "deviceHeight": 400.0 });
+        assert_eq!(
+            incoming_frame_dimensions(Some((800, 600)), &anomalous, &config, false),
+            (800, 600)
+        );
+        assert_eq!(
+            incoming_frame_dimensions(None, &anomalous, &config, false),
+            (1066, 800)
+        );
+        // Sensitive masked frames keep the metadata-derived dimensions.
+        assert_eq!(
+            incoming_frame_dimensions(Some((16, 16)), &anomalous, &config, true),
+            (1066, 800)
+        );
+        assert_eq!(
+            incoming_frame_dimensions(None, &json!({}), &config, false),
+            (config.max_width, config.max_height)
+        );
     }
 
     #[test]

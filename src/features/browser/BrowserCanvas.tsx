@@ -114,6 +114,133 @@ type FitRect = {
   height: number;
 };
 
+type CanvasTargetViewport = {
+  width: number;
+  height: number;
+};
+
+export type CanvasLayoutInput = {
+  bitmapWidth: number;
+  bitmapHeight: number;
+  frameDpr: number;
+  devicePixelRatio: number;
+  containerLeft: number;
+  containerTop: number;
+  containerWidth: number;
+  containerHeight: number;
+  fitWidth: boolean;
+  emulatedViewport: { width: number; height: number } | null;
+  targetViewport: CanvasTargetViewport | null;
+};
+
+export type CanvasLayout = FitRect & {
+  backingWidth: number;
+  backingHeight: number;
+};
+
+/**
+ * Stable logical viewport currently synced to Chrome. An emulated preset wins
+ * because the hosted page is laid out at that size; otherwise the container
+ * size recorded by the last resize sync is authoritative. A single frame's
+ * header dimensions are deliberately never used here, so a transient frame
+ * such as a 1600/1599 JPEG width flip or a 533x400 metadata outlier cannot
+ * move the canvas or remap input coordinates.
+ */
+export function resolveStableTargetViewport({
+  emulatedViewport,
+  viewportCssWidth,
+  viewportCssHeight,
+}: {
+  emulatedViewport: { width: number; height: number } | null;
+  viewportCssWidth: number;
+  viewportCssHeight: number;
+}): CanvasTargetViewport | null {
+  if (emulatedViewport) {
+    return {
+      width: emulatedViewport.width,
+      height: emulatedViewport.height,
+    };
+  }
+  if (viewportCssWidth > 0 && viewportCssHeight > 0) {
+    return { width: viewportCssWidth, height: viewportCssHeight };
+  }
+  return null;
+}
+
+/**
+ * Computes the canvas geometry from the stable target viewport instead of the
+ * decoded bitmap dimensions. `targetViewport === null` keeps the legacy
+ * bitmap-derived fallback for the brief window before the viewport is synced.
+ */
+export function computeCanvasLayout({
+  bitmapWidth,
+  bitmapHeight,
+  frameDpr,
+  devicePixelRatio,
+  containerLeft,
+  containerTop,
+  containerWidth,
+  containerHeight,
+  fitWidth,
+  emulatedViewport,
+  targetViewport,
+}: CanvasLayoutInput): CanvasLayout {
+  const layoutDpr =
+    Number.isFinite(frameDpr) && frameDpr > 0
+      ? Math.max(1, Math.min(3, frameDpr))
+      : devicePixelRatio;
+  const targetWidth = targetViewport
+    ? targetViewport.width
+    : bitmapWidth / layoutDpr;
+  const targetHeight = targetViewport
+    ? targetViewport.height
+    : bitmapHeight / layoutDpr;
+  let displayW: number;
+  let displayH: number;
+  let offsetX: number;
+  let offsetY: number;
+  if (fitWidth) {
+    displayW = containerWidth;
+    displayH = targetWidth > 0 ? targetHeight * (displayW / targetWidth) : 0;
+    offsetX = 0;
+    offsetY = displayH > containerHeight ? 0 : (containerHeight - displayH) / 2;
+  } else if (emulatedViewport) {
+    const scale = Math.min(
+      containerWidth / targetWidth,
+      containerHeight / targetHeight,
+    );
+    displayW = targetWidth * scale;
+    displayH = targetHeight * scale;
+    offsetX = (containerWidth - displayW) / 2;
+    offsetY = (containerHeight - displayH) / 2;
+  } else {
+    displayW = targetWidth;
+    displayH = targetHeight;
+    offsetX = (containerWidth - displayW) / 2;
+    offsetY = (containerHeight - displayH) / 2;
+  }
+  const backingW = Math.max(1, Math.round(displayW * devicePixelRatio));
+  const backingH = Math.max(1, Math.round(displayH * devicePixelRatio));
+  const alignedOffsetX =
+    offsetX +
+    (Math.round((containerLeft + offsetX) * devicePixelRatio) -
+      (containerLeft + offsetX) * devicePixelRatio) /
+      devicePixelRatio;
+  const alignedOffsetY =
+    offsetY +
+    (Math.round((containerTop + offsetY) * devicePixelRatio) -
+      (containerTop + offsetY) * devicePixelRatio) /
+      devicePixelRatio;
+  return {
+    offsetX: alignedOffsetX,
+    offsetY: alignedOffsetY,
+    width: backingW / devicePixelRatio,
+    height: backingH / devicePixelRatio,
+    backingWidth: backingW,
+    backingHeight: backingH,
+  };
+}
+
 const EMPTY_FIT: FitRect = { offsetX: 0, offsetY: 0, width: 0, height: 0 };
 const AGENT_CURSOR_TTL_MS = 4000;
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
@@ -446,55 +573,31 @@ export function BrowserCanvas({
       return;
     }
     const dpr = readDpr();
-    const layoutDpr =
-      Number.isFinite(frameDpr) && frameDpr > 0
-        ? Math.max(1, Math.min(3, frameDpr))
-        : dpr;
-    const nativeW = bitmap.width / layoutDpr;
-    const nativeH = bitmap.height / layoutDpr;
-    const fit = fitWidthRef.current;
-    const emulated = emulatedViewportRef.current;
-    let displayW: number;
-    let displayH: number;
-    let offsetX: number;
-    let offsetY: number;
-    if (fit) {
-      displayW = containerRect.width;
-      displayH = nativeH * (displayW / nativeW);
-      offsetX = 0;
-      offsetY =
-        displayH > containerRect.height
-          ? 0
-          : (containerRect.height - displayH) / 2;
-    } else if (emulated) {
-      const scale = Math.min(
-        containerRect.width / nativeW,
-        containerRect.height / nativeH,
-      );
-      displayW = nativeW * scale;
-      displayH = nativeH * scale;
-      offsetX = (containerRect.width - displayW) / 2;
-      offsetY = (containerRect.height - displayH) / 2;
-    } else {
-      displayW = nativeW;
-      displayH = nativeH;
-      offsetX = (containerRect.width - displayW) / 2;
-      offsetY = (containerRect.height - displayH) / 2;
-    }
-    const backingW = Math.max(1, Math.round(displayW * dpr));
-    const backingH = Math.max(1, Math.round(displayH * dpr));
-    const alignedOffsetX =
-      offsetX +
-      (Math.round((containerRect.left + offsetX) * dpr) -
-        (containerRect.left + offsetX) * dpr) /
-        dpr;
-    const alignedOffsetY =
-      offsetY +
-      (Math.round((containerRect.top + offsetY) * dpr) -
-        (containerRect.top + offsetY) * dpr) /
-        dpr;
-    const cssWidth = backingW / dpr;
-    const cssHeight = backingH / dpr;
+    const layout = computeCanvasLayout({
+      bitmapWidth: bitmap.width,
+      bitmapHeight: bitmap.height,
+      frameDpr,
+      devicePixelRatio: dpr,
+      containerLeft: containerRect.left,
+      containerTop: containerRect.top,
+      containerWidth: containerRect.width,
+      containerHeight: containerRect.height,
+      fitWidth: fitWidthRef.current,
+      emulatedViewport: emulatedViewportRef.current,
+      targetViewport: resolveStableTargetViewport({
+        emulatedViewport: emulatedViewportRef.current,
+        viewportCssWidth: viewportRef.current.cssW,
+        viewportCssHeight: viewportRef.current.cssH,
+      }),
+    });
+    const {
+      offsetX: alignedOffsetX,
+      offsetY: alignedOffsetY,
+      width: cssWidth,
+      height: cssHeight,
+      backingWidth: backingW,
+      backingHeight: backingH,
+    } = layout;
     const previousFit = fitRef.current;
     fitRef.current = {
       offsetX: alignedOffsetX,
@@ -593,8 +696,13 @@ export function BrowserCanvas({
 
   const handleFrame = useCallback(
     (frame: ScreencastFrame) => {
-      const width = frame.width / frame.dpr;
-      const height = frame.height / frame.dpr;
+      const target = resolveStableTargetViewport({
+        emulatedViewport: emulatedViewportRef.current,
+        viewportCssWidth: viewportRef.current.cssW,
+        viewportCssHeight: viewportRef.current.cssH,
+      });
+      const width = target ? target.width : frame.width / frame.dpr;
+      const height = target ? target.height : frame.height / frame.dpr;
       frameViewportRef.current = { width, height };
       onViewportSizeChangeRef.current?.(width, height);
       // Keep only the newest pending frame; older undecoded frames are dropped.
