@@ -479,7 +479,6 @@ pub fn runtime_config(
         lightweight_generation_timeout: Duration::from_secs(
             config.lightweight_generation_timeout_secs,
         ),
-        background_service_failure_wake: config.background_service_failure_wake,
         ..RuntimeConfig::default()
     }
 }

@@ -16,8 +16,8 @@ use std::time::Duration;
 use braid_protocol::collab::{CollabPermissionPolicy, CollabRunStatus, CollabRunSummary};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    BackgroundTaskStatus, InteractionMode, PermissionMode, ServerEvent, SubagentStatus, Thread,
-    Turn, TurnOrigin, TurnStatus, UserMessage,
+    BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, InteractionMode,
+    PermissionMode, ServerEvent, SubagentStatus, Thread, Turn, TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -48,7 +48,7 @@ const OP_CHANNEL_DEPTH: usize = 64;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Counts produced by startup reconciliation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
     /// Turns moved from an active status to `interrupted`.
     pub turns_interrupted: usize,
@@ -56,6 +56,8 @@ pub struct ReconcileReport {
     pub approvals_cancelled: usize,
     /// Queued turns left untouched for the user to resume.
     pub queued_preserved: usize,
+    /// Armed background tasks closed `cancelled` by this pass that still owe one notification.
+    pub armed_closed_tasks: Vec<BackgroundTaskSummary>,
 }
 
 /// High-priority cancellation signal of one turn worker.
@@ -1522,6 +1524,7 @@ impl ActiveRunSupervisor {
                     if matches!(
                         event,
                         NormalizedAgentEvent::BackgroundJobUpdated { .. }
+                            | NormalizedAgentEvent::BackgroundJobStreamClosed { .. }
                             | NormalizedAgentEvent::WakeRequested { .. }
                     ) {
                         sink_forward.agent_event(forward_turn.clone(), event).await;
@@ -2044,6 +2047,7 @@ impl ActiveRunSupervisor {
         let mut transaction = storage.begin_write().await?;
         let mut published: Vec<(String, EventEnvelope)> = Vec::new();
         let mut turns_interrupted = 0usize;
+        let mut armed_closed_tasks: Vec<BackgroundTaskSummary> = Vec::new();
 
         let unfinished = sqlx::query(
             "SELECT turn_id, thread_id FROM proj_turns \
@@ -2136,6 +2140,9 @@ impl ActiveRunSupervisor {
             )
             .await?;
             for task in closed_tasks {
+                if task.wake_policy == BackgroundTaskWakePolicy::OnCompletion {
+                    armed_closed_tasks.push(task.clone());
+                }
                 let event = ServerEvent::BackgroundTaskUpdated { task };
                 let seq = insert_event(
                     &mut transaction,
@@ -2157,6 +2164,36 @@ impl ActiveRunSupervisor {
             let update = mark_thread_interrupted(&mut transaction, &thread_id, seq, now).await?;
             published.push((thread_id, update));
             turns_interrupted += 1;
+        }
+
+        // Running armed tasks whose source turn already finished have no interrupted turn to
+        // resume, so close them here and report them for one host-directed wake after commit.
+        let closed_armed = Storage::close_running_armed_background_tasks_in_tx(
+            &mut transaction,
+            BackgroundTaskStatus::Cancelled,
+            now,
+        )
+        .await?;
+        for task in closed_armed {
+            let thread_id = task.thread_id.clone();
+            armed_closed_tasks.push(task.clone());
+            let event = ServerEvent::BackgroundTaskUpdated { task };
+            let seq = insert_event(
+                &mut transaction,
+                &thread_id,
+                "background_task_updated",
+                &event,
+                now,
+            )
+            .await?;
+            published.push((
+                thread_id.clone(),
+                EventEnvelope {
+                    seq,
+                    stream_id: thread_stream_id(&thread_id),
+                    event,
+                },
+            ));
         }
 
         // A host crash also freezes collaborative child runs. Each active child becomes
@@ -2327,6 +2364,7 @@ impl ActiveRunSupervisor {
             turns_interrupted,
             approvals_cancelled,
             queued_preserved: queued_preserved as usize,
+            armed_closed_tasks,
         })
     }
 

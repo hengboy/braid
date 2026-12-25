@@ -1,6 +1,44 @@
 //! Startup resume of turns that a previous host left interrupted.
 
 use super::*;
+use braid_protocol::domain::{
+    BackgroundTaskClass, BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus,
+    BackgroundTaskSummary, BackgroundTaskWakePolicy, TurnOrigin,
+};
+
+fn armed_running_task(
+    thread_id: &str,
+    turn_id: &str,
+    task_id: &str,
+    now: i64,
+) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        task_id: task_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        turn_ordinal: Some(1),
+        kind: BackgroundTaskKind::ProviderJob,
+        source: BackgroundTaskSource::ProviderJob,
+        status: BackgroundTaskStatus::Running,
+        title: "Restart job".to_owned(),
+        badge: Some("Background".to_owned()),
+        command: Some("pnpm verify".to_owned()),
+        cwd: None,
+        output_preview: None,
+        output_blob_sha256: None,
+        output_truncated: false,
+        exit_code: None,
+        returned_to_session: false,
+        can_cancel: false,
+        class: BackgroundTaskClass::Task,
+        wake_policy: BackgroundTaskWakePolicy::OnCompletion,
+        service_ready: false,
+        service_url: None,
+        started_at: now,
+        finished_at: None,
+        updated_at: now,
+    }
+}
 
 async fn provider_session(storage: &Storage, thread_id: &str) -> Option<String> {
     storage
@@ -815,5 +853,249 @@ async fn startup_dispatches_idle_unheld_queue_and_keeps_held_queue() {
         .expect("held thread exists");
     assert!(held_thread.queue_held);
     assert_eq!(held_thread.queued_count, 1);
+    handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_reconciliation_notifies_armed_task_of_completed_turn() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], fast_runtime_config()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                "Run the verification",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let wait_storage = storage.clone();
+    let wait_turn = turn_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let turn = wait_turn.clone();
+            async move { status_is(&storage, &turn, TurnStatus::Completed).await }
+        })
+        .await,
+        "the source turn should complete"
+    );
+    let task = armed_running_task(&tid, &turn_id, "job-restart", now_ms());
+    storage
+        .upsert_background_task(&task)
+        .await
+        .expect("task stored");
+    handle.shutdown().await;
+    assert_eq!(
+        storage
+            .get_background_task("job-restart")
+            .await
+            .expect("task lookup")
+            .expect("task exists")
+            .status,
+        BackgroundTaskStatus::Running
+    );
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage2, handle2) =
+        runtime_with_config(dir.path(), vec![provider2.clone()], fast_runtime_config()).await;
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 0);
+    assert_eq!(report.armed_closed_tasks.len(), 1);
+    assert_eq!(report.armed_closed_tasks[0].task_id, "job-restart");
+    let closed = storage2
+        .get_background_task("job-restart")
+        .await
+        .expect("task lookup")
+        .expect("task exists");
+    assert_eq!(closed.status, BackgroundTaskStatus::Cancelled);
+    assert_eq!(closed.wake_policy, BackgroundTaskWakePolicy::OnCompletion);
+    assert!(closed.finished_at.is_some());
+
+    let wait_storage = storage2.clone();
+    let wait_tid = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move {
+                storage.list_turns(&tid).await.is_ok_and(|turns| {
+                    turns.len() == 2
+                        && turns.iter().any(|turn| {
+                            turn.origin == Some(TurnOrigin::DirectedWake)
+                                && turn.status == TurnStatus::Completed
+                        })
+                })
+            }
+        })
+        .await,
+        "startup reconcile must enqueue one host-directed wake for the armed task"
+    );
+    let turns = storage2.list_turns(&tid).await.expect("turns");
+    let directed = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("directed wake turn");
+    assert_eq!(directed.wake_of_turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(
+        directed.user_message.text,
+        "Background task finished: Restart job\nStatus: cancelled"
+    );
+    assert!(provider2.start_calls() >= 1);
+    let report_again = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("second reconcile");
+    assert!(report_again.armed_closed_tasks.is_empty());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        storage2
+            .list_turns(&tid)
+            .await
+            .expect("turns")
+            .iter()
+            .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+            .count(),
+        1,
+        "the terminal task must notify only once"
+    );
+    handle2.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_reconciliation_notifies_once_when_interrupted_turn_resumes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        gate_start: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], fast_runtime_config()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                "Run the verification",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    provider.release_start();
+    let wait_storage = storage.clone();
+    let wait_tid = tid.clone();
+    let wait_turn = turn_id.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            let turn = wait_turn.clone();
+            async move {
+                status_is(&storage, &turn, TurnStatus::Running).await
+                    && provider_session(&storage, &tid).await.is_some()
+            }
+        })
+        .await,
+        "the first host must leave the turn running with a persisted session"
+    );
+    let task = armed_running_task(&tid, &turn_id, "job-interrupted", now_ms());
+    storage
+        .upsert_background_task(&task)
+        .await
+        .expect("task stored");
+    handle.shutdown().await;
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    let (storage2, handle2) =
+        runtime_with_config(dir.path(), vec![provider2.clone()], fast_runtime_config()).await;
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 1);
+    assert_eq!(report.armed_closed_tasks.len(), 1);
+    let closed = storage2
+        .get_background_task("job-interrupted")
+        .await
+        .expect("task lookup")
+        .expect("task exists");
+    assert_eq!(closed.status, BackgroundTaskStatus::Cancelled);
+    let wait_storage = storage2.clone();
+    let wait_tid = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = wait_storage.clone();
+            let tid = wait_tid.clone();
+            async move {
+                storage.list_turns(&tid).await.is_ok_and(|turns| {
+                    turns
+                        .iter()
+                        .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+                        .count()
+                        == 1
+                })
+            }
+        })
+        .await,
+        "resuming the interrupted turn must not duplicate the armed task notification"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        storage2
+            .list_turns(&tid)
+            .await
+            .expect("turns")
+            .iter()
+            .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+            .count(),
+        1,
+        "the terminal armed task must notify exactly once"
+    );
     handle2.shutdown().await;
 }

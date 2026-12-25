@@ -16,7 +16,7 @@
 use braid_core::sync::MutexRecovery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -120,6 +120,10 @@ struct TurnRuntime {
     /// CLI shell tasks (`local_bash`) of this turn, correlated with the tool calls that launched
     /// them, and the subset the CLI keeps running in the background.
     shell_tasks: Mutex<ShellTasks>,
+    /// A resumed CLI replays a pending background-task notification as an internal turn and emits
+    /// an empty `result` before processing the next user prompt; those replay frames are dropped
+    /// until that result closes the replayed turn.
+    replaying_notification: AtomicBool,
 }
 
 /// Shell task correlation of one turn.
@@ -294,6 +298,19 @@ impl TurnRuntime {
 
     fn shell_tasks(&self) -> std::sync::MutexGuard<'_, ShellTasks> {
         self.shell_tasks.lock_or_recover()
+    }
+
+    /// Whether a resumed CLI is replaying a pending background-task notification.
+    fn replaying_notification(&self) -> bool {
+        self.replaying_notification.load(Ordering::SeqCst)
+    }
+
+    fn begin_notification_replay(&self) {
+        self.replaying_notification.store(true, Ordering::SeqCst);
+    }
+
+    fn end_notification_replay(&self) {
+        self.replaying_notification.store(false, Ordering::SeqCst);
     }
 
     /// Records a CLI shell task and the tool call that launched it.
@@ -1089,6 +1106,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             streamed_reasoning: Mutex::new(String::new()),
             children: Mutex::new(HashMap::new()),
             shell_tasks: Mutex::new(ShellTasks::default()),
+            replaying_notification: AtomicBool::new(false),
         });
 
         let reader_runtime = runtime.clone();
@@ -1347,6 +1365,15 @@ async fn handle_frame(
     {
         return handle_child_frame(runtime, parent_tool_use_id, frame, tx).await;
     }
+    // A resumed CLI may replay a queued background-task notification as its own internal turn,
+    // emitting an empty `result` before it starts the requested user turn. Drop that replay so the
+    // empty result cannot seal the real turn as an empty answer.
+    if runtime.replaying_notification() {
+        if kind == "result" {
+            runtime.end_notification_replay();
+        }
+        return false;
+    }
     match kind {
         "system" => {
             match frame.get("subtype").and_then(Value::as_str) {
@@ -1384,7 +1411,11 @@ async fn handle_frame(
                 Some("task_started") => handle_shell_task_started(runtime, frame, tx).await,
                 Some("task_updated") => handle_shell_task_updated(runtime, frame, tx).await,
                 Some("task_notification") => {
-                    handle_shell_task_notification(runtime, frame, tx).await
+                    if is_replayed_shell_task_notification(runtime, frame) {
+                        runtime.begin_notification_replay();
+                    } else {
+                        handle_shell_task_notification(runtime, frame, tx).await;
+                    }
                 }
                 _ => {}
             }
@@ -1871,6 +1902,19 @@ async fn handle_shell_task_updated(
         // keeps a later stop request from targeting a finished CLI task.
         runtime.finish_shell_task(cli_task_id);
     }
+}
+
+/// Whether a `task_notification` belongs to a task this turn runtime never launched, as happens
+/// when a resumed CLI replays a queued notification from the previous process.
+fn is_replayed_shell_task_notification(runtime: &TurnRuntime, frame: &Value) -> bool {
+    let kind = shell_task_kind(frame);
+    if kind.is_some() && kind != Some(SHELL_TASK_KIND) {
+        return false;
+    }
+    let Some(cli_task_id) = non_empty_str(frame, "task_id") else {
+        return false;
+    };
+    runtime.tool_for_cli_task(cli_task_id).is_none()
 }
 
 /// Applies a `system/task_notification` and drops the terminal task's correlation.

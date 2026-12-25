@@ -721,7 +721,7 @@ function TurnWaitNotice({ wait }: { wait: TurnWaitSummary }) {
   );
 }
 
-/** Separator shown instead of a user bubble for a host-directed service failure wake. */
+/** Separator shown instead of a user bubble for a host-directed background task wake. */
 function DirectedWakeNotice() {
   const t = useT();
   return (
@@ -732,7 +732,7 @@ function DirectedWakeNotice() {
     >
       <span className="flex items-center gap-1 font-medium">
         <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
-        {t("Background service failed · continued automatically")}
+        {t("Background task finished · continued automatically")}
       </span>
     </div>
   );

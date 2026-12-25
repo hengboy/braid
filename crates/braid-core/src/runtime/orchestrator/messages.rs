@@ -1559,6 +1559,12 @@ impl Actor {
             )
             .await?
             {
+                if task.wake_policy == BackgroundTaskWakePolicy::OnCompletion {
+                    outcome.actions.push(Action::NotifyBackgroundTask {
+                        task: Box::new(task.clone()),
+                        force: true,
+                    });
+                }
                 outcome.events.push((
                     "background_task_updated",
                     ServerEvent::BackgroundTaskUpdated { task },

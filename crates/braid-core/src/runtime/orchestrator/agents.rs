@@ -28,6 +28,16 @@ fn wake_policy_allows_wake(policy: BackgroundTaskWakePolicy, status: BackgroundT
     }
 }
 
+/// Whether a background task outcome is terminal for wake notification.
+fn is_terminal_background_task_status(status: BackgroundTaskStatus) -> bool {
+    matches!(
+        status,
+        BackgroundTaskStatus::Completed
+            | BackgroundTaskStatus::Failed
+            | BackgroundTaskStatus::Cancelled
+    )
+}
+
 /// One provider-reported background-job update to project onto a provider-job task.
 pub(super) struct ProviderJobUpdate {
     job_id: String,
@@ -332,6 +342,9 @@ impl Actor {
             } => self.agent_turn_failed(turn, error_code, message, now).await,
             NormalizedAgentEvent::AuthRequired { message } => {
                 self.agent_auth_required(turn, message, now).await
+            }
+            NormalizedAgentEvent::BackgroundJobStreamClosed { job_id } => {
+                Box::pin(self.agent_background_job_stream_closed(&turn, job_id, now)).await
             }
             NormalizedAgentEvent::BackgroundJobUpdated {
                 job_id,
@@ -956,11 +969,12 @@ impl Actor {
                 now,
             )
             .await?;
-        let failed_task = task
+        let notify_task = task
             .as_ref()
             .filter(|task| {
-                previous_status == Some(BackgroundTaskStatus::Running)
-                    && task.status == BackgroundTaskStatus::Failed
+                task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                    && is_terminal_background_task_status(task.status)
+                    && previous_status != Some(task.status)
             })
             .cloned();
         let mut events = vec![(
@@ -990,8 +1004,8 @@ impl Actor {
         }
         self.finalize(transaction, thread_id, &events, None, now)
             .await?;
-        if let Some(failed_task) = failed_task {
-            self.enqueue_directed_service_wake(&failed_task, now)
+        if let Some(notify_task) = notify_task {
+            self.enqueue_background_task_notify_wake(&notify_task, now, false)
                 .await?;
         }
         Ok(())
@@ -2013,34 +2027,19 @@ impl Actor {
             .storage
             .list_background_tasks_by_thread(&thread_id)
             .await?;
-        let wake_task = tasks
-            .into_iter()
-            .filter(|task| {
-                task.turn_id == source_turn.turn_id
-                    && task.source == BackgroundTaskSource::ProviderJob
-                    && matches!(
-                        task.status,
-                        BackgroundTaskStatus::Completed
-                            | BackgroundTaskStatus::Failed
-                            | BackgroundTaskStatus::Cancelled
-                    )
-            })
-            .max_by(|left, right| {
-                (left.updated_at, left.started_at, left.task_id.as_str()).cmp(&(
-                    right.updated_at,
-                    right.started_at,
-                    right.task_id.as_str(),
-                ))
-            });
-        if let Some(task) = wake_task
-            && !wake_policy_allows_wake(task.wake_policy, task.status)
-        {
+        let allowed = tasks.iter().any(|task| {
+            task.turn_id == source_turn.turn_id
+                && task.source == BackgroundTaskSource::ProviderJob
+                && task.kind == BackgroundTaskKind::ProviderJob
+                && task.class == BackgroundTaskClass::Task
+                && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                && wake_policy_allows_wake(task.wake_policy, task.status)
+        });
+        if !allowed {
             tracing::info!(
                 %thread_id,
                 source_turn_id = %source_turn.turn_id,
-                task_id = %task.task_id,
-                wake_policy = task.wake_policy.as_str(),
-                "background wake ignored by the task wake policy"
+                "background wake ignored without an armed terminal provider-job task"
             );
             let provider = source_turn.provider.clone();
             drop(transaction);
@@ -2123,96 +2122,163 @@ impl Actor {
         Ok(())
     }
 
-    /// Create one host-directed wake turn when an `on_failure` service task fails.
+    /// Create one host-directed continuation turn for an armed terminal background task.
     ///
     /// The turn is an ordinary provider turn (`start_turn`, never `attach_wake`). It queues at the
     /// tail of the thread's ordinary queue when another turn is active or the queue is held, and
-    /// dispatches immediately otherwise. A task outcome can therefore wake the thread once.
-    async fn enqueue_directed_service_wake(
-        &self,
-        task: &BackgroundTaskSummary,
+    /// dispatches immediately otherwise. A task's deterministic wake key makes repeated terminal
+    /// projections inert. OpenCode provider jobs in class `task` that complete or fail keep the
+    /// provider-native wake path instead unless `force` marks the stream-closed fallback.
+    pub(super) fn enqueue_background_task_notify_wake<'a>(
+        &'a self,
+        task: &'a BackgroundTaskSummary,
         now: i64,
-    ) -> Result<(), CoreError> {
-        if task.status != BackgroundTaskStatus::Failed
-            || task.class != BackgroundTaskClass::Service
-            || task.wake_policy != BackgroundTaskWakePolicy::OnFailure
-        {
-            return Ok(());
-        }
-        let thread_id = task.thread_id.clone();
-        let finished_at = task.finished_at.unwrap_or(task.updated_at);
-        let wake_key = truncate_utf8(
-            &format!("service-failure:{}:{finished_at}", task.task_id),
-            256,
-        )
-        .to_owned();
-        let mut transaction = self.storage.begin_write().await?;
-        let Some(thread) = load_thread(&mut transaction, &thread_id).await? else {
-            return Ok(());
-        };
-        let workspace = load_workspace(&mut transaction, &thread.workspace_id).await?;
-        if thread.archived_at.is_some()
-            || !workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
-        {
-            tracing::info!(
-                %thread_id,
-                task_id = %task.task_id,
-                "directed service wake ignored for an archived thread or inactive workspace"
-            );
-            return Ok(());
-        }
-        let Some(source_turn) = load_turn(&mut transaction, &task.turn_id).await? else {
-            tracing::info!(
-                %thread_id,
-                task_id = %task.task_id,
-                source_turn_id = %task.turn_id,
-                "directed service wake ignored because its source turn is unavailable"
-            );
-            return Ok(());
-        };
-        if thread.provider != source_turn.provider {
-            tracing::info!(
-                %thread_id,
-                task_id = %task.task_id,
-                source_turn_id = %source_turn.turn_id,
-                "directed service wake ignored because the thread provider changed"
-            );
-            return Ok(());
-        }
-        // A repeated failure projection for the same finished task is inert.
-        let duplicate: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
-                .bind(&wake_key)
-                .fetch_one(&mut *transaction)
-                .await?;
-        if duplicate > 0 {
-            return Ok(());
-        }
-        let turns = list_turns(&mut transaction, &thread_id).await?;
-        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
-        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
-        let exit_code_suffix = task
-            .exit_code
-            .map(|code| format!(" (exit code {code})"))
-            .unwrap_or_default();
-        let message = UserMessage {
-            text: format!(
-                "Background service failed: {}{}. Continuing automatically.",
-                task.title, exit_code_suffix
-            ),
-            attachments: Vec::new(),
-        };
-        if active.is_some() || thread.queue_held {
-            // Directed wakes are ordinary queued work: the tail position keeps them behind every
-            // user turn already queued for the thread.
-            let queue_position = next_queue_position(&mut transaction, &thread_id).await?;
+        force: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if task.wake_policy != BackgroundTaskWakePolicy::OnCompletion
+                || !is_terminal_background_task_status(task.status)
+            {
+                return Ok(());
+            }
+            let thread_id = task.thread_id.clone();
+            let finished_at = task.finished_at.unwrap_or(task.updated_at);
+            let wake_key = truncate_utf8(
+                &format!("background-task-notify:{}:{finished_at}", task.task_id),
+                256,
+            )
+            .to_owned();
+            let mut transaction = self.storage.begin_write().await?;
+            let Some(thread) = load_thread(&mut transaction, &thread_id).await? else {
+                return Ok(());
+            };
+            let workspace = load_workspace(&mut transaction, &thread.workspace_id).await?;
+            if thread.archived_at.is_some()
+                || !workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
+            {
+                tracing::info!(
+                    %thread_id,
+                    task_id = %task.task_id,
+                    "background task notify wake ignored for an archived thread or inactive workspace"
+                );
+                return Ok(());
+            }
+            let Some(source_turn) = load_turn(&mut transaction, &task.turn_id).await? else {
+                tracing::info!(
+                    %thread_id,
+                    task_id = %task.task_id,
+                    source_turn_id = %task.turn_id,
+                    "background task notify wake ignored because its source turn is unavailable"
+                );
+                return Ok(());
+            };
+            if thread.provider != source_turn.provider {
+                tracing::info!(
+                    %thread_id,
+                    task_id = %task.task_id,
+                    source_turn_id = %source_turn.turn_id,
+                    "background task notify wake ignored because the thread provider changed"
+                );
+                return Ok(());
+            }
+            let provider_native_wake = task.source == BackgroundTaskSource::ProviderJob
+                && task.kind == BackgroundTaskKind::ProviderJob
+                && task.class == BackgroundTaskClass::Task
+                && source_turn.provider == "opencode"
+                && matches!(
+                    task.status,
+                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                );
+            if !force && provider_native_wake {
+                return Ok(());
+            }
+            // A repeated terminal projection for the same finished task is inert.
+            let duplicate: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
+                    .bind(&wake_key)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            if duplicate > 0 {
+                return Ok(());
+            }
+            let turns = list_turns(&mut transaction, &thread_id).await?;
+            let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+            let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+            let exit_code_suffix = task
+                .exit_code
+                .map(|code| format!(" (exit code {code})"))
+                .unwrap_or_default();
+            let output_suffix = task
+                .output_preview
+                .as_deref()
+                .filter(|output| !output.is_empty())
+                .map(|output| format!("\n{output}"))
+                .unwrap_or_default();
+            let message = UserMessage {
+                text: format!(
+                    "Background task finished: {}\nStatus: {}{exit_code_suffix}{output_suffix}",
+                    task.title,
+                    task.status.as_str(),
+                ),
+                attachments: Vec::new(),
+            };
+            if active.is_some() || thread.queue_held {
+                // Directed wakes are ordinary queued work: the tail position keeps them behind every
+                // user turn already queued for the thread.
+                let queue_position = next_queue_position(&mut transaction, &thread_id).await?;
+                let mut turn = build_turn(
+                    &thread_id,
+                    ordinal,
+                    TurnStatus::Queued,
+                    Some(queue_position),
+                    None,
+                    source_turn.provider.clone(),
+                    source_turn.model.clone(),
+                    source_turn.reasoning_effort.clone(),
+                    message,
+                    now,
+                );
+                turn.origin = Some(TurnOrigin::DirectedWake);
+                turn.wake_of_turn_id = Some(task.turn_id.clone());
+                insert_turn(&mut transaction, &turn).await?;
+                sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+                    .bind(&wake_key)
+                    .bind(&turn.turn_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                let thread_after = load_thread(&mut transaction, &thread_id)
+                    .await?
+                    .ok_or(CoreError::NotFound)?;
+                let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+                let events = vec![
+                    ("turn_queued", ServerEvent::TurnQueued { turn }),
+                    (
+                        "thread_updated",
+                        ServerEvent::ThreadUpdated {
+                            thread: thread_after.clone(),
+                        },
+                    ),
+                    (
+                        "queue_changed",
+                        ServerEvent::QueueChanged {
+                            thread_id: thread_id.clone(),
+                            queue_held: thread_after.queue_held,
+                            queued_turn_ids,
+                        },
+                    ),
+                ];
+                self.finalize(transaction, &thread_id, &events, None, now)
+                    .await?;
+                return Ok(());
+            }
             let mut turn = build_turn(
                 &thread_id,
                 ordinal,
-                TurnStatus::Queued,
-                Some(queue_position),
+                TurnStatus::Preparing,
+                None,
                 None,
                 source_turn.provider.clone(),
                 source_turn.model.clone(),
@@ -2228,86 +2294,60 @@ impl Actor {
                 .bind(&turn.turn_id)
                 .execute(&mut *transaction)
                 .await?;
+            sqlx::query(
+                "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
+            )
+            .bind(now)
+            .bind(&thread_id)
+            .execute(&mut *transaction)
+            .await?;
             let thread_after = load_thread(&mut transaction, &thread_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
-            let queued_turn_ids = queued_ids(&mut transaction, &thread_id).await?;
+            let cwd = thread_cwd(&mut transaction, &thread_after).await?;
             let events = vec![
-                ("turn_queued", ServerEvent::TurnQueued { turn }),
+                (
+                    "turn_started",
+                    ServerEvent::TurnStarted { turn: turn.clone() },
+                ),
                 (
                     "thread_updated",
                     ServerEvent::ThreadUpdated {
                         thread: thread_after.clone(),
                     },
                 ),
-                (
-                    "queue_changed",
-                    ServerEvent::QueueChanged {
-                        thread_id: thread_id.clone(),
-                        queue_held: thread_after.queue_held,
-                        queued_turn_ids,
-                    },
-                ),
             ];
             self.finalize(transaction, &thread_id, &events, None, now)
                 .await?;
+            self.dispatch_action(thread_after, turn, cwd, None, false, None)
+                .await;
+            Ok(())
+        })
+    }
+
+    /// Handle a provider job whose event stream closed before its terminal update.
+    ///
+    /// The converged `Failed` update already persisted an armed task; no provider wake execution
+    /// can attach to it, so the host forces the directed notification wake instead.
+    async fn agent_background_job_stream_closed(
+        &self,
+        turn: &Turn,
+        job_id: String,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let Some(task) = self.storage.get_background_task(&job_id).await? else {
+            return Ok(());
+        };
+        if task.thread_id != turn.thread_id
+            || task.turn_id != turn.turn_id
+            || task.wake_policy != BackgroundTaskWakePolicy::OnCompletion
+            || !is_terminal_background_task_status(task.status)
+        {
             return Ok(());
         }
-        let mut turn = build_turn(
-            &thread_id,
-            ordinal,
-            TurnStatus::Preparing,
-            None,
-            None,
-            source_turn.provider.clone(),
-            source_turn.model.clone(),
-            source_turn.reasoning_effort.clone(),
-            message,
-            now,
-        );
-        turn.origin = Some(TurnOrigin::DirectedWake);
-        turn.wake_of_turn_id = Some(task.turn_id.clone());
-        insert_turn(&mut transaction, &turn).await?;
-        sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
-            .bind(&wake_key)
-            .bind(&turn.turn_id)
-            .execute(&mut *transaction)
-            .await?;
-        sqlx::query(
-            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
-             WHERE thread_id = ?",
-        )
-        .bind(now)
-        .bind(&thread_id)
-        .execute(&mut *transaction)
-        .await?;
-        let thread_after = load_thread(&mut transaction, &thread_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
-        let cwd = thread_cwd(&mut transaction, &thread_after).await?;
-        let events = vec![
-            (
-                "turn_started",
-                ServerEvent::TurnStarted { turn: turn.clone() },
-            ),
-            (
-                "thread_updated",
-                ServerEvent::ThreadUpdated {
-                    thread: thread_after.clone(),
-                },
-            ),
-        ];
-        self.finalize(transaction, &thread_id, &events, None, now)
-            .await?;
-        self.execute(vec![Action::Dispatch {
-            thread: Box::new(thread_after),
-            turn: Box::new(turn),
-            cwd,
-            handoff: None,
-            host_restart_continuation: false,
-        }])
-        .await;
-        Ok(())
+        self.enqueue_background_task_notify_wake(&task, now, true)
+            .await
     }
 
     /// Persist a started background wait and publish the refreshed turn projection.
@@ -2503,14 +2543,19 @@ impl Actor {
             ));
         }
         // Credentials are gone, so nothing running under the turn can finish on its own.
-        for task in Storage::close_running_background_tasks_for_turn_in_tx(
+        let closed_tasks = Storage::close_running_background_tasks_for_turn_in_tx(
             &mut transaction,
             &turn_id,
             BackgroundTaskStatus::Failed,
             now,
         )
-        .await?
-        {
+        .await?;
+        let notify_tasks: Vec<BackgroundTaskSummary> = closed_tasks
+            .iter()
+            .filter(|task| task.wake_policy == BackgroundTaskWakePolicy::OnCompletion)
+            .cloned()
+            .collect();
+        for task in closed_tasks {
             events.push((
                 "background_task_updated",
                 ServerEvent::BackgroundTaskUpdated { task },
@@ -2583,6 +2628,10 @@ impl Actor {
         self.finalize(transaction, &thread_id, &events, None, now)
             .await?;
         self.clear_background_state_for_turn(&turn_id);
+        for task in notify_tasks {
+            self.enqueue_background_task_notify_wake(&task, now, true)
+                .await?;
+        }
         self.release_terminal_state(TerminalCleanup {
             thread_id,
             cancelled_approvals: approvals,
@@ -2646,6 +2695,10 @@ impl Actor {
             }
             background_tasks::ProviderJobAdmission::PersistTerminal => {
                 let candidate = self.take_pending_background_job(&job_id);
+                let notify_on_completion = match &candidate {
+                    Some(candidate) => candidate.notify_on_completion,
+                    None => self.consume_background_task_notify_hook(&thread_id, &turn.turn_id),
+                };
                 let started_at = candidate
                     .as_ref()
                     .map_or(now, |candidate| candidate.started_at);
@@ -2685,13 +2738,15 @@ impl Actor {
                     .as_deref()
                     .and_then(|command| background_tasks::classify_command_text(command, None))
                     .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
-                let (class, wake_policy) = if is_service {
-                    (BackgroundTaskClass::Service, self.service_wake_policy())
+                let class = if is_service {
+                    BackgroundTaskClass::Service
                 } else {
-                    (
-                        BackgroundTaskClass::Task,
-                        BackgroundTaskWakePolicy::OnCompletion,
-                    )
+                    BackgroundTaskClass::Task
+                };
+                let wake_policy = if notify_on_completion {
+                    BackgroundTaskWakePolicy::OnCompletion
+                } else {
+                    BackgroundTaskWakePolicy::NotifyOnly
                 };
                 let service_url = if is_service {
                     bounded_preview
@@ -2731,8 +2786,9 @@ impl Actor {
                     updated_at: now,
                 };
                 task.can_cancel = self.can_cancel_background_task(&provider, &task);
-                let failed_task =
-                    (task.status == BackgroundTaskStatus::Failed).then(|| task.clone());
+                let notify_task = (task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+                    && is_terminal_background_task_status(task.status))
+                .then(|| task.clone());
                 let mut transaction = self.storage.begin_write().await?;
                 Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
                 self.finalize(
@@ -2746,8 +2802,8 @@ impl Actor {
                     now,
                 )
                 .await?;
-                if let Some(failed_task) = failed_task {
-                    self.enqueue_directed_service_wake(&failed_task, now)
+                if let Some(notify_task) = notify_task {
+                    self.enqueue_background_task_notify_wake(&notify_task, now, false)
                         .await?;
                 }
                 Ok(())
@@ -2802,6 +2858,8 @@ impl Actor {
         let title = background_tasks::job_title(title.as_deref(), command.as_deref());
         let command = command.map(|command| background_tasks::bounded_command(&command).0);
         let cwd = self.background_workspace_cwd(&thread_id).await;
+        let notify_on_completion =
+            self.consume_background_task_notify_hook(&thread_id, &turn.turn_id);
         let timer = self.arm_background_job_timer(
             &job_id,
             Duration::from_millis(background_tasks::PROVIDER_JOB_ADMISSION_MS as u64),
@@ -2820,6 +2878,7 @@ impl Actor {
             output_truncated: preview_cut,
             started_at: now,
             updated_at: now,
+            notify_on_completion,
             timer,
         });
         Ok(())
@@ -2838,6 +2897,9 @@ impl Actor {
         let thread_id = turn.thread_id.as_str();
         let provider = turn.provider.as_str();
         let pending = self.take_pending_background_job(&existing.task_id);
+        let pending_armed = pending
+            .as_ref()
+            .is_some_and(|candidate| candidate.notify_on_completion);
         let job_command = command
             .or_else(|| pending.and_then(|candidate| candidate.command))
             .or_else(|| existing.command.clone());
@@ -2867,9 +2929,9 @@ impl Actor {
             .as_deref()
             .and_then(|command| background_tasks::classify_command_text(command, None))
             .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
+        let armed = task.wake_policy == BackgroundTaskWakePolicy::OnCompletion || pending_armed;
         if is_service {
             task.class = BackgroundTaskClass::Service;
-            task.wake_policy = self.service_wake_policy();
             if let Some(url) = task
                 .output_preview
                 .as_deref()
@@ -2880,25 +2942,29 @@ impl Actor {
             }
         } else {
             task.class = BackgroundTaskClass::Task;
-            task.wake_policy = BackgroundTaskWakePolicy::OnCompletion;
             task.service_url = None;
             task.service_ready = false;
         }
+        task.wake_policy = if armed {
+            BackgroundTaskWakePolicy::OnCompletion
+        } else {
+            BackgroundTaskWakePolicy::NotifyOnly
+        };
         if task.cwd.is_none() {
             task.cwd = workspace_cwd;
         }
         task.updated_at = now;
-        if task.status == BackgroundTaskStatus::Running {
-            task.finished_at = None;
-        } else {
+        if task.status != BackgroundTaskStatus::Running {
             task.finished_at = task.finished_at.or(Some(now));
             task.returned_to_session = true;
         }
         task.can_cancel = self.can_cancel_background_task(provider, &task);
         let task_id = task.task_id.clone();
         let running = task.status == BackgroundTaskStatus::Running;
-        let failed_task =
-            (was_running && task.status == BackgroundTaskStatus::Failed).then(|| task.clone());
+        let notify_task = (was_running
+            && task.wake_policy == BackgroundTaskWakePolicy::OnCompletion
+            && is_terminal_background_task_status(task.status))
+        .then(|| task.clone());
         let mut transaction = self.storage.begin_write().await?;
         Storage::upsert_background_task_in_tx(&mut transaction, &task).await?;
         self.finalize(
@@ -2917,8 +2983,8 @@ impl Actor {
         } else {
             self.clear_provider_managed_background_task(&task_id);
         }
-        if let Some(failed_task) = failed_task {
-            self.enqueue_directed_service_wake(&failed_task, now)
+        if let Some(notify_task) = notify_task {
+            self.enqueue_background_task_notify_wake(&notify_task, now, false)
                 .await?;
         }
         Ok(())
@@ -2964,13 +3030,15 @@ impl Actor {
             .as_deref()
             .and_then(|command| background_tasks::classify_command_text(command, None))
             .is_some_and(|candidate| candidate.class == BackgroundTaskClass::Service);
-        let (class, wake_policy) = if is_service {
-            (BackgroundTaskClass::Service, self.service_wake_policy())
+        let class = if is_service {
+            BackgroundTaskClass::Service
         } else {
-            (
-                BackgroundTaskClass::Task,
-                BackgroundTaskWakePolicy::OnCompletion,
-            )
+            BackgroundTaskClass::Task
+        };
+        let wake_policy = if candidate.notify_on_completion {
+            BackgroundTaskWakePolicy::OnCompletion
+        } else {
+            BackgroundTaskWakePolicy::NotifyOnly
         };
         let service_url = if is_service {
             candidate
@@ -3166,9 +3234,18 @@ impl Actor {
             output_blob_sha256,
         } = projection;
         let existing = Storage::get_background_task_in_tx(transaction, tool_call_id).await?;
-        if existing.is_none() && candidate.is_none() {
+        let is_new_task = existing.is_none();
+        if is_new_task && candidate.is_none() {
             return Ok(None);
         }
+        // A provider-job candidate created before its tool frame may have consumed the turn's
+        // hook: inherit that decision once instead of consuming a second hook or discarding the
+        // candidate's armed marker below.
+        let pending = if is_new_task {
+            self.take_pending_background_job(tool_call_id)
+        } else {
+            None
+        };
         let candidate_cwd = candidate
             .as_ref()
             .and_then(|candidate| candidate.cwd.clone());
@@ -3197,7 +3274,7 @@ impl Actor {
             returned_to_session: false,
             can_cancel: false,
             class: BackgroundTaskClass::Task,
-            wake_policy: BackgroundTaskWakePolicy::OnCompletion,
+            wake_policy: BackgroundTaskWakePolicy::NotifyOnly,
             service_url: None,
             service_ready: false,
             started_at: progress.started_at.unwrap_or(now),
@@ -3215,17 +3292,23 @@ impl Actor {
                 task.cwd = candidate.cwd;
             }
             task.class = candidate.class;
-            task.wake_policy = candidate.wake_policy;
+            if is_new_task {
+                let armed = match &pending {
+                    Some(pending) => pending.notify_on_completion,
+                    None => self.consume_background_task_notify_hook(thread_id, turn_id),
+                };
+                task.wake_policy = if armed {
+                    BackgroundTaskWakePolicy::OnCompletion
+                } else {
+                    candidate.wake_policy
+                };
+            }
         }
         if task.kind == BackgroundTaskKind::LocalService {
             task.class = BackgroundTaskClass::Service;
         }
-        if task.class == BackgroundTaskClass::Service {
-            task.wake_policy = self.service_wake_policy();
-        }
         if task.class == BackgroundTaskClass::Unknown {
             task.class = BackgroundTaskClass::Task;
-            task.wake_policy = BackgroundTaskWakePolicy::OnCompletion;
         }
         if task.cwd.is_none() {
             task.cwd = workspace_cwd;
@@ -3284,7 +3367,6 @@ impl Actor {
         }
         task.can_cancel = self.can_cancel_background_task(provider, &task);
         Storage::upsert_background_task_in_tx(transaction, &task).await?;
-        self.take_pending_background_job(&task.task_id);
         if task.status != BackgroundTaskStatus::Running {
             self.clear_provider_managed_background_task(&task.task_id);
         }

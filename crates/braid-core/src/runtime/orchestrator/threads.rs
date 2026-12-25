@@ -70,6 +70,35 @@ fn merge_cancel_outcome(target: &mut Outcome, source: Outcome) {
     }
 }
 
+/// Record one running task closed by archive and queue its post-commit notification when armed.
+///
+/// The action executes after the commit: a rejected archive keeps the committed cancellation and
+/// notifies the armed task, while a successful archive stamps `archived_at` first and the wake
+/// helper skips archived threads.
+fn record_closed_thread_background_task(outcome: &mut Outcome, task: BackgroundTaskSummary) {
+    if task.wake_policy == BackgroundTaskWakePolicy::OnCompletion {
+        outcome.actions.push(Action::NotifyBackgroundTask {
+            task: Box::new(task.clone()),
+            force: true,
+        });
+    }
+    outcome.events.push((
+        "background_task_updated",
+        ServerEvent::BackgroundTaskUpdated { task },
+    ));
+}
+
+/// Reject an archive whose prepared process cleanup did not confirm every session process gone.
+fn reject_archive_cleanup_failure(outcome: &mut Outcome, message: String, detail: Value) {
+    outcome.status = CommandStatus::Rejected;
+    outcome.error = Some(ErrorBody {
+        code: ErrorCode::InvalidState,
+        message,
+        detail: Some(detail.to_string()),
+    });
+    outcome.data = json!({});
+}
+
 impl Actor {
     /// Apply an explicit operator rename and lock the title against automatic renames.
     pub(super) async fn plan_thread_rename(
@@ -251,10 +280,7 @@ impl Actor {
         )
         .await?
         {
-            outcome.events.push((
-                "background_task_updated",
-                ServerEvent::BackgroundTaskUpdated { task },
-            ));
+            record_closed_thread_background_task(&mut outcome, task);
         }
         let (cancelled_collab_runs, cancelled_collab_approvals) =
             super::collab::cancel_collab_runs_for_thread_in_tx(transaction, thread_id, now).await?;
@@ -310,13 +336,7 @@ impl Actor {
         }
 
         if let ArchiveProcessOutcome::Failed { message, detail } = prepared.process_outcome {
-            outcome.status = CommandStatus::Rejected;
-            outcome.error = Some(ErrorBody {
-                code: ErrorCode::InvalidState,
-                message,
-                detail: Some(detail.to_string()),
-            });
-            outcome.data = json!({});
+            reject_archive_cleanup_failure(&mut outcome, message, detail);
             return Ok(outcome);
         }
 
@@ -1722,4 +1742,98 @@ pub(super) async fn apply_prepared_setup_actions(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(task_id: &str, wake_policy: BackgroundTaskWakePolicy) -> BackgroundTaskSummary {
+        BackgroundTaskSummary {
+            task_id: task_id.to_owned(),
+            thread_id: "thread-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            kind: BackgroundTaskKind::ProviderJob,
+            source: BackgroundTaskSource::ProviderJob,
+            status: BackgroundTaskStatus::Running,
+            title: "Long job".to_owned(),
+            command: Some("sleep 600".to_owned()),
+            class: BackgroundTaskClass::Task,
+            wake_policy,
+            started_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_archive_keeps_armed_task_cancellation_and_wake_action() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = Storage::open(crate::storage::StorageConfig {
+            data_dir: dir.path().to_path_buf(),
+            read_timeout: Duration::from_secs(5),
+            receipt_ttl: Duration::from_secs(60),
+        })
+        .await
+        .expect("storage opens");
+        let mut transaction = storage.begin_write().await.expect("write transaction");
+        for task in [
+            task("job-armed", BackgroundTaskWakePolicy::OnCompletion),
+            task("job-unarmed", BackgroundTaskWakePolicy::NotifyOnly),
+        ] {
+            Storage::upsert_background_task_in_tx(&mut transaction, &task)
+                .await
+                .expect("task stored");
+        }
+        let mut outcome = Outcome::accepted("thread-1");
+        for closed in Storage::close_running_background_tasks_for_thread_in_tx(
+            &mut transaction,
+            "thread-1",
+            BackgroundTaskStatus::Cancelled,
+            50,
+        )
+        .await
+        .expect("tasks closed")
+        {
+            record_closed_thread_background_task(&mut outcome, closed);
+        }
+        reject_archive_cleanup_failure(
+            &mut outcome,
+            "cleanup failed".to_owned(),
+            json!({ "reason": "surviving_processes" }),
+        );
+        transaction.commit().await.expect("commit");
+        assert_eq!(outcome.status, CommandStatus::Rejected);
+        assert_eq!(
+            outcome.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::InvalidState)
+        );
+        assert_eq!(
+            outcome.actions.len(),
+            1,
+            "only the armed task queues a post-commit wake action"
+        );
+        match &outcome.actions[0] {
+            Action::NotifyBackgroundTask { task, force } => {
+                assert_eq!(task.task_id, "job-armed");
+                assert!(
+                    *force,
+                    "archive closure wakes cannot use a provider-native wake"
+                );
+            }
+            _ => panic!("expected NotifyBackgroundTask action"),
+        }
+        assert!(outcome.events.iter().any(|(_, event)| matches!(
+            event,
+            ServerEvent::BackgroundTaskUpdated { task }
+                if task.task_id == "job-armed" && task.status == BackgroundTaskStatus::Cancelled
+        )));
+        let stored = storage
+            .get_background_task("job-armed")
+            .await
+            .expect("task lookup")
+            .expect("task exists");
+        assert_eq!(stored.status, BackgroundTaskStatus::Cancelled);
+        assert_eq!(stored.finished_at, Some(50));
+    }
 }

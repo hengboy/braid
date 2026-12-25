@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::domain::{BackgroundTaskWakePolicy, Turn, TurnStatus};
+use braid_protocol::domain::{Turn, TurnStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::TextGenerationSource;
 
@@ -360,8 +360,6 @@ pub struct RuntimeConfig {
     pub cli_env: Option<Arc<std::sync::RwLock<Option<HostCliEnv>>>>,
     /// Proxy environment pointing provider children and hooks at the host relay.
     pub proxy_env: crate::proxy::ProxyEnv,
-    /// Whether a failed background service task wakes a new host-directed turn.
-    pub background_service_failure_wake: BackgroundTaskWakePolicy,
 }
 
 impl Default for RuntimeConfig {
@@ -396,7 +394,6 @@ impl Default for RuntimeConfig {
             lightweight_generation_timeout: Duration::from_secs(15),
             cli_env: None,
             proxy_env: crate::proxy::ProxyEnv::default(),
-            background_service_failure_wake: BackgroundTaskWakePolicy::NotifyOnly,
         }
     }
 }

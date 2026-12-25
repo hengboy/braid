@@ -3620,7 +3620,7 @@ async fn converge_live_jobs(runtime: &TurnRuntime, tx: &mpsc::Sender<NormalizedA
         }
         let _ = tx
             .send(NormalizedAgentEvent::BackgroundJobUpdated {
-                job_id,
+                job_id: job_id.clone(),
                 title: None,
                 command: None,
                 output_preview: Some(
@@ -3629,6 +3629,9 @@ async fn converge_live_jobs(runtime: &TurnRuntime, tx: &mpsc::Sender<NormalizedA
                 ),
                 status: BackgroundTaskStatus::Failed,
             })
+            .await;
+        let _ = tx
+            .send(NormalizedAgentEvent::BackgroundJobStreamClosed { job_id })
             .await;
     }
 }
