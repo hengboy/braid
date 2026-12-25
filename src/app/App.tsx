@@ -148,10 +148,6 @@ import {
 } from "../features/hosts";
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
 import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
-import {
-  NotificationCenter,
-  type AttentionTarget as NotificationTarget,
-} from "../features/notifications";
 import { PairDialog } from "../features/pairing/PairDialog";
 import { ArchiveNoticeStack } from "../features/projects/ArchiveNoticeStack";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
@@ -2060,26 +2056,6 @@ function AppContent({
   const activeHostStatus: HostConnectionStatus | undefined =
     managedHosts.find((row) => row.hostId === client.hostId)?.status ??
     (descriptor ? "connected" : undefined);
-
-  // Notification center labels and status rows span the active host plus every
-  // pooled manager row, so attention events from another host stay readable.
-  const notificationHostNames: Record<string, string> = {};
-  for (const row of managedHosts) {
-    if (row.displayName.trim().length > 0) {
-      notificationHostNames[row.hostId] = row.displayName.trim();
-    }
-  }
-  if (descriptor?.display_name.trim()) {
-    notificationHostNames[client.hostId] ??= descriptor.display_name.trim();
-  }
-  const notificationHostStatuses: Record<
-    string,
-    HostConnectionStatus | undefined
-  > = {};
-  for (const row of managedHosts) {
-    notificationHostStatuses[row.hostId] = row.status;
-  }
-  notificationHostStatuses[client.hostId] ??= activeHostStatus;
 
   // Grouped host sections follow manager row order. Hosts with a pooled client
   // read their own store slices; unpooled or credential-failed rows render a
@@ -4808,16 +4784,6 @@ function AppContent({
         onOpenTool={openToolFromSidebar}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
-        notificationsControl={
-          <NotificationCenter
-            store={store}
-            hostNames={notificationHostNames}
-            hostStatuses={notificationHostStatuses}
-            onOpenThread={(target: NotificationTarget) => {
-              openHostThread(target.hostId, target.projectId, target.threadId);
-            }}
-          />
-        }
         updateControl={
           <SidebarUpdateCenter
             key={client.hostId}

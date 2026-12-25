@@ -28,43 +28,4 @@ export const zhHooksNotifications: Record<string, string> = {
   "Could not reload hooks configuration.": "无法重新加载 Hook 配置。",
   "{count} hook": "{count} 个 Hook",
   "{count} hooks": "{count} 个 Hook",
-
-  // Application notification center
-  Notifications: "通知",
-  "Notifications ({count} unread)": "通知（{count} 条未读）",
-  "Mark all read": "全部标为已读",
-  "Close notifications": "关闭通知",
-  "Connecting — notifications will appear once hosts connect.":
-    "正在连接 — 主机连接后通知会显示在这里。",
-  "Offline — notifications from {hosts} may be delayed until they reconnect.":
-    "离线 — 来自 {hosts} 的通知可能会延迟到重新连接后。",
-  "No notifications yet.": "暂无通知。",
-  "Connecting to hosts…": "正在连接主机…",
-  "Notifications are unavailable while hosts are offline or reconnecting.":
-    "主机离线或重新连接期间，通知不可用。",
-  "Notifications will appear here when the host reports approvals, turn outcomes, background tasks and other attention events.":
-    "当主机上报审批、回合结果、后台任务及其他需要注意的事件时，通知会显示在这里。",
-  "{count} unread": "{count} 条未读",
-  Unread: "未读",
-  "Thread unavailable": "会话不可用",
-  "No linked thread": "未关联会话",
-  "Untitled thread": "未命名会话",
-  "Approval requested": "请求审批",
-  "Approval resolved": "审批已处理",
-  "Question waiting": "等待回答问题",
-  "Question resolved": "问题已处理",
-  "Action approval requested": "请求操作审批",
-  "Action approval resolved": "操作审批已处理",
-  "Browser approval requested": "请求浏览器审批",
-  "Browser approval resolved": "浏览器审批已处理",
-  "Turn ended": "回合已结束",
-  "Background task started": "后台任务已开始",
-  "Background task finished": "后台任务已结束",
-  "Collaboration guardrail blocked": "协作护栏已阻止",
-  "Status: {status}": "状态：{status}",
-  "Action: {kind}": "操作：{kind}",
-  "Origin: {origin}": "来源：{origin}",
-  "Reason: {reason}": "原因：{reason}",
-  "Error: {code}": "错误：{code}",
-  "Exit code: {code}": "退出码：{code}",
 };

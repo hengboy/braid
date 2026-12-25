@@ -715,8 +715,8 @@ host would duplicate the in-app popover reminder rather than a desktop banner.
   accepted frames from every host into the bounded in-memory attention stream
   (`BraidState.attention.events` with `onAttention`), deduplicating by `host_id:hook_event_id` and
   synthesizing the same key from payload identity for legacy peers that omit the field; the workbench
-  renders the in-app notification center from that stream (sidebar footer Notifications entry), while
-  remote hosts still post no OS banners.
+  does not mount an in-app notification center from that stream, while remote hosts still post no
+  OS banners.
 - Existing `hooks.toml` documents keep working unchanged. This host implements the additive `when`
   (or `filter`) matcher with keys `outcome`, `status`, `provider`, `workspace_id`,
   `workspace_id_contains`, `thread_id` and `origin`, plus wildcard events written `<namespace>.*`

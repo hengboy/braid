@@ -584,24 +584,11 @@ describe("sidebar tool pages", () => {
     expect(actionGroups).toHaveLength(1);
     const actionGroup = actionGroups[0];
     const actionButtons = within(actionGroup).getAllByRole("button");
-    expect(actionButtons).toHaveLength(6);
+    expect(actionButtons).toHaveLength(5);
     expect(
       actionButtons.map((button) => button.getAttribute("aria-label")),
-    ).toEqual([
-      "Pull requests",
-      "Issues",
-      "Usage",
-      "Notifications",
-      "Updates",
-      "Settings",
-    ]);
-    for (const name of [
-      "Settings",
-      "Pull requests",
-      "Issues",
-      "Usage",
-      "Notifications",
-    ]) {
+    ).toEqual(["Pull requests", "Issues", "Usage", "Updates", "Settings"]);
+    for (const name of ["Settings", "Pull requests", "Issues", "Usage"]) {
       const button = within(actionGroup).getByRole("button", { name });
       expect(button).toHaveAttribute("title", name);
     }
@@ -610,6 +597,9 @@ describe("sidebar tool pages", () => {
     });
     expect(updatesButton).toHaveAttribute("aria-label", "Updates");
     expect(updatesButton.getAttribute("title")).toBeTruthy();
+    expect(
+      within(actionGroup).queryByRole("button", { name: "Notifications" }),
+    ).toBeNull();
     expect(
       within(actionGroup).queryByRole("button", { name: "Approvals" }),
     ).toBeNull();
@@ -639,7 +629,6 @@ describe("sidebar tool pages", () => {
       "Pull requests",
       "Issues",
       "Usage",
-      "Notifications",
       "Updates",
       "Settings",
     ]);

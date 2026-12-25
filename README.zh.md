@@ -593,7 +593,7 @@ Host 级 Hook 仍是无头自动化的合适工具。
   额外转发 `turn_completed`、`turn_updated`、`turn_interrupted` 与 `collab_guardrail_blocked`。
   `@braid/client-runtime` 把来自每个宿主已接受的帧折叠进有界内存 attention 流
   （`BraidState.attention.events` 与 `onAttention`），按 `host_id:hook_event_id` 去重，并为省略该字段的
-  旧 peer 按载荷身份合成同一 key；工作台通过侧边栏底部“通知”入口提供应用内通知中心；远端宿主仍不发送 OS 横幅，远端桌面原生通知仍属后续工作。
+  旧 peer 按载荷身份合成同一 key；工作台不从该流挂载应用内通知中心；远端宿主仍不发送 OS 横幅，远端桌面原生通知仍属后续工作。
 - 既有 `hooks.toml` 文档无需修改即可继续工作。本宿主实现增量 `when`（别名 `filter`）条件，键为
   `outcome`、`status`、`provider`、`workspace_id`、`workspace_id_contains`、`thread_id` 与 `origin`，
   以及 `<namespace>.*` 通配事件（如 `turn.*` 或 `approval.*`）；未知键、空值、错误类型、格式错误模式与
