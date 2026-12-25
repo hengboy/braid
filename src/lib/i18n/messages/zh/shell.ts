@@ -55,4 +55,23 @@ export const zhShell: Record<string, string> = {
   Unarchived: "已取消归档",
   "{summary} {count} thread": "{summary} {count} 个对话",
   "{summary} {count} threads": "{summary} {count} 个对话",
+  "Undo all": "全部撤销",
+  "Undoing…": "撤销中…",
+  "Archived conversations": "已归档会话列表",
+  "Collapse archived list": "收起归档列表",
+  "Click to expand archived list": "点击展开归档列表",
+  "Archiving {count} thread…": "正在归档 {count} 个对话…",
+  "Archiving {count} threads…": "正在归档 {count} 个对话…",
+  "Waiting for the host to confirm “{title}”": "“{title}”等待主机确认",
+  "{title} · Undo within {seconds}s": "“{title}”· {seconds} 秒内可撤销",
+  "{projects} · Undo within {seconds}s": "{projects} · {seconds} 秒内可撤销",
+  "Undo archive of “{title}”": "撤销归档“{title}”",
+  "{count} archived · list shows about 3 rows":
+    "共 {count} 条 · 列表限高约 3 行",
+  "Scroll to see all": "上下滚动查看全部",
+  "Archive undone": "已取消归档",
+  "“{title}” moved back to {project}": "“{title}”已移回 {project}",
+  "“{title}” moved back to its project": "“{title}”已移回原项目",
+  "{count} conversations moved back to their projects":
+    "{count} 个对话已移回原项目",
 };
