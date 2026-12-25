@@ -20,10 +20,12 @@ const iconControlClass =
   "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-40";
 
 /**
- * Sidebar top chrome: the Braid brand mark at the leading edge, a centered
- * window title with the collapse control at the trailing edge, followed by the
- * full-width conversation search entry. Thread history navigation uses
- * Alt+ArrowLeft / Alt+ArrowRight; the sidebar footer has no history controls.
+ * Sidebar top chrome: a static Braid logo + wordmark lockup at the leading
+ * edge with the collapse control at the trailing edge, followed by the
+ * full-width conversation search entry. The brand lockup is display-only (not
+ * clickable, with no centered window title, host status, version or update
+ * badge). Thread history navigation uses Alt+ArrowLeft / Alt+ArrowRight; the
+ * sidebar footer has no history controls.
  */
 export function HostHeader({
   macTitlebar = false,
@@ -42,12 +44,14 @@ export function HostHeader({
         data-traffic-light-inset={macTitlebar ? "" : undefined}
         style={macTitlebar ? { paddingLeft: "88px" } : undefined}
       >
-        <BrandMark className="pointer-events-none mr-auto size-5 shrink-0 select-none text-foreground/90" />
         <span
-          data-window-title
-          className="pointer-events-none absolute top-1/2 left-1/2 max-w-[60%] -translate-x-1/2 -translate-y-1/2 truncate text-[12.5px] font-semibold tracking-tight text-foreground select-none"
+          className="pointer-events-none mr-auto inline-flex min-w-0 shrink-0 items-center gap-[7px] select-none"
+          data-brand-lockup=""
         >
-          Braid
+          <BrandMark className="size-5 shrink-0 text-foreground/90" />
+          <span className="truncate text-[13.5px] leading-none font-semibold tracking-tight text-foreground">
+            Braid
+          </span>
         </span>
         <button
           type="button"

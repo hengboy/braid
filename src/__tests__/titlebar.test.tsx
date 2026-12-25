@@ -139,6 +139,8 @@ function expectNoMacTitlebar(container: HTMLElement): void {
   const bar = hostActionBar(sidebarSync());
   expect(bar).not.toHaveAttribute("data-tauri-drag-region");
   expect(hasTrafficLightInset(bar)).toBe(false);
+  expect(bar.querySelector("[data-brand-lockup]")).not.toBeNull();
+  expect(bar.querySelector("[data-window-title]")).toBeNull();
   const workspace = screen.getByRole("region", { name: "Thread workspace" });
   expect(workspace.querySelector("[data-tauri-drag-region]")).toBeNull();
 }
@@ -231,13 +233,30 @@ describe("macOS titlebar row", () => {
     const bar = hostActionBar(sidebarSync());
     expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
-    // The header keeps the Braid brand mark at the leading edge, centers the
-    // window title and keeps the collapse control at the trailing edge.
-    expect(bar.querySelector("[data-brand-mark]")).not.toBeNull();
-    expect(within(bar).getByText("Braid")).toBeInTheDocument();
+    // The first row keeps a static Braid logo + wordmark lockup at the leading
+    // edge, drops the centered window title and keeps only the collapse
+    // control at the trailing edge.
+    const brandLockup = bar.querySelector("[data-brand-lockup]");
+    if (!(brandLockup instanceof HTMLElement)) {
+      throw new Error("brand lockup is missing");
+    }
+    expect(brandLockup.querySelector("[data-brand-mark]")).not.toBeNull();
+    expect(within(brandLockup).getByText("Braid")).toBeInTheDocument();
+    expect(brandLockup.closest("button,a,[role='button']")).toBeNull();
+    expect(brandLockup.querySelector("button,a,[role='button']")).toBeNull();
+    expect(bar.querySelector("[data-window-title]")).toBeNull();
+    // The brand lockup is display-only: collapse is the row's only button,
+    // and there is no version or update badge in the first row.
+    expect(bar.querySelectorAll("button")).toHaveLength(1);
+    expect(bar.querySelector("a, [role='button'], [role='menu']")).toBeNull();
+    expect(within(bar).queryByText(/v\d+\.\d+/)).not.toBeInTheDocument();
+    const collapseButton = within(bar).getByRole("button", {
+      name: "Collapse sidebar",
+    });
     expect(
-      within(bar).getByRole("button", { name: "Collapse sidebar" }),
-    ).toBeInTheDocument();
+      brandLockup.compareDocumentPosition(collapseButton) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(
       within(bar).queryByRole("button", { name: "Search threads" }),
     ).toBeNull();

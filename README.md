@@ -534,9 +534,10 @@ endpoint or a credential.
 The sidebar is the primary navigation surface: one project-grouped conversation list with a fixed
 Archived section above the footer.
 
-- **Header, host switching and startup.** The sidebar top bar pairs the Braid title with the Collapse
-  sidebar control; the always-visible `New Thread` toolbar button below it returns to the No
-  Project draft. Host status and switching live in the composer context bar's `Switch host: <display
+- **Header, host switching and startup.** The sidebar top bar shows a static, display-only Braid
+  logo and wordmark on the left with the Collapse sidebar control on the right; the
+  always-visible `New Thread` toolbar button below it returns to the No Project draft. Host
+  status and switching live in the composer context bar's `Switch host: <display
   name>` trigger, which opens the upward-anchored host switcher panel in desktop mode, shows the
   host name and readiness dot as static text in a browser, and leaves a standalone composer on its
   legacy Host listbox. The panel only lists hosts and switches between them; adding, editing,
