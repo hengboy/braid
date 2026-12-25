@@ -89,6 +89,7 @@ import {
   BrowserContextMenu,
   type BrowserContextMenuPosition,
 } from "./context-menu/BrowserContextMenu";
+import { DesktopBrowserSurface } from "./DesktopBrowserSurface";
 import {
   BrowserDevToolsDock,
   type BrowserDevToolsDockPosition,
@@ -133,6 +134,8 @@ export type BrowserPanelProps = {
   client: BrowserPanelClient;
   /** Optional prebuilt client (tests or embedding); otherwise derived from baseUrl. */
   browserClient?: BrowserClient | null;
+  /** Host the page as a native Electron <webview> guest on the local desktop. */
+  nativeBrowserSurface?: boolean;
   projectId?: string | null;
   projectName?: string;
   threadId?: string | null;
@@ -222,6 +225,7 @@ const DEFAULT_HISTORY: SessionHistoryCache = {
 export function BrowserPanel({
   client,
   browserClient,
+  nativeBrowserSurface = false,
   projectId = null,
   projectName,
   threadId = null,
@@ -241,6 +245,7 @@ export function BrowserPanel({
   const { hostId, store } = client;
   const t = useT();
   const boundMode = sessionId !== undefined;
+  const desktopNativeSurface = nativeBrowserSurface;
 
   const browserState = useSyncExternalStore(
     store.subscribe,
@@ -3394,66 +3399,87 @@ export function BrowserPanel({
             data-browser-split-container=""
           >
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-              <BrowserCanvas
-                stream={stream}
-                live={Boolean(activeSession)}
-                streamStatus={streamStatus}
-                controlMode={controlMode}
-                sessionStatus={activeSession?.status}
-                runtime={runtime}
-                runtimeProgress={runtimeProgress}
-                runtimeBusy={runtimeBusy}
-                onDownloadRuntime={() => void downloadRuntime()}
-                nativeWindowSupported={nativeWindowSupported}
-                onOpenNativeWindow={() => void openNativeWindow()}
-                onReturnControl={() => void returnControl()}
-                onImplicitTakeover={
-                  effectiveSessionId
-                    ? () => void takeControl(effectiveSessionId)
-                    : undefined
-                }
-                agentCursor={agentCursor}
-                fitWidth={fitWidth}
-                emulatedViewport={emulatedViewport}
-                onContextMenu={(position, pagePoint) => {
-                  setContextMenu(position);
-                  setContextMenuPagePoint(
-                    pagePoint ?? { x: position.x, y: position.y },
-                  );
-                }}
-                visible={visible}
-                error={null}
-                interactMode={interactMode}
-                grabHoverStore={grabHoverStore}
-                onGrabHover={(x, y) => handleGrabHover(x, y)}
-                onGrabHoverLeave={handleGrabHoverLeave}
-                onGrabPick={(x, y) => void handleGrabPick(x, y)}
-                onViewportSizeChange={(width, height) => {
-                  canvasViewportRef.current = { width, height };
-                }}
-                annotations={annotations}
-                annotationSelection={annotationSelection}
-                annotationEditTarget={annotationEditTarget?.annotation ?? null}
-                onPageAnnotationComment={handlePageAnnotationComment}
-                onPageAnnotationCancelComment={
-                  handlePageAnnotationCancelComment
-                }
-                onPageAnnotationSaveComment={handlePageAnnotationSaveComment}
-                onPageAnnotationAddToChat={() =>
-                  void handlePageAnnotationAddToChat()
-                }
-                onPageAnnotationDismiss={handlePageAnnotationDismiss}
-                onDeleteAnnotation={handleDeleteAnnotation}
-                onSaveAnnotationEditComment={handleSaveAnnotationEditComment}
-                onDismissAnnotationEdit={handleDismissAnnotationEdit}
-                canAddPageAnnotationToChat={Boolean(targetThreadId)}
-                pageAnnotationBusy={Boolean(annotationSelection?.busy)}
-                onExitInteractMode={() => activateInteractMode(null)}
-                onAttachDrawToThread={handleAttachDrawToThread}
-                canAttachDrawToThread={Boolean(
-                  targetThreadId && onUploadAttachment,
-                )}
-              />
+              {desktopNativeSurface && effectiveSessionId && activeSession ? (
+                <DesktopBrowserSurface
+                  sessionId={effectiveSessionId}
+                  spaceId={activeSession.space_id}
+                  threadId={activeSession.thread_id ?? threadId ?? null}
+                  initialUrl={activeSession.url || "about:blank"}
+                  visible={visible}
+                  inputLocked={
+                    controlMode === "agent" &&
+                    activeSession.status !== "waiting_human"
+                  }
+                  onTakeControl={
+                    effectiveSessionId
+                      ? () => void takeControl(effectiveSessionId)
+                      : undefined
+                  }
+                />
+              ) : (
+                <BrowserCanvas
+                  stream={stream}
+                  live={Boolean(activeSession)}
+                  streamStatus={streamStatus}
+                  controlMode={controlMode}
+                  sessionStatus={activeSession?.status}
+                  runtime={runtime}
+                  runtimeProgress={runtimeProgress}
+                  runtimeBusy={runtimeBusy}
+                  onDownloadRuntime={() => void downloadRuntime()}
+                  nativeWindowSupported={nativeWindowSupported}
+                  onOpenNativeWindow={() => void openNativeWindow()}
+                  onReturnControl={() => void returnControl()}
+                  onImplicitTakeover={
+                    effectiveSessionId
+                      ? () => void takeControl(effectiveSessionId)
+                      : undefined
+                  }
+                  agentCursor={agentCursor}
+                  fitWidth={fitWidth}
+                  emulatedViewport={emulatedViewport}
+                  onContextMenu={(position, pagePoint) => {
+                    setContextMenu(position);
+                    setContextMenuPagePoint(
+                      pagePoint ?? { x: position.x, y: position.y },
+                    );
+                  }}
+                  visible={visible}
+                  error={null}
+                  interactMode={interactMode}
+                  grabHoverStore={grabHoverStore}
+                  onGrabHover={(x, y) => handleGrabHover(x, y)}
+                  onGrabHoverLeave={handleGrabHoverLeave}
+                  onGrabPick={(x, y) => void handleGrabPick(x, y)}
+                  onViewportSizeChange={(width, height) => {
+                    canvasViewportRef.current = { width, height };
+                  }}
+                  annotations={annotations}
+                  annotationSelection={annotationSelection}
+                  annotationEditTarget={
+                    annotationEditTarget?.annotation ?? null
+                  }
+                  onPageAnnotationComment={handlePageAnnotationComment}
+                  onPageAnnotationCancelComment={
+                    handlePageAnnotationCancelComment
+                  }
+                  onPageAnnotationSaveComment={handlePageAnnotationSaveComment}
+                  onPageAnnotationAddToChat={() =>
+                    void handlePageAnnotationAddToChat()
+                  }
+                  onPageAnnotationDismiss={handlePageAnnotationDismiss}
+                  onDeleteAnnotation={handleDeleteAnnotation}
+                  onSaveAnnotationEditComment={handleSaveAnnotationEditComment}
+                  onDismissAnnotationEdit={handleDismissAnnotationEdit}
+                  canAddPageAnnotationToChat={Boolean(targetThreadId)}
+                  pageAnnotationBusy={Boolean(annotationSelection?.busy)}
+                  onExitInteractMode={() => activateInteractMode(null)}
+                  onAttachDrawToThread={handleAttachDrawToThread}
+                  canAttachDrawToThread={Boolean(
+                    targetThreadId && onUploadAttachment,
+                  )}
+                />
+              )}
               {activeSession?.discarded ? (
                 <div
                   data-testid="browser-memory-saver-card"

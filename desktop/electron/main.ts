@@ -15,6 +15,8 @@ import {
   registerAppPrivileges,
   registerAppProtocol,
 } from "./app-protocol";
+import { DesktopBrowserHub } from "./browser-hub";
+
 import { registerCommandHandlers } from "./commands";
 import {
   APP_ID,
@@ -211,10 +213,29 @@ async function start(): Promise<void> {
     webPreferences: secureWebPreferences({
       preloadPath,
       backgroundThrottling: false,
+      webviewTag: true,
     }),
   });
   mainWindow = win;
-  hardenWebContents(win.webContents, isAllowedRendererUrl);
+  hardenWebContents(win.webContents, isAllowedRendererUrl, {
+    allowWebviewTag: true,
+  });
+  const hub = new DesktopBrowserHub({
+    statePath: path.join(dataDir(), "desktop-browser.json"),
+    downloadsDir: path.join(dataDir(), "downloads"),
+    getWindow: () => mainWindow,
+  });
+  hub.installWebviewPolicy(win);
+  void hub
+    .startBridgeServer()
+    .then(({ url, token }) =>
+      client.request<void>("register_browser_bridge", { url, token }),
+    )
+    .catch((error: unknown) => {
+      process.stderr.write(
+        `failed to register the Electron browser bridge: ${String(error)}\n`,
+      );
+    });
 
   const currentTray = new TrayController({
     showMainWindow: () => revealMainWindow(),
@@ -323,6 +344,7 @@ async function start(): Promise<void> {
     tray: currentTray,
     popover: approvalPopover,
     updater: desktopUpdater,
+    browser: hub,
     migration: {
       bootstrap: () => bootstrapMigration(dataDir()),
       complete: (summary) => {

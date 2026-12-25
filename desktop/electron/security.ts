@@ -42,6 +42,7 @@ export function hardenSession(electron: ElectronModule): void {
 export function hardenWebContents(
   contents: WebContents,
   allowedUrl: (url: string) => boolean,
+  options: { allowWebviewTag?: boolean } = {},
 ): void {
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
   contents.on("will-navigate", (event, url) => {
@@ -49,9 +50,11 @@ export function hardenWebContents(
       event.preventDefault();
     }
   });
-  contents.on("will-attach-webview", (event) => {
-    event.preventDefault();
-  });
+  if (!options.allowWebviewTag) {
+    contents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
+  }
 }
 
 function hardenWebRequest(session: Session): void {
@@ -92,6 +95,7 @@ export function assertTrustedSender(
 export type SecureWindowOptions = {
   preloadPath: string;
   backgroundThrottling?: boolean;
+  webviewTag?: boolean;
 };
 
 /** Shared webPreferences baseline for every shell window. */
@@ -104,7 +108,7 @@ export function secureWebPreferences(
     sandbox: true,
     nodeIntegration: false,
     webSecurity: true,
-    webviewTag: false,
+    webviewTag: options.webviewTag ?? false,
     backgroundThrottling: options.backgroundThrottling ?? false,
   };
 }

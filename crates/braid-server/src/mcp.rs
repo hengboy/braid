@@ -23,7 +23,7 @@ use braid_adapters::acp::browser_mcp::{
     self, BrowserMcpAccess, BrowserMcpBinding, BrowserMcpProvider,
 };
 use braid_browser::{
-    BrowserDiscovery, BrowserDiscoveryConfig, BrowserSandboxConfig, BrowserService,
+    BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine, BrowserSandboxConfig, BrowserService,
     BrowserServiceConfig, BrowserSpaceConfig, ChromiumEngine, ChromiumEngineConfig,
     SnapshotRequest,
 };
@@ -216,6 +216,16 @@ pub struct BrowserGateway {
 impl BrowserGateway {
     /// Assemble the browser service and MCP gateway for one host listener.
     pub fn new(state: &ServerState) -> Arc<Self> {
+        Self::assemble(state, None)
+    }
+
+    /// Assemble the gateway with an alternate execution engine (for example the
+    /// Electron `<webview>` engine on the local desktop host).
+    pub fn with_engine(state: &ServerState, engine: Arc<dyn BrowserEngine>) -> Arc<Self> {
+        Self::assemble(state, Some(engine))
+    }
+
+    fn assemble(state: &ServerState, engine_override: Option<Arc<dyn BrowserEngine>>) -> Arc<Self> {
         let data_dir = state.data_dir.clone();
         let config = BrowserServiceConfig {
             spaces: BrowserSpaceConfig {
@@ -244,7 +254,10 @@ impl BrowserGateway {
             Some(proxy) => BrowserDiscovery::with_proxy(discovery_config, proxy),
             None => BrowserDiscovery::new(discovery_config),
         };
-        let engine = ChromiumEngine::new(ChromiumEngineConfig {
+        // Kept even for the Electron engine so `/ws/browser` can subscribe to
+        // screencast frames without changing its shape; only the service's
+        // execution engine switches.
+        let screencast_engine = ChromiumEngine::new(ChromiumEngineConfig {
             loopback_cdp,
             proxy: state
                 .proxy
@@ -254,15 +267,12 @@ impl BrowserGateway {
                 }),
             ..ChromiumEngineConfig::default()
         });
+        let service_engine: Arc<dyn BrowserEngine> =
+            engine_override.unwrap_or_else(|| Arc::new(screencast_engine.clone()));
         let bus = (*state.runtime.bus()).clone();
-        let service = BrowserService::new(
-            state.storage.clone(),
-            Arc::new(engine.clone()),
-            discovery,
-            config,
-        )
-        .with_event_bus(bus)
-        .with_observer_publisher(Arc::new(state.runtime.clone()));
+        let service = BrowserService::new(state.storage.clone(), service_engine, discovery, config)
+            .with_event_bus(bus)
+            .with_observer_publisher(Arc::new(state.runtime.clone()));
         let service = match state.proxy.as_ref() {
             Some(proxy) => service.with_proxy(Arc::clone(proxy)),
             None => service,
@@ -275,7 +285,7 @@ impl BrowserGateway {
         };
         let gateway = Arc::new(Self {
             service: Arc::new(service),
-            engine,
+            engine: screencast_engine,
             tokens: ScopedTokenStore::default(),
             base_url: Arc::new(RwLock::new(format!("http://{fallback_addr}"))),
             storage: state.storage.clone(),

@@ -18,6 +18,7 @@ use crate::error::{BrowserError, BrowserResult};
 pub mod certificate;
 pub mod chromium;
 pub mod discovery;
+pub mod electron;
 pub mod grab;
 pub mod prompts;
 
@@ -33,6 +34,7 @@ pub use discovery::{
     BrowserDiscovery, BrowserDiscoveryConfig, BrowserInstallSource, BrowserInstallation,
     DownloadProgressSink,
 };
+pub use electron::{ElectronBridge, ElectronBrowserEngine};
 pub use prompts::{
     http_auth_prompt, prompt_from_dialog_event, prompt_kind_from_dialog_type, site_permission_key,
     site_permission_prompt,

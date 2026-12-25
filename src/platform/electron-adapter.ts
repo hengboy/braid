@@ -62,6 +62,10 @@ export type BraidDesktopBridge = {
   setNotificationPreferences(
     preferences: NotificationPreferences,
   ): Promise<NotificationPreferences>;
+  browser?: {
+    call(action: string, payload?: unknown): Promise<unknown>;
+    onEvent(listener: (message: unknown) => void): () => void;
+  };
   migrationBootstrap?(): MigrationBootstrapResult;
   migrationComplete?(summary: {
     imported: string[];
@@ -81,6 +85,22 @@ function bridge(): BraidDesktopBridge {
     throw new Error("the Braid desktop bridge is unavailable");
   }
   return window.braidDesktop;
+}
+
+/** Whether the preload exposes the local Electron browser hub bridge. */
+export function hasDesktopBrowserBridge(): boolean {
+  return typeof window !== "undefined" && Boolean(window.braidDesktop?.browser);
+}
+
+/** Narrow accessor for the local Electron browser hub bridge. */
+export function getDesktopBrowserBridge(): NonNullable<
+  BraidDesktopBridge["browser"]
+> {
+  const browser = bridge().browser;
+  if (!browser) {
+    throw new Error("the Electron desktop browser bridge is unavailable");
+  }
+  return browser;
 }
 
 /**

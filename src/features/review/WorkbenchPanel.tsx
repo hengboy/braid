@@ -164,6 +164,8 @@ export type WorkbenchPanelProps = {
   renderSubagent?: (tab: SubagentTab) => ReactNode;
   /** Optional browser REST/WS client built by the app shell with the host token. */
   browserClient?: BrowserClient | null;
+  /** Whether local desktop Electron webviews host browser pages for this host. */
+  nativeBrowserSurface?: boolean;
   /** Display name of the project whose isolated Browser Space opens in a tab. */
   browserProjectName?: string;
   /** Pending requests to open one URL, keyed by browser tab id. */
@@ -366,6 +368,7 @@ export function WorkbenchPanel({
   resolveBackgroundTask,
   renderSubagent,
   browserClient,
+  nativeBrowserSurface = false,
   browserProjectName,
   openUrlRequests,
   onOpenUrlHandled,
@@ -1236,6 +1239,7 @@ export function WorkbenchPanel({
                       wsUrl: client.wsUrl,
                     }}
                     browserClient={browserClient}
+                    nativeBrowserSurface={nativeBrowserSurface}
                     projectId={browserTab.projectId ?? projectId ?? null}
                     projectName={browserProjectName}
                     threadId={

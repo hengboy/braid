@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use braid_browser::{ElectronBridge, ElectronBrowserEngine};
 use braid_core::auth::TokenService;
 use braid_core::host_identity::HostIdentity;
 use braid_core::host_registry::HostRegistry;
@@ -165,6 +166,7 @@ struct StartedHost {
     storage: Storage,
     pty: Arc<PtyManager>,
     runtime: RuntimeHandle,
+    browser_bridge: ElectronBridge,
 }
 
 /// Handle to the embedded local host started for this process.
@@ -177,6 +179,7 @@ pub struct LocalHostHandle {
     storage: Storage,
     pty: Arc<PtyManager>,
     runtime: RuntimeHandle,
+    browser_bridge: ElectronBridge,
     secret_store: Arc<dyn SecretStore>,
     runtime_shutdown: AtomicBool,
     service: Mutex<Option<HostService>>,
@@ -218,6 +221,11 @@ impl LocalHostHandle {
     /// Cloneable runtime surface the desktop shell observes for native notifications.
     pub fn runtime(&self) -> RuntimeHandle {
         self.runtime.clone()
+    }
+
+    /// Shared bridge registration used by the Electron main process browser hub.
+    pub fn browser_bridge(&self) -> ElectronBridge {
+        self.browser_bridge.clone()
     }
 
     /// Host storage the shell reads for notification context labels.
@@ -359,6 +367,7 @@ pub fn start_local_host_with_secret_store(
             storage: started.storage,
             pty: started.pty,
             runtime: started.runtime,
+            browser_bridge: started.browser_bridge,
             secret_store,
             runtime_shutdown: AtomicBool::new(false),
             service: Mutex::new(Some(HostService {
@@ -511,6 +520,10 @@ async fn start_host(
     let _cleanup_scheduler = braid_server::spawn_worktree_cleanup_scheduler(Arc::clone(&state));
     let _archived_session_cleanup_scheduler =
         braid_server::spawn_archived_session_cleanup_scheduler(Arc::clone(&state));
+    let browser_bridge = ElectronBridge::new();
+    let browser_engine = Arc::new(ElectronBrowserEngine::new(browser_bridge.clone()));
+    let gateway = braid_server::mcp::BrowserGateway::with_engine(&state, browser_engine);
+    state.install_browser_gateway(gateway);
     let browser = assembly::browser_gateway(&state);
     let descriptor = host_descriptor(
         &state.identity,
@@ -545,6 +558,7 @@ async fn start_host(
         storage,
         pty: pty.clone(),
         runtime: runtime_handle.clone(),
+        browser_bridge,
     };
     Ok((
         started,

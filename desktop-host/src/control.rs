@@ -192,6 +192,16 @@ pub async fn process_line(
             })();
             (respond(id, result), false)
         }
+        "register_browser_bridge" => {
+            let result = (|| -> Result<Value, String> {
+                let url = required_str(&request, "url")?;
+                let token = required_str(&request, "token")?;
+                host.browser_bridge()
+                    .set_endpoint(url.to_owned(), token.to_owned());
+                Ok(Value::Null)
+            })();
+            (respond(id, result), false)
+        }
         other => (
             error_response(id, format!("unknown command `{other}`")),
             false,

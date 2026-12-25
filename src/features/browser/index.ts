@@ -84,6 +84,8 @@ export type {
   BrowserContextMenuProps,
 } from "./context-menu/BrowserContextMenu";
 export { BrowserContextMenu } from "./context-menu/BrowserContextMenu";
+export type { DesktopBrowserSurfaceProps } from "./DesktopBrowserSurface";
+export { DesktopBrowserSurface } from "./DesktopBrowserSurface";
 export type {
   BrowserDevToolsDockPosition,
   BrowserDevToolsDockProps,

@@ -554,6 +554,13 @@ impl BrowserService {
     /// Runtime discovery status and CfT download progress.
     pub async fn runtime_status(&self) -> BrowserResult<BrowserRuntimeStatusResponse> {
         let capabilities = self.capabilities();
+        if capabilities.browser_engine == "electron" {
+            return Ok(BrowserRuntimeStatusResponse {
+                status: BrowserRuntimeInstallStatus::Ready,
+                capabilities,
+                progress: None,
+            });
+        }
         let status = self.discovery.runtime_status(&capabilities).await;
         let progress = status.download_progress.clone();
         let install = if status.browser_found || status.cft_installed {
@@ -580,6 +587,9 @@ impl BrowserService {
         &self,
         request: &BrowserPrepareRuntimeRequest,
     ) -> BrowserResult<BrowserRuntimeStatusResponse> {
+        if self.capabilities().browser_engine == "electron" {
+            return self.runtime_status().await;
+        }
         let bus = self.event_bus.read_or_recover().clone();
         let sink: Option<DownloadProgressSink> = bus.map(|bus| {
             Arc::new(move |progress: BrowserDownloadProgress| {

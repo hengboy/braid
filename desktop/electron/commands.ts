@@ -6,6 +6,7 @@ import {
   type IpcMainInvokeEvent,
   ipcMain,
 } from "electron";
+import type { DesktopBrowserHub } from "./browser-hub";
 import { isAllowedRendererUrl } from "./env";
 import type { MigrationBootstrap } from "./migration";
 import type { PopoverController } from "./popover";
@@ -27,6 +28,7 @@ export type CommandDependencies = {
   tray: TrayController;
   popover: PopoverController;
   updater: DesktopUpdater;
+  browser: DesktopBrowserHub;
   migration: {
     bootstrap: () => MigrationBootstrap;
     complete: (summary: { imported: string[]; skipped: string[] }) => void;
@@ -171,6 +173,23 @@ export function registerCommandHandlers(deps: CommandDependencies): void {
       height: bounds.height,
     };
   });
+  ipcMain.handle(
+    "braid:browser-call",
+    async (
+      event,
+      rawAction: unknown,
+      rawPayload: unknown,
+    ): Promise<unknown> => {
+      assert(event);
+      const payload =
+        rawPayload !== null &&
+        typeof rawPayload === "object" &&
+        !Array.isArray(rawPayload)
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      return await deps.browser.call(String(rawAction ?? ""), payload);
+    },
+  );
   ipcMain.handle(
     "braid:log-webview",
     async (

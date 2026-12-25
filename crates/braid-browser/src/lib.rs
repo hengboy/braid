@@ -33,8 +33,8 @@ pub use engine::{
     ApprovedCertificateChallenge, BrowserDiscovery, BrowserDiscoveryConfig, BrowserEngine,
     BrowserInstallSource, BrowserInstallation, BrowserLaunchConfig, BrowserProxyConfig,
     BrowserSpaceRuntime, ChromiumEngine, ChromiumEngineConfig, DownloadProgressSink,
-    LocalCertificateTrustController, NavigationOutcome, ScreencastConfig,
-    classify_navigation_error, is_loopback_url,
+    ElectronBridge, ElectronBrowserEngine, LocalCertificateTrustController, NavigationOutcome,
+    ScreencastConfig, classify_navigation_error, is_loopback_url,
 };
 pub use error::{BrowserError, BrowserResult};
 pub use identity::{

@@ -74,6 +74,16 @@ const bridge = {
     ipcRenderer.invoke("braid:update-tray-badge", count),
   updateTrayMenu: (model: unknown) =>
     ipcRenderer.invoke("braid:update-tray-menu", model),
+  browser: {
+    call: (action: string, payload?: unknown) =>
+      ipcRenderer.invoke("braid:browser-call", action, payload ?? {}),
+    onEvent: (listener: (message: unknown) => void) =>
+      subscription(
+        "braid://browser-event",
+        (handler) => ipcRenderer.on("braid://browser-event", handler),
+        listener,
+      ),
+  },
   onTrayAction: (listener: (action: unknown) => void) =>
     subscribeTrayAction(listener),
   showApprovalPopover: (entries: unknown) =>

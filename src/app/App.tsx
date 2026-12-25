@@ -212,6 +212,7 @@ import { useTheme } from "../lib/theme";
 import { isHttpUrl } from "../lib/url";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
+import { hasDesktopBrowserBridge } from "../platform/desktop-browser-bridge";
 import { createdThreadFromCommand, nextCommandId } from "./command-results";
 import {
   eventMatchesShortcut,
@@ -2516,6 +2517,16 @@ function AppContent({
       wsUrl: client.wsUrl,
     });
   }, [client.baseUrl, client.ptyToken, client.wsUrl]);
+
+  // Local desktop hosts render browser pages in Electron <webview> guests;
+  // remote/headless hosts keep the streamed canvas surface.
+  const nativeBrowserSurface = useMemo(
+    () =>
+      platformMode === "desktop" &&
+      descriptor?.kind === "local_embedded" &&
+      hasDesktopBrowserBridge(),
+    [descriptor?.kind],
+  );
 
   const activeWorkbenchTab = useMemo(
     () =>
@@ -5168,6 +5179,7 @@ function AppContent({
         checkpoints={checkpointsQuery.data ?? []}
         onGenerateCommitMessage={generateCommitMessage}
         browserClient={browserClient}
+        nativeBrowserSurface={nativeBrowserSurface}
         browserProjectName={browserProjectName}
         openUrlRequests={browserOpenRequestsByTabId}
         onOpenUrlHandled={handleBrowserOpenUrlHandled}
