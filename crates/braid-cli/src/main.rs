@@ -534,6 +534,39 @@ mod tests {
     fn parses_hooks_events_list_test_and_log_flags() {
         assert!(matches!(parse_hooks(&["events"]), HooksAction::Events));
         assert!(matches!(parse_hooks(&["list"]), HooksAction::List));
+        match parse_hooks(&["check"]) {
+            HooksAction::Check { file } => assert!(file.is_none()),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_hooks(&["check", "--file", "/tmp/candidate.toml"]) {
+            HooksAction::Check { file } => {
+                assert_eq!(
+                    file.as_deref(),
+                    Some(std::path::Path::new("/tmp/candidate.toml"))
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_hooks(&["reload"]) {
+            HooksAction::Reload { url, token } => {
+                assert!(url.is_none());
+                assert!(token.is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_hooks(&[
+            "reload",
+            "--url",
+            "http://127.0.0.1:7420",
+            "--token",
+            "secret",
+        ]) {
+            HooksAction::Reload { url, token } => {
+                assert_eq!(url.as_deref(), Some("http://127.0.0.1:7420"));
+                assert_eq!(token.as_deref(), Some("secret"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
         match parse_hooks(&["test", "approval.waiting"]) {
             HooksAction::Test { event } => assert_eq!(event, "approval.waiting"),
             other => panic!("unexpected action: {other:?}"),

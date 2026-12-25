@@ -1,9 +1,15 @@
 # Braid session hooks
 #
-# Copy this file to `<data dir>/hooks.toml`. The host reads it once at startup and refuses to start
-# when the document is malformed, an event is unknown or a hook id is duplicated. Every hook is an
-# observer: it receives one JSON event on standard input and can never change a turn, an approval or
-# a thread card.
+# Copy this file to `<data dir>/hooks.toml`. The host reads it at startup, can hot reload it on a
+# running local embedded host, and refuses to start when the document is malformed, an event is
+# unknown or a hook id is duplicated. A running local embedded host applies an edited file with
+# `braid hooks reload` or `POST /api/hooks/reload` (re-reads the file) or `PUT /api/hooks`
+# (validates, writes atomically and applies); remote headless hosts are read-only (`403`) and
+# every candidate follows the existing `/api` Bearer/cookie, Origin and CSRF rules. Every reload
+# uses the same fail-closed parser as startup and keeps the previous active configuration when
+# validation fails; `braid hooks check` validates a document offline. Every hook is an observer: it
+# receives one JSON event on standard input and can never change a turn, an approval or a thread
+# card.
 #
 # Version requirement:
 #   Every uncommented entry below uses only syntax older hosts also accept. This host version adds
@@ -12,9 +18,10 @@
 #   `hooks.toml` with unknown-field rejection (`deny_unknown_fields`) and refuse to start on any
 #   field they do not know, so the new syntax is shown below only as commented examples. Keep it
 #   commented until every host reading this file supports the fields; the existing entries keep
-#   working unchanged on both versions. This host implements the matcher for `when`/`filter` and
-#   wildcard patterns; hot reload remains a follow-up (the host still reads this file once at
-#   startup), so restart the host after editing.
+#   working unchanged on both versions. This host implements the matcher for `when`/`filter`,
+#   wildcard patterns and hot reload (`braid hooks reload`, `braid hooks check`, `PUT /api/hooks`,
+#   `POST /api/hooks/reload`); older hosts still fail closed on the new fields and require a
+#   restart after editing.
 #
 # `cwd = "thread"` runs in the thread's workspace checkout and falls back to the data directory for
 # an event without a thread. `cwd = "host"` runs in the data directory. An absolute path is used as

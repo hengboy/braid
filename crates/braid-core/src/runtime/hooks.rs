@@ -9,6 +9,7 @@
 use crate::sync::{MutexRecovery, RwLockRecovery};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -31,6 +32,14 @@ use crate::storage::Storage;
 
 /// Version of the JSON envelope written to a hook's standard input.
 pub const HOOK_VERSION: &str = "braid.hook.v1";
+
+/// File name of the host-level hook configuration inside the data directory.
+pub const HOOKS_FILE_NAME: &str = "hooks.toml";
+
+/// Path of `<data dir>/hooks.toml`, the single source of host-level command hooks.
+pub fn hooks_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HOOKS_FILE_NAME)
+}
 
 /// Only this many host-level hooks are accepted.
 pub const MAX_HOOKS: usize = 32;
@@ -767,6 +776,8 @@ pub struct HookRegistry {
     tracker: Mutex<HookTracker>,
     /// Serializes a command's derive-to-commit tracker transaction with detached derivations.
     tracker_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes file-backed hot reloads so the file and active specs never diverge.
+    reload_lock: Mutex<()>,
     events: tokio::sync::broadcast::Sender<HookEvent>,
     proxy_env: crate::proxy::ProxyEnv,
 }
@@ -780,6 +791,7 @@ impl HookRegistry {
             data_dir,
             tracker: Mutex::new(HookTracker::default()),
             tracker_gate: Arc::new(tokio::sync::Mutex::new(())),
+            reload_lock: Mutex::new(()),
             events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
             proxy_env: crate::proxy::ProxyEnv::default(),
         })
@@ -798,6 +810,7 @@ impl HookRegistry {
                 data_dir: self.data_dir.clone(),
                 tracker: Mutex::new(HookTracker::default()),
                 tracker_gate: Arc::new(tokio::sync::Mutex::new(())),
+                reload_lock: Mutex::new(()),
                 events: tokio::sync::broadcast::channel(EVENT_SUBSCRIBER_CAPACITY).0,
                 proxy_env,
             })
@@ -829,25 +842,44 @@ impl HookRegistry {
     /// to the same registry, so a hot reload neither loses observed state nor disconnects built-in
     /// subscribers.
     pub fn replace_specs(&self, specs: Vec<HookSpec>) -> Result<(), CoreError> {
-        if specs.len() > MAX_HOOKS {
-            return Err(CoreError::InvalidInput(format!(
-                "at most {MAX_HOOKS} hooks may be declared"
-            )));
-        }
-        let mut seen = HashSet::with_capacity(specs.len());
-        for spec in &specs {
-            validate_hook_spec(spec).map_err(|message| {
-                CoreError::InvalidInput(format!("hook `{}`: {message}", spec.id))
-            })?;
-            if !seen.insert(spec.id.as_str()) {
-                return Err(CoreError::InvalidInput(format!(
-                    "hook id `{}` is declared more than once",
-                    spec.id
-                )));
-            }
-        }
+        validate_spec_list(&specs)?;
         *self.specs.write_or_recover() = specs;
         Ok(())
+    }
+
+    /// Read, validate and activate one hooks document from `path`.
+    ///
+    /// The file is parsed with [`parse_hooks`], so the same charset, event, condition, timeout and
+    /// duplicate-id rules as startup apply. Any read, parse or validation failure leaves the active
+    /// specs unchanged. The tracker, subscription channel and proxy environment stay attached.
+    pub fn reload_file(&self, path: &Path) -> Result<Vec<HookSpec>, CoreError> {
+        let _guard = self.reload_lock.lock_or_recover();
+        let specs = load_hooks(path)?;
+        validate_spec_list(&specs)?;
+        self.install_specs(specs)
+    }
+
+    /// Validate one candidate document, write it atomically to `path` and activate its specs.
+    ///
+    /// Validation runs before any file mutation, so an invalid candidate leaves both the previous
+    /// file and the active specs untouched. A failed atomic write likewise keeps the previous file
+    /// and active specs. The temporary file is a sibling of `path`, so the rename is atomic, and it
+    /// is removed on failure.
+    pub fn write_and_replace(
+        &self,
+        path: &Path,
+        contents: &str,
+    ) -> Result<Vec<HookSpec>, CoreError> {
+        let _guard = self.reload_lock.lock_or_recover();
+        let specs = parse_hooks(contents, path)?;
+        validate_spec_list(&specs)?;
+        write_hooks_atomic(path, contents)?;
+        self.install_specs(specs)
+    }
+
+    fn install_specs(&self, specs: Vec<HookSpec>) -> Result<Vec<HookSpec>, CoreError> {
+        *self.specs.write_or_recover() = specs.clone();
+        Ok(specs)
     }
 
     /// Subscribe to derived hook events for in-process built-in consumers.
@@ -2339,6 +2371,60 @@ struct RawHookCondition {
     origin: Option<String>,
 }
 
+/// Validate a constructed spec list with the same bounds the document parser enforces.
+fn validate_spec_list(specs: &[HookSpec]) -> Result<(), CoreError> {
+    if specs.len() > MAX_HOOKS {
+        return Err(CoreError::InvalidInput(format!(
+            "at most {MAX_HOOKS} hooks may be declared"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(specs.len());
+    for spec in specs {
+        validate_hook_spec(spec)
+            .map_err(|message| CoreError::InvalidInput(format!("hook `{}`: {message}", spec.id)))?;
+        if !seen.insert(spec.id.as_str()) {
+            return Err(CoreError::InvalidInput(format!(
+                "hook id `{}` is declared more than once",
+                spec.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replace `path` with `contents` through a sibling temporary file and rename.
+///
+/// The temporary file is created with owner-only permissions, flushed before the rename and
+/// removed when any step fails, so the destination is either the old file or the complete new one.
+fn write_hooks_atomic(path: &Path, contents: &str) -> Result<(), CoreError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(HOOKS_FILE_NAME);
+    let temporary = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::now_v7()));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(CoreError::Io)?;
+    let outcome = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(CoreError::Io)
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temporary, path).map_err(CoreError::Io)
+        });
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    outcome
+}
+
 /// Validate the fields a constructed spec must carry, matching the hooks document parser.
 fn validate_hook_spec(spec: &HookSpec) -> Result<(), String> {
     validate_hook_id(&spec.id)?;
@@ -3319,6 +3405,327 @@ cwd = "relative/path"
             1,
             "replaced specs must control external matching"
         );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_validates_atomically_and_keeps_old_file_and_specs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = hooks_path(dir.path());
+        let initial = r#"
+[[hooks]]
+id = "initial"
+event = "approval.waiting"
+command = "/usr/bin/true"
+"#;
+        fs::write(&path, initial).expect("write initial hooks");
+        let registry = HookRegistry::new(
+            parse_hooks(initial, &path).expect("initial specs"),
+            Some("host-test".to_owned()),
+            dir.path().to_path_buf(),
+        );
+        let mut subscriber = registry.subscribe_events();
+
+        let working = thread("t1", ThreadStatus::Working);
+        let observed =
+            registry.derive_events("t1:1", &ServerEvent::ThreadUpdated { thread: working }, 10);
+        assert_eq!(observed.len(), 1);
+
+        let reloaded = r#"
+[[hooks]]
+id = "reloaded"
+event = "turn.*"
+command = "/usr/bin/true"
+when = { outcome = "completed" }
+"#;
+        let specs = registry
+            .write_and_replace(&path, reloaded)
+            .expect("valid candidate applies");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].id, "reloaded");
+        assert_eq!(fs::read_to_string(&path).expect("file"), reloaded);
+        assert_eq!(registry.specs(), specs);
+        assert_eq!(registry.spec("initial").map(|spec| spec.id), None);
+
+        let idle = thread("t1", ThreadStatus::Idle);
+        let observed = registry.derive_events(
+            "t1:2",
+            &ServerEvent::ThreadUpdated {
+                thread: idle.clone(),
+            },
+            20,
+        );
+        assert!(
+            observed
+                .iter()
+                .any(|event| event.event == HookEventKind::ThreadIdle),
+            "hot reload must keep the transition tracker"
+        );
+        let duplicate =
+            registry.derive_events("t1:3", &ServerEvent::ThreadUpdated { thread: idle }, 30);
+        assert!(duplicate.is_empty(), "hot reload must keep dedupe state");
+        registry.publish_events(&observed);
+        let mut published = Vec::new();
+        while let Ok(event) = subscriber.try_recv() {
+            published.push(event.event);
+        }
+        assert!(
+            published.contains(&HookEventKind::ThreadIdle),
+            "hot reload must keep the built-in subscription channel open: {published:?}"
+        );
+
+        let after_valid = fs::read_to_string(&path).expect("valid file");
+        for doc in [
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.finish\"\ncommand = \"/usr/bin/true\"\n",
+            "[[hooks]]\nid = \"same\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\n\n[[hooks]]\nid = \"same\"\nevent = \"turn.started\"\ncommand = \"/usr/bin/true\"\n",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nwhen = { nope = \"x\" }\n",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nunknown = 1\n",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\ncwd = \"relative\"\n",
+        ] {
+            let error = registry
+                .write_and_replace(&path, doc)
+                .expect_err("invalid candidate must fail");
+            assert!(
+                matches!(error, CoreError::InvalidInput(_)),
+                "validation must fail closed: {error:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).expect("old file"),
+                after_valid,
+                "a rejected candidate must not modify the file"
+            );
+            assert_eq!(
+                registry
+                    .specs()
+                    .iter()
+                    .map(|spec| spec.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["reloaded"],
+                "a rejected candidate must keep the active specs"
+            );
+        }
+
+        fs::write(
+            &path,
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nwhen = { outcome = \"\" }\n",
+        )
+        .expect("invalid external edit");
+        assert!(
+            registry.reload_file(&path).is_err(),
+            "an invalid on-disk edit must be rejected"
+        );
+        assert_eq!(
+            registry
+                .specs()
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reloaded"],
+            "a failed reload must keep the previous active specs"
+        );
+
+        fs::write(&path, reloaded).expect("valid external edit");
+        registry.reload_file(&path).expect("valid reload");
+        let missing_parent = dir.path().join("missing").join("hooks.toml");
+        assert!(
+            registry
+                .write_and_replace(&missing_parent, reloaded)
+                .is_err(),
+            "a failed write must be reported"
+        );
+        assert_eq!(
+            registry
+                .specs()
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reloaded"],
+            "a failed write must keep the active specs"
+        );
+    }
+
+    #[test]
+    fn concurrent_reads_and_hot_reloads_stay_consistent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = hooks_path(dir.path());
+        let initial =
+            "[[hooks]]\nid = \"initial\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\n";
+        fs::write(&path, initial).expect("write initial");
+        let registry = HookRegistry::new(
+            parse_hooks(initial, &path).expect("initial specs"),
+            Some("host-test".to_owned()),
+            dir.path().to_path_buf(),
+        );
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let registry = registry.clone();
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..30 {
+                    let doc = format!(
+                        "[[hooks]]\nid = \"hook-{worker}-{round}\"\nevent = \"turn.*\"\ncommand = \"/usr/bin/true\"\n"
+                    );
+                    registry
+                        .write_and_replace(&path, &doc)
+                        .expect("concurrent write_and_replace");
+                    let _ = registry.specs();
+                    registry.reload_file(&path).expect("concurrent reload_file");
+                }
+            }));
+        }
+        let reader = {
+            let registry = registry.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let _ = registry.specs();
+                    let _ = registry.spec("initial");
+                }
+            })
+        };
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+        reader.join().expect("reader thread");
+
+        let on_disk = parse_hooks(&fs::read_to_string(&path).expect("final file"), &path)
+            .expect("final file parses");
+        let active = registry.specs();
+        assert_eq!(
+            active
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>(),
+            on_disk
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>(),
+            "the active specs must match the atomically written file after concurrent reloads"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary hook files may remain");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hot_reload_skips_removed_renamed_and_mismatched_in_flight_hooks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let removed_spec = HookSpec {
+            id: "removed".to_owned(),
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition::default(),
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf ran > removed.txt".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let stable_spec = HookSpec {
+            id: "stable".to_owned(),
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition::default(),
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf ran > stable-old.txt".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let registry = HookRegistry::new(
+            vec![removed_spec, stable_spec],
+            None,
+            dir.path().to_path_buf(),
+        );
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        outbox.register(
+            "run_hook",
+            Arc::new(RunHookHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                hooks: registry.clone(),
+            }),
+        );
+        let event = hook_event(
+            HookEventKind::TurnEnded,
+            Some("t1"),
+            json!({ "outcome": "completed" }),
+        );
+        outbox
+            .enqueue(
+                "run_hook",
+                Some("removed-key"),
+                json!({ "hook_id": "removed", "event": event }),
+                0,
+            )
+            .await
+            .expect("enqueue removed");
+        outbox
+            .enqueue(
+                "run_hook",
+                Some("stable-key"),
+                json!({ "hook_id": "stable", "event": event }),
+                0,
+            )
+            .await
+            .expect("enqueue stable");
+
+        let changed = HookSpec {
+            id: "stable".to_owned(),
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition {
+                outcome: Some("failed".to_owned()),
+                ..HookCondition::default()
+            },
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf ran > stable-new.txt".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let renamed = HookSpec {
+            id: "renamed".to_owned(),
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition::default(),
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf ran > renamed.txt".to_owned()],
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        registry
+            .replace_specs(vec![changed, renamed])
+            .expect("replace after enqueue");
+
+        assert!(
+            outbox
+                .run_once(crate::now_ms())
+                .await
+                .expect("run removed")
+                .is_some()
+        );
+        assert!(
+            outbox
+                .run_once(crate::now_ms())
+                .await
+                .expect("run mismatched")
+                .is_some()
+        );
+        for name in [
+            "removed.txt",
+            "renamed.txt",
+            "stable-old.txt",
+            "stable-new.txt",
+        ] {
+            assert!(
+                !dir.path().join(name).exists(),
+                "a reloaded or mismatched hook must not run `{name}`"
+            );
+        }
     }
 
     #[tokio::test]

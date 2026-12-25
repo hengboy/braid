@@ -57,7 +57,7 @@ use crate::runtime::dispatch_policy::{self, ActiveTurn, DispatchRequest};
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
 use crate::runtime::handoff;
 use crate::runtime::hooks::{
-    HookEvent, HookEventKind, HookRegistry, HookTrackerView, RunHookHandler,
+    HookEvent, HookEventKind, HookRegistry, HookSpec, HookTrackerView, RunHookHandler, hooks_path,
 };
 use crate::runtime::hot_buffer::TerminalSealMode;
 use crate::runtime::subagents::{self, SubagentCursor};
@@ -666,6 +666,31 @@ impl RuntimeHandle {
     /// transaction or the outbox.
     pub fn subscribe_hook_events(&self) -> broadcast::Receiver<HookEvent> {
         self.hooks.subscribe_events()
+    }
+
+    /// Snapshot of the external hook specs currently active on this host.
+    pub fn hook_specs(&self) -> Vec<HookSpec> {
+        self.hooks.specs()
+    }
+
+    /// Path of the single hook configuration file backing this host.
+    pub fn hooks_path(&self) -> std::path::PathBuf {
+        hooks_path(self.hooks.data_dir())
+    }
+
+    /// Re-read the hook configuration file, validate it and hot-replace the active specs.
+    ///
+    /// The shared registry keeps its transition tracker, subscription channel and proxy
+    /// environment. A read, parse or validation failure leaves the active specs untouched.
+    pub fn reload_hooks_from_file(&self) -> Result<Vec<HookSpec>, CoreError> {
+        self.hooks.reload_file(&self.hooks_path())
+    }
+
+    /// Validate one candidate hooks document, atomically write it and hot-replace the active specs.
+    ///
+    /// An invalid document or failed write leaves both the previous file and active specs intact.
+    pub fn write_hooks_and_reload(&self, contents: &str) -> Result<Vec<HookSpec>, CoreError> {
+        self.hooks.write_and_replace(&self.hooks_path(), contents)
     }
 
     /// Publish one directly sourced host event through the single observer path.

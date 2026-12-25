@@ -670,11 +670,12 @@ right tool for headless automation.
 
 ## Session hooks
 
-The host reads `<data dir>/hooks.toml` at startup and turns session lifecycle events into
-observer-only external commands; `hooks.example.toml` shows approval, question, turn-end and opt-in
-development-automation entries. These hooks are for headless hosts and external automation: the
-desktop app consumes the same host hook events as a built-in notification consumer, so copying the
-`osascript` entries into a desktop host would produce duplicate banners.
+The host reads `<data dir>/hooks.toml` at startup, can hot reload it on a running local embedded
+host, and turns session lifecycle events into observer-only external commands; `hooks.example.toml`
+shows approval, question, turn-end and opt-in development-automation entries. These hooks are for
+headless hosts and external automation: the desktop app consumes the same host hook events as a
+built-in notification consumer, so copying the `osascript` entries into a desktop host would
+produce duplicate banners.
 
 - Events cover the 34 admitted low-frequency lifecycle observers: `thread.started`, `thread.idle`,
   `thread.archived`, `thread.deleted`, `thread.status_changed`, `thread.renamed`,
@@ -708,10 +709,17 @@ desktop app consumes the same host hook events as a built-in notification consum
   `run`, `task`, `session` or a transition's `to`); `BackgroundTaskSummary` carries no provider
   field, so a `provider` condition never matches a background-task event. An older host rejects
   unknown fields fail-closed and refuses to start, so `hooks.example.toml` documents the new syntax
-  only in comments. Hot reload remains a follow-up: the host still reads `hooks.toml` once at
-  startup (the registry exposes an atomic `replace_specs` primitive for it), so restart the host
-  after editing, and rolling back a host that accepted new fields requires stopping the new event
-  sources or clearing pending `run_hook` outbox rows first.
+  only in comments. Hot reload applies a candidate through the shared `HookRegistry` without
+  rebuilding it: `PUT /api/hooks` validates the document with the same `parse_hooks` rules, writes
+  `<data dir>/hooks.toml` atomically through a sibling temporary file and swap-replaces the active
+  specs, while `POST /api/hooks/reload` re-reads an operator-edited file and applies it; the
+  transition tracker, built-in event subscription and proxy environment stay attached, and an
+  invalid candidate or failed write keeps both the old file and the old active specs. Writes are
+  limited to the local embedded host (`HostKind::LocalEmbedded`; a remote headless host answers
+  `403 forbidden`) and reads (`GET /api/hooks`) stay available to every authenticated client; every
+  candidate follows the existing `/api` Bearer/cookie, Origin and CSRF rules. Rolling back a host
+  that accepted new fields requires stopping the new event sources or clearing pending `run_hook`
+  outbox rows first.
 - Hooks only observe. A timeout, non-zero exit or large output is recorded and retried, never
   failing a turn, approval or card; no hook can block, deny or mutate state. `hooks.toml` is
   host-level only; repository-provided project-level hooks are out of scope. Provider-native hooks
@@ -725,8 +733,12 @@ desktop app consumes the same host hook events as a built-in notification consum
 - Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
   an event for external notifications and cannot override the card.
 - `braid hooks events` prints the read-only event catalog, `braid hooks list` shows each hook's
-  event selector and conditions, `braid hooks test approval.waiting` runs matching hooks against
-  the event's synthetic sample payload (and explains hooks skipped by `when`), and
+  event selector and conditions, `braid hooks check` validates a hooks document offline and
+  reports the failing line or reason, `braid hooks reload` asks a running local embedded host to
+  re-read `<data dir>/hooks.toml` through `POST /api/hooks/reload` (discovering the endpoint and
+  credential from `BRAID_HOST_URL`/`BRAID_TOKEN`, `cli-control.json` or `secret`, or taking
+  `--url`/`--token`), `braid hooks test approval.waiting` runs matching hooks against the event's
+  synthetic sample payload (and explains hooks skipped by `when`), and
   `braid hooks log --limit 20 --status dead_letter` reads recent deliveries from the outbox.
 
 ## Data directory

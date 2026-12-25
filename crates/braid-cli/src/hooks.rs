@@ -1,12 +1,18 @@
-//! `braid hooks` administration: list host-level hooks, list the event catalog, test one event and
-//! read recent runs.
+//! `braid hooks` administration: list host-level hooks, list the event catalog, check a document,
+//! reload a running host, test one event and read recent runs.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use braid_core::runtime::hooks::{self, HookCwd, HookEventKind, HookOutcome, HookSpec, load_hooks};
+use braid_core::runtime::hooks::{
+    self, HookCwd, HookEventKind, HookOutcome, HookSpec, load_hooks, parse_hooks,
+};
 use braid_core::storage::{Storage, StorageConfig};
 use clap::Subcommand;
+use serde_json::Value;
+
+use crate::client::HostEndpoint;
 
 /// Hook administration actions.
 #[derive(Debug, Subcommand)]
@@ -15,6 +21,21 @@ pub enum HooksAction {
     List,
     /// Print the read-only catalog of every hook event, its source and description.
     Events,
+    /// Validate a hooks document offline without starting a host.
+    Check {
+        /// Candidate file to validate, defaulting to `<data dir>/hooks.toml`.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Ask a running local embedded host to re-read and apply `<data dir>/hooks.toml`.
+    Reload {
+        /// Host base URL, defaulting to the discovered CLI endpoint or `BRAID_HOST_URL`.
+        #[arg(long)]
+        url: Option<String>,
+        /// Bearer credential, defaulting to the discovered CLI credential or `BRAID_TOKEN`.
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Run every hook subscribed to one event with a synthetic payload.
     Test {
         /// Dotted event name, for example `approval.waiting`.
@@ -36,13 +57,84 @@ pub async fn run_hooks(action: HooksAction, data_dir: &Path) -> Result<()> {
     match action {
         HooksAction::List => list(data_dir),
         HooksAction::Events => events(),
+        HooksAction::Check { file } => check(file.as_deref(), data_dir),
+        HooksAction::Reload { url, token } => {
+            reload(url.as_deref(), token.as_deref(), data_dir).await
+        }
         HooksAction::Test { event } => test(&event, data_dir).await,
         HooksAction::Log { limit, status } => log(limit, status.as_deref(), data_dir).await,
     }
 }
 
+fn check(file: Option<&Path>, data_dir: &Path) -> Result<()> {
+    let path = file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| hooks::hooks_path(data_dir));
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if file.is_some() {
+                bail!("hooks file `{}` does not exist", path.display());
+            }
+            println!("ok: no hooks configured (`{}` is absent)", path.display());
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("read `{}`", path.display()));
+        }
+    };
+    let specs = parse_hooks(&contents, &path)
+        .with_context(|| format!("`{}` is not a valid hooks document", path.display()))?;
+    println!("ok: {} hook(s) in `{}`", specs.len(), path.display());
+    Ok(())
+}
+
+async fn reload(url: Option<&str>, token: Option<&str>, data_dir: &Path) -> Result<()> {
+    let endpoint = HostEndpoint::discover_with_overrides(data_dir, url, token)
+        .map_err(|error| anyhow::anyhow!("{}", error.message))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build HTTP client")?;
+    let response = client
+        .post(format!("{}/api/hooks/reload", endpoint.base_url))
+        .bearer_auth(&endpoint.token)
+        .send()
+        .await
+        .context("request hook reload")?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .context("read hook reload response")?;
+    if status.is_success() {
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let count = body
+            .get("hooks")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        println!("reloaded {count} hook(s)");
+        return Ok(());
+    }
+    if let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(error) = body.get("error").or(Some(&body))
+    {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed");
+        bail!("hook reload failed ({status}): {message}");
+    }
+    bail!(
+        "hook reload failed ({status}): {}",
+        String::from_utf8_lossy(&bytes).trim()
+    );
+}
+
 fn list(data_dir: &Path) -> Result<()> {
-    let path = data_dir.join("hooks.toml");
+    let path = hooks::hooks_path(data_dir);
     let specs = load_hooks(&path).with_context(|| format!("read `{}`", path.display()))?;
     if specs.is_empty() {
         println!("no hooks configured in `{}`", path.display());
@@ -92,7 +184,7 @@ async fn test(event: &str, data_dir: &Path) -> Result<()> {
                 .join(", ");
             format!("unknown hook event `{event}`; expected one of: {known}")
         })?;
-    let path = data_dir.join("hooks.toml");
+    let path = hooks::hooks_path(data_dir);
     let specs = load_hooks(&path).with_context(|| format!("read `{}`", path.display()))?;
     let event = hooks::sample_event(kind, None);
     let mut matching = Vec::new();
