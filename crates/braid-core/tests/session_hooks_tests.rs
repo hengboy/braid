@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
 use braid_core::ports::{NormalizedAgentEvent, ProviderRegistry};
-use braid_core::runtime::hooks::{HookCwd, HookEvent, HookEventKind, HookSpec, parse_hooks};
+use braid_core::runtime::hooks::{
+    HookCondition, HookCwd, HookEvent, HookEventKind, HookSpec, parse_hooks,
+};
 use braid_core::runtime::{Runtime, RuntimeConfig};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
@@ -44,30 +46,45 @@ fn checked_in_example_parses_with_stable_hooks() {
     );
     let by_id: BTreeMap<&str, &HookSpec> =
         specs.iter().map(|spec| (spec.id.as_str(), spec)).collect();
-    assert_eq!(
-        by_id["notify-approval"].event,
-        HookEventKind::ApprovalWaiting
+    assert!(
+        by_id["notify-approval"]
+            .event
+            .matches(HookEventKind::ApprovalWaiting)
     );
     assert_eq!(by_id["notify-approval"].cwd, HookCwd::Host);
     assert_eq!(by_id["notify-approval"].timeout, Duration::from_secs(10));
     assert!(by_id["notify-approval"].enabled);
-    assert_eq!(
-        by_id["notify-question"].event,
-        HookEventKind::QuestionWaiting
+    assert!(
+        by_id["notify-question"]
+            .event
+            .matches(HookEventKind::QuestionWaiting)
     );
-    assert_eq!(by_id["webhook-turn-ended"].event, HookEventKind::TurnEnded);
+    assert!(
+        by_id["webhook-turn-ended"]
+            .event
+            .matches(HookEventKind::TurnEnded)
+    );
     assert!(!by_id["webhook-turn-ended"].enabled);
-    assert_eq!(
-        by_id["webhook-changes-pushed"].event,
-        HookEventKind::ChangesPushed
+    assert!(
+        by_id["webhook-changes-pushed"]
+            .event
+            .matches(HookEventKind::ChangesPushed)
     );
     assert!(!by_id["webhook-changes-pushed"].enabled);
-    assert_eq!(by_id["lint-after-turn"].event, HookEventKind::TurnEnded);
+    assert!(
+        by_id["lint-after-turn"]
+            .event
+            .matches(HookEventKind::TurnEnded)
+    );
     assert_eq!(by_id["lint-after-turn"].cwd, HookCwd::Thread);
     assert_eq!(by_id["lint-after-turn"].timeout, Duration::from_secs(60));
     assert!(!by_id["lint-after-turn"].enabled);
     for spec in &specs {
-        assert!(HookEventKind::ALL.contains(&spec.event));
+        assert!(
+            HookEventKind::ALL
+                .iter()
+                .any(|kind| spec.event.matches(*kind))
+        );
     }
 }
 
@@ -97,7 +114,8 @@ BRAID_NOTIFY = "1"
         vec![
             HookSpec {
                 id: "approval-observer".to_owned(),
-                event: HookEventKind::ApprovalWaiting,
+                event: HookEventKind::ApprovalWaiting.into(),
+                when: HookCondition::default(),
                 command: "/usr/bin/true".to_owned(),
                 args: Vec::new(),
                 cwd: HookCwd::Thread,
@@ -107,7 +125,8 @@ BRAID_NOTIFY = "1"
             },
             HookSpec {
                 id: "turn-observer".to_owned(),
-                event: HookEventKind::TurnEnded,
+                event: HookEventKind::TurnEnded.into(),
+                when: HookCondition::default(),
                 command: "/bin/echo".to_owned(),
                 args: vec!["done".to_owned()],
                 cwd: HookCwd::Thread,
@@ -136,7 +155,8 @@ async fn thread_started_reaches_a_host_hook() {
     let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
     let spec = HookSpec {
         id: "capture-started".to_owned(),
-        event: HookEventKind::ThreadStarted,
+        event: HookEventKind::ThreadStarted.into(),
+        when: HookCondition::default(),
         command: "/bin/sh".to_owned(),
         args: vec!["-c".to_owned(), "cat > started.json".to_owned()],
         cwd: HookCwd::Host,
@@ -218,7 +238,8 @@ async fn checkout_hooks_reach_a_host_hook() {
     let specs = vec![
         HookSpec {
             id: "capture-committed".to_owned(),
-            event: HookEventKind::ChangesCommitted,
+            event: HookEventKind::ChangesCommitted.into(),
+            when: HookCondition::default(),
             command: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "cat > committed.json".to_owned()],
             cwd: HookCwd::Host,
@@ -228,7 +249,8 @@ async fn checkout_hooks_reach_a_host_hook() {
         },
         HookSpec {
             id: "capture-pushed".to_owned(),
-            event: HookEventKind::ChangesPushed,
+            event: HookEventKind::ChangesPushed.into(),
+            when: HookCondition::default(),
             command: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "cat > pushed.json".to_owned()],
             cwd: HookCwd::Host,
@@ -790,7 +812,8 @@ async fn direct_source_events_match_configured_specs_once() {
     let specs = vec![
         HookSpec {
             id: "task-started".to_owned(),
-            event: HookEventKind::BackgroundTaskStarted,
+            event: HookEventKind::BackgroundTaskStarted.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -800,7 +823,8 @@ async fn direct_source_events_match_configured_specs_once() {
         },
         HookSpec {
             id: "task-finished".to_owned(),
-            event: HookEventKind::BackgroundTaskFinished,
+            event: HookEventKind::BackgroundTaskFinished.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -810,7 +834,8 @@ async fn direct_source_events_match_configured_specs_once() {
         },
         HookSpec {
             id: "browser-approval".to_owned(),
-            event: HookEventKind::BrowserApprovalWaiting,
+            event: HookEventKind::BrowserApprovalWaiting.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -820,7 +845,8 @@ async fn direct_source_events_match_configured_specs_once() {
         },
         HookSpec {
             id: "providers".to_owned(),
-            event: HookEventKind::ProvidersUpdated,
+            event: HookEventKind::ProvidersUpdated.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -946,6 +972,171 @@ async fn direct_source_events_match_configured_specs_once() {
         ],
         "repeated progress and unmatched events must not enqueue extra hook runs"
     );
+
+    runtime.shutdown().await;
+}
+
+#[test]
+fn wildcard_and_when_hooks_parse_strictly() {
+    let doc = r#"
+[[hooks]]
+id = "turn-failed"
+event = "turn.*"
+command = "/usr/bin/true"
+when = { outcome = "failed", provider = "codex" }
+
+[[hooks]]
+id = "changes-alias"
+event = "changes.*"
+command = "/usr/bin/true"
+filter = { workspace_id_contains = "ws-" }
+"#;
+    let specs = parse_hooks(doc, Path::new("hooks.toml")).expect("wildcard when hooks parse");
+    assert_eq!(specs[0].event.as_str(), "turn.*");
+    assert!(specs[0].event.matches(HookEventKind::TurnEnded));
+    assert_eq!(specs[0].when.outcome.as_deref(), Some("failed"));
+    assert_eq!(specs[0].when.provider.as_deref(), Some("codex"));
+    assert_eq!(specs[1].event.as_str(), "changes.*");
+    assert_eq!(specs[1].when.workspace_id_contains.as_deref(), Some("ws-"));
+
+    for (name, doc) in [
+        (
+            "unknown key",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nwhen = { nope = \"x\" }\n",
+        ),
+        (
+            "empty value",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nwhen = { outcome = \"\" }\n",
+        ),
+        (
+            "wrong type",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\nwhen = { provider = 7 }\n",
+        ),
+        (
+            "unknown exact event",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.finish\"\ncommand = \"/usr/bin/true\"\n",
+        ),
+        (
+            "illegal pattern",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.*.*\"\ncommand = \"/usr/bin/true\"\n",
+        ),
+        (
+            "unknown namespace",
+            "[[hooks]]\nid = \"bad\"\nevent = \"mystery.*\"\ncommand = \"/usr/bin/true\"\n",
+        ),
+        (
+            "duplicate id",
+            "[[hooks]]\nid = \"same\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\n\n[[hooks]]\nid = \"same\"\nevent = \"turn.started\"\ncommand = \"/usr/bin/true\"\n",
+        ),
+        (
+            "relative cwd",
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\ncwd = \"relative/path\"\n",
+        ),
+    ] {
+        assert!(
+            parse_hooks(doc, Path::new("hooks.toml")).is_err(),
+            "{name} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conditional_wildcard_hook_runs_for_matching_event_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..StorageConfig::default()
+    })
+    .await
+    .expect("storage");
+    let provider = Arc::new(MockProvider::new("codex", ProviderCapabilities::default()));
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![provider]));
+    let specs = parse_hooks(
+        r#"
+[[hooks]]
+id = "capture-ws1"
+event = "changes.*"
+command = "/bin/sh"
+args = ["-c", "cat > ws1.json"]
+cwd = "host"
+when = { workspace_id = "ws-1" }
+
+[[hooks]]
+id = "capture-ws2"
+event = "changes.*"
+command = "/bin/sh"
+args = ["-c", "cat > ws2.json"]
+cwd = "host"
+when = { workspace_id = "ws-2" }
+"#,
+        Path::new("hooks.toml"),
+    )
+    .expect("hooks");
+    let runtime = Runtime::spawn(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig {
+            hooks: specs,
+            data_dir: dir.path().to_path_buf(),
+            host_id: Some("test-host".to_owned()),
+            outbox_poll_interval: Duration::from_millis(10),
+            ..RuntimeConfig::default()
+        },
+    )
+    .await
+    .expect("runtime");
+
+    runtime
+        .notify_checkout_committed(
+            "ws-1",
+            Some("thread-1"),
+            "braid/thread-1",
+            "abc123",
+            Some("First commit"),
+        )
+        .await;
+    let ws1 = dir.path().join("ws1.json");
+    let ws2 = dir.path().join("ws2.json");
+    let mut captured = None;
+    for _ in 0..500 {
+        if ws1.exists() {
+            let output = std::fs::read_to_string(&ws1).expect("ws1 output");
+            if !output.trim().is_empty() {
+                captured = Some(output);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let captured = captured.expect("ws-1 hook output");
+    let parsed: serde_json::Value = serde_json::from_str(&captured).expect("hook JSON");
+    assert_eq!(parsed["event"], "changes.committed");
+    assert_eq!(parsed["data"]["workspace_id"], "ws-1");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !ws2.exists(),
+        "the ws-2 condition must not run for a ws-1 event"
+    );
+
+    runtime
+        .notify_checkout_pushed("ws-2", Some("thread-2"), "braid/thread-2", "def456")
+        .await;
+    let mut pushed = None;
+    for _ in 0..500 {
+        if ws2.exists() {
+            let output = std::fs::read_to_string(&ws2).expect("ws2 output");
+            if !output.trim().is_empty() {
+                pushed = Some(output);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pushed: serde_json::Value =
+        serde_json::from_str(&pushed.expect("ws-2 hook output")).expect("hook JSON");
+    assert_eq!(pushed["event"], "changes.pushed");
+    assert_eq!(pushed["data"]["workspace_id"], "ws-2");
 
     runtime.shutdown().await;
 }

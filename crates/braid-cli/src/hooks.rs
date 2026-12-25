@@ -1,4 +1,5 @@
-//! `braid hooks` administration: list host-level hooks, test one event and read recent runs.
+//! `braid hooks` administration: list host-level hooks, list the event catalog, test one event and
+//! read recent runs.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,8 @@ use clap::Subcommand;
 pub enum HooksAction {
     /// Print the hooks declared in `<data dir>/hooks.toml`.
     List,
+    /// Print the read-only catalog of every hook event, its source and description.
+    Events,
     /// Run every hook subscribed to one event with a synthetic payload.
     Test {
         /// Dotted event name, for example `approval.waiting`.
@@ -22,6 +25,9 @@ pub enum HooksAction {
         /// Maximum rows to print.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Only print deliveries with this outbox status, for example `dead_letter`.
+        #[arg(long)]
+        status: Option<String>,
     },
 }
 
@@ -29,8 +35,9 @@ pub enum HooksAction {
 pub async fn run_hooks(action: HooksAction, data_dir: &Path) -> Result<()> {
     match action {
         HooksAction::List => list(data_dir),
+        HooksAction::Events => events(),
         HooksAction::Test { event } => test(&event, data_dir).await,
-        HooksAction::Log { limit } => log(limit, data_dir).await,
+        HooksAction::Log { limit, status } => log(limit, status.as_deref(), data_dir).await,
     }
 }
 
@@ -42,17 +49,32 @@ fn list(data_dir: &Path) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<24} {:<28} {:<8} {:<6} COMMAND",
-        "ID", "EVENT", "CWD", "STATE"
+        "{:<24} {:<28} {:<32} {:<8} {:<6} COMMAND",
+        "ID", "EVENT", "WHEN", "CWD", "STATE"
     );
     for spec in specs {
+        let when = spec.when.describe();
         println!(
-            "{:<24} {:<28} {:<8} {:<6} {}",
+            "{:<24} {:<28} {:<32} {:<8} {:<6} {}",
             spec.id,
             spec.event.as_str(),
+            if when.is_empty() { "-" } else { when.as_str() },
             cwd_label(&spec.cwd),
             if spec.enabled { "on" } else { "off" },
             render_command(&spec)
+        );
+    }
+    Ok(())
+}
+
+fn events() -> Result<()> {
+    println!("{:<32} {:<10} DESCRIPTION", "EVENT", "SOURCE");
+    for entry in hooks::EVENT_CATALOG {
+        println!(
+            "{:<32} {:<10} {}",
+            entry.kind.as_str(),
+            entry.source,
+            entry.description
         );
     }
     Ok(())
@@ -72,15 +94,39 @@ async fn test(event: &str, data_dir: &Path) -> Result<()> {
         })?;
     let path = data_dir.join("hooks.toml");
     let specs = load_hooks(&path).with_context(|| format!("read `{}`", path.display()))?;
-    let matching: Vec<HookSpec> = specs
-        .into_iter()
-        .filter(|spec| spec.enabled && spec.event == kind)
-        .collect();
+    let event = hooks::sample_event(kind, None);
+    let mut matching = Vec::new();
+    let mut skipped = Vec::new();
+    for spec in specs {
+        if !spec.enabled || !spec.event.matches(kind) {
+            continue;
+        }
+        if spec.when.matches(&event) {
+            matching.push(spec);
+        } else {
+            skipped.push(spec);
+        }
+    }
+    let had_skipped = !skipped.is_empty();
+    for spec in skipped {
+        println!(
+            "skipping hook `{}`: when conditions `{}` do not match the sample `{}` payload",
+            spec.id,
+            spec.when.describe(),
+            kind.as_str()
+        );
+    }
     if matching.is_empty() {
-        println!("no enabled hooks subscribe to `{}`", kind.as_str());
+        if had_skipped {
+            println!(
+                "no enabled hooks match `{}` with its sample payload",
+                kind.as_str()
+            );
+        } else {
+            println!("no enabled hooks subscribe to `{}`", kind.as_str());
+        }
         return Ok(());
     }
-    let event = hooks::sample_event(kind, None);
     let payload = serde_json::to_string_pretty(&event).context("encode sample event")?;
     println!("event payload:\n{payload}\n");
     let mut failed = false;
@@ -111,32 +157,36 @@ async fn test(event: &str, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn log(limit: usize, data_dir: &Path) -> Result<()> {
+async fn log(limit: usize, status: Option<&str>, data_dir: &Path) -> Result<()> {
     let storage = Storage::open(StorageConfig {
         data_dir: data_dir.to_path_buf(),
         ..StorageConfig::default()
     })
     .await
     .context("open host storage")?;
-    let records = hooks::list_hook_runs(&storage, limit)
+    let records = hooks::list_hook_runs_with_status(&storage, limit, status)
         .await
         .context("read hook deliveries")?;
     if records.is_empty() {
-        println!("no hook deliveries recorded yet");
+        match status {
+            Some(status) => println!("no hook deliveries recorded with status `{status}` yet"),
+            None => println!("no hook deliveries recorded yet"),
+        }
         return Ok(());
     }
     println!(
-        "{:<24} {:<28} {:<12} {:<10} {:<6} EVENT ID",
-        "ID", "EVENT", "STATUS", "RETRIES", "TIME"
+        "{:<24} {:<28} {:<12} {:<10} {:<6} {:<6} EVENT ID",
+        "ID", "EVENT", "STATUS", "RETRIES", "TIME", "UPDATED"
     );
     for record in records {
         println!(
-            "{:<24} {:<28} {:<12} {:<10} {:<6} {}",
+            "{:<24} {:<28} {:<12} {:<10} {:<6} {:<6} {}",
             record.hook_id,
             record.event,
             record.status,
             record.retry_count,
             record.created_at,
+            record.updated_at,
             record.event_id
         );
     }

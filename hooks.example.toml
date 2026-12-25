@@ -6,19 +6,21 @@
 # a thread card.
 #
 # Version requirement:
-#   Every uncommented entry below uses only syntax the current released host accepts. The hook
-#   unification contract adds optional per-hook match conditions `when` / `filter`, wildcard event
-#   patterns (`turn.*`, `background_task.*`, `changes.*`) and hot reload in a later host version.
-#   Older hosts parse `hooks.toml` with unknown-field rejection (`deny_unknown_fields`) and refuse to
-#   start on any field they do not know, so the new syntax is shown below only as commented
-#   examples. Do not uncomment them until every host reading this file supports them; the existing
-#   entries keep working unchanged on both versions. A failed hot reload keeps the old configuration.
+#   Every uncommented entry below uses only syntax older hosts also accept. This host version adds
+#   optional per-hook match conditions `when` (also accepted as `filter`) and wildcard event
+#   patterns (`approval.*`, `turn.*`, `background_task.*`, `changes.*`, ...). Older hosts parse
+#   `hooks.toml` with unknown-field rejection (`deny_unknown_fields`) and refuse to start on any
+#   field they do not know, so the new syntax is shown below only as commented examples. Keep it
+#   commented until every host reading this file supports the fields; the existing entries keep
+#   working unchanged on both versions. This host implements the matcher for `when`/`filter` and
+#   wildcard patterns; hot reload remains a follow-up (the host still reads this file once at
+#   startup), so restart the host after editing.
 #
 # `cwd = "thread"` runs in the thread's workspace checkout and falls back to the data directory for
 # an event without a thread. `cwd = "host"` runs in the data directory. An absolute path is used as
 # written. `timeout_secs` must be between 1 and 60 and defaults to 10 (invalid values are rejected).
 #
-# Available events:
+# Available events (`braid hooks events` prints the full catalog, source and description):
 #   thread.started, thread.idle, thread.archived, thread.deleted, thread.status_changed
 #   prompt.submitted, turn.started, turn.ended
 #   approval.waiting, approval.resolved, question.waiting, question.resolved
@@ -31,6 +33,8 @@
 #   providers.updated, remote_hosts.updated, browser.session_opened_by_agent,
 #   background_task.started, background_task.finished, browser_approval.waiting,
 #   browser_approval.resolved, collab.guardrail_blocked.
+#   Any known namespace can also be selected as `<namespace>.*` (for example `turn.*`); an unknown
+#   exact event or unknown namespace is still rejected fail-closed.
 #   `background_task.*` reports state transitions only; streaming and high-frequency progress
 #   events (text/reasoning deltas, tool progress, browser cursor/subagent steps, download progress)
 #   are excluded and never become hook events.
@@ -106,11 +110,13 @@ enabled = false
 [hooks.env]
 # BRAID_NOTIFY_TOKEN = "replace-me"
 
-# Planned incremental syntax (commented because current hosts reject unknown fields):
+# Incremental syntax supported by this host version (kept commented so an older host can still read
+# this file; uncomment when every host reading it supports the fields):
 #
-# Match conditions and wildcard events, applied by a later host version. `when` narrows an event by
-# fields such as `outcome`, `status`, `provider`, `workspace_id`, `workspace_id_contains`,
-# `thread_id` or `origin`; `event` also accepts a wildcard pattern.
+# Match conditions and wildcard events. `when` (or `filter`) narrows an event by fields `outcome`,
+# `status`, `provider`, `workspace_id`, `workspace_id_contains`, `thread_id` or `origin`; every
+# condition must hold and unknown keys, empty values or wrong types are rejected. `event` also
+# accepts a known-namespace wildcard pattern. `braid hooks list` shows the event and conditions.
 #
 # [[hooks]]
 # id = "notify-background-finished"
@@ -119,4 +125,4 @@ enabled = false
 # args = ["-e", "display notification \"Background task finished\" with title \"Braid\""]
 # cwd = "host"
 # timeout_secs = 10
-# when = { status = "failed", provider = "codex" }
+# when = { status = "failed" }

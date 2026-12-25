@@ -210,7 +210,462 @@ impl HookEventKind {
             Self::CollabGuardrailBlocked => "collab.guardrail_blocked",
         }
     }
+
+    /// Namespace segment before the first dot, shared by wildcard patterns such as `turn.*`.
+    pub fn namespace(self) -> &'static str {
+        self.as_str()
+            .split_once('.')
+            .map(|(namespace, _)| namespace)
+            .unwrap_or(self.as_str())
+    }
 }
+
+/// One `hooks.toml` event selector: an exact event name or a `<namespace>.*` wildcard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookEventPattern {
+    /// One concrete event name.
+    Exact(HookEventKind),
+    /// Every event of one known namespace, written `<namespace>.*`.
+    Namespace(String),
+}
+
+impl HookEventPattern {
+    /// Parse one event selector, rejecting unknown events and malformed wildcards.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("event must not be empty".to_owned());
+        }
+        if let Some(namespace) = text.strip_suffix(".*") {
+            if namespace.is_empty()
+                || namespace.contains('*')
+                || namespace.contains('?')
+                || namespace.contains('.')
+            {
+                return Err(format!(
+                    "event pattern `{text}` is not valid; wildcards are `<namespace>.*` over a \
+                     known event namespace"
+                ));
+            }
+            if !HookEventKind::ALL
+                .iter()
+                .any(|kind| kind.namespace() == namespace)
+            {
+                return Err(format!(
+                    "event pattern `{text}` uses unknown event namespace `{namespace}`"
+                ));
+            }
+            return Ok(Self::Namespace(namespace.to_owned()));
+        }
+        if text.contains('*') || text.contains('?') {
+            return Err(format!(
+                "event pattern `{text}` is not valid; wildcards are `<namespace>.*` over a known \
+                 event namespace"
+            ));
+        }
+        HookEventKind::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == text)
+            .map(Self::Exact)
+            .ok_or_else(|| format!("unknown hook event `{text}`"))
+    }
+
+    /// Whether this selector accepts one concrete event.
+    pub fn matches(&self, kind: HookEventKind) -> bool {
+        match self {
+            Self::Exact(expected) => *expected == kind,
+            Self::Namespace(namespace) => kind.namespace() == namespace,
+        }
+    }
+
+    /// Canonical selector text used in configuration and list output.
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Exact(kind) => kind.as_str().to_owned(),
+            Self::Namespace(namespace) => format!("{namespace}.*"),
+        }
+    }
+}
+
+impl std::fmt::Display for HookEventPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_str())
+    }
+}
+
+impl From<HookEventKind> for HookEventPattern {
+    fn from(kind: HookEventKind) -> Self {
+        Self::Exact(kind)
+    }
+}
+
+/// Per-hook match conditions from the optional `when` (or `filter`) table.
+///
+/// Every configured condition must hold. An empty condition table accepts every event selected
+/// by the hook's event pattern, so an old `hooks.toml` without `when` behaves unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HookCondition {
+    pub outcome: Option<String>,
+    pub status: Option<String>,
+    pub provider: Option<String>,
+    pub workspace_id: Option<String>,
+    pub workspace_id_contains: Option<String>,
+    pub thread_id: Option<String>,
+    pub origin: Option<String>,
+}
+
+impl HookCondition {
+    /// Whether no condition is configured.
+    pub fn is_empty(&self) -> bool {
+        self.outcome.is_none()
+            && self.status.is_none()
+            && self.provider.is_none()
+            && self.workspace_id.is_none()
+            && self.workspace_id_contains.is_none()
+            && self.thread_id.is_none()
+            && self.origin.is_none()
+    }
+
+    /// Whether every configured condition is satisfied by one hook event.
+    ///
+    /// `status` and `outcome` stay interchangeable for backwards compatibility, and every field
+    /// looks through the real derived payload wrapper (`thread`, `workspace`, `turn`, `approval`,
+    /// `run`, `task`, `session`) instead of assuming a flat object.
+    pub fn matches(&self, event: &HookEvent) -> bool {
+        let data = &event.data;
+        if let Some(expected) = self.outcome.as_deref()
+            && !matches_any(data, STATUS_PATHS, expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.status.as_deref()
+            && !matches_any(data, STATUS_PATHS, expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.provider.as_deref()
+            && !matches_any(data, PROVIDER_PATHS, expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.workspace_id.as_deref()
+            && !matches_any(data, WORKSPACE_ID_PATHS, expected)
+        {
+            return false;
+        }
+        if let Some(needle) = self.workspace_id_contains.as_deref()
+            && !contains_any(data, WORKSPACE_ID_PATHS, needle)
+        {
+            return false;
+        }
+        if let Some(expected) = self.thread_id.as_deref()
+            && event.thread_id.as_deref() != Some(expected)
+            && !matches_any(data, THREAD_ID_PATHS, expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.origin.as_deref()
+            && !matches_any(data, ORIGIN_PATHS, expected)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Compact `key=value` rendering for `braid hooks list` and test output.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(value) = &self.outcome {
+            parts.push(format!("outcome={value}"));
+        }
+        if let Some(value) = &self.status {
+            parts.push(format!("status={value}"));
+        }
+        if let Some(value) = &self.provider {
+            parts.push(format!("provider={value}"));
+        }
+        if let Some(value) = &self.workspace_id {
+            parts.push(format!("workspace_id={value}"));
+        }
+        if let Some(value) = &self.workspace_id_contains {
+            parts.push(format!("workspace_id_contains={value}"));
+        }
+        if let Some(value) = &self.thread_id {
+            parts.push(format!("thread_id={value}"));
+        }
+        if let Some(value) = &self.origin {
+            parts.push(format!("origin={value}"));
+        }
+        parts.join(",")
+    }
+}
+
+/// Candidate JSON paths for a status-like condition (`status` or `outcome`).
+///
+/// `status` and `outcome` remain interchangeable: either key accepts the other field too, so an old
+/// `when = { outcome = "completed" }` keeps matching `turn.ended`. Each derived payload wraps its
+/// lifecycle state under its own object (`thread`, `workspace`, `turn`, `approval`, `run`, `task`,
+/// `session`) or reports a transition as `to`; `approval.decision.outcome` and
+/// `decision.outcome` cover resolved approvals and questions. `from` is deliberately not a
+/// candidate: conditions filter on the resulting state, not the previous one.
+const STATUS_PATHS: &[&[&str]] = &[
+    &["status"],
+    &["outcome"],
+    &["to"],
+    &["thread", "status"],
+    &["turn", "status"],
+    &["workspace", "status"],
+    &["approval", "status"],
+    &["approval", "decision", "outcome"],
+    &["decision", "outcome"],
+    &["run", "status"],
+    &["task", "status"],
+    &["session", "status"],
+];
+
+/// Candidate JSON paths for `provider`.
+///
+/// `Turn` and `Thread` carry the provider flat or nested; `SubagentRun` nests it under `run`.
+/// `BackgroundTaskSummary` currently has no provider field, so `task.provider` only matches if a
+/// future payload actually carries one and is never fabricated.
+const PROVIDER_PATHS: &[&[&str]] = &[
+    &["provider"],
+    &["turn", "provider"],
+    &["thread", "provider"],
+    &["run", "provider"],
+    &["task", "provider"],
+];
+
+/// Candidate JSON paths for `workspace_id` and `workspace_id_contains`.
+///
+/// `Turn` has no workspace id, so there is no `turn.workspace_id` candidate. Thread, workspace,
+/// action-approval and background-task payloads are covered where the host actually emits them.
+const WORKSPACE_ID_PATHS: &[&[&str]] = &[
+    &["workspace_id"],
+    &["thread", "workspace_id"],
+    &["workspace", "workspace_id"],
+    &["approval", "workspace_id"],
+    &["task", "workspace_id"],
+];
+
+/// Candidate JSON paths for `thread_id` when the envelope itself does not carry it.
+const THREAD_ID_PATHS: &[&[&str]] = &[
+    &["thread_id"],
+    &["thread", "thread_id"],
+    &["turn", "thread_id"],
+    &["approval", "thread_id"],
+    &["checkpoint", "thread_id"],
+    &["run", "thread_id"],
+    &["task", "thread_id"],
+    &["session", "thread_id"],
+];
+
+/// Candidate JSON paths for `origin` (a flat `Turn` or a `turn.ended` wrapper).
+const ORIGIN_PATHS: &[&[&str]] = &[&["origin"], &["turn", "origin"]];
+
+fn json_string<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut current = value;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    current.as_str()
+}
+
+fn matches_any(value: &Value, paths: &[&[&str]], expected: &str) -> bool {
+    paths
+        .iter()
+        .any(|path| json_string(value, path) == Some(expected))
+}
+
+fn contains_any(value: &Value, paths: &[&[&str]], needle: &str) -> bool {
+    paths
+        .iter()
+        .any(|path| json_string(value, path).is_some_and(|found| found.contains(needle)))
+}
+
+/// One entry of the read-only hook event catalog shown by `braid hooks events`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookEventCatalogEntry {
+    pub kind: HookEventKind,
+    /// Where the host observes the event: `committed`, `detached` or `direct`.
+    pub source: &'static str,
+    pub description: &'static str,
+}
+
+/// Every admitted hook event with its source and a one-line description.
+pub const EVENT_CATALOG: [HookEventCatalogEntry; 34] = [
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadStarted,
+        source: "committed",
+        description: "A thread was created",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadIdle,
+        source: "committed",
+        description: "A thread returned to idle after a run",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadArchived,
+        source: "committed",
+        description: "A thread was archived",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadDeleted,
+        source: "committed",
+        description: "A thread was deleted",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadStatusChanged,
+        source: "committed",
+        description: "A thread changed status",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::PromptSubmitted,
+        source: "committed",
+        description: "A user prompt was queued or started",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::TurnStarted,
+        source: "committed",
+        description: "A turn started running",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::TurnEnded,
+        source: "committed",
+        description: "A turn reached a terminal status",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ApprovalWaiting,
+        source: "committed",
+        description: "A tool approval is waiting for a human",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ApprovalResolved,
+        source: "committed",
+        description: "A tool approval was resolved",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::QuestionWaiting,
+        source: "committed",
+        description: "A structured question is waiting for a human",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::QuestionResolved,
+        source: "committed",
+        description: "A structured question was resolved",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ActionApprovalWaiting,
+        source: "committed",
+        description: "A Quick Action approval is waiting for a human",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ActionApprovalResolved,
+        source: "committed",
+        description: "A Quick Action approval was resolved",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::AuthRequired,
+        source: "committed",
+        description: "A provider requires authentication",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ChangesCommitted,
+        source: "detached",
+        description: "A session checkout commit was observed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ChangesPushed,
+        source: "detached",
+        description: "A session checkout push was observed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ThreadRenamed,
+        source: "committed",
+        description: "A thread was renamed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ProjectDeleted,
+        source: "committed",
+        description: "A project was deleted",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::WorkspaceUpdated,
+        source: "committed",
+        description: "A workspace changed state",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::CheckpointCreated,
+        source: "committed",
+        description: "A checkpoint was created",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::CheckpointRestored,
+        source: "committed",
+        description: "A checkpoint was restored",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::PullRequestsUpdated,
+        source: "committed",
+        description: "Pull-request state changed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::QueueChanged,
+        source: "committed",
+        description: "A thread queue changed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::SubagentStarted,
+        source: "committed",
+        description: "A subagent run started",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::SubagentCompleted,
+        source: "committed",
+        description: "A subagent run completed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::ProvidersUpdated,
+        source: "direct",
+        description: "The provider catalog changed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::RemoteHostsUpdated,
+        source: "direct",
+        description: "The federated host list changed",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::BrowserSessionOpenedByAgent,
+        source: "direct",
+        description: "An agent opened a browser session",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::BackgroundTaskStarted,
+        source: "committed",
+        description: "A background task started running",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::BackgroundTaskFinished,
+        source: "committed",
+        description: "A background task reached a terminal status",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::BrowserApprovalWaiting,
+        source: "direct",
+        description: "A browser action approval is waiting for a human",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::BrowserApprovalResolved,
+        source: "direct",
+        description: "A browser action approval was resolved",
+    },
+    HookEventCatalogEntry {
+        kind: HookEventKind::CollabGuardrailBlocked,
+        source: "committed",
+        description: "A collaborator write was blocked by a guardrail",
+    },
+];
 
 /// One versioned event written to a hook's standard input.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,13 +698,21 @@ pub enum HookCwd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookSpec {
     pub id: String,
-    pub event: HookEventKind,
+    pub event: HookEventPattern,
+    pub when: HookCondition,
     pub command: String,
     pub args: Vec<String>,
     pub cwd: HookCwd,
     pub timeout: Duration,
     pub env: BTreeMap<String, String>,
     pub enabled: bool,
+}
+
+impl HookSpec {
+    /// Whether this enabled hook subscribes to and accepts one concrete hook event.
+    pub fn matches(&self, event: &HookEvent) -> bool {
+        self.enabled && self.event.matches(event.event) && self.when.matches(event)
+    }
 }
 
 /// One recent hook delivery read from the outbox.
@@ -900,10 +1363,7 @@ impl HookRegistry {
         let derived = self.derive_events(&event_id, event, now);
         let specs = self.specs();
         for hook_event in &derived {
-            for spec in specs
-                .iter()
-                .filter(|spec| spec.enabled && spec.event == hook_event.event)
-            {
+            for spec in specs.iter().filter(|spec| spec.matches(hook_event)) {
                 let dedupe = format!(
                     "{}:{}:{}",
                     spec.id,
@@ -968,10 +1428,7 @@ impl HookRegistry {
     ) -> Result<(), CoreError> {
         let specs = self.specs();
         for hook_event in events {
-            for spec in specs
-                .iter()
-                .filter(|spec| spec.enabled && spec.event == hook_event.event)
-            {
+            for spec in specs.iter().filter(|spec| spec.matches(hook_event)) {
                 let dedupe = format!(
                     "{}:{}:{}",
                     spec.id,
@@ -1083,7 +1540,7 @@ impl EffectHandler for RunHookHandler {
             // The hook was removed or renamed after the event committed; there is nothing to run.
             return Ok(());
         };
-        if !spec.enabled || spec.event != event.event {
+        if !spec.matches(&event) {
             return Ok(());
         }
         let cwd = self
@@ -1169,6 +1626,8 @@ pub fn parse_hooks(contents: &str, path: &Path) -> Result<Vec<HookSpec>, CoreErr
                 format!("hook id `{id}` is declared more than once"),
             ));
         }
+        let event = HookEventPattern::parse(&hook.event)
+            .map_err(|message| invalid(path, format!("{label} {message}")))?;
         if hook.command.trim().is_empty() {
             return Err(invalid(path, format!("{label} has an empty command")));
         }
@@ -1212,6 +1671,7 @@ pub fn parse_hooks(contents: &str, path: &Path) -> Result<Vec<HookSpec>, CoreErr
                 ));
             }
         }
+        let when = parse_condition(path, &label, hook.when)?;
         let timeout_secs = hook.timeout_secs.unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS);
         if timeout_secs == 0 || timeout_secs > MAX_HOOK_TIMEOUT_SECS {
             return Err(invalid(
@@ -1237,7 +1697,8 @@ pub fn parse_hooks(contents: &str, path: &Path) -> Result<Vec<HookSpec>, CoreErr
         };
         specs.push(HookSpec {
             id,
-            event: hook.event,
+            event,
+            when,
             command: hook.command,
             args: hook.args,
             cwd,
@@ -1325,128 +1786,472 @@ pub async fn run_hook_command(
     })
 }
 
+fn sample_thread(status: &str) -> Value {
+    json!({
+        "thread_id": "test-thread",
+        "project_id": "test-project",
+        "workspace_id": "test-workspace",
+        "title": "Test thread",
+        "status": status,
+        "provider": "codex",
+        "provider_session_id": "test-provider-session",
+        "model": "gpt-5",
+        "reasoning_effort": null,
+        "permission_mode": "supervised",
+        "interaction_mode": "normal",
+        "queue_held": false,
+        "last_event_seq": 1,
+        "updated_at": 1_700_000_000_000_i64,
+        "archived_at": null,
+        "pinned_at": null,
+        "completed_at": null,
+        "forked_from_thread_id": null,
+        "queued_count": 0,
+    })
+}
+
+fn sample_turn(status: &str) -> Value {
+    let queued = status == "queued";
+    let finished = !matches!(
+        status,
+        "queued" | "preparing" | "running" | "waiting_approval"
+    );
+    json!({
+        "turn_id": "test-turn",
+        "thread_id": "test-thread",
+        "ordinal": 1,
+        "status": status,
+        "queue_position": null,
+        "steer_when_ready_turn_id": null,
+        "provider": "codex",
+        "model": "gpt-5",
+        "reasoning_effort": null,
+        "user_message": { "text": "Please check the build", "attachments": [] },
+        "origin": "user",
+        "wake_of_turn_id": null,
+        "usage": null,
+        "error_code": null,
+        "error_message": null,
+        "wait": null,
+        "created_at": 1_700_000_000_000_i64,
+        "started_at": if queued { Value::Null } else { json!(1_700_000_000_001_i64) },
+        "finished_at": if finished { json!(1_700_000_000_002_i64) } else { Value::Null },
+        "first_token_at": null,
+        "assistant_message": null,
+        "reasoning_summary": null,
+        "assistant_blob_sha256": null,
+        "checkpoint_id": null,
+        "tool_calls": [],
+        "items": null,
+        "rolled_back_at": null,
+        "rolled_back_by_checkpoint_id": null,
+    })
+}
+
+fn sample_approval(kind: &str, status: &str) -> Value {
+    let resolved = status != "pending";
+    let answered = status == "answered";
+    json!({
+        "approval_id": "test-approval",
+        "thread_id": "test-thread",
+        "turn_id": "test-turn",
+        "subagent_id": null,
+        "collab_run_id": null,
+        "kind": kind,
+        "status": status,
+        "request": {
+            "tool_name": "shell",
+            "command": "pnpm test",
+            "payload": {},
+        },
+        "decision": if resolved {
+            json!({
+                "outcome": status,
+                "modified_input": null,
+                "answer": if answered { json!("Test answer") } else { Value::Null },
+                "answers": if answered { json!(["Test answer"]) } else { Value::Null },
+                "answers_grouped": null,
+            })
+        } else {
+            Value::Null
+        },
+        "resolved_by_client": if resolved { json!("test-client") } else { Value::Null },
+        "created_at": 1_700_000_000_000_i64,
+        "resolved_at": if resolved { json!(1_700_000_000_010_i64) } else { Value::Null },
+    })
+}
+
+fn sample_action_approval(status: &str) -> Value {
+    json!({
+        "approval_id": "test-action-approval",
+        "workspace_id": "test-workspace",
+        "thread_id": "test-thread",
+        "action_id": "test-action",
+        "command_sha256": "0123456789abcdef",
+        "canonical_commands": ["pnpm test"],
+        "status": status,
+    })
+}
+
+fn sample_browser_approval(status: &str) -> Value {
+    let resolved = status != "pending";
+    json!({
+        "approval_id": "test-approval",
+        "session_id": "test-browser-session",
+        "thread_id": "test-thread",
+        "turn_id": "test-turn",
+        "action_kind": "upload_file",
+        "target_origin": "https://example.test",
+        "payload_summary": {},
+        "status": status,
+        "decided_by": if resolved { json!("test-client") } else { Value::Null },
+        "created_at": 1_700_000_000_000_i64,
+        "decided_at": if resolved { json!(1_700_000_000_010_i64) } else { Value::Null },
+    })
+}
+
+fn sample_background_task(status: &str) -> Value {
+    let running = status == "running";
+    json!({
+        "task_id": "test-task",
+        "thread_id": "test-thread",
+        "turn_id": "test-turn",
+        "turn_ordinal": 1,
+        "kind": "provider_job",
+        "source": "provider_tool",
+        "status": status,
+        "title": "Background task",
+        "badge": "Background",
+        "command": "pnpm dev",
+        "cwd": "/tmp/test-workspace",
+        "output_preview": "ready",
+        "output_blob_sha256": "0123456789abcdef",
+        "output_truncated": false,
+        "exit_code": if status == "completed" { json!(0) } else { Value::Null },
+        "returned_to_session": false,
+        "can_cancel": running,
+        "class": "task",
+        "wake_policy": "notify_only",
+        "service_url": null,
+        "service_ready": false,
+        "started_at": 1_700_000_000_000_i64,
+        "finished_at": if running { Value::Null } else { json!(1_700_000_000_002_i64) },
+        "updated_at": 1_700_000_000_002_i64,
+    })
+}
+
+fn sample_subagent(status: &str) -> Value {
+    let finished = status != "running";
+    json!({
+        "subagent_id": "test-subagent",
+        "thread_id": "test-thread",
+        "parent_turn_id": "test-turn",
+        "parent_tool_call_id": null,
+        "provider": "codex",
+        "model": "gpt-5",
+        "title": "Inspect the scheduler",
+        "prompt": "Inspect the scheduler and report",
+        "status": status,
+        "progress": null,
+        "result_preview": null,
+        "error_code": null,
+        "started_at": 1_700_000_000_000_i64,
+        "finished_at": if finished { json!(1_700_000_000_002_i64) } else { Value::Null },
+        "capabilities": {
+            "native_child_events": true,
+            "steer": true,
+            "cancel": true,
+            "child_approval": true,
+            "session_fork": false,
+        },
+        "item_count": 0,
+        "last_sequence": 0,
+        "changed_files": [{
+            "path": "src/lib.rs",
+            "additions": 2,
+            "deletions": 1,
+            "diff": "@@ -1 +1 @@\n-old\n+new",
+        }],
+        "browser_session_id": null,
+        "browser_run_id": null,
+        "isolated_browser_only": false,
+    })
+}
+
+fn sample_workspace(status: &str) -> Value {
+    json!({
+        "workspace_id": "test-workspace",
+        "project_id": "test-project",
+        "kind": "worktree",
+        "status": status,
+        "branch_name": "braid/test-thread",
+        "worktree_path": "/tmp/test-workspace",
+        "created_at": 1_700_000_000_000_i64,
+        "updated_at": 1_700_000_000_002_i64,
+        "base_branch": "main",
+        "merge_conflict": null,
+        "setup_gate": "none",
+    })
+}
+
+fn sample_browser_session() -> Value {
+    json!({
+        "session_id": "test-browser-session",
+        "space_id": "test-browser-space",
+        "thread_id": "test-thread",
+        "target_id": "test-target",
+        "url": "https://example.test",
+        "title": "Example",
+        "favicon_url": "https://example.test/favicon.ico",
+        "muted": false,
+        "loading": false,
+        "discarded": false,
+        "status": "active",
+        "last_snapshot_id": "test-snapshot",
+        "last_error": {
+            "kind": "timed_out",
+            "url": "https://example.test",
+            "error_code": "navigation_timeout",
+            "message": "Navigation timed out",
+            "can_proceed_unsafe": false,
+            "auto_retry_eligible": true,
+            "occurred_at": 1_700_000_000_000_i64,
+        },
+        "created_at": 1_700_000_000_000_i64,
+        "updated_at": 1_700_000_000_002_i64,
+    })
+}
+
 /// Build the synthetic event used by `braid hooks test`.
+///
+/// The envelope `thread_id`/`turn_id` and the payload mirror what the host derives for that event
+/// kind (including `None` ids for host-wide events), so `when` conditions and `BRAID_THREAD_ID` /
+/// `BRAID_TURN_ID` behave in a test the same way they do on real events.
 pub fn sample_event(kind: HookEventKind, host_id: Option<String>) -> HookEvent {
+    const THREAD: &str = "test-thread";
+    const TURN: &str = "test-turn";
+    let (thread_id, turn_id, data) = match kind {
+        HookEventKind::ThreadStarted => (
+            Some(THREAD),
+            None,
+            json!({ "thread": sample_thread("idle") }),
+        ),
+        HookEventKind::ThreadIdle => (
+            Some(THREAD),
+            None,
+            json!({ "thread": sample_thread("idle") }),
+        ),
+        HookEventKind::ThreadArchived => {
+            let mut thread = sample_thread("idle");
+            thread["archived_at"] = json!(1_700_000_000_100_i64);
+            (Some(THREAD), None, json!({ "thread": thread }))
+        }
+        HookEventKind::ThreadDeleted => (Some(THREAD), None, json!({ "thread_id": "test-thread" })),
+        HookEventKind::ThreadStatusChanged => (
+            Some(THREAD),
+            None,
+            json!({
+                "from": "working",
+                "to": "idle",
+                "thread": sample_thread("idle"),
+            }),
+        ),
+        HookEventKind::PromptSubmitted => (Some(THREAD), Some(TURN), sample_turn("queued")),
+        HookEventKind::TurnStarted => (Some(THREAD), Some(TURN), sample_turn("running")),
+        HookEventKind::TurnEnded => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "outcome": "completed",
+                "turn": sample_turn("completed"),
+            }),
+        ),
+        HookEventKind::ApprovalWaiting => (
+            Some(THREAD),
+            Some(TURN),
+            sample_approval("tool_approval", "pending"),
+        ),
+        HookEventKind::ApprovalResolved => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "status": "approved",
+                "approval": sample_approval("tool_approval", "approved"),
+            }),
+        ),
+        HookEventKind::QuestionWaiting => (
+            Some(THREAD),
+            Some(TURN),
+            sample_approval("user_input_question", "pending"),
+        ),
+        HookEventKind::QuestionResolved => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "status": "answered",
+                "approval": sample_approval("user_input_question", "answered"),
+            }),
+        ),
+        HookEventKind::ActionApprovalWaiting => (
+            Some(THREAD),
+            None,
+            json!({
+                "approval": sample_action_approval("pending"),
+                "workspace_id": "test-workspace",
+                "pty_session_id": "test-pty-session",
+            }),
+        ),
+        HookEventKind::ActionApprovalResolved => (
+            Some(THREAD),
+            None,
+            json!({
+                "status": "allowed_once",
+                "approval": sample_action_approval("allowed_once"),
+                "workspace_id": "test-workspace",
+                "pty_session_id": "test-pty-session",
+            }),
+        ),
+        HookEventKind::AuthRequired => (
+            Some(THREAD),
+            None,
+            json!({
+                "provider": "codex",
+                "message": "Sign in to Codex",
+            }),
+        ),
+        HookEventKind::ChangesCommitted => (
+            Some(THREAD),
+            None,
+            json!({
+                "workspace_id": "test-workspace",
+                "branch": "braid/test-thread",
+                "head": "abc123",
+                "subject": "Test commit",
+            }),
+        ),
+        HookEventKind::ChangesPushed => (
+            Some(THREAD),
+            None,
+            json!({
+                "workspace_id": "test-workspace",
+                "branch": "braid/test-thread",
+                "head": "abc123",
+            }),
+        ),
+        HookEventKind::ThreadRenamed => {
+            let mut thread = sample_thread("idle");
+            thread["title"] = json!("Renamed thread");
+            (Some(THREAD), None, json!({ "thread": thread }))
+        }
+        HookEventKind::ProjectDeleted => (None, None, json!({ "project_id": "test-project" })),
+        HookEventKind::WorkspaceUpdated => (
+            None,
+            None,
+            json!({
+                "from": "active",
+                "to": "cleaned",
+                "workspace": sample_workspace("cleaned"),
+            }),
+        ),
+        HookEventKind::CheckpointCreated => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "checkpoint": {
+                    "checkpoint_id": "test-checkpoint",
+                    "thread_id": "test-thread",
+                    "turn_id": "test-turn",
+                    "kind": "turn",
+                    "created_at": 1_700_000_000_000_i64,
+                    "skipped_files": [],
+                },
+            }),
+        ),
+        HookEventKind::CheckpointRestored => (
+            Some(THREAD),
+            None,
+            json!({
+                "restore_mode": "files_and_conversation",
+                "rolled_back_turn_ids": ["test-turn"],
+                "restored_turn_ids": ["previous-turn"],
+            }),
+        ),
+        HookEventKind::PullRequestsUpdated => (Some(THREAD), None, json!({ "pull_requests": [] })),
+        HookEventKind::QueueChanged => (
+            Some(THREAD),
+            None,
+            json!({
+                "queue_held": false,
+                "queued_turn_ids": [],
+            }),
+        ),
+        HookEventKind::SubagentStarted => (
+            Some(THREAD),
+            Some(TURN),
+            json!({ "run": sample_subagent("running") }),
+        ),
+        HookEventKind::SubagentCompleted => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "status": "completed",
+                "run": sample_subagent("completed"),
+            }),
+        ),
+        HookEventKind::ProvidersUpdated => (None, None, json!({ "providers": [] })),
+        HookEventKind::RemoteHostsUpdated => (None, None, json!({ "hosts": [] })),
+        HookEventKind::BrowserSessionOpenedByAgent => (
+            Some(THREAD),
+            None,
+            json!({
+                "session": sample_browser_session(),
+                "project_id": "test-project",
+            }),
+        ),
+        HookEventKind::BackgroundTaskStarted => (
+            Some(THREAD),
+            Some(TURN),
+            json!({ "task": sample_background_task("running") }),
+        ),
+        HookEventKind::BackgroundTaskFinished => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "status": "completed",
+                "exit_code": 0,
+                "task": sample_background_task("completed"),
+            }),
+        ),
+        HookEventKind::BrowserApprovalWaiting => {
+            (Some(THREAD), Some(TURN), sample_browser_approval("pending"))
+        }
+        HookEventKind::BrowserApprovalResolved => (
+            Some(THREAD),
+            Some(TURN),
+            json!({
+                "status": "approved",
+                "approval": sample_browser_approval("approved"),
+            }),
+        ),
+        HookEventKind::CollabGuardrailBlocked => (
+            None,
+            None,
+            json!({
+                "run_id": "test-run",
+                "reason": "read_only",
+                "detail": "blocked a write tool call",
+            }),
+        ),
+    };
     HookEvent {
         hook_version: HOOK_VERSION.to_owned(),
         event: kind,
         event_id: "test:0".to_owned(),
         occurred_at: crate::now_ms(),
         host_id,
-        thread_id: Some("test-thread".to_owned()),
-        turn_id: Some("test-turn".to_owned()),
-        data: match kind {
-            HookEventKind::ThreadStatusChanged => json!({ "from": "working", "to": "idle" }),
-            HookEventKind::TurnEnded => json!({ "outcome": "completed" }),
-            HookEventKind::QuestionWaiting => json!({ "questions": [] }),
-            HookEventKind::ThreadRenamed => {
-                json!({ "thread": { "thread_id": "test-thread", "title": "Renamed thread" } })
-            }
-            HookEventKind::ProjectDeleted => json!({ "project_id": "test-project" }),
-            HookEventKind::WorkspaceUpdated => json!({
-                "from": "active",
-                "to": "cleaned",
-                "workspace": {
-                    "workspace_id": "test-workspace",
-                    "project_id": "test-project",
-                    "status": "cleaned",
-                },
-            }),
-            HookEventKind::CheckpointCreated => json!({
-                "checkpoint": {
-                    "checkpoint_id": "test-checkpoint",
-                    "thread_id": "test-thread",
-                    "turn_id": "test-turn",
-                    "kind": "turn",
-                },
-            }),
-            HookEventKind::CheckpointRestored => json!({
-                "restore_mode": "files_and_conversation",
-                "rolled_back_turn_ids": ["test-turn"],
-                "restored_turn_ids": ["previous-turn"],
-            }),
-            HookEventKind::PullRequestsUpdated => json!({ "pull_requests": [] }),
-            HookEventKind::QueueChanged => json!({
-                "queue_held": false,
-                "queued_turn_ids": [],
-            }),
-            HookEventKind::SubagentStarted => json!({
-                "run": {
-                    "subagent_id": "test-subagent",
-                    "thread_id": "test-thread",
-                    "status": "running",
-                },
-            }),
-            HookEventKind::SubagentCompleted => json!({
-                "status": "completed",
-                "run": {
-                    "subagent_id": "test-subagent",
-                    "thread_id": "test-thread",
-                    "status": "completed",
-                },
-            }),
-            HookEventKind::ProvidersUpdated => json!({ "providers": [] }),
-            HookEventKind::RemoteHostsUpdated => json!({ "hosts": [] }),
-            HookEventKind::BrowserSessionOpenedByAgent => json!({
-                "session": {
-                    "session_id": "test-browser-session",
-                    "space_id": "test-browser-space",
-                    "thread_id": "test-thread",
-                    "url": "https://example.test",
-                },
-                "project_id": "test-project",
-            }),
-            HookEventKind::BackgroundTaskStarted => json!({
-                "task": {
-                    "task_id": "test-task",
-                    "thread_id": "test-thread",
-                    "turn_id": "test-turn",
-                    "status": "running",
-                    "title": "Background task",
-                },
-            }),
-            HookEventKind::BackgroundTaskFinished => json!({
-                "status": "completed",
-                "exit_code": 0,
-                "task": {
-                    "task_id": "test-task",
-                    "thread_id": "test-thread",
-                    "turn_id": "test-turn",
-                    "status": "completed",
-                    "title": "Background task",
-                    "exit_code": 0,
-                },
-            }),
-            HookEventKind::BrowserApprovalWaiting => json!({
-                "approval": {
-                    "approval_id": "test-approval",
-                    "session_id": "test-browser-session",
-                    "thread_id": "test-thread",
-                    "turn_id": "test-turn",
-                    "action_kind": "upload_file",
-                    "target_origin": "https://example.test",
-                    "status": "pending",
-                },
-            }),
-            HookEventKind::BrowserApprovalResolved => json!({
-                "status": "approved",
-                "approval": {
-                    "approval_id": "test-approval",
-                    "session_id": "test-browser-session",
-                    "thread_id": "test-thread",
-                    "turn_id": "test-turn",
-                    "action_kind": "upload_file",
-                    "target_origin": "https://example.test",
-                    "status": "approved",
-                },
-            }),
-            HookEventKind::CollabGuardrailBlocked => json!({
-                "run_id": "test-run",
-                "reason": "read_only",
-                "detail": "blocked a write tool call",
-            }),
-            _ => json!({}),
-        },
+        thread_id: thread_id.map(str::to_owned),
+        turn_id: turn_id.map(str::to_owned),
+        data,
     }
 }
 
@@ -1461,7 +2266,7 @@ struct RawHooks {
 #[serde(deny_unknown_fields)]
 struct RawHook {
     id: String,
-    event: HookEventKind,
+    event: String,
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -1473,6 +2278,70 @@ struct RawHook {
     env: BTreeMap<String, String>,
     #[serde(default)]
     enabled: Option<bool>,
+    /// Optional match conditions; `filter` is accepted as an alias.
+    #[serde(default, alias = "filter")]
+    when: Option<RawHookCondition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHookCondition {
+    outcome: Option<String>,
+    status: Option<String>,
+    provider: Option<String>,
+    workspace_id: Option<String>,
+    workspace_id_contains: Option<String>,
+    thread_id: Option<String>,
+    origin: Option<String>,
+}
+
+fn parse_condition(
+    path: &Path,
+    label: &str,
+    raw: Option<RawHookCondition>,
+) -> Result<HookCondition, CoreError> {
+    let Some(raw) = raw else {
+        return Ok(HookCondition::default());
+    };
+    Ok(HookCondition {
+        outcome: clean_condition(path, label, "outcome", raw.outcome)?,
+        status: clean_condition(path, label, "status", raw.status)?,
+        provider: clean_condition(path, label, "provider", raw.provider)?,
+        workspace_id: clean_condition(path, label, "workspace_id", raw.workspace_id)?,
+        workspace_id_contains: clean_condition(
+            path,
+            label,
+            "workspace_id_contains",
+            raw.workspace_id_contains,
+        )?,
+        thread_id: clean_condition(path, label, "thread_id", raw.thread_id)?,
+        origin: clean_condition(path, label, "origin", raw.origin)?,
+    })
+}
+
+fn clean_condition(
+    path: &Path,
+    label: &str,
+    key: &str,
+    value: Option<String>,
+) -> Result<Option<String>, CoreError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid(
+            path,
+            format!("{label} `when` `{key}` must not be empty"),
+        ));
+    }
+    if trimmed.len() > MAX_TEXT_BYTES || trimmed.contains('\0') {
+        return Err(invalid(
+            path,
+            format!("{label} `when` `{key}` is too long or invalid"),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn invalid(path: &Path, message: String) -> CoreError {
@@ -1548,15 +2417,39 @@ pub async fn list_hook_runs(
     storage: &Storage,
     limit: usize,
 ) -> Result<Vec<HookRunRecord>, CoreError> {
+    list_hook_runs_with_status(storage, limit, None).await
+}
+
+/// Read the recent `run_hook` deliveries of one host, optionally filtered by outbox status.
+pub async fn list_hook_runs_with_status(
+    storage: &Storage,
+    limit: usize,
+    status: Option<&str>,
+) -> Result<Vec<HookRunRecord>, CoreError> {
     let limit = limit.clamp(1, 200) as i64;
-    let rows = sqlx::query(
-        "SELECT payload_json, status, retry_count, created_at, updated_at \
-         FROM outbox_effects WHERE effect_type = 'run_hook' \
-         ORDER BY created_at DESC, effect_id DESC LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(storage.read_pool())
-    .await?;
+    let rows = match status {
+        Some(status) => {
+            sqlx::query(
+                "SELECT payload_json, status, retry_count, created_at, updated_at \
+                 FROM outbox_effects WHERE effect_type = 'run_hook' AND status = ? \
+                 ORDER BY created_at DESC, effect_id DESC LIMIT ?",
+            )
+            .bind(status)
+            .bind(limit)
+            .fetch_all(storage.read_pool())
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT payload_json, status, retry_count, created_at, updated_at \
+                 FROM outbox_effects WHERE effect_type = 'run_hook' \
+                 ORDER BY created_at DESC, effect_id DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(storage.read_pool())
+            .await?
+        }
+    };
     let mut records = Vec::with_capacity(rows.len());
     for row in rows {
         let payload: Value = row
@@ -1742,13 +2635,15 @@ mod tests {
     use super::*;
     use braid_protocol::browser::{
         BrowserApproval, BrowserApprovalActionKind, BrowserApprovalStatus, BrowserDownload,
-        BrowserDownloadProgress, BrowserSubagentStep,
+        BrowserDownloadProgress, BrowserSession, BrowserSubagentStep,
     };
     use braid_protocol::domain::{
-        Approval, ApprovalRequest, ApprovalStatus, BackgroundTaskSummary, CheckpointRecord,
-        RestoreMode, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
-        ToolCallProgress, Turn, Workspace,
+        ActionApproval, ActionApprovalStatus, Approval, ApprovalRequest, ApprovalStatus,
+        BackgroundTaskSummary, CheckpointRecord, RestoreMode, SubagentItem, SubagentItemKind,
+        SubagentRun, SubagentStatus, Thread, ToolCallProgress, Turn, Workspace,
     };
+    use braid_protocol::host::ProviderSummary;
+    use braid_protocol::http::{PullRequestRecord, RemoteHostSummary};
     use braid_protocol::rpc::TurnHotSnapshot;
 
     fn thread(id: &str, status: ThreadStatus) -> Thread {
@@ -1896,7 +2791,7 @@ BRAID_NOTIFY = "1"
         let specs = parse_hooks(valid, Path::new("hooks.toml")).expect("valid hooks");
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].id, "notify-approval");
-        assert_eq!(specs[0].event, HookEventKind::ApprovalWaiting);
+        assert!(specs[0].event.matches(HookEventKind::ApprovalWaiting));
         assert_eq!(specs[0].cwd, HookCwd::Thread);
         assert_eq!(specs[0].timeout, Duration::from_secs(5));
 
@@ -1948,7 +2843,8 @@ cwd = "relative/path"
         let target = dir.path().join("event.json");
         let spec = HookSpec {
             id: "capture".to_owned(),
-            event: HookEventKind::ApprovalWaiting,
+            event: HookEventKind::ApprovalWaiting.into(),
+            when: HookCondition::default(),
             command: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "cat > event.json".to_owned()],
             cwd: HookCwd::Host,
@@ -1978,7 +2874,8 @@ cwd = "relative/path"
         let event = sample_event(HookEventKind::TurnEnded, None);
         let slow = HookSpec {
             id: "slow".to_owned(),
-            event: HookEventKind::TurnEnded,
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition::default(),
             command: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "sleep 2".to_owned()],
             cwd: HookCwd::Host,
@@ -1998,7 +2895,8 @@ cwd = "relative/path"
 
         let failing = HookSpec {
             id: "failing".to_owned(),
-            event: HookEventKind::TurnEnded,
+            event: HookEventKind::TurnEnded.into(),
+            when: HookCondition::default(),
             command: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "exit 7".to_owned()],
             cwd: HookCwd::Host,
@@ -2030,7 +2928,8 @@ cwd = "relative/path"
         let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
         let spec = HookSpec {
             id: "waiting".to_owned(),
-            event: HookEventKind::ApprovalWaiting,
+            event: HookEventKind::ApprovalWaiting.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -2063,7 +2962,8 @@ cwd = "relative/path"
     fn approval_waiting_spec(id: &str) -> HookSpec {
         HookSpec {
             id: id.to_owned(),
-            event: HookEventKind::ApprovalWaiting,
+            event: HookEventKind::ApprovalWaiting.into(),
+            when: HookCondition::default(),
             command: "/usr/bin/true".to_owned(),
             args: Vec::new(),
             cwd: HookCwd::Host,
@@ -2129,7 +3029,7 @@ cwd = "relative/path"
         assert_eq!(registry.specs().len(), 1);
         assert_eq!(
             registry.spec("waiting").map(|spec| spec.event),
-            Some(HookEventKind::ApprovalWaiting)
+            Some(HookEventKind::ApprovalWaiting.into())
         );
 
         let duplicate =
@@ -2692,32 +3592,1714 @@ cwd = "relative/path"
                 serde_json::to_value(&event).expect("serializes")["event"],
                 kind.as_str()
             );
-        }
-        for kind in [
-            HookEventKind::ThreadRenamed,
-            HookEventKind::ProjectDeleted,
-            HookEventKind::WorkspaceUpdated,
-            HookEventKind::CheckpointCreated,
-            HookEventKind::CheckpointRestored,
-            HookEventKind::PullRequestsUpdated,
-            HookEventKind::QueueChanged,
-            HookEventKind::SubagentStarted,
-            HookEventKind::SubagentCompleted,
-            HookEventKind::ProvidersUpdated,
-            HookEventKind::RemoteHostsUpdated,
-            HookEventKind::BrowserSessionOpenedByAgent,
-            HookEventKind::BackgroundTaskStarted,
-            HookEventKind::BackgroundTaskFinished,
-            HookEventKind::BrowserApprovalWaiting,
-            HookEventKind::BrowserApprovalResolved,
-            HookEventKind::CollabGuardrailBlocked,
-        ] {
-            let event = sample_event(kind, None);
             assert!(
                 event.data.as_object().is_some_and(|data| !data.is_empty()),
                 "{} must have meaningful sample data",
                 kind.as_str()
             );
         }
+    }
+
+    #[test]
+    fn catalog_lists_every_event_once_with_source_and_description() {
+        let mut names = HashSet::new();
+        assert_eq!(EVENT_CATALOG.len(), HookEventKind::ALL.len());
+        for entry in EVENT_CATALOG {
+            assert!(
+                names.insert(entry.kind.as_str()),
+                "duplicate catalog event {}",
+                entry.kind.as_str()
+            );
+            assert!(!entry.description.is_empty());
+            assert!(
+                matches!(entry.source, "committed" | "detached" | "direct"),
+                "unexpected source {} for {}",
+                entry.source,
+                entry.kind.as_str()
+            );
+        }
+        for kind in HookEventKind::ALL {
+            assert!(
+                names.contains(kind.as_str()),
+                "catalog misses {}",
+                kind.as_str()
+            );
+        }
+    }
+
+    fn sample_keys(value: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .expect("sample object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn parse_sample<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+        serde_json::from_value(value.clone()).unwrap_or_else(|error| {
+            panic!("sample value does not deserialize as the protocol type: {error}")
+        })
+    }
+
+    fn derive_one(registry: &HookRegistry, event: &ServerEvent, kind: HookEventKind) -> HookEvent {
+        registry
+            .derive_events("test:0", event, 10)
+            .into_iter()
+            .find(|derived| derived.event == kind)
+            .unwrap_or_else(|| panic!("derive did not emit {}", kind.as_str()))
+    }
+
+    fn assert_sample_matches(kind: HookEventKind, derived: &HookEvent) {
+        let sample = sample_event(kind, Some("host-test".to_owned()));
+        assert_eq!(sample.event, derived.event, "event kind {}", kind.as_str());
+        assert_eq!(sample.hook_version, derived.hook_version);
+        assert_eq!(
+            sample.thread_id,
+            derived.thread_id,
+            "{} envelope thread_id",
+            kind.as_str()
+        );
+        assert_eq!(
+            sample.turn_id,
+            derived.turn_id,
+            "{} envelope turn_id",
+            kind.as_str()
+        );
+        assert_eq!(
+            sample.data,
+            derived.data,
+            "{} sample payload must match the real derive payload",
+            kind.as_str()
+        );
+    }
+
+    fn check_sample(
+        covered: &mut HashSet<HookEventKind>,
+        kind: HookEventKind,
+        derived: &HookEvent,
+    ) {
+        covered.insert(kind);
+        assert_sample_matches(kind, derived);
+    }
+
+    #[test]
+    fn sample_payloads_match_derived_shapes() {
+        let mut covered = HashSet::new();
+
+        // thread.started / thread.idle / thread.status_changed / thread.archived
+        let started_sample = sample_event(HookEventKind::ThreadStarted, None);
+        let idle_thread: Thread = parse_sample(&started_sample.data["thread"]);
+        let reg = registry();
+        let started = derive_one(
+            &reg,
+            &ServerEvent::ThreadCreated {
+                thread: idle_thread.clone(),
+            },
+            HookEventKind::ThreadStarted,
+        );
+        check_sample(&mut covered, HookEventKind::ThreadStarted, &started);
+
+        let changed_sample = sample_event(HookEventKind::ThreadStatusChanged, None);
+        let changed_thread: Thread = parse_sample(&changed_sample.data["thread"]);
+        let mut working_thread = changed_thread.clone();
+        working_thread.status = ThreadStatus::Working;
+        let reg = registry();
+        reg.derive_events(
+            "test:0",
+            &ServerEvent::ThreadCreated {
+                thread: working_thread,
+            },
+            10,
+        );
+        let transition = reg.derive_events(
+            "test:0",
+            &ServerEvent::ThreadUpdated {
+                thread: changed_thread,
+            },
+            20,
+        );
+        let status_changed = transition
+            .iter()
+            .find(|event| event.event == HookEventKind::ThreadStatusChanged)
+            .expect("thread.status_changed derived");
+        check_sample(
+            &mut covered,
+            HookEventKind::ThreadStatusChanged,
+            status_changed,
+        );
+        let idle = transition
+            .iter()
+            .find(|event| event.event == HookEventKind::ThreadIdle)
+            .expect("thread.idle derived");
+        check_sample(&mut covered, HookEventKind::ThreadIdle, idle);
+
+        let archived_sample = sample_event(HookEventKind::ThreadArchived, None);
+        let archived_thread: Thread = parse_sample(&archived_sample.data["thread"]);
+        let mut unarchived = archived_thread.clone();
+        unarchived.archived_at = None;
+        let reg = registry();
+        reg.derive_events(
+            "test:0",
+            &ServerEvent::ThreadCreated { thread: unarchived },
+            10,
+        );
+        let archived = derive_one(
+            &reg,
+            &ServerEvent::ThreadUpdated {
+                thread: archived_thread,
+            },
+            HookEventKind::ThreadArchived,
+        );
+        check_sample(&mut covered, HookEventKind::ThreadArchived, &archived);
+
+        let deleted_sample = sample_event(HookEventKind::ThreadDeleted, None);
+        let deleted_thread_id: String = parse_sample(&deleted_sample.data["thread_id"]);
+        let reg = registry();
+        let deleted = derive_one(
+            &reg,
+            &ServerEvent::ThreadDeleted {
+                thread_id: deleted_thread_id,
+            },
+            HookEventKind::ThreadDeleted,
+        );
+        check_sample(&mut covered, HookEventKind::ThreadDeleted, &deleted);
+
+        let renamed_sample = sample_event(HookEventKind::ThreadRenamed, None);
+        let renamed_thread: Thread = parse_sample(&renamed_sample.data["thread"]);
+        let reg = registry();
+        let renamed = derive_one(
+            &reg,
+            &ServerEvent::ThreadRenamed {
+                thread: renamed_thread,
+            },
+            HookEventKind::ThreadRenamed,
+        );
+        check_sample(&mut covered, HookEventKind::ThreadRenamed, &renamed);
+
+        // prompt.submitted / turn.started / turn.ended
+        let prompt_sample = sample_event(HookEventKind::PromptSubmitted, None);
+        let queued_turn: Turn = parse_sample(&prompt_sample.data);
+        let reg = registry();
+        let prompt = derive_one(
+            &reg,
+            &ServerEvent::TurnQueued { turn: queued_turn },
+            HookEventKind::PromptSubmitted,
+        );
+        check_sample(&mut covered, HookEventKind::PromptSubmitted, &prompt);
+
+        let turn_started_sample = sample_event(HookEventKind::TurnStarted, None);
+        let running_turn: Turn = parse_sample(&turn_started_sample.data);
+        let reg = registry();
+        let turn_started = derive_one(
+            &reg,
+            &ServerEvent::TurnStarted { turn: running_turn },
+            HookEventKind::TurnStarted,
+        );
+        check_sample(&mut covered, HookEventKind::TurnStarted, &turn_started);
+
+        let ended_sample = sample_event(HookEventKind::TurnEnded, None);
+        let ended_turn: Turn = parse_sample(&ended_sample.data["turn"]);
+        let reg = registry();
+        let ended = derive_one(
+            &reg,
+            &ServerEvent::TurnCompleted { turn: ended_turn },
+            HookEventKind::TurnEnded,
+        );
+        check_sample(&mut covered, HookEventKind::TurnEnded, &ended);
+
+        // approval.waiting / question.waiting / approval.resolved / question.resolved
+        let waiting_sample = sample_event(HookEventKind::ApprovalWaiting, None);
+        let waiting_approval: Approval = parse_sample(&waiting_sample.data);
+        let reg = registry();
+        let waiting = derive_one(
+            &reg,
+            &ServerEvent::ApprovalRequested {
+                approval: waiting_approval,
+            },
+            HookEventKind::ApprovalWaiting,
+        );
+        check_sample(&mut covered, HookEventKind::ApprovalWaiting, &waiting);
+
+        let question_sample = sample_event(HookEventKind::QuestionWaiting, None);
+        let question_approval: Approval = parse_sample(&question_sample.data);
+        let reg = registry();
+        let question_waiting = derive_one(
+            &reg,
+            &ServerEvent::ApprovalRequested {
+                approval: question_approval,
+            },
+            HookEventKind::QuestionWaiting,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::QuestionWaiting,
+            &question_waiting,
+        );
+
+        let resolved_sample = sample_event(HookEventKind::ApprovalResolved, None);
+        let resolved_approval: Approval = parse_sample(&resolved_sample.data["approval"]);
+        let reg = registry();
+        let resolved = derive_one(
+            &reg,
+            &ServerEvent::ApprovalResolved {
+                approval: resolved_approval,
+            },
+            HookEventKind::ApprovalResolved,
+        );
+        check_sample(&mut covered, HookEventKind::ApprovalResolved, &resolved);
+
+        let question_resolved_sample = sample_event(HookEventKind::QuestionResolved, None);
+        let answered_approval: Approval = parse_sample(&question_resolved_sample.data["approval"]);
+        let reg = registry();
+        let question_resolved = derive_one(
+            &reg,
+            &ServerEvent::ApprovalResolved {
+                approval: answered_approval,
+            },
+            HookEventKind::QuestionResolved,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::QuestionResolved,
+            &question_resolved,
+        );
+
+        // action_approval.waiting / action_approval.resolved
+        let action_wait_sample = sample_event(HookEventKind::ActionApprovalWaiting, None);
+        let action_wait_approval: ActionApproval =
+            parse_sample(&action_wait_sample.data["approval"]);
+        let action_wait_workspace: String = parse_sample(&action_wait_sample.data["workspace_id"]);
+        let action_wait_pty: Option<String> =
+            parse_sample(&action_wait_sample.data["pty_session_id"]);
+        let reg = registry();
+        let action_waiting = derive_one(
+            &reg,
+            &ServerEvent::ActionApprovalRequested {
+                approval: action_wait_approval,
+                workspace_id: action_wait_workspace,
+                pty_session_id: action_wait_pty,
+            },
+            HookEventKind::ActionApprovalWaiting,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::ActionApprovalWaiting,
+            &action_waiting,
+        );
+
+        let action_resolved_sample = sample_event(HookEventKind::ActionApprovalResolved, None);
+        let action_resolved_approval: ActionApproval =
+            parse_sample(&action_resolved_sample.data["approval"]);
+        let action_resolved_workspace: String =
+            parse_sample(&action_resolved_sample.data["workspace_id"]);
+        let action_resolved_pty: Option<String> =
+            parse_sample(&action_resolved_sample.data["pty_session_id"]);
+        let reg = registry();
+        let action_resolved = derive_one(
+            &reg,
+            &ServerEvent::ActionApprovalResolved {
+                approval: action_resolved_approval,
+                workspace_id: action_resolved_workspace,
+                pty_session_id: action_resolved_pty,
+            },
+            HookEventKind::ActionApprovalResolved,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::ActionApprovalResolved,
+            &action_resolved,
+        );
+
+        // auth.required
+        let auth_sample = sample_event(HookEventKind::AuthRequired, None);
+        let auth_provider: String = parse_sample(&auth_sample.data["provider"]);
+        let auth_message: String = parse_sample(&auth_sample.data["message"]);
+        let reg = registry();
+        let auth = derive_one(
+            &reg,
+            &ServerEvent::AuthRequired {
+                thread_id: "test-thread".to_owned(),
+                provider: auth_provider,
+                message: auth_message,
+            },
+            HookEventKind::AuthRequired,
+        );
+        check_sample(&mut covered, HookEventKind::AuthRequired, &auth);
+
+        // changes.committed / changes.pushed are detached events with plain string fields.
+        let committed = sample_event(HookEventKind::ChangesCommitted, None);
+        covered.insert(HookEventKind::ChangesCommitted);
+        assert_eq!(committed.thread_id.as_deref(), Some("test-thread"));
+        assert!(committed.turn_id.is_none());
+        assert_eq!(
+            sample_keys(&committed.data),
+            vec!["branch", "head", "subject", "workspace_id"]
+        );
+        assert_eq!(committed.data["workspace_id"], "test-workspace");
+        assert_eq!(committed.data["branch"], "braid/test-thread");
+        assert_eq!(committed.data["head"], "abc123");
+        assert_eq!(committed.data["subject"], "Test commit");
+
+        let pushed = sample_event(HookEventKind::ChangesPushed, None);
+        covered.insert(HookEventKind::ChangesPushed);
+        assert_eq!(pushed.thread_id.as_deref(), Some("test-thread"));
+        assert!(pushed.turn_id.is_none());
+        assert_eq!(
+            sample_keys(&pushed.data),
+            vec!["branch", "head", "workspace_id"]
+        );
+        assert_eq!(pushed.data["workspace_id"], "test-workspace");
+        assert_eq!(pushed.data["branch"], "braid/test-thread");
+        assert_eq!(pushed.data["head"], "abc123");
+
+        // project.deleted / workspace.updated
+        let project_sample = sample_event(HookEventKind::ProjectDeleted, None);
+        let project_id: String = parse_sample(&project_sample.data["project_id"]);
+        let reg = registry();
+        let project = derive_one(
+            &reg,
+            &ServerEvent::ProjectDeleted { project_id },
+            HookEventKind::ProjectDeleted,
+        );
+        check_sample(&mut covered, HookEventKind::ProjectDeleted, &project);
+
+        let workspace_sample = sample_event(HookEventKind::WorkspaceUpdated, None);
+        let cleaned_workspace: Workspace = parse_sample(&workspace_sample.data["workspace"]);
+        let mut active_workspace = cleaned_workspace.clone();
+        active_workspace.status = WorkspaceStatus::Active;
+        let reg = registry();
+        reg.derive_events(
+            "test:0",
+            &ServerEvent::WorkspaceUpdated {
+                workspace: active_workspace,
+            },
+            10,
+        );
+        let workspace_updated = derive_one(
+            &reg,
+            &ServerEvent::WorkspaceUpdated {
+                workspace: cleaned_workspace,
+            },
+            HookEventKind::WorkspaceUpdated,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::WorkspaceUpdated,
+            &workspace_updated,
+        );
+
+        // checkpoint.created / checkpoint.restored
+        let checkpoint_sample = sample_event(HookEventKind::CheckpointCreated, None);
+        let checkpoint: CheckpointRecord = parse_sample(&checkpoint_sample.data["checkpoint"]);
+        let reg = registry();
+        let checkpoint_created = derive_one(
+            &reg,
+            &ServerEvent::CheckpointCreated { checkpoint },
+            HookEventKind::CheckpointCreated,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::CheckpointCreated,
+            &checkpoint_created,
+        );
+
+        let restored_sample = sample_event(HookEventKind::CheckpointRestored, None);
+        let restore_mode: RestoreMode = parse_sample(&restored_sample.data["restore_mode"]);
+        let rolled_back_turn_ids: Vec<String> =
+            parse_sample(&restored_sample.data["rolled_back_turn_ids"]);
+        let restored_turn_ids: Vec<String> =
+            parse_sample(&restored_sample.data["restored_turn_ids"]);
+        let reg = registry();
+        let checkpoint_restored = derive_one(
+            &reg,
+            &ServerEvent::CheckpointRestored {
+                thread_id: "test-thread".to_owned(),
+                restore_mode,
+                rolled_back_turn_ids,
+                restored_turn_ids,
+            },
+            HookEventKind::CheckpointRestored,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::CheckpointRestored,
+            &checkpoint_restored,
+        );
+
+        // pull_requests.updated / queue.changed
+        let pull_requests_sample = sample_event(HookEventKind::PullRequestsUpdated, None);
+        let pull_requests: Vec<PullRequestRecord> =
+            parse_sample(&pull_requests_sample.data["pull_requests"]);
+        let reg = registry();
+        let pull_requests_updated = derive_one(
+            &reg,
+            &ServerEvent::PullRequestsUpdated {
+                thread_id: "test-thread".to_owned(),
+                pull_requests,
+            },
+            HookEventKind::PullRequestsUpdated,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::PullRequestsUpdated,
+            &pull_requests_updated,
+        );
+
+        let queue_sample = sample_event(HookEventKind::QueueChanged, None);
+        let queue_held: bool = parse_sample(&queue_sample.data["queue_held"]);
+        let queued_turn_ids: Vec<String> = parse_sample(&queue_sample.data["queued_turn_ids"]);
+        let reg = registry();
+        let queue_changed = derive_one(
+            &reg,
+            &ServerEvent::QueueChanged {
+                thread_id: "test-thread".to_owned(),
+                queue_held,
+                queued_turn_ids,
+            },
+            HookEventKind::QueueChanged,
+        );
+        check_sample(&mut covered, HookEventKind::QueueChanged, &queue_changed);
+
+        // subagent.started / subagent.completed
+        let subagent_started_sample = sample_event(HookEventKind::SubagentStarted, None);
+        let running_subagent: SubagentRun = parse_sample(&subagent_started_sample.data["run"]);
+        let reg = registry();
+        let subagent_started = derive_one(
+            &reg,
+            &ServerEvent::SubagentStarted {
+                run: running_subagent,
+            },
+            HookEventKind::SubagentStarted,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::SubagentStarted,
+            &subagent_started,
+        );
+
+        let subagent_completed_sample = sample_event(HookEventKind::SubagentCompleted, None);
+        let completed_subagent: SubagentRun = parse_sample(&subagent_completed_sample.data["run"]);
+        let reg = registry();
+        let subagent_completed = derive_one(
+            &reg,
+            &ServerEvent::SubagentCompleted {
+                thread_id: "test-thread".to_owned(),
+                run: completed_subagent,
+            },
+            HookEventKind::SubagentCompleted,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::SubagentCompleted,
+            &subagent_completed,
+        );
+
+        // providers.updated / remote_hosts.updated
+        let providers_sample = sample_event(HookEventKind::ProvidersUpdated, None);
+        let providers: Vec<ProviderSummary> = parse_sample(&providers_sample.data["providers"]);
+        let reg = registry();
+        let providers_updated = derive_one(
+            &reg,
+            &ServerEvent::ProvidersUpdated { providers },
+            HookEventKind::ProvidersUpdated,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::ProvidersUpdated,
+            &providers_updated,
+        );
+
+        let hosts_sample = sample_event(HookEventKind::RemoteHostsUpdated, None);
+        let hosts: Vec<RemoteHostSummary> = parse_sample(&hosts_sample.data["hosts"]);
+        let reg = registry();
+        let hosts_updated = derive_one(
+            &reg,
+            &ServerEvent::RemoteHostsUpdated { hosts },
+            HookEventKind::RemoteHostsUpdated,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::RemoteHostsUpdated,
+            &hosts_updated,
+        );
+
+        // browser.session_opened_by_agent
+        let browser_session_sample = sample_event(HookEventKind::BrowserSessionOpenedByAgent, None);
+        let session: BrowserSession = parse_sample(&browser_session_sample.data["session"]);
+        let browser_project_id: Option<String> =
+            parse_sample(&browser_session_sample.data["project_id"]);
+        let reg = registry();
+        let browser_opened = derive_one(
+            &reg,
+            &ServerEvent::BrowserSessionOpenedByAgent {
+                session,
+                project_id: browser_project_id,
+            },
+            HookEventKind::BrowserSessionOpenedByAgent,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::BrowserSessionOpenedByAgent,
+            &browser_opened,
+        );
+
+        // background_task.started / background_task.finished
+        let task_started_sample = sample_event(HookEventKind::BackgroundTaskStarted, None);
+        let running_task: BackgroundTaskSummary = parse_sample(&task_started_sample.data["task"]);
+        let reg = registry();
+        let task_started = derive_one(
+            &reg,
+            &ServerEvent::BackgroundTaskUpdated { task: running_task },
+            HookEventKind::BackgroundTaskStarted,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::BackgroundTaskStarted,
+            &task_started,
+        );
+
+        let task_finished_sample = sample_event(HookEventKind::BackgroundTaskFinished, None);
+        let finished_task: BackgroundTaskSummary = parse_sample(&task_finished_sample.data["task"]);
+        let reg = registry();
+        let task_finished = derive_one(
+            &reg,
+            &ServerEvent::BackgroundTaskUpdated {
+                task: finished_task,
+            },
+            HookEventKind::BackgroundTaskFinished,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::BackgroundTaskFinished,
+            &task_finished,
+        );
+
+        // browser_approval.waiting / browser_approval.resolved
+        let browser_wait_sample = sample_event(HookEventKind::BrowserApprovalWaiting, None);
+        let browser_wait_approval: BrowserApproval = parse_sample(&browser_wait_sample.data);
+        let reg = registry();
+        let browser_waiting = derive_one(
+            &reg,
+            &ServerEvent::BrowserApprovalRequested {
+                approval: browser_wait_approval,
+            },
+            HookEventKind::BrowserApprovalWaiting,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::BrowserApprovalWaiting,
+            &browser_waiting,
+        );
+
+        let browser_resolved_sample = sample_event(HookEventKind::BrowserApprovalResolved, None);
+        let browser_resolved_approval: BrowserApproval =
+            parse_sample(&browser_resolved_sample.data["approval"]);
+        let reg = registry();
+        let browser_resolved = derive_one(
+            &reg,
+            &ServerEvent::BrowserApprovalResolved {
+                approval: browser_resolved_approval,
+            },
+            HookEventKind::BrowserApprovalResolved,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::BrowserApprovalResolved,
+            &browser_resolved,
+        );
+
+        // collab.guardrail_blocked
+        let collab_sample = sample_event(HookEventKind::CollabGuardrailBlocked, None);
+        let run_id: String = parse_sample(&collab_sample.data["run_id"]);
+        let reason: String = parse_sample(&collab_sample.data["reason"]);
+        let detail: String = parse_sample(&collab_sample.data["detail"]);
+        let reg = registry();
+        let blocked = derive_one(
+            &reg,
+            &ServerEvent::CollabGuardrailBlocked {
+                run_id,
+                reason,
+                detail,
+            },
+            HookEventKind::CollabGuardrailBlocked,
+        );
+        check_sample(
+            &mut covered,
+            HookEventKind::CollabGuardrailBlocked,
+            &blocked,
+        );
+
+        for kind in HookEventKind::ALL {
+            assert!(
+                covered.contains(&kind),
+                "sample shape test misses {}",
+                kind.as_str()
+            );
+        }
+        assert_eq!(covered.len(), HookEventKind::ALL.len());
+    }
+
+    fn spec_with(id: &str, pattern: &str, when: HookCondition) -> HookSpec {
+        HookSpec {
+            id: id.to_owned(),
+            event: HookEventPattern::parse(pattern).expect("event pattern"),
+            when,
+            command: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            cwd: HookCwd::Host,
+            timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    fn hook_event(kind: HookEventKind, thread_id: Option<&str>, data: Value) -> HookEvent {
+        HookEvent {
+            hook_version: HOOK_VERSION.to_owned(),
+            event: kind,
+            event_id: "test:1".to_owned(),
+            occurred_at: 10,
+            host_id: None,
+            thread_id: thread_id.map(str::to_owned),
+            turn_id: None,
+            data,
+        }
+    }
+
+    #[test]
+    fn parses_when_filter_and_wildcard_event_selectors() {
+        let doc = r#"
+[[hooks]]
+id = "turn-failed-codex"
+event = "turn.*"
+command = "/usr/bin/true"
+when = { outcome = "failed", status = "failed", provider = "codex", workspace_id = "ws-1", workspace_id_contains = "ws-", thread_id = "t1", origin = "user" }
+
+[[hooks]]
+id = "approval-alias"
+event = "approval.*"
+command = "/usr/bin/true"
+filter = { status = "pending" }
+"#;
+        let specs = parse_hooks(doc, Path::new("hooks.toml")).expect("valid wildcard hooks");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].event.as_str(), "turn.*");
+        assert!(specs[0].event.matches(HookEventKind::TurnStarted));
+        assert!(specs[0].event.matches(HookEventKind::TurnEnded));
+        assert!(!specs[0].event.matches(HookEventKind::ApprovalWaiting));
+        assert_eq!(
+            specs[0].when,
+            HookCondition {
+                outcome: Some("failed".to_owned()),
+                status: Some("failed".to_owned()),
+                provider: Some("codex".to_owned()),
+                workspace_id: Some("ws-1".to_owned()),
+                workspace_id_contains: Some("ws-".to_owned()),
+                thread_id: Some("t1".to_owned()),
+                origin: Some("user".to_owned()),
+            }
+        );
+        assert_eq!(specs[1].event.as_str(), "approval.*");
+        assert!(specs[1].event.matches(HookEventKind::ApprovalWaiting));
+        assert!(specs[1].event.matches(HookEventKind::ApprovalResolved));
+        assert!(!specs[1].event.matches(HookEventKind::QuestionWaiting));
+        assert_eq!(specs[1].when.status.as_deref(), Some("pending"));
+        assert!(specs[1].when.outcome.is_none());
+
+        for pattern in ["approval.*", "turn.*", "background_task.*", "changes.*"] {
+            let single = format!(
+                "[[hooks]]\nid = \"wild\"\nevent = \"{pattern}\"\ncommand = \"/usr/bin/true\"\n"
+            );
+            let spec = parse_hooks(&single, Path::new("hooks.toml")).expect("wildcard parses");
+            assert_eq!(spec[0].event.as_str(), pattern);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_when_and_wildcard_documents() {
+        let cases = [
+            ("unknown when key", "when = { foo = \"bar\" }"),
+            ("empty when value", "when = { status = \"\" }"),
+            ("whitespace when value", "when = { provider = \"   \" }"),
+            ("non-string when value", "when = { outcome = 1 }"),
+            ("unknown hook field", "priority = 3"),
+        ];
+        for (name, extra) in cases {
+            let doc = format!(
+                "[[hooks]]\nid = \"bad\"\nevent = \"turn.ended\"\ncommand = \"/usr/bin/true\"\n{extra}\n"
+            );
+            assert!(
+                parse_hooks(&doc, Path::new("hooks.toml")).is_err(),
+                "{name} must be rejected"
+            );
+        }
+        let both = r#"
+[[hooks]]
+id = "bad"
+event = "turn.ended"
+command = "/usr/bin/true"
+when = { status = "completed" }
+filter = { status = "failed" }
+"#;
+        assert!(
+            parse_hooks(both, Path::new("hooks.toml")).is_err(),
+            "when and filter together must be rejected"
+        );
+        for event in [
+            "turn.finish",
+            "tool.completed",
+            "*",
+            "approval.*.*",
+            "turn.e*",
+            "unknown.*",
+            "turn.",
+            "*.waiting",
+        ] {
+            let doc = format!(
+                "[[hooks]]\nid = \"bad\"\nevent = \"{event}\"\ncommand = \"/usr/bin/true\"\n"
+            );
+            assert!(
+                parse_hooks(&doc, Path::new("hooks.toml")).is_err(),
+                "event selector `{event}` must be rejected"
+            );
+        }
+        let unknown = parse_hooks(
+            "[[hooks]]\nid = \"bad\"\nevent = \"turn.finish\"\ncommand = \"/usr/bin/true\"\n",
+            Path::new("hooks.toml"),
+        )
+        .expect_err("unknown event")
+        .to_string();
+        assert!(
+            unknown.contains("unknown hook event `turn.finish`"),
+            "unexpected error: {unknown}"
+        );
+    }
+
+    #[test]
+    fn matches_exact_and_wildcard_patterns_with_conditions() {
+        let pending = hook_event(
+            HookEventKind::ApprovalWaiting,
+            Some("t1"),
+            json!({ "status": "pending" }),
+        );
+        let approved = hook_event(
+            HookEventKind::ApprovalResolved,
+            Some("t1"),
+            json!({ "status": "approved" }),
+        );
+        let exact_pending = spec_with(
+            "exact",
+            "approval.waiting",
+            HookCondition {
+                status: Some("pending".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        assert!(exact_pending.matches(&pending));
+        assert!(!exact_pending.matches(&approved));
+
+        let approval_any = spec_with("approval-any", "approval.*", HookCondition::default());
+        assert!(approval_any.matches(&pending));
+        assert!(approval_any.matches(&approved));
+        assert!(!approval_any.matches(&sample_event(HookEventKind::TurnEnded, None)));
+
+        let approval_approved = spec_with(
+            "approval-approved",
+            "approval.*",
+            HookCondition {
+                outcome: Some("approved".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        assert!(!approval_approved.matches(&pending));
+        assert!(approval_approved.matches(&approved));
+
+        let turn_ended = sample_event(HookEventKind::TurnEnded, None);
+        let turn_codex = spec_with(
+            "turn-codex",
+            "turn.*",
+            HookCondition {
+                provider: Some("codex".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        assert!(
+            turn_codex.matches(&turn_ended),
+            "provider reads data.turn.provider on turn.ended"
+        );
+        assert!(turn_codex.matches(&sample_event(HookEventKind::TurnStarted, None)));
+        assert!(
+            !spec_with(
+                "turn-claude",
+                "turn.*",
+                HookCondition {
+                    provider: Some("claude".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+        assert!(
+            spec_with(
+                "turn-user",
+                "turn.*",
+                HookCondition {
+                    origin: Some("user".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+        assert!(
+            !spec_with(
+                "turn-wake",
+                "turn.*",
+                HookCondition {
+                    origin: Some("background_wake".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+        assert!(
+            spec_with(
+                "turn-completed",
+                "turn.*",
+                HookCondition {
+                    outcome: Some("completed".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+        assert!(
+            spec_with(
+                "turn-status-completed",
+                "turn.*",
+                HookCondition {
+                    status: Some("completed".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+
+        let task_failed = hook_event(
+            HookEventKind::BackgroundTaskFinished,
+            Some("t1"),
+            json!({ "status": "failed", "exit_code": 1 }),
+        );
+        let task_failed_spec = spec_with(
+            "task-failed",
+            "background_task.*",
+            HookCondition {
+                status: Some("failed".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        assert!(task_failed_spec.matches(&task_failed));
+        assert!(
+            !task_failed_spec.matches(&sample_event(HookEventKind::BackgroundTaskFinished, None))
+        );
+        assert!(
+            spec_with("task-any", "background_task.*", HookCondition::default())
+                .matches(&sample_event(HookEventKind::BackgroundTaskStarted, None))
+        );
+
+        let committed = hook_event(
+            HookEventKind::ChangesCommitted,
+            Some("t1"),
+            json!({ "workspace_id": "ws-alpha", "branch": "main", "head": "abc" }),
+        );
+        assert!(
+            spec_with(
+                "ws",
+                "changes.*",
+                HookCondition {
+                    workspace_id: Some("ws-alpha".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&committed)
+        );
+        assert!(
+            !spec_with(
+                "ws-other",
+                "changes.*",
+                HookCondition {
+                    workspace_id: Some("ws-beta".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&committed)
+        );
+        assert!(
+            spec_with(
+                "ws-contains",
+                "changes.*",
+                HookCondition {
+                    workspace_id_contains: Some("alpha".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&committed)
+        );
+        assert!(
+            !spec_with(
+                "ws-contains-miss",
+                "changes.*",
+                HookCondition {
+                    workspace_id_contains: Some("beta".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&committed)
+        );
+
+        let action = sample_event(HookEventKind::ActionApprovalWaiting, None);
+        assert!(
+            spec_with(
+                "action-ws",
+                "action_approval.*",
+                HookCondition {
+                    workspace_id: Some("test-workspace".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&action)
+        );
+
+        let thread_from_envelope = hook_event(
+            HookEventKind::ApprovalWaiting,
+            Some("thread-env"),
+            json!({ "status": "pending" }),
+        );
+        assert!(
+            spec_with(
+                "t-env",
+                "approval.*",
+                HookCondition {
+                    thread_id: Some("thread-env".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&thread_from_envelope)
+        );
+        assert!(
+            !spec_with(
+                "t-other",
+                "approval.*",
+                HookCondition {
+                    thread_id: Some("thread-other".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&thread_from_envelope)
+        );
+        let thread_from_data = hook_event(
+            HookEventKind::ApprovalWaiting,
+            None,
+            json!({ "thread_id": "thread-data", "status": "pending" }),
+        );
+        assert!(
+            spec_with(
+                "t-data",
+                "approval.*",
+                HookCondition {
+                    thread_id: Some("thread-data".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&thread_from_data)
+        );
+
+        let all = spec_with(
+            "all",
+            "turn.*",
+            HookCondition {
+                outcome: Some("completed".to_owned()),
+                provider: Some("codex".to_owned()),
+                origin: Some("user".to_owned()),
+                thread_id: Some("test-thread".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        assert!(all.matches(&turn_ended));
+        assert!(
+            !spec_with(
+                "wrong",
+                "turn.*",
+                HookCondition {
+                    outcome: Some("completed".to_owned()),
+                    provider: Some("claude".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&turn_ended)
+        );
+
+        let browser = sample_event(HookEventKind::BrowserApprovalWaiting, None);
+        assert!(
+            spec_with(
+                "browser-wait",
+                "browser_approval.*",
+                HookCondition {
+                    status: Some("pending".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&browser)
+        );
+        assert!(
+            spec_with(
+                "browser-resolved",
+                "browser_approval.*",
+                HookCondition {
+                    status: Some("approved".to_owned()),
+                    ..HookCondition::default()
+                }
+            )
+            .matches(&sample_event(HookEventKind::BrowserApprovalResolved, None))
+        );
+
+        let mut disabled = exact_pending;
+        disabled.enabled = false;
+        assert!(!disabled.matches(&pending), "disabled specs never match");
+    }
+
+    #[test]
+    fn matches_conditions_on_real_derived_nested_payloads() {
+        let thread = Thread {
+            thread_id: "t1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            status: ThreadStatus::Idle,
+            provider: "codex".to_owned(),
+            ..Thread::default()
+        };
+        let reg = registry();
+        let thread_started = derive_one(
+            &reg,
+            &ServerEvent::ThreadCreated {
+                thread: thread.clone(),
+            },
+            HookEventKind::ThreadStarted,
+        );
+
+        let reg = registry();
+        let mut working = thread.clone();
+        working.status = ThreadStatus::Working;
+        reg.derive_events("t1:0", &ServerEvent::ThreadCreated { thread: working }, 10);
+        let status_changed = derive_one(
+            &reg,
+            &ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+            HookEventKind::ThreadStatusChanged,
+        );
+
+        let workspace = Workspace {
+            workspace_id: "ws-1".to_owned(),
+            status: WorkspaceStatus::Cleaned,
+            ..Workspace::default()
+        };
+        let reg = registry();
+        let workspace_updated = derive_one(
+            &reg,
+            &ServerEvent::WorkspaceUpdated { workspace },
+            HookEventKind::WorkspaceUpdated,
+        );
+
+        let run = SubagentRun {
+            subagent_id: "sub1".to_owned(),
+            thread_id: "t1".to_owned(),
+            parent_turn_id: Some("turn1".to_owned()),
+            provider: "codex".to_owned(),
+            status: SubagentStatus::Running,
+            ..SubagentRun::default()
+        };
+        let reg = registry();
+        let subagent_started = derive_one(
+            &reg,
+            &ServerEvent::SubagentStarted { run },
+            HookEventKind::SubagentStarted,
+        );
+
+        let task = BackgroundTaskSummary {
+            task_id: "task1".to_owned(),
+            thread_id: "t1".to_owned(),
+            turn_id: "turn1".to_owned(),
+            status: BackgroundTaskStatus::Running,
+            title: "Background task".to_owned(),
+            ..BackgroundTaskSummary::default()
+        };
+        let reg = registry();
+        let background_started = derive_one(
+            &reg,
+            &ServerEvent::BackgroundTaskUpdated { task },
+            HookEventKind::BackgroundTaskStarted,
+        );
+
+        let action = ActionApproval {
+            approval_id: "aa1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            thread_id: Some("t1".to_owned()),
+            status: ActionApprovalStatus::Pending,
+            ..ActionApproval::default()
+        };
+        let reg = registry();
+        let action_waiting = derive_one(
+            &reg,
+            &ServerEvent::ActionApprovalRequested {
+                approval: action,
+                workspace_id: "ws-1".to_owned(),
+                pty_session_id: None,
+            },
+            HookEventKind::ActionApprovalWaiting,
+        );
+
+        let mut question = approval(ApprovalKind::UserInputQuestion);
+        question.status = ApprovalStatus::Answered;
+        let reg = registry();
+        let question_resolved = derive_one(
+            &reg,
+            &ServerEvent::ApprovalResolved { approval: question },
+            HookEventKind::QuestionResolved,
+        );
+
+        let nested_thread = hook_event(
+            HookEventKind::ThreadStarted,
+            None,
+            json!({ "thread": { "thread_id": "thread-nested" } }),
+        );
+
+        let cases: Vec<(&str, &HookEvent, HookCondition, bool)> = vec![
+            (
+                "thread.started provider matches data.thread.provider",
+                &thread_started,
+                HookCondition {
+                    provider: Some("codex".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread.started provider mismatch",
+                &thread_started,
+                HookCondition {
+                    provider: Some("claude".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread.started status matches data.thread.status",
+                &thread_started,
+                HookCondition {
+                    status: Some("idle".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread.started status mismatch",
+                &thread_started,
+                HookCondition {
+                    status: Some("working".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread.started workspace_id matches data.thread.workspace_id",
+                &thread_started,
+                HookCondition {
+                    workspace_id: Some("ws-1".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread.started workspace_id mismatch",
+                &thread_started,
+                HookCondition {
+                    workspace_id: Some("ws-2".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread.started workspace_id_contains matches",
+                &thread_started,
+                HookCondition {
+                    workspace_id_contains: Some("ws-".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread.started workspace_id_contains mismatch",
+                &thread_started,
+                HookCondition {
+                    workspace_id_contains: Some("other".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread.status_changed status matches data.to",
+                &status_changed,
+                HookCondition {
+                    status: Some("idle".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread.status_changed previous data.from is not a status match",
+                &status_changed,
+                HookCondition {
+                    status: Some("working".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread.status_changed provider matches data.thread.provider",
+                &status_changed,
+                HookCondition {
+                    provider: Some("codex".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "workspace.updated workspace_id matches data.workspace.workspace_id",
+                &workspace_updated,
+                HookCondition {
+                    workspace_id: Some("ws-1".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "workspace.updated workspace_id_contains matches",
+                &workspace_updated,
+                HookCondition {
+                    workspace_id_contains: Some("ws-".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "workspace.updated workspace_id mismatch",
+                &workspace_updated,
+                HookCondition {
+                    workspace_id: Some("ws-2".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "workspace.updated status matches data.to/data.workspace.status",
+                &workspace_updated,
+                HookCondition {
+                    status: Some("cleaned".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "workspace.updated status mismatch",
+                &workspace_updated,
+                HookCondition {
+                    status: Some("active".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "subagent.started status matches data.run.status",
+                &subagent_started,
+                HookCondition {
+                    status: Some("running".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "subagent.started status mismatch",
+                &subagent_started,
+                HookCondition {
+                    status: Some("completed".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "subagent.started provider matches data.run.provider",
+                &subagent_started,
+                HookCondition {
+                    provider: Some("codex".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "subagent.started provider mismatch",
+                &subagent_started,
+                HookCondition {
+                    provider: Some("claude".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "background_task.started status matches data.task.status",
+                &background_started,
+                HookCondition {
+                    status: Some("running".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "background_task.started status mismatch",
+                &background_started,
+                HookCondition {
+                    status: Some("completed".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "background_task.started never fabricates a provider",
+                &background_started,
+                HookCondition {
+                    provider: Some("codex".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "action_approval.waiting status matches data.approval.status",
+                &action_waiting,
+                HookCondition {
+                    status: Some("pending".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "action_approval.waiting status mismatch",
+                &action_waiting,
+                HookCondition {
+                    status: Some("allowed_once".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "action_approval.waiting workspace_id matches top-level/approval",
+                &action_waiting,
+                HookCondition {
+                    workspace_id: Some("ws-1".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "action_approval.waiting workspace_id_contains matches",
+                &action_waiting,
+                HookCondition {
+                    workspace_id_contains: Some("ws-".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "action_approval.waiting workspace_id mismatch",
+                &action_waiting,
+                HookCondition {
+                    workspace_id: Some("ws-2".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "question.resolved status matches wrapped status",
+                &question_resolved,
+                HookCondition {
+                    status: Some("answered".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "question.resolved outcome keeps status fallback",
+                &question_resolved,
+                HookCondition {
+                    outcome: Some("answered".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "question.resolved status mismatch",
+                &question_resolved,
+                HookCondition {
+                    status: Some("pending".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+            (
+                "thread_id reads data.thread.thread_id when envelope is absent",
+                &nested_thread,
+                HookCondition {
+                    thread_id: Some("thread-nested".to_owned()),
+                    ..HookCondition::default()
+                },
+                true,
+            ),
+            (
+                "thread_id nested mismatch",
+                &nested_thread,
+                HookCondition {
+                    thread_id: Some("other-thread".to_owned()),
+                    ..HookCondition::default()
+                },
+                false,
+            ),
+        ];
+
+        for (name, event, when, expected) in cases {
+            assert_eq!(when.matches(event), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueues_wildcard_and_conditional_hooks_per_matching_event() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        let specs = vec![
+            spec_with(
+                "failed-tasks",
+                "background_task.*",
+                HookCondition {
+                    status: Some("failed".to_owned()),
+                    ..HookCondition::default()
+                },
+            ),
+            spec_with(
+                "completed-turns",
+                "turn.*",
+                HookCondition {
+                    outcome: Some("completed".to_owned()),
+                    ..HookCondition::default()
+                },
+            ),
+            spec_with(
+                "codex-turns",
+                "turn.*",
+                HookCondition {
+                    provider: Some("codex".to_owned()),
+                    ..HookCondition::default()
+                },
+            ),
+        ];
+        let registry = HookRegistry::new(specs, None, dir.path().to_path_buf());
+        let mut first = Turn {
+            turn_id: "turn1".to_owned(),
+            thread_id: "t1".to_owned(),
+            ordinal: 1,
+            status: TurnStatus::Running,
+            provider: "codex".to_owned(),
+            ..Turn::default()
+        };
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                "t1",
+                1,
+                &ServerEvent::TurnStarted {
+                    turn: first.clone(),
+                },
+                10,
+            )
+            .await
+            .expect("enqueue started");
+        first.status = TurnStatus::Completed;
+        registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                "t1",
+                2,
+                &ServerEvent::TurnCompleted {
+                    turn: first.clone(),
+                },
+                20,
+            )
+            .await
+            .expect("enqueue completed");
+        registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                "t1",
+                3,
+                &ServerEvent::BackgroundTaskUpdated {
+                    task: background_task("task1", BackgroundTaskStatus::Failed),
+                },
+                30,
+            )
+            .await
+            .expect("enqueue task failed");
+        transaction.commit().await.expect("commit");
+
+        let claude = Turn {
+            turn_id: "turn2".to_owned(),
+            thread_id: "t1".to_owned(),
+            ordinal: 2,
+            status: TurnStatus::Completed,
+            provider: "claude".to_owned(),
+            ..Turn::default()
+        };
+        let mut transaction = storage.write_pool().begin().await.expect("transaction");
+        registry
+            .enqueue_in_tx(
+                &mut transaction,
+                &outbox,
+                "t1",
+                4,
+                &ServerEvent::TurnCompleted { turn: claude },
+                40,
+            )
+            .await
+            .expect("enqueue claude turn");
+        transaction.commit().await.expect("commit");
+
+        let rows = sqlx::query(
+            "SELECT payload_json, dedupe_key FROM outbox_effects WHERE effect_type = 'run_hook'",
+        )
+        .fetch_all(storage.read_pool())
+        .await
+        .expect("run_hook rows");
+        let mut by_hook: HashMap<String, Vec<String>> = HashMap::new();
+        let mut dedupe_keys = HashSet::new();
+        for row in rows {
+            let payload: Value =
+                serde_json::from_str(&row.get::<String, _>("payload_json")).expect("payload");
+            let hook_id = payload["hook_id"].as_str().expect("hook id").to_owned();
+            let event_name = payload["event"]["event"]
+                .as_str()
+                .expect("event name")
+                .to_owned();
+            by_hook.entry(hook_id).or_default().push(event_name);
+            dedupe_keys.insert(
+                row.get::<Option<String>, _>("dedupe_key")
+                    .expect("dedupe key"),
+            );
+        }
+        assert_eq!(
+            dedupe_keys.len(),
+            5,
+            "each matching concrete event dedupes separately"
+        );
+        let mut codex = by_hook.remove("codex-turns").expect("codex turns");
+        codex.sort();
+        assert_eq!(codex, vec!["turn.ended", "turn.started"]);
+        let mut completed = by_hook.remove("completed-turns").expect("completed turns");
+        completed.sort();
+        assert_eq!(completed, vec!["turn.ended", "turn.ended"]);
+        assert_eq!(
+            by_hook.remove("failed-tasks").expect("failed tasks"),
+            vec!["background_task.finished"]
+        );
+        assert!(by_hook.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_hook_handler_rechecks_when_conditions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = test_storage(&dir).await;
+        let spec = spec_with(
+            "turn-failed",
+            "turn.*",
+            HookCondition {
+                outcome: Some("failed".to_owned()),
+                ..HookCondition::default()
+            },
+        );
+        let spec = HookSpec {
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf ran > ran.txt".to_owned()],
+            ..spec
+        };
+        let registry = HookRegistry::new(vec![spec], None, dir.path().to_path_buf());
+        let outbox = OutboxWorker::new(storage.clone(), Duration::from_secs(30));
+        outbox.register(
+            "run_hook",
+            Arc::new(RunHookHandler {
+                handle: tokio::runtime::Handle::current(),
+                storage: storage.clone(),
+                hooks: registry.clone(),
+            }),
+        );
+        let marker = dir.path().join("ran.txt");
+        let mut event = hook_event(
+            HookEventKind::TurnEnded,
+            Some("t1"),
+            json!({ "outcome": "completed" }),
+        );
+        outbox
+            .enqueue(
+                "run_hook",
+                Some("skipped"),
+                json!({ "hook_id": "turn-failed", "event": event }),
+                0,
+            )
+            .await
+            .expect("enqueue mismatch");
+        assert!(
+            outbox
+                .run_once(crate::now_ms())
+                .await
+                .expect("run mismatch")
+                .is_some()
+        );
+        assert!(
+            !marker.exists(),
+            "a stale or mismatched when condition must skip the command"
+        );
+
+        event.event_id = "t1:2".to_owned();
+        event.data = json!({ "outcome": "failed" });
+        outbox
+            .enqueue(
+                "run_hook",
+                Some("matched"),
+                json!({ "hook_id": "turn-failed", "event": event }),
+                0,
+            )
+            .await
+            .expect("enqueue match");
+        assert!(
+            outbox
+                .run_once(crate::now_ms())
+                .await
+                .expect("run match")
+                .is_some()
+        );
+        assert!(
+            marker.exists(),
+            "a matching when condition runs the command"
+        );
     }
 }

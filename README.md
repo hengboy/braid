@@ -676,18 +676,21 @@ development-automation entries. These hooks are for headless hosts and external 
 desktop app consumes the same host hook events as a built-in notification consumer, so copying the
 `osascript` entries into a desktop host would produce duplicate banners.
 
-- Events cover `thread.started`, `thread.idle`, `thread.archived`, `thread.deleted`,
-  `thread.status_changed`, `prompt.submitted`, `turn.started`, `turn.ended`,
-  `approval.waiting/resolved`, `question.waiting/resolved`, `action_approval.waiting/resolved`,
-  `changes.committed/pushed` and `auth.required`; waiting for an approval and waiting for a
-  selection are separate events. A commit or push observed in a session checkout arrives as
-  `changes.committed` or `changes.pushed` with `workspace_id`, `branch`, `head` and, for a commit,
-  `subject`. The hook unification contract (target contract, implemented incrementally) extends the
-  observer catalog with the other low-frequency lifecycle events and adds `background_task.started`,
-  `background_task.finished`, `browser_approval.waiting/resolved` and `collab.guardrail_blocked`;
-  streaming and high-frequency progress events (text/reasoning deltas, tool progress, browser
-  cursor and subagent steps, download progress) are permanently excluded, and
-  `background_task.*` reports state transitions only.
+- Events cover the 34 admitted low-frequency lifecycle observers: `thread.started`, `thread.idle`,
+  `thread.archived`, `thread.deleted`, `thread.status_changed`, `thread.renamed`,
+  `prompt.submitted`, `turn.started`, `turn.ended`, `approval.waiting/resolved`,
+  `question.waiting/resolved`, `action_approval.waiting/resolved`, `auth.required`,
+  `changes.committed/pushed`, `project.deleted`, `workspace.updated`,
+  `checkpoint.created/restored`, `pull_requests.updated`, `queue.changed`,
+  `subagent.started/completed`, `providers.updated`, `remote_hosts.updated`,
+  `browser.session_opened_by_agent`, `background_task.started/finished`,
+  `browser_approval.waiting/resolved` and `collab.guardrail_blocked`; waiting for an approval and
+  waiting for a selection are separate events. A commit or push observed in a session checkout
+  arrives as `changes.committed` or `changes.pushed` with `workspace_id`, `branch`, `head` and, for
+  a commit, `subject`. Streaming and high-frequency progress events (text/reasoning deltas, tool
+  progress, browser cursor and subagent steps, download progress) are permanently excluded, and
+  `background_task.*` reports state transitions only. `braid hooks events` prints the catalog with
+  each event's source (`committed`, `detached` or `direct`) and description.
 - Each matching hook is enqueued as a `run_hook` outbox effect inside the host transaction and runs
   on a dedicated worker. The command reads a `braid.hook.v1` JSON envelope from standard input,
   receives event identity through `BRAID_*` variables, and runs in the thread workspace for
@@ -695,12 +698,20 @@ desktop app consumes the same host hook events as a built-in notification consum
   `braid.hook.v1` compatible with its existing `event_id` unchanged. The host event stream
   `EventEnvelope` adds an optional stable `hook_event_id` field, and forwarding clients deduplicate
   by `host_id:hook_event_id`.
-- Existing `hooks.toml` documents keep working unchanged. Optional `when`/`filter` match conditions
-  and wildcard events such as `turn.*` are incremental fields for a later host version: an older
-  host rejects unknown fields fail-closed and refuses to start, so `hooks.example.toml` documents
-  the new syntax only in comments. A failed hot reload keeps the previous configuration, and
-  rolling back a host that accepted new fields requires stopping the new event sources or clearing
-  pending `run_hook` outbox rows first.
+- Existing `hooks.toml` documents keep working unchanged. This host implements the additive `when`
+  (or `filter`) matcher with keys `outcome`, `status`, `provider`, `workspace_id`,
+  `workspace_id_contains`, `thread_id` and `origin`, plus wildcard events written `<namespace>.*`
+  such as `turn.*` or `approval.*`; unknown keys, empty values, wrong types, malformed patterns and
+  unknown exact events are rejected fail-closed. Every condition must hold, and external enqueue,
+  outbox recheck and dedupe use the same matcher. `status` and `outcome` stay interchangeable and
+  look through each event's real nested payload field (`thread`, `workspace`, `turn`, `approval`,
+  `run`, `task`, `session` or a transition's `to`); `BackgroundTaskSummary` carries no provider
+  field, so a `provider` condition never matches a background-task event. An older host rejects
+  unknown fields fail-closed and refuses to start, so `hooks.example.toml` documents the new syntax
+  only in comments. Hot reload remains a follow-up: the host still reads `hooks.toml` once at
+  startup (the registry exposes an atomic `replace_specs` primitive for it), so restart the host
+  after editing, and rolling back a host that accepted new fields requires stopping the new event
+  sources or clearing pending `run_hook` outbox rows first.
 - Hooks only observe. A timeout, non-zero exit or large output is recorded and retried, never
   failing a turn, approval or card; no hook can block, deny or mutate state. `hooks.toml` is
   host-level only; repository-provided project-level hooks are out of scope. Provider-native hooks
@@ -713,8 +724,10 @@ desktop app consumes the same host hook events as a built-in notification consum
   documented exceptions.
 - Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
   an event for external notifications and cannot override the card.
-- `braid hooks list`, `braid hooks test approval.waiting` and `braid hooks log` list configuration,
-  run a synthetic payload and read recent deliveries.
+- `braid hooks events` prints the read-only event catalog, `braid hooks list` shows each hook's
+  event selector and conditions, `braid hooks test approval.waiting` runs matching hooks against
+  the event's synthetic sample payload (and explains hooks skipped by `when`), and
+  `braid hooks log --limit 20 --status dead_letter` reads recent deliveries from the outbox.
 
 ## Data directory
 
