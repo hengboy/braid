@@ -51,8 +51,11 @@ import {
 } from "../src/rpc-client";
 import { parseShortcut, serializeShortcut } from "../src/shortcuts";
 import {
+  type AttentionEvent,
   type BraidStoreApi,
   createBraidStore,
+  MAX_ATTENTION_EVENTS,
+  MAX_ATTENTION_KEYS,
   MAX_LIVE_CREATED_THREADS,
   MAX_SUBAGENT_ITEMS_PER_RUN,
   OLDER_TURNS_PAGE_SIZE,
@@ -223,8 +226,11 @@ function envelope(
   seq: number,
   streamId: string,
   event: ServerEvent,
+  hookEventId?: string | null,
 ): EventEnvelope {
-  return { seq, stream_id: streamId, event };
+  return hookEventId === undefined
+    ? { seq, stream_id: streamId, event }
+    : { seq, stream_id: streamId, event, hook_event_id: hookEventId };
 }
 
 type Behavior = "steer" | "queue";
@@ -7505,5 +7511,394 @@ describe("diff page walker", () => {
     expect(collected.truncated).toBe(true);
     expect(collected.files.map((file) => file.path)).toEqual(["a.ts"]);
     expect(getDiff).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("attention stream", () => {
+  const approvalEvent = (approvalId: string): ServerEvent => ({
+    type: "approval_requested",
+    approval: approval(approvalId, "t1", "turn-1"),
+  });
+
+  it("dedupes_by_host_id_and_hook_event_id_across_duplicate_frames_and_replay", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    let notifications = 0;
+    const offAttention = store.onAttention((event) => seen.push(event));
+    const offState = store.subscribe(() => {
+      notifications += 1;
+    });
+    const live = envelope(
+      4,
+      "thread:t1",
+      approvalEvent("a-1"),
+      "approval.waiting:a-1:pending",
+    );
+    const globalCopy = envelope(
+      4,
+      "host:hostA",
+      approvalEvent("a-1"),
+      "approval.waiting:a-1:pending",
+    );
+
+    store.applyEvents("hostA", [live, globalCopy]);
+    expect(notifications).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      hostId: "hostA",
+      hookEventId: "approval.waiting:a-1:pending",
+      kind: "approval.waiting",
+      threadId: "t1",
+      turnId: "turn-1",
+    });
+    expect(store.getState().attention.events).toHaveLength(1);
+
+    // A reconnect replay of the same committed frame must stay one event.
+    store.applyEvents("hostA", [live]);
+    expect(seen).toHaveLength(1);
+    expect(store.getState().attention.events).toHaveLength(1);
+
+    offAttention();
+    offState();
+  });
+
+  it("keeps_different_hosts_with_the_same_event_id_apart", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+    const frame = envelope(
+      4,
+      "thread:t1",
+      approvalEvent("a-1"),
+      "approval.waiting:a-1:pending",
+    );
+
+    store.applyEvents("hostA", [frame]);
+    store.applyEvents("hostB", [frame]);
+
+    expect(seen).toHaveLength(2);
+    expect(seen.map((event) => `${event.hostId}:${event.hookEventId}`)).toEqual(
+      [
+        "hostA:approval.waiting:a-1:pending",
+        "hostB:approval.waiting:a-1:pending",
+      ],
+    );
+    off();
+  });
+
+  it("synthesizes_a_stable_key_for_legacy_frames_without_hook_event_id", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+
+    // Old peers omit the field; the thread and global copies still share one payload key.
+    store.applyEvents("hostA", [
+      envelope(4, "thread:t1", approvalEvent("a-legacy")),
+      envelope(4, "host:hostA", approvalEvent("a-legacy")),
+      envelope(5, "thread:t1", {
+        type: "auth_required",
+        thread_id: "t1",
+        provider: "codex",
+        message: "expired",
+      }),
+      envelope(5, "host:hostA", {
+        type: "auth_required",
+        thread_id: "t1",
+        provider: "codex",
+        message: "expired",
+      }),
+    ]);
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({
+      hostId: "hostA",
+      hookEventId: "approval.waiting:a-legacy:pending",
+      kind: "approval.waiting",
+    });
+    expect(seen[1]).toMatchObject({
+      hostId: "hostA",
+      hookEventId: "auth.required:t1:codex:5",
+      kind: "auth.required",
+    });
+    off();
+  });
+
+  it("derives_browser_approval_and_collab_guardrail_attention_events", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+
+    store.applyEvents("hostA", [
+      envelope(0, "browser", {
+        type: "browser_approval_requested",
+        approval: {
+          approval_id: "ba-1",
+          session_id: "s-1",
+          thread_id: "t1",
+          turn_id: "turn-1",
+          action_kind: "upload_file",
+          target_origin: "https://example.test",
+          payload_summary: {},
+          status: "pending",
+          decided_by: null,
+          created_at: 1,
+          decided_at: null,
+        },
+      }),
+      envelope(7, "thread:t1", {
+        type: "collab_guardrail_blocked",
+        run_id: "run-1",
+        reason: "policy",
+        detail: "blocked write",
+      }),
+    ]);
+
+    expect(seen.map((event) => event.kind)).toEqual([
+      "browser_approval.waiting",
+      "collab.guardrail_blocked",
+    ]);
+    expect(seen[0]).toMatchObject({
+      hookEventId: "browser_approval.waiting:s-1:ba-1:pending",
+      threadId: "t1",
+      turnId: "turn-1",
+    });
+    expect(seen[1]).toMatchObject({
+      hookEventId: "collab.guardrail_blocked:run-1:policy:7",
+      data: { run_id: "run-1", reason: "policy", detail: "blocked write" },
+    });
+    off();
+  });
+
+  it("dedupes_background_task_progress_and_emits_one_start_one_finish", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+    const task = (status: BackgroundTaskSummary["status"], updatedAt: number) =>
+      ({
+        task_id: "task-1",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        status,
+        title: "Long task",
+        updated_at: updatedAt,
+      }) as BackgroundTaskSummary;
+
+    store.applyEvents("hostA", [
+      envelope(
+        1,
+        "thread:t1",
+        { type: "background_task_updated", task: task("running", 10) },
+        "background_task.started:task-1",
+      ),
+      envelope(
+        2,
+        "thread:t1",
+        { type: "background_task_updated", task: task("running", 20) },
+        "background_task.started:task-1",
+      ),
+      envelope(
+        3,
+        "thread:t1",
+        { type: "background_task_updated", task: task("failed", 30) },
+        "background_task.finished:task-1:failed",
+      ),
+    ]);
+
+    expect(seen.map((event) => event.kind)).toEqual([
+      "background_task.started",
+      "background_task.finished",
+    ]);
+    expect(seen[0]?.hookEventId).toBe("background_task.started:task-1");
+    expect(seen[1]).toMatchObject({
+      hookEventId: "background_task.finished:task-1:failed",
+      data: { status: "failed" },
+    });
+
+    // Legacy frames without the field still collapse repeated running progress.
+    const legacyStore = createBraidStore();
+    const legacy: AttentionEvent[] = [];
+    const offLegacy = legacyStore.onAttention((event) => legacy.push(event));
+    legacyStore.applyEvents("hostA", [
+      envelope(4, "thread:t1", {
+        type: "background_task_updated",
+        task: task("running", 40),
+      }),
+      envelope(5, "thread:t1", {
+        type: "background_task_updated",
+        task: task("running", 50),
+      }),
+    ]);
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]?.hookEventId).toBe("background_task.started:task-1");
+    off();
+    offLegacy();
+  });
+
+  it("ignores_streaming_and_non_notifiable_events", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+
+    store.applyEvents("hostA", [
+      envelope(0, "thread:t1", {
+        type: "text_delta",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        delta_seq: 1,
+        text: "stream",
+      }),
+      envelope(0, "thread:t1", {
+        type: "tool_progress",
+        thread_id: "t1",
+        turn_id: "turn-1",
+        progress: {
+          tool_call_id: "tool-1",
+          name: "bash",
+          status: "running",
+          output_preview: null,
+          blob_sha256: null,
+          input: null,
+          title: null,
+          category: null,
+          metadata: null,
+          started_at: null,
+          finished_at: null,
+        },
+      }),
+      envelope(6, "thread:t1", {
+        type: "turn_updated",
+        turn: turn("turn-1", "t1", 1, "running"),
+      }),
+      envelope(0, "browser", {
+        type: "browser_agent_cursor",
+        session_id: "s-1",
+        x: 1,
+        y: 2,
+        timestamp_ms: 3,
+      }),
+    ]);
+
+    expect(seen).toEqual([]);
+    expect(store.getState().attention.events).toEqual([]);
+    off();
+  });
+
+  it("bounds_retained_events_and_deduplication_keys", () => {
+    const store = createBraidStore();
+    let delivered = 0;
+    const off = store.onAttention(() => {
+      delivered += 1;
+    });
+    const first = envelope(
+      0,
+      "thread:t1",
+      approvalEvent("a-bounded-0"),
+      "approval.waiting:a-bounded-0:pending",
+    );
+    const batch: EventEnvelope[] = [first];
+    for (let index = 1; index <= MAX_ATTENTION_KEYS; index += 1) {
+      batch.push(
+        envelope(
+          0,
+          "thread:t1",
+          approvalEvent(`a-bounded-${index}`),
+          `approval.waiting:a-bounded-${index}:pending`,
+        ),
+      );
+    }
+    store.applyEvents("hostA", batch);
+    expect(delivered).toBe(MAX_ATTENTION_KEYS + 1);
+    expect(store.getState().attention.events).toHaveLength(
+      MAX_ATTENTION_EVENTS,
+    );
+
+    // The oldest key is evicted once the key budget overflows, so only that key is accepted again.
+    store.applyEvents("hostA", [first]);
+    expect(delivered).toBe(MAX_ATTENTION_KEYS + 2);
+    expect(store.getState().attention.events).toHaveLength(
+      MAX_ATTENTION_EVENTS,
+    );
+    off();
+  });
+
+  it("on_attention_unsubscribe_stops_delivery", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const off = store.onAttention((event) => seen.push(event));
+    store.applyEvent(
+      "hostA",
+      envelope(
+        1,
+        "thread:t1",
+        approvalEvent("a-unsub"),
+        "approval.waiting:a-unsub:pending",
+      ),
+    );
+    expect(seen).toHaveLength(1);
+    off();
+    store.applyEvent(
+      "hostA",
+      envelope(
+        2,
+        "thread:t1",
+        approvalEvent("a-unsub-2"),
+        "approval.waiting:a-unsub-2:pending",
+      ),
+    );
+    expect(seen).toHaveLength(1);
+    expect(store.getState().attention.events).toHaveLength(2);
+  });
+
+  it("rpc_client_preserves_hook_event_id_and_tolerates_legacy_frames", async () => {
+    const capture: SocketCapture = { frames: [] };
+    const makeSocket = helloFactory(
+      { host: hostDescriptor("hostA"), session_id: "session-1" },
+      capture,
+    );
+    const client = new RpcClient({
+      hostId: "hostA",
+      url: "ws://localhost/ws/rpc",
+      makeSocket,
+    });
+    await client.connect();
+    const frames: Array<{
+      seq: number;
+      hook_event_id?: string | null;
+      event: ServerEvent;
+    }> = [];
+    client.onEvent((frame) => frames.push(frame));
+    capture.socket?.onmessage?.(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "braid.event",
+        seq: 3,
+        stream_id: "host:hostA",
+        event: {
+          type: "auth_required",
+          thread_id: "t1",
+          provider: "codex",
+          message: "expired",
+        },
+        hook_event_id: "auth.required:t1:codex",
+      }),
+    );
+    capture.socket?.onmessage?.(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "braid.event",
+        seq: 4,
+        stream_id: "thread:t1",
+        event: {
+          type: "auth_required",
+          thread_id: "t1",
+          provider: "codex",
+          message: "expired",
+        },
+      }),
+    );
+    expect(frames).toHaveLength(2);
+    expect(frames[0]?.hook_event_id).toBe("auth.required:t1:codex");
+    expect(frames[1]).not.toHaveProperty("hook_event_id");
+    expect(frames[1]?.seq).toBe(4);
   });
 });

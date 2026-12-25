@@ -662,7 +662,10 @@ Turning banners off suppresses every native notification, turning sound off keep
 drops its sound, and quiet-while-focused suppresses banners only while the main window is focused.
 
 Notifications describe the local host only. A remote headless host does not post banners on the
-desktop machine. The desktop notification consumer is a built-in subscriber of the host's unified
+desktop machine: remote and browser clients receive the same notifiable observation events on the
+host event stream and fold them into the client runtime's bounded attention stream, while native
+desktop banners and the approval popover stay local. The desktop notification consumer is a
+built-in subscriber of the host's unified
 hook event stream (`RuntimeHandle::subscribe_hook_events()`): `auth.required` and `turn.ended`
 drive banners and sounds while the preferences stay at `<data_dir>/desktop-preferences.json`, and
 waiting approvals, questions and browser approvals remain popover-only. Host-level hooks remain the
@@ -697,8 +700,17 @@ produce duplicate banners.
   receives event identity through `BRAID_*` variables, and runs in the thread workspace for
   `cwd = "thread"` or the data directory for `cwd = "host"`. The hook stdin envelope stays
   `braid.hook.v1` compatible with its existing `event_id` unchanged. The host event stream
-  `EventEnvelope` adds an optional stable `hook_event_id` field, and forwarding clients deduplicate
-  by `host_id:hook_event_id`.
+  `EventEnvelope` carries an optional stable `hook_event_id` on notifiable observation events
+  (approval/question/action/browser approvals, `auth.required`, `turn.ended`,
+  `background_task.started/finished` and `collab.guardrail_blocked`), qualified by event kind and a
+  stable identity so duplicate thread/global deliveries, replay and reconnect keep one id; repeated
+  `background_task_updated` progress frames share the transition identity, while streaming deltas
+  and tool progress carry none. The host-wide summary whitelist also forwards `turn_completed`,
+  `turn_updated`, `turn_interrupted` and `collab_guardrail_blocked`. `@braid/client-runtime` folds
+  accepted frames from every host into the bounded in-memory attention stream
+  (`BraidState.attention.events` with `onAttention`), deduplicating by `host_id:hook_event_id` and
+  synthesizing the same key from payload identity for legacy peers that omit the field; the browser
+  notification-center UI is still a later pass, and remote hosts still post no OS banners.
 - Existing `hooks.toml` documents keep working unchanged. This host implements the additive `when`
   (or `filter`) matcher with keys `outcome`, `status`, `provider`, `workspace_id`,
   `workspace_id_contains`, `thread_id` and `origin`, plus wildcard events written `<namespace>.*`

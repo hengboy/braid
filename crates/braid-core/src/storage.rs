@@ -3265,11 +3265,14 @@ impl Storage {
         let mut events = Vec::with_capacity(rows.len());
         for row in &rows {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             events.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
-                hook_event_id: None,
+                event,
+                hook_event_id,
             });
         }
         Ok(events)
@@ -3347,11 +3350,14 @@ impl Storage {
         let mut events = Vec::with_capacity(rows.len().min(limit));
         for row in rows.iter().take(limit) {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             events.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
-                hook_event_id: None,
+                event,
+                hook_event_id,
             });
         }
         events.reverse();
@@ -3662,11 +3668,14 @@ impl Storage {
         let mut replay = Vec::with_capacity(replay_rows.len().min(max_replay));
         for row in replay_rows.iter().take(max_replay) {
             let payload_json: String = row.try_get("payload_json")?;
+            let seq: i64 = row.try_get("seq")?;
+            let event = serde_json::from_str::<ServerEvent>(&payload_json)?;
+            let hook_event_id = crate::runtime::hooks::notification_hook_event_id(&event, seq);
             replay.push(EventEnvelope {
-                seq: row.try_get("seq")?,
+                seq,
                 stream_id: row.try_get("stream_id")?,
-                event: serde_json::from_str::<ServerEvent>(&payload_json)?,
-                hook_event_id: None,
+                event,
+                hook_event_id,
             });
         }
         replay.reverse();

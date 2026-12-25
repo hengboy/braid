@@ -1353,6 +1353,37 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
             thread_stream_id("t-1"),
         ),
         (
+            "TurnCompleted",
+            ServerEvent::TurnCompleted {
+                turn: Turn::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "TurnUpdated",
+            ServerEvent::TurnUpdated {
+                turn: Turn::default(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "TurnInterrupted",
+            ServerEvent::TurnInterrupted {
+                thread_id: "t-1".into(),
+                turn_id: "turn-1".into(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
+            "CollabGuardrailBlocked",
+            ServerEvent::CollabGuardrailBlocked {
+                run_id: "run-1".into(),
+                reason: "policy".into(),
+                detail: "blocked".into(),
+            },
+            thread_stream_id("t-1"),
+        ),
+        (
             "BackgroundTaskUpdated",
             ServerEvent::BackgroundTaskUpdated {
                 task: BackgroundTaskSummary::default(),
@@ -1675,6 +1706,161 @@ async fn global_subscription_receives_workspace_updated_summary() {
         .expect("global receiver should not time out")
         .expect("broadcast frame should arrive");
     assert_eq!(received.event, ServerEvent::WorkspaceUpdated { workspace });
+}
+
+#[tokio::test]
+async fn broadcast_populates_stable_hook_event_ids_for_notifiable_events_only() {
+    let bus = EventBus::new();
+    let mut raw = bus.subscribe_raw();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let mut global = bus
+        .open_global_subscription(&storage)
+        .await
+        .expect("global subscription should open");
+
+    let approval_event = ServerEvent::ApprovalRequested {
+        approval: pending_approval("t-1", "a-1"),
+    };
+    bus.broadcast(EventEnvelope {
+        seq: 5,
+        stream_id: thread_stream_id("t-1"),
+        event: approval_event.clone(),
+        hook_event_id: None,
+    });
+    let thread_copy = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+        .await
+        .expect("thread frame")
+        .expect("bus open");
+    assert_eq!(
+        thread_copy.hook_event_id.as_deref(),
+        Some("approval.waiting:a-1:pending")
+    );
+    let global_copy = tokio::time::timeout(Duration::from_secs(2), global.rx.recv())
+        .await
+        .expect("global frame")
+        .expect("summary channel open");
+    assert_eq!(
+        global_copy.hook_event_id, thread_copy.hook_event_id,
+        "the same committed event keeps one identity across subscriptions"
+    );
+
+    let running = ServerEvent::BackgroundTaskUpdated {
+        task: BackgroundTaskSummary {
+            task_id: "task-1".into(),
+            thread_id: "t-1".into(),
+            turn_id: "turn-1".into(),
+            status: braid_protocol::domain::BackgroundTaskStatus::Running,
+            updated_at: 10,
+            ..Default::default()
+        },
+    };
+    let mut running_later = running.clone();
+    if let ServerEvent::BackgroundTaskUpdated { task } = &mut running_later {
+        task.updated_at = 20;
+    }
+    for (seq, event) in [(6, running), (7, running_later)] {
+        bus.broadcast(EventEnvelope {
+            seq,
+            stream_id: thread_stream_id("t-1"),
+            event,
+            hook_event_id: None,
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+            .await
+            .expect("progress frame")
+            .expect("bus open");
+        assert_eq!(
+            frame.hook_event_id.as_deref(),
+            Some("background_task.started:task-1"),
+            "repeated running progress shares one observation identity"
+        );
+    }
+    let finished = ServerEvent::BackgroundTaskUpdated {
+        task: BackgroundTaskSummary {
+            task_id: "task-1".into(),
+            thread_id: "t-1".into(),
+            turn_id: "turn-1".into(),
+            status: braid_protocol::domain::BackgroundTaskStatus::Failed,
+            updated_at: 30,
+            ..Default::default()
+        },
+    };
+    bus.broadcast(EventEnvelope {
+        seq: 8,
+        stream_id: thread_stream_id("t-1"),
+        event: finished,
+        hook_event_id: None,
+    });
+    let terminal = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+        .await
+        .expect("terminal frame")
+        .expect("bus open");
+    assert_eq!(
+        terminal.hook_event_id.as_deref(),
+        Some("background_task.finished:task-1:failed")
+    );
+
+    bus.broadcast(EventEnvelope {
+        seq: 0,
+        stream_id: thread_stream_id("t-1"),
+        event: ServerEvent::TextDelta {
+            thread_id: "t-1".into(),
+            turn_id: "turn-1".into(),
+            delta_seq: 1,
+            text: "x".into(),
+            segment_id: None,
+        },
+        hook_event_id: None,
+    });
+    let delta = tokio::time::timeout(Duration::from_secs(2), raw.recv())
+        .await
+        .expect("delta frame")
+        .expect("bus open");
+    assert!(
+        delta.hook_event_id.is_none(),
+        "streaming deltas carry no id"
+    );
+}
+
+#[tokio::test]
+async fn committed_replay_carries_stable_hook_event_ids() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let event = ServerEvent::ApprovalRequested {
+        approval: pending_approval("t-1", "a-1"),
+    };
+    let payload = serde_json::to_string(&event).expect("event payload");
+    storage
+        .execute_write(&format!(
+            "INSERT INTO events \
+             (seq, event_id, stream_id, event_type, payload_json, created_at) \
+             VALUES (4, 'evt-approval-1', 'thread:t-1', 'approval_requested', \
+             '{payload}', 4)"
+        ))
+        .await
+        .expect("event row");
+
+    let first = storage
+        .events_after("thread:t-1", 0, 4)
+        .await
+        .expect("events after");
+    assert_eq!(first.len(), 1);
+    let expected = Some("approval.waiting:a-1:pending".to_owned());
+    assert_eq!(first[0].hook_event_id, expected);
+
+    let second = storage
+        .events_after("thread:t-1", 0, 4)
+        .await
+        .expect("events after replay");
+    assert_eq!(second[0].hook_event_id, first[0].hook_event_id);
+
+    let (bounded, truncated) = storage
+        .events_after_bounded("thread:t-1", 0, 4, 10, &[])
+        .await
+        .expect("bounded events");
+    assert!(!truncated);
+    assert_eq!(bounded[0].hook_event_id, expected);
 }
 
 // AC-004: hot buffer snapshot keeps start order and exposes enriched fields for reconnect.

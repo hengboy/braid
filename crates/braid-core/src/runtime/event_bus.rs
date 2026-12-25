@@ -130,9 +130,16 @@ impl EventBus {
 
     /// Publish an event to every current subscriber; publishing with none is not an error.
     ///
-    /// A summary kind is also published on the summary channel, so a global subscription keeps
+    /// A notifiable observation event without an explicit identifier gains its stable
+    /// [`crate::runtime::hooks::notification_hook_event_id`] here, so every broadcast copy of the
+    /// same event (thread, global or workspace fan-out) carries the same deduplication key. A
+    /// summary kind is also published on the summary channel, so a global subscription keeps
     /// every summary frame even when streaming deltas overflow the raw channel.
-    pub fn broadcast(&self, envelope: EventEnvelope) {
+    pub fn broadcast(&self, mut envelope: EventEnvelope) {
+        if envelope.hook_event_id.is_none() {
+            envelope.hook_event_id =
+                crate::runtime::hooks::notification_hook_event_id(&envelope.event, envelope.seq);
+        }
         if is_summary_event(&envelope.event) {
             let _ = self.summary_sender.send(envelope.clone());
         }
@@ -646,7 +653,11 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::ProjectDeleted { .. }
             | ServerEvent::WorkspaceUpdated { .. }
             | ServerEvent::PullRequestsUpdated { .. }
+            | ServerEvent::TurnCompleted { .. }
+            | ServerEvent::TurnUpdated { .. }
+            | ServerEvent::TurnInterrupted { .. }
             | ServerEvent::BackgroundTaskUpdated { .. }
+            | ServerEvent::CollabGuardrailBlocked { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
             | ServerEvent::ProvidersUpdated { .. }
             | ServerEvent::BrowserSpaceUpdated { .. }

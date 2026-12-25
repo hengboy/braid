@@ -240,9 +240,10 @@ describe("shouldAcceptHostFrame", () => {
   });
 
   it("still drops non-summary frames from another thread or draft", () => {
-    const turnCompleted = {
-      type: "turn_completed",
-      turn: { turn_id: "turn-1" },
+    const toolProgress = {
+      type: "tool_progress",
+      thread_id: "other",
+      turn_id: "turn-1",
     } as unknown as EventEnvelope["event"];
     expect(
       shouldAcceptHostFrame("thread:other", "t1", textDelta(2, "x").event),
@@ -250,12 +251,25 @@ describe("shouldAcceptHostFrame", () => {
     expect(
       shouldAcceptHostFrame("thread:other", null, textDelta(2, "x").event),
     ).toBe(false);
-    expect(shouldAcceptHostFrame("thread:other", "t1", turnCompleted)).toBe(
+    expect(shouldAcceptHostFrame("thread:other", "t1", toolProgress)).toBe(
       false,
     );
-    expect(shouldAcceptHostFrame("thread:other", null, turnCompleted)).toBe(
+    expect(shouldAcceptHostFrame("thread:other", null, toolProgress)).toBe(
       false,
     );
+  });
+
+  it("keeps turn and guardrail notification summaries from another thread or draft", () => {
+    for (const type of [
+      "turn_completed",
+      "turn_updated",
+      "turn_interrupted",
+      "collab_guardrail_blocked",
+    ]) {
+      const event = { type } as unknown as EventEnvelope["event"];
+      expect(shouldAcceptHostFrame("thread:other", "t1", event)).toBe(true);
+      expect(shouldAcceptHostFrame("thread:other", null, event)).toBe(true);
+    }
   });
 });
 

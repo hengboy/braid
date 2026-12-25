@@ -32,6 +32,7 @@ import type {
   QueueReorderResult,
   QuickActionsResponse,
   RestoreMode,
+  ServerEvent,
   SubagentHistoryResult,
   SubagentItem,
   SubagentRun,
@@ -372,9 +373,56 @@ export type HostState = {
   optimisticCancels?: Record<string, Record<string, true>>;
 };
 
+/** Notification/attention event kinds derived from the unified hook observation vocabulary. */
+export type AttentionEventKind =
+  | "approval.waiting"
+  | "approval.resolved"
+  | "question.waiting"
+  | "question.resolved"
+  | "action_approval.waiting"
+  | "action_approval.resolved"
+  | "browser_approval.waiting"
+  | "browser_approval.resolved"
+  | "auth.required"
+  | "turn.ended"
+  | "background_task.started"
+  | "background_task.finished"
+  | "collab.guardrail_blocked";
+
+/** Bounded, credential-free observation fields carried by one attention event. */
+export type AttentionEventData = Readonly<
+  Record<string, string | number | boolean | null>
+>;
+
+/** One deduplicated attention/notification event in the cross-host stream. */
+export type AttentionEvent = {
+  hostId: HostId;
+  /** Stable observation id from `host_id:hook_event_id`; synthesized for legacy peers. */
+  hookEventId: string;
+  kind: AttentionEventKind;
+  threadId: string | null;
+  turnId: string | null;
+  data: AttentionEventData;
+};
+
+/** Bounded in-memory attention stream shared by local and remote hosts. */
+export type AttentionState = {
+  /** Newest events last; capped to `MAX_ATTENTION_EVENTS`. */
+  events: AttentionEvent[];
+};
+
+/** Listener invoked once for every newly accepted attention event. */
+export type AttentionHandler = (event: AttentionEvent) => void;
+
+/** Maximum events retained in the in-memory attention stream. */
+export const MAX_ATTENTION_EVENTS = 200;
+/** Maximum deduplication keys retained before the oldest are forgotten. */
+export const MAX_ATTENTION_KEYS = 1024;
+
 /** Root client state: per-host namespaces plus device-local preferences. */
 export type BraidState = {
   hosts: Record<HostId, HostState>;
+  attention: AttentionState;
   followUpBehavior: FollowUpBehavior;
   preferences: UiPreferences;
 };
@@ -573,6 +621,12 @@ export type BraidStoreApi = StoreApi<BraidState> & {
   setPreferences(patch: UiPreferences): void;
   setFollowUpBehavior(behavior: FollowUpBehavior): void;
   onResync(handler: ResyncHandler): () => void;
+  /**
+   * Subscribes to newly accepted attention/notification events across every host.
+   * Events are deduplicated by `host_id:hook_event_id` across reconnects, replay and
+   * duplicate thread/global deliveries; returns an unsubscribe function.
+   */
+  onAttention(handler: AttentionHandler): () => void;
 };
 
 /**
@@ -594,6 +648,229 @@ const TERMINAL_TURN_STATUSES: ReadonlySet<Turn["status"]> = new Set([
   "failed",
   "cancelled",
 ]);
+
+const ATTENTION_TEXT_LIMIT = 240;
+const ATTENTION_DETAIL_LIMIT = 512;
+
+/** Bounds one observation text so the in-memory attention stream stays credential-free and small. */
+function boundedAttentionText(
+  value: unknown,
+  limit = ATTENTION_TEXT_LIMIT,
+): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
+}
+
+type DerivedAttention = {
+  kind: AttentionEventKind;
+  hookEventId: string;
+  threadId: string | null;
+  turnId: string | null;
+  data: AttentionEventData;
+};
+
+/**
+ * Mirrors the host's notifiable observation rule. The returned identity is used verbatim
+ * when the server supplies `hook_event_id` and synthesized for legacy peers that omit it, so
+ * duplicate thread/global deliveries and replayed frames collapse to one key.
+ */
+export function deriveAttentionEvent(
+  event: ServerEvent,
+  seq: number,
+): DerivedAttention | null {
+  switch (event.type) {
+    case "approval_requested":
+    case "approval_resolved": {
+      const approval = event.approval;
+      const resolved = event.type === "approval_resolved";
+      const kind: AttentionEventKind =
+        approval.kind === "user_input_question"
+          ? resolved
+            ? "question.resolved"
+            : "question.waiting"
+          : resolved
+            ? "approval.resolved"
+            : "approval.waiting";
+      return {
+        kind,
+        hookEventId: `${kind}:${approval.approval_id}:${approval.status}`,
+        threadId: approval.thread_id ?? null,
+        turnId: approval.turn_id ?? null,
+        data: {
+          approval_id: approval.approval_id,
+          status: approval.status,
+          approval_kind: approval.kind,
+          tool_name: boundedAttentionText(approval.request?.tool_name),
+          subagent_id: approval.subagent_id ?? null,
+          collab_run_id: approval.collab_run_id ?? null,
+        },
+      };
+    }
+    case "action_approval_requested":
+    case "action_approval_resolved": {
+      const approval = event.approval;
+      const kind: AttentionEventKind =
+        event.type === "action_approval_requested"
+          ? "action_approval.waiting"
+          : "action_approval.resolved";
+      return {
+        kind,
+        hookEventId: `${kind}:${approval.approval_id}:${approval.status}`,
+        threadId: approval.thread_id ?? null,
+        turnId: null,
+        data: {
+          approval_id: approval.approval_id,
+          status: approval.status,
+          action_id: approval.action_id,
+          workspace_id: approval.workspace_id,
+        },
+      };
+    }
+    case "browser_approval_requested":
+    case "browser_approval_resolved": {
+      const approval = event.approval;
+      const kind: AttentionEventKind =
+        event.type === "browser_approval_requested"
+          ? "browser_approval.waiting"
+          : "browser_approval.resolved";
+      return {
+        kind,
+        hookEventId: `${kind}:${approval.session_id}:${approval.approval_id}:${approval.status}`,
+        threadId: approval.thread_id ?? null,
+        turnId: approval.turn_id ?? null,
+        data: {
+          approval_id: approval.approval_id,
+          session_id: approval.session_id,
+          status: approval.status,
+          action_kind: approval.action_kind,
+          target_origin: boundedAttentionText(approval.target_origin),
+        },
+      };
+    }
+    case "auth_required":
+      return {
+        kind: "auth.required",
+        hookEventId: `auth.required:${event.thread_id}:${event.provider}:${seq}`,
+        threadId: event.thread_id,
+        turnId: null,
+        data: {
+          provider: event.provider,
+          message: boundedAttentionText(event.message),
+        },
+      };
+    case "turn_completed":
+    case "turn_updated": {
+      const turn = event.turn;
+      if (
+        event.type === "turn_updated" &&
+        !TERMINAL_TURN_STATUSES.has(turn.status)
+      ) {
+        return null;
+      }
+      return {
+        kind: "turn.ended",
+        hookEventId: `turn.ended:${turn.thread_id}:${turn.turn_id}:${turn.status}`,
+        threadId: turn.thread_id,
+        turnId: turn.turn_id,
+        data: {
+          status: turn.status,
+          error_code: boundedAttentionText(turn.error_code),
+        },
+      };
+    }
+    case "turn_interrupted":
+      return {
+        kind: "turn.ended",
+        hookEventId: `turn.ended:${event.thread_id}:${event.turn_id}:interrupted`,
+        threadId: event.thread_id,
+        turnId: event.turn_id,
+        data: { status: "interrupted", error_code: null },
+      };
+    case "background_task_updated": {
+      const task = event.task;
+      if (task.status === "running") {
+        return {
+          kind: "background_task.started",
+          hookEventId: `background_task.started:${task.task_id}`,
+          threadId: task.thread_id,
+          turnId: task.turn_id,
+          data: {
+            task_id: task.task_id,
+            status: task.status,
+            title: boundedAttentionText(task.title),
+            kind: task.kind,
+            source: task.source,
+          },
+        };
+      }
+      if (
+        task.status === "completed" ||
+        task.status === "failed" ||
+        task.status === "cancelled"
+      ) {
+        return {
+          kind: "background_task.finished",
+          hookEventId: `background_task.finished:${task.task_id}:${task.status}`,
+          threadId: task.thread_id,
+          turnId: task.turn_id,
+          data: {
+            task_id: task.task_id,
+            status: task.status,
+            title: boundedAttentionText(task.title),
+            kind: task.kind,
+            source: task.source,
+            exit_code: task.exit_code ?? null,
+          },
+        };
+      }
+      return null;
+    }
+    case "collab_guardrail_blocked":
+      return {
+        kind: "collab.guardrail_blocked",
+        hookEventId: `collab.guardrail_blocked:${event.run_id}:${event.reason}:${seq}`,
+        threadId: null,
+        turnId: null,
+        data: {
+          run_id: event.run_id,
+          reason: boundedAttentionText(event.reason),
+          detail: boundedAttentionText(event.detail, ATTENTION_DETAIL_LIMIT),
+        },
+      };
+    default:
+      return null;
+  }
+}
+
+/** Derives one attention event for an accepted envelope, preferring the host's stable id. */
+export function attentionEventFor(
+  hostId: HostId,
+  envelope: EventEnvelope,
+): AttentionEvent | null {
+  const derived = deriveAttentionEvent(envelope.event, envelope.seq);
+  if (!derived) {
+    return null;
+  }
+  const hookEventId =
+    typeof envelope.hook_event_id === "string" &&
+    envelope.hook_event_id.length > 0
+      ? envelope.hook_event_id
+      : derived.hookEventId;
+  return {
+    hostId,
+    hookEventId,
+    kind: derived.kind,
+    threadId: derived.threadId,
+    turnId: derived.turnId,
+    data: derived.data,
+  };
+}
 
 /**
  * Client-side memory bounds aligned with the host hot buffer: one live turn
@@ -3684,6 +3961,9 @@ function optimisticTurnStatus(
  */
 export function createBraidStore(): BraidStoreApi {
   const resyncHandlers = new Set<ResyncHandler>();
+  const attentionHandlers = new Set<AttentionHandler>();
+  /** Bounded in-memory set of accepted `host_id:hook_event_id` deduplication keys. */
+  const seenAttentionKeys = new Map<string, true>();
   /** Threads with an older-turn page request already in flight, keyed by host. */
   const olderTurnLoads = new Set<string>();
   /** Threads announced by a live `thread_created` frame, keyed by host. */
@@ -3708,6 +3988,7 @@ export function createBraidStore(): BraidStoreApi {
     };
     return {
       hosts: withHostLookup({}),
+      attention: { events: [] },
       followUpBehavior: followUpBehavior ?? "queue",
       preferences,
     };
@@ -3716,6 +3997,7 @@ export function createBraidStore(): BraidStoreApi {
   const updateHost = (
     hostId: HostId,
     updater: (host: HostState) => HostState | null,
+    attention: readonly AttentionEvent[] = [],
   ): boolean => {
     let changed = false;
     store.setState((state) => {
@@ -3723,13 +4005,36 @@ export function createBraidStore(): BraidStoreApi {
         ? state.hosts[hostId]
         : undefined;
       const next = updater(current ?? emptyHostState());
-      if (!next) {
+      const hasAttention = attention.length > 0;
+      if (!next && !hasAttention) {
         return state;
       }
-      changed = true;
-      return { hosts: withHostLookup({ ...state.hosts, [hostId]: next }) };
+      changed = next !== null;
+      const hosts = next
+        ? withHostLookup({ ...state.hosts, [hostId]: next })
+        : state.hosts;
+      const nextAttention = hasAttention
+        ? {
+            events: [...state.attention.events, ...attention].slice(
+              -MAX_ATTENTION_EVENTS,
+            ),
+          }
+        : state.attention;
+      return { ...state, hosts, attention: nextAttention };
     });
     return changed;
+  };
+
+  const announceAttention = (events: readonly AttentionEvent[]): void => {
+    for (const event of events) {
+      for (const handler of attentionHandlers) {
+        try {
+          handler(event);
+        } catch {
+          // A failing attention listener must not break the store or sibling listeners.
+        }
+      }
+    }
   };
 
   const applyEvents = (
@@ -3739,121 +4044,146 @@ export function createBraidStore(): BraidStoreApi {
     if (envelopes.length === 0) {
       return;
     }
+    const newAttention: AttentionEvent[] = [];
+    for (const envelope of envelopes) {
+      const event = attentionEventFor(hostId, envelope);
+      if (!event) {
+        continue;
+      }
+      const key = `${event.hostId}:${event.hookEventId}`;
+      if (seenAttentionKeys.has(key)) {
+        continue;
+      }
+      seenAttentionKeys.set(key, true);
+      while (seenAttentionKeys.size > MAX_ATTENTION_KEYS) {
+        const oldest = seenAttentionKeys.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        seenAttentionKeys.delete(oldest);
+      }
+      newAttention.push(event);
+    }
     const liveCreated: string[] = [];
     const deletedThreads: string[] = [];
     const resyncThreads: string[] = [];
     const seenResync = new Set<string>();
-    const changed = updateHost(hostId, (initialHost) => {
-      liveCreated.length = 0;
-      deletedThreads.length = 0;
-      resyncThreads.length = 0;
-      seenResync.clear();
-      let draft: HostState | null = null;
-      let ownedHotMap: Record<string, TurnHotSnapshot> | null = null;
-      let anyChanged = false;
-      const hotAccumulators = new Map<string, HotAccumulator>();
-      const now = Date.now();
-      const ensureDraft = (): HostState => {
-        if (!draft) {
-          draft = { ...initialHost };
-        }
-        return draft;
-      };
-      const writeHot = (
-        threadId: string,
-        snapshot: TurnHotSnapshot | null,
-      ): void => {
-        const host = ensureDraft();
-        if (host.hotByThread !== ownedHotMap) {
-          host.hotByThread = { ...host.hotByThread };
-          ownedHotMap = host.hotByThread;
-        }
-        if (snapshot === null) {
-          delete host.hotByThread[threadId];
-        } else {
-          host.hotByThread[threadId] = snapshot;
-        }
-      };
-      const flushAccumulators = (): void => {
-        if (hotAccumulators.size === 0) {
-          return;
-        }
-        for (const [threadId, acc] of hotAccumulators) {
-          if (!acc.dirty) {
-            continue;
+    const changed = updateHost(
+      hostId,
+      (initialHost) => {
+        liveCreated.length = 0;
+        deletedThreads.length = 0;
+        resyncThreads.length = 0;
+        seenResync.clear();
+        let draft: HostState | null = null;
+        let ownedHotMap: Record<string, TurnHotSnapshot> | null = null;
+        let anyChanged = false;
+        const hotAccumulators = new Map<string, HotAccumulator>();
+        const now = Date.now();
+        const ensureDraft = (): HostState => {
+          if (!draft) {
+            draft = { ...initialHost };
           }
-          writeHot(threadId, flushHotAccumulator(acc));
-          anyChanged = true;
-        }
-        hotAccumulators.clear();
-      };
-      const recordMeta = (envelope: EventEnvelope): void => {
-        const { event } = envelope;
-        if (event.type === "thread_created") {
-          liveCreated.push(normalizeThreadKey(event.thread.thread_id));
-        } else if (event.type === "thread_deleted") {
-          deletedThreads.push(normalizeThreadKey(event.thread_id));
-        } else if (event.type === "thread_resync_required") {
-          const threadId = event.thread_id;
-          if (!seenResync.has(threadId)) {
-            seenResync.add(threadId);
-            resyncThreads.push(threadId);
+          return draft;
+        };
+        const writeHot = (
+          threadId: string,
+          snapshot: TurnHotSnapshot | null,
+        ): void => {
+          const host = ensureDraft();
+          if (host.hotByThread !== ownedHotMap) {
+            host.hotByThread = { ...host.hotByThread };
+            ownedHotMap = host.hotByThread;
           }
-        }
-      };
-      for (const envelope of envelopes) {
-        const { event } = envelope;
-        if (event.type === "text_delta" || event.type === "reasoning_delta") {
-          const threadId = normalizeThreadKey(event.thread_id);
-          const currentHost = ensureDraft();
-          if (isTerminalTurn(currentHost, threadId, event.turn_id)) {
-            continue;
+          if (snapshot === null) {
+            delete host.hotByThread[threadId];
+          } else {
+            host.hotByThread[threadId] = snapshot;
           }
-          let acc = hotAccumulators.get(threadId);
-          if (!acc || acc.snapshot.turn_id !== event.turn_id) {
-            if (acc && acc.dirty) {
-              writeHot(threadId, flushHotAccumulator(acc));
+        };
+        const flushAccumulators = (): void => {
+          if (hotAccumulators.size === 0) {
+            return;
+          }
+          for (const [threadId, acc] of hotAccumulators) {
+            if (!acc.dirty) {
+              continue;
             }
-            const existing = currentHost.hotByThread[threadId];
-            const base =
-              existing && existing.turn_id === event.turn_id
-                ? existing
-                : emptyHotSnapshot(event.turn_id);
-            acc = createHotAccumulator(base, now);
-            acc.threadId = threadId;
-            hotAccumulators.set(threadId, acc);
-          }
-          const beforeSeq = acc.deltaSeq;
-          const kind = event.type === "text_delta" ? "text" : "reasoning";
-          appendHotDeltaToAccumulator(
-            acc,
-            event.turn_id,
-            event.delta_seq,
-            event.text,
-            kind,
-            event.segment_id,
-            now,
-          );
-          if (acc.deltaSeq !== beforeSeq) {
+            writeHot(threadId, flushHotAccumulator(acc));
             anyChanged = true;
           }
-          continue;
+          hotAccumulators.clear();
+        };
+        const recordMeta = (envelope: EventEnvelope): void => {
+          const { event } = envelope;
+          if (event.type === "thread_created") {
+            liveCreated.push(normalizeThreadKey(event.thread.thread_id));
+          } else if (event.type === "thread_deleted") {
+            deletedThreads.push(normalizeThreadKey(event.thread_id));
+          } else if (event.type === "thread_resync_required") {
+            const threadId = event.thread_id;
+            if (!seenResync.has(threadId)) {
+              seenResync.add(threadId);
+              resyncThreads.push(threadId);
+            }
+          }
+        };
+        for (const envelope of envelopes) {
+          const { event } = envelope;
+          if (event.type === "text_delta" || event.type === "reasoning_delta") {
+            const threadId = normalizeThreadKey(event.thread_id);
+            const currentHost = ensureDraft();
+            if (isTerminalTurn(currentHost, threadId, event.turn_id)) {
+              continue;
+            }
+            let acc = hotAccumulators.get(threadId);
+            if (!acc || acc.snapshot.turn_id !== event.turn_id) {
+              if (acc && acc.dirty) {
+                writeHot(threadId, flushHotAccumulator(acc));
+              }
+              const existing = currentHost.hotByThread[threadId];
+              const base =
+                existing && existing.turn_id === event.turn_id
+                  ? existing
+                  : emptyHotSnapshot(event.turn_id);
+              acc = createHotAccumulator(base, now);
+              acc.threadId = threadId;
+              hotAccumulators.set(threadId, acc);
+            }
+            const beforeSeq = acc.deltaSeq;
+            const kind = event.type === "text_delta" ? "text" : "reasoning";
+            appendHotDeltaToAccumulator(
+              acc,
+              event.turn_id,
+              event.delta_seq,
+              event.text,
+              kind,
+              event.segment_id,
+              now,
+            );
+            if (acc.deltaSeq !== beforeSeq) {
+              anyChanged = true;
+            }
+            continue;
+          }
+          flushAccumulators();
+          const host = ensureDraft();
+          const next = reduceEvent(host, envelope);
+          if (!next) {
+            continue;
+          }
+          Object.assign(host, next);
+          ownedHotMap = null;
+          anyChanged = true;
+          recordMeta(envelope);
         }
         flushAccumulators();
-        const host = ensureDraft();
-        const next = reduceEvent(host, envelope);
-        if (!next) {
-          continue;
-        }
-        Object.assign(host, next);
-        ownedHotMap = null;
-        anyChanged = true;
-        recordMeta(envelope);
-      }
-      flushAccumulators();
-      return anyChanged ? draft : null;
-    });
+        return anyChanged ? draft : null;
+      },
+      newAttention,
+    );
     if (!changed) {
+      announceAttention(newAttention);
       return;
     }
     if (liveCreated.length > 0) {
@@ -3884,6 +4214,7 @@ export function createBraidStore(): BraidStoreApi {
         handler(hostId, threadId);
       }
     }
+    announceAttention(newAttention);
   };
 
   return {
@@ -4503,6 +4834,12 @@ export function createBraidStore(): BraidStoreApi {
       resyncHandlers.add(handler);
       return () => {
         resyncHandlers.delete(handler);
+      };
+    },
+    onAttention(handler) {
+      attentionHandlers.add(handler);
+      return () => {
+        attentionHandlers.delete(handler);
       };
     },
   };

@@ -37,10 +37,12 @@ use braid_core::runtime::event_bus::thread_stream_id;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
+use braid_protocol::browser::{BrowserApproval, BrowserApprovalStatus};
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, TurnStatus, UserMessage,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, TurnStatus,
+    UserMessage,
 };
 use braid_protocol::host::HostKind;
 use braid_protocol::host::{
@@ -139,9 +141,16 @@ impl Client {
     where
         F: Fn(&Value) -> bool,
     {
+        self.wait_for_event_value(wait, matches).await.is_some()
+    }
+
+    /// Return the first buffered or newly arriving event satisfying `matches`.
+    async fn wait_for_event_value<F>(&mut self, wait: Duration, matches: F) -> Option<Value>
+    where
+        F: Fn(&Value) -> bool,
+    {
         if let Some(index) = self.events.iter().position(&matches) {
-            self.events.remove(index);
-            return true;
+            return Some(self.events.remove(index));
         }
         let deadline = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < deadline {
@@ -152,11 +161,11 @@ impl Client {
                 continue;
             }
             if matches(&value) {
-                return true;
+                return Some(value);
             }
             self.events.push(value);
         }
-        false
+        None
     }
 }
 
@@ -2172,6 +2181,175 @@ fn state_with(
 
 // A host-wide subscription returns a pending snapshot and keeps delivering summary frames while
 // the same socket switches its thread subscription.
+#[tokio::test]
+async fn global_and_thread_frames_carry_stable_hook_event_ids_without_progress_noise() {
+    let r = rig().await;
+    let handle = serve(r.state.clone()).await.expect("serve");
+    let auth = auth_protocol(MEMORY_TOKEN);
+    let mut ws = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    let hello = rpc(
+        &mut ws,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "hook-id-test",
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
+        }),
+    )
+    .await;
+    let host_id = hello["host"]["host_id"]
+        .as_str()
+        .expect("host id")
+        .to_owned();
+    let host_stream = format!("host:{host_id}");
+    let subscribed = rpc(&mut ws, 2, "global_subscribe", json!({})).await;
+    assert!(subscribed["pending_approvals"].is_array(), "{subscribed}");
+    let thread_stream = thread_stream_id(&r.thread_id);
+    let thread = rpc(
+        &mut ws,
+        3,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    assert_eq!(thread["thread"]["thread_id"], json!(r.thread_id));
+
+    submit_message(&r.runtime, &r.thread_id, "notify me").await;
+    let live_global = ws
+        .wait_for_event_value(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("turn_completed")
+                && ws_stream_id(frame) == Some(host_stream.as_str())
+        })
+        .await
+        .expect("turn_completed must reach the global stream");
+    let hook_id = live_global["hook_event_id"]
+        .as_str()
+        .expect("global frame must carry a stable hook_event_id")
+        .to_owned();
+    assert!(hook_id.starts_with("turn.ended:"), "{hook_id}");
+    let live_thread = ws
+        .wait_for_event_value(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("turn_completed")
+                && ws_stream_id(frame) == Some(thread_stream.as_str())
+        })
+        .await
+        .expect("turn_completed must reach the thread stream");
+    assert_eq!(
+        live_thread["hook_event_id"].as_str(),
+        Some(hook_id.as_str()),
+        "the same committed event must carry one identity across subscriptions"
+    );
+
+    // Streaming deltas and tool progress never appear on the host-wide summary stream.
+    while let Some(frame) = ws.next_json(Duration::from_millis(120)).await {
+        let Some(kind) = ws_event_type(&frame) else {
+            continue;
+        };
+        if matches!(
+            kind,
+            "text_delta" | "reasoning_delta" | "tool_progress" | "turn_hot_snapshot"
+        ) {
+            assert_ne!(
+                ws_stream_id(&frame),
+                Some(host_stream.as_str()),
+                "streaming event {kind} must not be forwarded on the global stream"
+            );
+        }
+    }
+
+    // A fresh subscription replaying the committed stream carries the same stable identity.
+    let mut replay = ws_connect(
+        handle.addr(),
+        &r.origin,
+        &[PROTOCOL_V1, auth.as_str()],
+        None,
+    )
+    .await;
+    rpc(
+        &mut replay,
+        1,
+        "session.hello",
+        json!({
+            "client_name": "hook-id-replay",
+            "protocol_version": 3,
+            "min_compatible_protocol": 3,
+        }),
+    )
+    .await;
+    rpc(
+        &mut replay,
+        2,
+        "thread.subscribe",
+        json!({ "thread_id": r.thread_id, "last_seq": 0 }),
+    )
+    .await;
+    let replayed = replay
+        .wait_for_event_value(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("turn_completed")
+                && ws_stream_id(frame) == Some(thread_stream.as_str())
+        })
+        .await
+        .expect("replayed turn_completed");
+    assert_eq!(
+        replayed["hook_event_id"].as_str(),
+        Some(hook_id.as_str()),
+        "replay must preserve the live hook_event_id"
+    );
+
+    // Newly derived observation events reach the global stream through the same path.
+    r.runtime
+        .publish_observer_event(
+            "browser",
+            ServerEvent::BrowserApprovalRequested {
+                approval: BrowserApproval {
+                    approval_id: "ba-ws".to_owned(),
+                    session_id: "s-ws".to_owned(),
+                    status: BrowserApprovalStatus::Pending,
+                    ..BrowserApproval::default()
+                },
+            },
+        )
+        .await;
+    let browser = ws
+        .wait_for_event_value(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("browser_approval_requested")
+        })
+        .await
+        .expect("browser approval must reach the global stream");
+    assert_eq!(
+        browser["hook_event_id"],
+        json!("browser_approval.waiting:s-ws:ba-ws:pending")
+    );
+    r.runtime
+        .publish_observer_event(
+            &host_stream,
+            ServerEvent::CollabGuardrailBlocked {
+                run_id: "run-ws".to_owned(),
+                reason: "policy".to_owned(),
+                detail: "blocked".to_owned(),
+            },
+        )
+        .await;
+    let guardrail = ws
+        .wait_for_event_value(Duration::from_secs(6), |frame| {
+            ws_event_type(frame) == Some("collab_guardrail_blocked")
+        })
+        .await
+        .expect("guardrail block must reach the global stream");
+    assert_eq!(
+        guardrail["hook_event_id"].as_str(),
+        Some("collab.guardrail_blocked:run-ws:policy:0")
+    );
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn global_subscribe_returns_snapshot_and_survives_thread_switches() {
     let r = rig_with(

@@ -2544,6 +2544,90 @@ fn stable_content_digest<T: Serialize>(value: &T) -> String {
     hex::encode(Sha256::digest(&bytes))
 }
 
+/// Stable identifier of the observation/attention event carried by one wire event.
+///
+/// The identifier is qualified by the derived hook event kind and a stable observation identity,
+/// so it stays unique across different observation events and identical across replay, reconnect
+/// and duplicate stream deliveries. Only notifiable lifecycle events carry one; streaming deltas,
+/// progress updates without a notification state and other unclassified events stay `None`.
+/// Repeated `BackgroundTaskUpdated` progress frames share the identity of the transition they
+/// belong to, so a client deduplicates them as one notification.
+pub fn notification_hook_event_id(event: &ServerEvent, seq: i64) -> Option<String> {
+    match event {
+        ServerEvent::ApprovalRequested { approval } => Some(format!(
+            "{}:{}:{}",
+            approval_event(approval.kind, false).as_str(),
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::ApprovalResolved { approval } => Some(format!(
+            "{}:{}:{}",
+            approval_event(approval.kind, true).as_str(),
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::ActionApprovalRequested { approval, .. } => Some(format!(
+            "action_approval.waiting:{}:{}",
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::ActionApprovalResolved { approval, .. } => Some(format!(
+            "action_approval.resolved:{}:{}",
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::BrowserApprovalRequested { approval } => Some(format!(
+            "browser_approval.waiting:{}:{}:{}",
+            approval.session_id,
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::BrowserApprovalResolved { approval } => Some(format!(
+            "browser_approval.resolved:{}:{}:{}",
+            approval.session_id,
+            approval.approval_id,
+            approval.status.as_str()
+        )),
+        ServerEvent::AuthRequired {
+            thread_id,
+            provider,
+            ..
+        } => Some(format!("auth.required:{thread_id}:{provider}:{seq}")),
+        ServerEvent::TurnCompleted { turn } => Some(format!(
+            "turn.ended:{}:{}:{}",
+            turn.thread_id,
+            turn.turn_id,
+            turn.status.as_str()
+        )),
+        ServerEvent::TurnUpdated { turn } if is_terminal_turn(turn.status) => Some(format!(
+            "turn.ended:{}:{}:{}",
+            turn.thread_id,
+            turn.turn_id,
+            turn.status.as_str()
+        )),
+        ServerEvent::TurnInterrupted { thread_id, turn_id } => {
+            Some(format!("turn.ended:{thread_id}:{turn_id}:interrupted"))
+        }
+        ServerEvent::BackgroundTaskUpdated { task } => match task.status {
+            BackgroundTaskStatus::Running => {
+                Some(format!("background_task.started:{}", task.task_id))
+            }
+            BackgroundTaskStatus::Completed
+            | BackgroundTaskStatus::Failed
+            | BackgroundTaskStatus::Cancelled => Some(format!(
+                "background_task.finished:{}:{}",
+                task.task_id,
+                task.status.as_str()
+            )),
+            BackgroundTaskStatus::Unknown => None,
+        },
+        ServerEvent::CollabGuardrailBlocked { run_id, reason, .. } => {
+            Some(format!("collab.guardrail_blocked:{run_id}:{reason}:{seq}"))
+        }
+        _ => None,
+    }
+}
+
 fn detached_event_id(event: &ServerEvent) -> Option<String> {
     match event {
         ServerEvent::WorkspaceUpdated { workspace } => Some(format!(
@@ -3038,6 +3122,202 @@ mod tests {
             20,
         );
         assert_eq!(question[0].event, HookEventKind::QuestionWaiting);
+    }
+
+    #[test]
+    fn notification_hook_event_ids_are_kind_qualified_stable_and_deduplicate_progress() {
+        let pending = approval(ApprovalKind::ToolApproval);
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::ApprovalRequested {
+                    approval: pending.clone(),
+                },
+                7,
+            )
+            .as_deref(),
+            Some("approval.waiting:a1:pending")
+        );
+        let mut question = approval(ApprovalKind::UserInputQuestion);
+        question.approval_id = "q1".to_owned();
+        assert_eq!(
+            notification_hook_event_id(&ServerEvent::ApprovalRequested { approval: question }, 8,)
+                .as_deref(),
+            Some("question.waiting:q1:pending")
+        );
+        let mut resolved = pending;
+        resolved.status = ApprovalStatus::Approved;
+        assert_eq!(
+            notification_hook_event_id(&ServerEvent::ApprovalResolved { approval: resolved }, 8,)
+                .as_deref(),
+            Some("approval.resolved:a1:approved")
+        );
+
+        let action = ActionApproval {
+            approval_id: "aa1".to_owned(),
+            status: ActionApprovalStatus::Pending,
+            ..ActionApproval::default()
+        };
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::ActionApprovalRequested {
+                    approval: action.clone(),
+                    workspace_id: "ws1".to_owned(),
+                    pty_session_id: None,
+                },
+                9,
+            )
+            .as_deref(),
+            Some("action_approval.waiting:aa1:pending")
+        );
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::ActionApprovalResolved {
+                    approval: action,
+                    workspace_id: "ws1".to_owned(),
+                    pty_session_id: None,
+                },
+                10,
+            )
+            .as_deref(),
+            Some("action_approval.resolved:aa1:pending")
+        );
+
+        let browser = browser_approval(BrowserApprovalStatus::Pending);
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::BrowserApprovalRequested {
+                    approval: browser.clone(),
+                },
+                11,
+            )
+            .as_deref(),
+            Some("browser_approval.waiting:bs1:ba1:pending")
+        );
+        let mut approved = browser;
+        approved.status = BrowserApprovalStatus::Approved;
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::BrowserApprovalResolved { approval: approved },
+                12,
+            )
+            .as_deref(),
+            Some("browser_approval.resolved:bs1:ba1:approved")
+        );
+
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::AuthRequired {
+                    thread_id: "t1".to_owned(),
+                    provider: "codex".to_owned(),
+                    message: "expired".to_owned(),
+                },
+                13,
+            )
+            .as_deref(),
+            Some("auth.required:t1:codex:13")
+        );
+
+        let mut turn = Turn {
+            turn_id: "u1".to_owned(),
+            thread_id: "t1".to_owned(),
+            status: TurnStatus::Completed,
+            ..Turn::default()
+        };
+        assert_eq!(
+            notification_hook_event_id(&ServerEvent::TurnCompleted { turn: turn.clone() }, 14,)
+                .as_deref(),
+            Some("turn.ended:t1:u1:completed")
+        );
+        assert_eq!(
+            notification_hook_event_id(&ServerEvent::TurnUpdated { turn: turn.clone() }, 15,)
+                .as_deref(),
+            Some("turn.ended:t1:u1:completed"),
+            "a terminal turn update shares the completion identity"
+        );
+        turn.status = TurnStatus::Running;
+        assert!(
+            notification_hook_event_id(&ServerEvent::TurnUpdated { turn }, 16).is_none(),
+            "non-terminal turn updates are not notifiable"
+        );
+        assert_eq!(
+            notification_hook_event_id(
+                &ServerEvent::TurnInterrupted {
+                    thread_id: "t1".to_owned(),
+                    turn_id: "u1".to_owned(),
+                },
+                17,
+            )
+            .as_deref(),
+            Some("turn.ended:t1:u1:interrupted")
+        );
+
+        let running = background_task("task-1", BackgroundTaskStatus::Running);
+        let first_progress = notification_hook_event_id(
+            &ServerEvent::BackgroundTaskUpdated {
+                task: running.clone(),
+            },
+            18,
+        );
+        let second_progress =
+            notification_hook_event_id(&ServerEvent::BackgroundTaskUpdated { task: running }, 19);
+        assert_eq!(
+            first_progress.as_deref(),
+            Some("background_task.started:task-1")
+        );
+        assert_eq!(
+            first_progress, second_progress,
+            "repeated running progress must keep one started identity"
+        );
+        let failed = background_task("task-1", BackgroundTaskStatus::Failed);
+        assert_eq!(
+            notification_hook_event_id(&ServerEvent::BackgroundTaskUpdated { task: failed }, 20)
+                .as_deref(),
+            Some("background_task.finished:task-1:failed")
+        );
+
+        let blocked = |seq| {
+            notification_hook_event_id(
+                &ServerEvent::CollabGuardrailBlocked {
+                    run_id: "run-1".to_owned(),
+                    reason: "policy".to_owned(),
+                    detail: "blocked write".to_owned(),
+                },
+                seq,
+            )
+        };
+        assert_eq!(
+            blocked(21).as_deref(),
+            Some("collab.guardrail_blocked:run-1:policy:21")
+        );
+        assert_eq!(blocked(21), blocked(21));
+        assert_ne!(blocked(21), blocked(22));
+
+        let streaming = [
+            ServerEvent::TextDelta {
+                thread_id: "t1".to_owned(),
+                turn_id: "u1".to_owned(),
+                delta_seq: 1,
+                text: "x".to_owned(),
+                segment_id: None,
+            },
+            ServerEvent::ToolProgress {
+                thread_id: "t1".to_owned(),
+                turn_id: "u1".to_owned(),
+                progress: ToolCallProgress::default(),
+            },
+            ServerEvent::TurnStarted {
+                turn: Turn::default(),
+            },
+            ServerEvent::ThreadCreated {
+                thread: Thread::default(),
+            },
+        ];
+        for event in streaming {
+            assert!(
+                notification_hook_event_id(&event, 30).is_none(),
+                "{event:?} must stay non-notifiable"
+            );
+        }
     }
 
     #[test]
