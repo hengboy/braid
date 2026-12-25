@@ -1683,7 +1683,7 @@ describe("composer project registration and No Project context", () => {
 
   it("uses the native picker on a local desktop host and cancels without creating a project", async () => {
     const user = userEvent.setup();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.pickDirectory.mockResolvedValueOnce(
       "/tmp/composer-native-project",
     );

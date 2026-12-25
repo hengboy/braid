@@ -43,7 +43,7 @@ function DownloadProgress({
 
 /**
  * Desktop-only update surface inside Settings -> About & Diagnostics. It reads
- * the optional Tauri updater bridge lazily and hides completely in browser
+ * the optional Electron updater bridge lazily and hides completely in browser
  * mode or when the running adapter has no update methods.
  */
 export function DesktopUpdateCard({

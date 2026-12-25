@@ -14,7 +14,7 @@ import type { DesktopEnvironment } from "../platform/types";
 import { makeHostDescriptor } from "./host-fixtures";
 
 const platformHarness = vi.hoisted(() => ({
-  mode: "web" as "tauri" | "web",
+  mode: "web" as "desktop" | "web",
   environment: {
     os: "macos",
     arch: "arm64",
@@ -137,12 +137,12 @@ function expectNoMacTitlebar(container: HTMLElement): void {
   const root = shellRoot(container);
   expect(root).not.toHaveAttribute("data-titlebar");
   const bar = hostActionBar(sidebarSync());
-  expect(bar).not.toHaveAttribute("data-tauri-drag-region");
+  expect(bar).not.toHaveAttribute("data-drag-region");
   expect(hasTrafficLightInset(bar)).toBe(false);
   expect(bar.querySelector("[data-brand-lockup]")).not.toBeNull();
   expect(bar.querySelector("[data-window-title]")).toBeNull();
   const workspace = screen.getByRole("region", { name: "Thread workspace" });
-  expect(workspace.querySelector("[data-tauri-drag-region]")).toBeNull();
+  expect(workspace.querySelector("[data-drag-region]")).toBeNull();
 }
 
 function sidebarSync(): HTMLElement {
@@ -199,7 +199,7 @@ describe("macOS titlebar row", () => {
   });
 
   it("AC-002/AC-003: macOS deep drag regions (sidebar/workspace draft+detail/collapsed strip); header hostless; controls clickable", async () => {
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     const client = createClient("macos");
     // seed a thread so we can assert thread-detail top bar
     client.store.setProjects(HOST_ID, [project()]);
@@ -231,7 +231,7 @@ describe("macOS titlebar row", () => {
     );
 
     const bar = hostActionBar(sidebarSync());
-    expect(bar).toHaveAttribute("data-tauri-drag-region", "deep");
+    expect(bar).toHaveAttribute("data-drag-region", "deep");
     expect(hasTrafficLightInset(bar)).toBe(true);
     // The first row keeps a static Braid logo + wordmark lockup at the leading
     // edge, drops the centered window title and keeps only the collapse
@@ -275,7 +275,7 @@ describe("macOS titlebar row", () => {
     for (const control of bar.querySelectorAll(
       "button,a,input,[role='button']",
     )) {
-      expect(control).not.toHaveAttribute("data-tauri-drag-region");
+      expect(control).not.toHaveAttribute("data-drag-region");
     }
     // History navigation is keyboard-only; the sidebar footer has no history
     // buttons, so neither the footer nor the header offers Back/Forward.
@@ -290,7 +290,7 @@ describe("macOS titlebar row", () => {
 
     // draft workspace top bar drag region
     const ws = screen.getByRole("region", { name: "Thread workspace" });
-    expect(ws.querySelector('[data-tauri-drag-region="deep"]')).not.toBeNull();
+    expect(ws.querySelector('[data-drag-region="deep"]')).not.toBeNull();
 
     // thread detail top bar drag region + controls clickable
     const threadBtn = within(sidebarSync()).getByRole("button", {
@@ -303,15 +303,13 @@ describe("macOS titlebar row", () => {
         within(workspace).getByRole("heading", { name: "T1" }),
       ).toBeInTheDocument(),
     );
-    const detailBars = workspace.querySelectorAll(
-      '[data-tauri-drag-region="deep"]',
-    );
+    const detailBars = workspace.querySelectorAll('[data-drag-region="deep"]');
     expect(detailBars.length).toBeGreaterThan(0);
     // interactive controls in thread detail top bar remain clickable (no drag attr)
     for (const control of workspace.querySelectorAll(
       "button,a,input,[role='button']",
     )) {
-      expect(control).not.toHaveAttribute("data-tauri-drag-region");
+      expect(control).not.toHaveAttribute("data-drag-region");
     }
     screen.getByRole("button", { name: "Session context" }).click(); // handler wired
     const rename = screen.getByRole("button", { name: /rename thread/i });
@@ -330,7 +328,7 @@ describe("macOS titlebar row", () => {
       v2.container.querySelector("[data-collapsed-strip]");
     // collapsed strip must carry deep drag region
     const allDeep = Array.from(
-      v2.container.querySelectorAll('[data-tauri-drag-region="deep"]'),
+      v2.container.querySelectorAll('[data-drag-region="deep"]'),
     );
     expect(allDeep.length).toBeGreaterThan(0);
     // and no interactive control inside it carries drag region
@@ -344,12 +342,12 @@ describe("macOS titlebar row", () => {
     for (const control of (strip as Element).querySelectorAll(
       "button,a,input,[role='button']",
     )) {
-      expect(control).not.toHaveAttribute("data-tauri-drag-region");
+      expect(control).not.toHaveAttribute("data-drag-region");
     }
   });
 
   it("AC-002: the shell's reported `macos` OS value enables the window drag regions", async () => {
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.environment = {
       os: "macos",
       arch: "arm64",
@@ -365,17 +363,15 @@ describe("macOS titlebar row", () => {
     );
 
     expect(hostActionBar(sidebarSync())).toHaveAttribute(
-      "data-tauri-drag-region",
+      "data-drag-region",
       "deep",
     );
     const workspace = screen.getByRole("region", { name: "Thread workspace" });
-    expect(
-      workspace.querySelector('[data-tauri-drag-region="deep"]'),
-    ).not.toBeNull();
+    expect(workspace.querySelector('[data-drag-region="deep"]')).not.toBeNull();
   });
 
-  it("AC-020: non-macOS Tauri keeps native chrome", async () => {
-    platformHarness.mode = "tauri";
+  it("AC-020: non-macOS desktop keeps native chrome", async () => {
+    platformHarness.mode = "desktop";
     platformHarness.environment = {
       os: "linux",
       arch: "x86_64",
@@ -396,7 +392,7 @@ describe("macOS titlebar row", () => {
   });
 
   it("AC-019: a rejected environment read leaves no titlebar state", async () => {
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.rejectEnvironment = true;
     const view = renderApp(createClient("macos"));
     await sidebar();
@@ -408,7 +404,7 @@ describe("macOS titlebar row", () => {
   });
 
   it("AC-019: a missing environment method leaves no titlebar state", async () => {
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.missingEnvironment = true;
     const view = renderApp(createClient("macos"));
     await sidebar();

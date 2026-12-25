@@ -241,6 +241,16 @@ struct Rig {
     thread_id: String,
 }
 
+struct ToolTaskTerminal<'a> {
+    turn_id: &'a str,
+    tool_call_id: &'a str,
+    command: &'a str,
+    tool_status: ToolCallStatus,
+    output: &'a str,
+    exit_code: Option<i32>,
+    expected: BackgroundTaskStatus,
+}
+
 impl Rig {
     async fn new() -> Self {
         Self::new_with_runtime_config(RuntimeConfig::default()).await
@@ -415,44 +425,37 @@ impl Rig {
         .await
     }
 
-    async fn emit_tool_task_terminal(
-        &self,
-        turn_id: &str,
-        tool_call_id: &str,
-        command: &str,
-        tool_status: ToolCallStatus,
-        output: &str,
-        exit_code: Option<i32>,
-        expected: BackgroundTaskStatus,
-    ) {
+    async fn emit_tool_task_terminal(&self, case: ToolTaskTerminal<'_>) {
         self.emit_event(
-            turn_id,
+            case.turn_id,
             NormalizedAgentEvent::ToolStarted {
-                tool_call_id: tool_call_id.to_owned(),
+                tool_call_id: case.tool_call_id.to_owned(),
                 name: "Bash".to_owned(),
-                input: serde_json::json!({ "command": command }),
+                input: serde_json::json!({ "command": case.command }),
             },
         )
         .await;
         assert!(
-            self.wait_task_status(tool_call_id, BackgroundTaskStatus::Running)
+            self.wait_task_status(case.tool_call_id, BackgroundTaskStatus::Running)
                 .await,
             "background tool task should be projected as running"
         );
         self.emit_event(
-            turn_id,
+            case.turn_id,
             NormalizedAgentEvent::ToolCompleted {
-                tool_call_id: tool_call_id.to_owned(),
-                status: tool_status,
-                output_preview: Some(output.to_owned()),
-                exit_code,
+                tool_call_id: case.tool_call_id.to_owned(),
+                status: case.tool_status,
+                output_preview: Some(case.output.to_owned()),
+                exit_code: case.exit_code,
                 metadata: None,
             },
         )
         .await;
         assert!(
-            self.wait_task_status(tool_call_id, expected).await,
-            "background tool task should reach {expected:?}"
+            self.wait_task_status(case.tool_call_id, case.expected)
+                .await,
+            "background tool task should reach {:?}",
+            case.expected
         );
     }
 
@@ -778,17 +781,18 @@ async fn notify_only_service_task_blocks_a_provider_wake_turn() {
         1,
         "a notify-only task must not create a wake turn"
     );
-    let state = rig.state.lock().unwrap();
-    assert_eq!(state.started, vec![first_turn.clone()]);
-    assert!(state.attached.is_empty());
-    assert!(
-        state
-            .cancelled_wakes
-            .iter()
-            .any(|key| key == "session-1:first:1"),
-        "an unarmed provider wake must be cancelled"
-    );
-    drop(state);
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(state.started, vec![first_turn.clone()]);
+        assert!(state.attached.is_empty());
+        assert!(
+            state
+                .cancelled_wakes
+                .iter()
+                .any(|key| key == "session-1:first:1"),
+            "an unarmed provider wake must be cancelled"
+        );
+    }
     rig.shutdown().await;
 }
 
@@ -913,10 +917,11 @@ async fn armed_failed_provider_job_task_allows_provider_wake_attach() {
     let turns = rig.turns().await;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].origin, Some(TurnOrigin::BackgroundWake));
-    let state = rig.state.lock().unwrap();
-    assert_eq!(state.attached.len(), 1);
-    assert_eq!(state.attached[0].0, "session-1:failed:1");
-    drop(state);
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(state.attached.len(), 1);
+        assert_eq!(state.attached[0].0, "session-1:failed:1");
+    }
     rig.shutdown().await;
 }
 
@@ -1096,10 +1101,11 @@ async fn notify_only_service_failure_does_not_create_a_directed_wake_turn() {
         1,
         "notify_only service failure must not create a wake turn"
     );
-    let state = rig.state.lock().unwrap();
-    assert_eq!(state.started, vec![first_turn]);
-    assert!(state.attached.is_empty());
-    drop(state);
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(state.started, vec![first_turn]);
+        assert!(state.attached.is_empty());
+    }
     rig.shutdown().await;
 }
 
@@ -1389,13 +1395,14 @@ async fn armed_service_tool_task_provider_update_preserves_marker_and_wakes() {
         turns[1].user_message.text,
         "Background task finished: Service · dev\nStatus: failed\nport in use"
     );
-    let state = rig.state.lock().unwrap();
-    assert!(
-        state.calls.iter().all(|(kind, _)| *kind == "start"),
-        "directed wake must dispatch through start_turn: {:?}",
-        state.calls
-    );
-    drop(state);
+    {
+        let state = rig.state.lock().unwrap();
+        assert!(
+            state.calls.iter().all(|(kind, _)| *kind == "start"),
+            "directed wake must dispatch through start_turn: {:?}",
+            state.calls
+        );
+    }
     rig.shutdown().await;
 }
 
@@ -1696,15 +1703,15 @@ async fn directed_wake_queues_behind_user_turn_and_runs_after_it() {
     let first_turn = rig.start_held_turn("first").await;
     rig.arm_notify_hook(&first_turn).await;
     let user_turn = rig.submit("user", DispatchMode::QueueAfterActive).await;
-    rig.emit_tool_task_terminal(
-        &first_turn,
-        "call-queue",
-        "pnpm dev",
-        ToolCallStatus::Failed,
-        "port in use",
-        Some(1),
-        BackgroundTaskStatus::Failed,
-    )
+    rig.emit_tool_task_terminal(ToolTaskTerminal {
+        turn_id: &first_turn,
+        tool_call_id: "call-queue",
+        command: "pnpm dev",
+        tool_status: ToolCallStatus::Failed,
+        output: "port in use",
+        exit_code: Some(1),
+        expected: BackgroundTaskStatus::Failed,
+    })
     .await;
     assert!(
         wait_until(|| async {
@@ -2069,11 +2076,12 @@ async fn wake_requested_accepts_any_armed_terminal_provider_job_task() {
     let turns = rig.turns().await;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].origin, Some(TurnOrigin::BackgroundWake));
-    let state = rig.state.lock().unwrap();
-    assert_eq!(state.attached.len(), 1);
-    assert_eq!(state.attached[0].0, "session-1:any:1");
-    assert!(state.cancelled_wakes.is_empty());
-    drop(state);
+    {
+        let state = rig.state.lock().unwrap();
+        assert_eq!(state.attached.len(), 1);
+        assert_eq!(state.attached[0].0, "session-1:any:1");
+        assert!(state.cancelled_wakes.is_empty());
+    }
     rig.shutdown().await;
 }
 

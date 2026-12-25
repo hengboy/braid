@@ -100,7 +100,7 @@ function installGlobalRecoveryHandlers(platform: Platform): void {
   window.addEventListener("unhandledrejection", (event) => {
     reportWorkbenchError(platform, "window.unhandledrejection", event.reason);
   });
-  if (platform.mode === "tauri") {
+  if (platform.mode === "desktop") {
     window.addEventListener("keydown", (event) => {
       if (
         (event.metaKey || event.ctrlKey) &&
@@ -240,7 +240,7 @@ async function bootstrap(): Promise<void> {
   const store = createBraidStore();
 
   const manager = new HostManager({
-    platformMode: platform.mode === "tauri" ? "desktop" : "web",
+    platformMode: platform.mode === "desktop" ? "desktop" : "web",
     local: {
       hostId: localHostId,
       httpUrl: endpoint.base_url,
@@ -506,6 +506,11 @@ async function bootstrap(): Promise<void> {
     pendingApprovals: pendingForHost(connection.hostId),
     enabled: connection.summary?.enabled ?? true,
     baseUrl: connection.summary?.base_url,
+    credentialError:
+      manager
+        .registeredRemoteHosts?.()
+        .find((registered) => registered.hostId === connection.hostId)
+        ?.credentialError ?? null,
   });
 
   const adapter: AppHostManager = {

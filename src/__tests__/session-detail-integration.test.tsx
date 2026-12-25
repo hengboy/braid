@@ -42,8 +42,8 @@ import { makeHostDescriptor } from "./host-fixtures";
  * isolation and no second harness is introduced.
  */
 const platformHarness = vi.hoisted(() => ({
-  /** Switched to `tauri` only by the external-open case, restored afterwards. */
-  mode: "web" as "tauri" | "web",
+  /** Switched to `desktop` only by the external-open case, restored afterwards. */
+  mode: "web" as "desktop" | "web",
   pickDirectory: vi.fn(async (): Promise<string | null> => null),
   openInExternalEditor: vi.fn(async (): Promise<void> => undefined),
 }));
@@ -871,7 +871,7 @@ describe("session detail integration", () => {
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedThread(client, turns, [], []);
     platformHarness.openInExternalEditor.mockClear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
 
     try {
       renderApp(client);
@@ -924,7 +924,7 @@ describe("session detail integration", () => {
     const openFilePreview = vi.fn(async () => preview);
     Object.assign(client.http, { openFilePreview });
     platformHarness.openInExternalEditor.mockClear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
 
     try {
       renderApp(client);

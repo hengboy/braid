@@ -19,11 +19,8 @@ export type {
 } from "./types";
 
 function detectPlatformMode(): PlatformMode {
-  if (
-    typeof window !== "undefined" &&
-    "__TAURI_INTERNALS__" in (window as object)
-  ) {
-    return "tauri";
+  if (typeof window !== "undefined" && "braidDesktop" in (window as object)) {
+    return "desktop";
   }
   return "web";
 }
@@ -34,15 +31,15 @@ export const platformMode: PlatformMode = detectPlatformMode();
 let cached: Promise<Platform> | null = null;
 
 /**
- * Resolves the platform adapter once. The Tauri adapter is imported lazily so
- * a same-origin browser bundle never loads the desktop IPC surface.
+ * Resolves the platform adapter once. The Electron adapter is imported lazily
+ * so a same-origin browser bundle never loads the desktop IPC surface.
  */
 export function getPlatform(): Promise<Platform> {
   if (!cached) {
     cached =
-      platformMode === "tauri"
-        ? import("./tauri-adapter").then((module) =>
-            module.createTauriAdapter(),
+      platformMode === "desktop"
+        ? import("./electron-adapter").then((module) =>
+            module.createElectronAdapter(),
           )
         : Promise.resolve(createWebAdapter());
   }

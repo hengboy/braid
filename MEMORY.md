@@ -8,8 +8,9 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | Detail | Read when |
 | --- | --- |
 | `docs/runtime-invariants.md` | changing turn execution, persistence, providers, subagents, session hooks or the wire projection |
-| `docs/host-entry-points.md` | changing `braid serve`, the Tauri shell, desktop IPC, logging, the tray or quit handling |
+| `docs/host-entry-points.md` | changing `braid serve`, the Electron shell or `braid-desktop-host` sidecar, desktop IPC, logging, the tray or quit handling |
 | `docs/workbench-contracts.md` | changing the composer, timeline, sidebar, command palette, review panel, hosts or settings |
+| `docs/desktop-release-runbook.md` | packaging, signing, release feeds, self-update, rollback or migration from the bridge release |
 | `checks/README.md` | adding, editing or debugging a verification check |
 | `.ai-workflow/notes/implemented/` | needing the rationale or the rejected alternatives behind a decision |
 
@@ -25,15 +26,15 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | L3d browser | `crates/braid-browser` | isolated browser spaces and sessions, managed Chromium engine over CDP, structured snapshots and refs, fencing-token leases, permissive URL-policy compatibility evaluator, upload/download sandbox, action audit and the shared browser service facade |
 | L4 server | `crates/braid-server` | shared host assembly (`assembly.rs`) used by both entry points, `axum` router, `/ws/rpc`, `/ws/pty/{session_id}`, the `/api` read and write surface (diff, workspace files, search, threads, usage, pull requests and issues, hosts, projects, diagnostics, static hosting), strict Origin/CORS and dual WebSocket authentication, cookie CSRF and pairing enforcement |
 | L5 entry | `crates/braid-cli` | headless `serve`, `pair`, `auth` and `tools` commands, compiled-in web client, daily rotating redacted logs |
-| L5b desktop shell | `src-tauri` | Tauri 2 window with a macOS overlay title bar, embedded host process, native IPC, OS keyring credentials, peer-host administration, aggregated pending-approval count on the tray badge and Dock tile, tray status menu and approval popover, native desktop notifications with persisted banner, sound and quiet-while-focused preferences, confirm-once active-turn and live-terminal quit guard with Cmd+Q confirmation, signed updater and process-relaunch plugins, daily rotating redacted logs, login-shell `PATH` resolution, strict production content policy, allowlisted shell-free editor launch and file-manager reveal |
+| L5b desktop shell | `desktop/` and `desktop-host/` | Electron 45.8.2 main process with a macOS hidden title bar, sandboxed CommonJS preload and React renderer at `app://braid`, window, tray status menu, approval popover and update state machine, strict CSP and sender-validated IPC; `braid-desktop-host` Rust sidecar with an NDJSON stdio control channel, embedded host, OS keyring credentials, peer-host administration, single-writer notification planning/dedupe/preferences, native helper launches, daily rotating redacted logs, login-shell `PATH` resolution and migration import |
 | S1 optional sidecar | `sidecars/sdk-bridge` | Bun/TypeScript bridge over the Claude Agent SDK; built and installed only when the operator enables `claude_sdk` |
 | F1 bindings | `packages/protocol-ts` | generated TypeScript declarations |
 | F2 client runtime | `packages/client-runtime` | per-host state store with live thread, workspace, attachment, checkpoint and subagent projections, multi-host connection pool retaining disabled and credential-failed peers and tracking cross-host blockers, JSON-RPC, HTTP and PTY clients whose prototype methods are bound at construction so a stored reference stays callable, query keys |
-| F3 platform | `src/platform` | environment boundary: same-origin web adapter, Tauri adapter, endpoint and window contracts |
+| F3 platform | `src/platform` | `desktop` and `web` mode boundary: same-origin web adapter, Electron adapter over `window.braidDesktop`, endpoint and window contracts |
 | F4 workbench | `src/` | React app and feature views: composer, timeline, subagent pane, sidebar, review panel, command palette, hosts and settings, tool pages, tray menu and approval reminder models, and on-demand Shiki diff highlighting; contracts in `docs/workbench-contracts.md` |
 ## Dependency boundaries
 
-`bash scripts/verify-arch-boundaries.sh --strict-final` is the authority. It holds that `braid-protocol` declares no `braid-*` dependency and every other crate depends only on lower layers; that `braid-core` reaches Git, terminal and pull-request code only through the port traits in `crates/braid-core/src/ports.rs`; that `crates/*` never pulls Tauri; that `packages/client-runtime` stays React- and Tauri-free and never persists a host token in browser storage; that `@tauri-apps/*` is imported only by `src/platform/tauri-adapter.ts`; that feature imports cross only through `../<feature>` or `../<feature>/index`; and that no `ai`, `@ai-sdk/*` or `@vercel/ai` dependency exists. It also holds the runtime split: no headless host needs Node, Bun or `dist/` at runtime, because `braid-cli/build.rs` compiles the workbench into the binary and only the optional `sidecars/sdk-bridge` child runs on a JavaScript runtime.
+`bash scripts/verify-arch-boundaries.sh --strict-final` is the authority. It holds that `braid-protocol` declares no `braid-*` dependency and every other crate depends only on lower layers; that `desktop-host` depends only on the shared host crates and no workspace crate or manifest declares a Tauri dependency (the legacy `src-tauri` shell is deleted); that `braid-core` reaches Git, terminal and pull-request code only through the port traits in `crates/braid-core/src/ports.rs`; that `packages/client-runtime` stays React-, Electron- and Tauri-free and never persists a host token in browser storage; that `src/` imports neither `electron` nor `@tauri-apps/*`, with `src/platform/electron-adapter.ts` the only adapter over `window.braidDesktop`; that feature imports cross only through `../<feature>` or `../<feature>/index`; and that no `ai`, `@ai-sdk/*` or `@vercel/ai` dependency exists. It also holds the runtime split: no headless host needs Node, Bun or `dist/` at runtime, because `braid-cli/build.rs` compiles the workbench into the binary and only the optional `sidecars/sdk-bridge` child runs on a JavaScript runtime.
 
 ## Protocol discipline
 
@@ -54,7 +55,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 ## Host entry points
 
-`crates/braid-cli` and `src-tauri` both assemble host state through `braid_server::assembly`, so neither reimplements persistence, scheduling or the wire protocol; the desktop shell adds the OS keyring, native IPC, tray, quit guard and its own content policy, and both write redacted rotating logs under `~/.braid/logs/`. Detail: `docs/host-entry-points.md`.
+`crates/braid-cli` and `desktop-host` (`braid-desktop-host` sidecar) both assemble host state through `braid_server::assembly`, so neither reimplements persistence, scheduling or the wire protocol; Electron main in `desktop/` owns the window, tray, menu, popover, updater, host relay proxy and sender-validated IPC around the sidecar's NDJSON stdin/stdout pipe, the sandboxed preload exposes `window.braidDesktop`, and both write redacted rotating logs under `~/.braid/logs/`. Detail: `docs/host-entry-points.md`; packaging, signing, release feeds and migration: `docs/desktop-release-runbook.md`.
 
 ## Workbench
 
@@ -71,11 +72,15 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | Workspace and checkpoint tests | `cargo test -p braid-git --test worktree_and_checkpoint_tests --test diff_and_watcher_tests --test pr_sync_tests` |
 | Terminal session tests | `cargo test -p braid-pty --test pty_session_and_backpressure_tests` |
 | Federation and handoff tests | `cargo test -p braid-core --test host_registry_and_handoff_tests` |
-| Desktop shell tests | `cargo test --manifest-path src-tauri/Cargo.toml` |
+| Desktop sidecar tests | `cargo test --manifest-path desktop-host/Cargo.toml` |
+| Desktop shell build | `pnpm --dir desktop build` (root `pnpm build` builds the Vite renderer and the Electron main process) |
+| Electron main unit tests | `pnpm --dir desktop test` |
+| Electron E2E | `pnpm test:e2e:electron` (flags `--suite` choosing `core`, `proxy`, `native` or `upgrade`, `--build`, `--keep-env`, `--report-dir`) |
+| Desktop packaging | `pnpm --dir desktop pack:mac` or `pnpm --dir desktop pack:win` |
 | Protocol drift | `bash scripts/verify-protocol-ts.sh` |
 | Layering | `bash scripts/verify-arch-boundaries.sh --strict-final` |
 | Frontend install | `pnpm install --frozen-lockfile` |
-| Frontend scripts | `package.json` holds `test`, `build`, `typecheck`, `lint`, `test:e2e`, `verify`, `verify:fast`, `verify:diff` and `hooks:install`; `pnpm --filter @braid/client-runtime test` runs the client-runtime suite |
+| Frontend scripts | `package.json` holds `test`, `build`, `typecheck`, `lint`, `test:e2e`, `test:e2e:electron`, `desktop:build`, `desktop:test`, `verify`, `verify:fast`, `verify:diff` and `hooks:install`; `pnpm --filter @braid/client-runtime test` runs the client-runtime suite |
 | Tool administration | `braid tools list`, `braid tools install <id> --manifest <url|path>`, `braid tools install <id> --file <path> --sha256 <hex>`, `braid tools remove <id>` |
 | Session hooks | `braid hooks list`, `braid hooks test approval.waiting`, `braid hooks log --limit 20` |
 | Optional SDK bridge | `pnpm --filter @braid/sdk-bridge typecheck`, `test` and `build` (Bun) |
@@ -88,6 +93,8 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | Live CLI acceptance (headless) | `BRAID_LIVE_CLI_SMOKE=1 cargo test -p braid-cli --test e2e_live_cli_smoke -- --ignored --nocapture` |
 
 `pnpm test:e2e` forwards to `scripts/e2e/runner.js` (with `scripts/verify-browser-e2e.js` as the thin compatibility entry). Each run creates an isolated sandbox under the OS temp directory with its own HOME, a real `e2e-repo` Git project with a local bare origin and GitHub-shaped remote, an `e2e-plain` non-Git control, a staged embedded binary without `dist/`, and deterministic fake codex/claude/gh shims driven by JSON provider state (`--live` or `BRAID_E2E_LIVE=1` switches to the operator's authenticated CLIs). The primary host starts with `BRAID_AUTH_TOKEN` and `BRAID_BROWSER_LOOPBACK_CDP=1`; the runner creates an `E2E Playwright` headless browser space/session through the host API and attaches Playwright over `chromium.connectOverCDP` to the host-managed Chromium's loopback `DevToolsActivePort`, never launching a separate browser process (an explicit `--chrome`/`BRAID_CHROME_PATH` feeds host browser discovery). Fourteen fixed suites `S01`-`S14` under `scripts/e2e/suites/` cover bootstrap/auth, projects, composer, timeline, queue, approvals, session detail, review/files (including built-in HTML/SVG previews), checkpoints/worktrees, thread lifecycle, palette/settings, tools (including built-in forge links), mobile/multi-host desktop bridge and the standalone browser workbench; flags include `--suite`, `--report-dir`, `--self-contained`, `--fail-fast`, `--keep-env`, `--keep-on-fail`, `--headed`, `--build`. Reports land in `target/e2e-report/<run-id>/` and `target/e2e-report/latest/` with `report.json` (`braid-e2e-report.v1`), an offline three-view App Shell `index.html`, `screenshots/` and `logs/` (under the gitignored and Biome-excluded `target/` directory; custom `--report-dir e2e-report/...` paths also stay gitignored). `scripts/check-e2e-coverage.js` enforces the feature mapping and suite/case/step floors. CI runs the single `pnpm verify` gate on push, pull request and merge queue; the browser E2E gate stays a local managed-Chromium check.
+
+`pnpm test:e2e:electron` forwards to `desktop/e2e/runner.mjs`, which launches the real Electron shell and `braid-desktop-host` sidecar through Playwright Electron in isolated HOME sandboxes across the `core`, `proxy`, `native` and `upgrade` suites (`--build` rebuilds the renderer, Electron main and sidecar first); machine-readable reports land under `target/electron-e2e-report/`. `scripts/e2e/env.js` treats `desktop-host` sources as a freshness input for the embedded binary.
 
 ## Verification
 
@@ -102,7 +109,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 - Rust 2024 edition, MSRV 1.91, workspace dependencies declared once in the root `Cargo.toml`; a new third-party crate is added there and enabled with `workspace = true`.
 - TypeScript is strict ESM managed by pnpm with `packageManager: pnpm@12.23.0` and one workspace catalog in `pnpm-workspace.yaml`; every frontend dependency references `catalog:`, and formatting and linting go through Biome.
-- Runtime state stays outside Git under `~/.braid` (database, `blobs/`, `worktrees/`, `tools/`, `trusted_actions.json`, `provider_catalog.json`, optional `config.toml`, redacted `logs/`); only `.ai-workflow/plans/` is ignored workflow state.
+- Runtime state stays outside Git under `~/.braid` (database, `blobs/`, `worktrees/`, `tools/`, `trusted_actions.json`, `provider_catalog.json`, optional `config.toml`, redacted `logs/`, desktop `desktop-preferences.json`, Chromium `electron/`, `downloads/` and the one-time `desktop-ui-state.json` migration files); only `.ai-workflow/plans/` is ignored workflow state.
 - Documentation standards live in `.ai-workflow/AGENTS.md`; decision rationale lives in `.ai-workflow/notes/` and must stay consistent with this file.
 - Every commit message is written in Chinese, including merge commits. The Conventional Commits `type(scope):` prefix stays English while the summary and any body are Chinese, and a merge commit uses a Chinese subject instead of Git's default `Merge branch ...` message. Code identifiers and proper nouns keep their original form.
 
@@ -117,7 +124,7 @@ A recurring mistake is closed in escalation order: make the invalid state unrepr
 | A commit subject is Chinese and keeps the English Conventional Commits prefix. | `.githooks/commit-msg` and the fast `commit-message` check, which validates the CI push, pull request or merge-group range. |
 | A note is a complete English/Chinese/`.i18n.yaml` triplet whose recorded git blob hashes match both bodies after an edit. | The fast `notes-pairing` check; `ai-workflow notes pairing --write` re-records the pair. |
 | The current test floors exist only in `checks/test-manifest.json`; prose does not repeat the counts. | `test-inventory` and `test-inventory-fast`; `check-test-inventory.js` compares live and static counts against the manifest. |
-| Every native `invoke` name resolves to a `#[tauri::command]` and appears in `tauri::generate_handler!`. | The fast `tauri-command-registry` rule with `max_blind_spots: 0`. |
+| Every native Electron IPC invoke/sendSync channel resolves to a handler and every bridge method resolves between the preload whitelist and adapter/bootstrap, with no orphan handler, raw `ipcRenderer` exposure or renderer Electron import. | The fast `electron-ipc-contract` rule with `max_blind_spots: 0`. |
 | Every lint suppression, ignored or skipped test and Biome exclusion has a non-expired budget. | The fast `suppressions` rule against `checks/suppressions.json`. |
 | A client method keeps working when a caller stores it or passes it as a callback. | `bindInstanceMethods` in `packages/client-runtime/src/bind-methods.ts`, asserted by the client-runtime regression test that enumerates every prototype method of `HttpClient`, `RpcClient` and `PtyClient`. |
 | A non-modal surface dismisses on Escape through one shared layer, never its own global listener. | The fast `escape-dismissal` rule; `src/__tests__/escape-layer.test.tsx` proves one Escape dismisses only the topmost layer. |
@@ -126,4 +133,4 @@ A recurring mistake is closed in escalation order: make the invalid state unrepr
 | Required checks cannot be deleted, demoted or swapped for no-ops. | `checks/required.json` through `scripts/check-registry.js`. |
 | Durable documents keep naming the verification entry points and link only existing `docs/` detail files. | The fast `check-docs` command. |
 | Generated TypeScript bindings match the Rust protocol crate. | The full `protocol-drift` check. |
-| A provider catalog that is not authoritative (neutral placeholder, failed listing or empty provider list) never replaces a remembered composer posture or a remembered authoritative host catalog for an installed provider, and a repaired catalog reaches connected clients from both host entry points without reopening the picker. | `src/__tests__/composer-defaults.test.ts`, the placeholder-catalog and preservation tests in `crates/braid-adapters/src/registry.rs`, the desktop `providers_updated` broadcast test in `src-tauri/tests/ipc_and_embedded_host_tests.rs`, and the `providers_updated` client-runtime regression test. |
+| A provider catalog that is not authoritative (neutral placeholder, failed listing or empty provider list) never replaces a remembered composer posture or a remembered authoritative host catalog for an installed provider, and a repaired catalog reaches connected clients from both host entry points without reopening the picker. | `src/__tests__/composer-defaults.test.ts`, the placeholder-catalog and preservation tests in `crates/braid-adapters/src/registry.rs`, the desktop `providers_updated` broadcast test in `desktop-host/tests/ipc_and_embedded_host_tests.rs`, and the `providers_updated` client-runtime regression test. |

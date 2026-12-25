@@ -27,7 +27,7 @@ function validManifest() {
     ],
     fixtures: {
       "arch-boundaries": { min_cases: 2 },
-      "tauri-command-registry": { min_cases: 9 },
+      "electron-ipc-contract": { min_cases: 9 },
       suppressions: { min_cases: 2 },
       "protocol-drift": { min_cases: 2 },
     },
@@ -52,7 +52,7 @@ function validObserved() {
     ],
     fixtures: {
       "arch-boundaries": 2,
-      "tauri-command-registry": 9,
+      "electron-ipc-contract": 9,
       suppressions: 6,
       "protocol-drift": 2,
     },
@@ -183,7 +183,7 @@ test("Vitest total drops and numPendingTests > 0 fail", () => {
 
 test("reduced fixture cases and reduced incidents fail", () => {
   const observed = validObserved();
-  observed.fixtures["tauri-command-registry"] = 8;
+  observed.fixtures["electron-ipc-contract"] = 8;
   delete observed.fixtures["protocol-drift"];
   observed.incidents = 0;
   const result = evaluateInventory(validManifest(), observed);
@@ -191,7 +191,7 @@ test("reduced fixture cases and reduced incidents fail", () => {
   assert.ok(
     result.errors.some(
       (error) =>
-        error.section === "fixtures.tauri-command-registry" &&
+        error.section === "fixtures.electron-ipc-contract" &&
         error.code === "insufficient-fixture-cases",
     ),
   );

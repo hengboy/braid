@@ -2459,7 +2459,7 @@ describe("subagent rows and child view", () => {
   });
 
   it("AC-033 a child approval stays out of the parent path and resolves inside its subagent tab", async () => {
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());

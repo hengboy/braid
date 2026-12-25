@@ -1,8 +1,8 @@
 name: release
 
 # Desktop release packaging and publishing:
-# - pushing a `v*` tag publishes an official GitHub Release (`latest.json`
-#   feeds the in-app updater);
+# - pushing a `v*` tag publishes an official GitHub Release (latest*.yml
+#   feeds the Electron in-app updater);
 # - the daily schedule publishes a prerelease nightly build that clients never
 #   see through `releases/latest`;
 # - manual dispatch runs the same prerelease packaging path for verification.
@@ -42,10 +42,11 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ] && [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/v}" ]; then
             tag="${GITHUB_REF_NAME}"
             version="${tag#v}"
-            conf_version="$(node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version")"
+            desktop_version="$(node -p "JSON.parse(require('fs').readFileSync('desktop/package.json','utf8')).version")"
+            root_version="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
             cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-            if [ "$version" != "$conf_version" ] || [ "$version" != "$cargo_version" ]; then
-              echo "::error::Tag $tag (version $version) does not match tauri.conf.json ($conf_version) and Cargo.toml ($cargo_version)."
+            if [ "$version" != "$desktop_version" ] || [ "$version" != "$root_version" ] || [ "$version" != "$cargo_version" ]; then
+              echo "::error::Tag $tag (version $version) does not match desktop/package.json ($desktop_version), package.json ($root_version) and Cargo.toml ($cargo_version)."
               exit 1
             fi
             prerelease=false
@@ -89,21 +90,16 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      # tauri-action merges each platform into one latest.json on the release;
-      # serialize the matrix so two runners cannot overwrite each other's entry.
+      # Keep platform uploads serial and upload latest*.yml after all artifacts.
       max-parallel: 1
       matrix:
         include:
-          # Pin explicit runner images; macos-latest stayed queued while macos-15 started promptly.
           - platform: macos-15
             target: aarch64-apple-darwin
             description: macOS Apple Silicon
-            bundles: ""
           - platform: windows-2022
             target: x86_64-pc-windows-msvc
             description: Windows x64
-            # NSIS is the updater-capable Windows installer format.
-            bundles: nsis
     runs-on: ${{ matrix.platform }}
     name: Build (${{ matrix.description }})
     timeout-minutes: 90
@@ -112,7 +108,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # No `version` here: pnpm 12 comes from `packageManager` in package.json.
       - name: Install pnpm
         uses: pnpm/action-setup@v6
 
@@ -139,8 +134,11 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           # Fail before any build or upload when signing material is absent,
           # so a missing secret can never quietly produce an unsigned release.
@@ -157,9 +155,10 @@ jobs:
               exit 1
             fi
           }
-          check_missing TAURI_SIGNING_PRIVATE_KEY
           if [ "${{ matrix.platform }}" = "macos-15" ]; then
-            check_missing APPLE_CERTIFICATE APPLE_SIGNING_IDENTITY
+            check_missing APPLE_CERTIFICATE APPLE_SIGNING_IDENTITY APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          else
+            check_missing WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD
           fi
           echo "All required signing secrets are present."
 
@@ -171,10 +170,6 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          # Import the self-signed certificate into a per-run keychain and make
-          # it usable by codesign. Tauri's own certificate import is not used:
-          # it only recognises Apple-prefixed certificate names, which a
-          # self-signed certificate is not.
           KEYCHAIN_PATH="$RUNNER_TEMP/braid-signing.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
           CERT_PATH="$RUNNER_TEMP/braid-signing.p12"
@@ -196,52 +191,93 @@ jobs:
           rm -f "$CERT_PATH"
           echo "Imported signing identity '$APPLE_SIGNING_IDENTITY' for codesign."
 
-      - name: Build the web client
+      - name: Import Windows signing certificate
+        if: matrix.platform == 'windows-2022'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP "braid-signing.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          Import-PfxCertificate -FilePath $certPath -CertStoreLocation Cert:\CurrentUser\My -Password $password | Out-Null
+          Remove-Item $certPath -Force
+          # electron-builder discovers the code-signing certificate from the
+          # Windows certificate store; make the thumbprint explicit for signing.
+          $thumbprint = (Get-ChildItem Cert:\CurrentUser\My | Sort-Object NotAfter -Descending | Select-Object -First 1).Thumbprint
+          "CSC_KEY_PASSWORD=$env:WINDOWS_CERTIFICATE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIN_CSC_LINK=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WINDOWS_SIGN_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build renderer, Electron main and sidecar
         run: pnpm build
 
-      - name: Resolve tauri build args
-        id: tauri_build_args
+      - name: Package macOS artifacts
+        if: matrix.platform == 'macos-15'
         shell: bash
-        run: |
-          set -euo pipefail
-          args="--target ${{ matrix.target }}"
-          if [ -n "${{ matrix.bundles }}" ]; then
-            args="$args --bundles ${{ matrix.bundles }}"
-          fi
-          echo "args=$args" >> "$GITHUB_OUTPUT"
-
-      - uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        with:
-          tagName: ${{ needs.prepare.outputs.tag }}
-          releaseName: ${{ needs.prepare.outputs.release_name }}
-          releaseBody: ${{ needs.prepare.outputs.release_body }}
-          releaseDraft: false
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          # Tauri v2 updates use the NSIS bundle on Windows.
-          updaterJsonPreferNsis: true
-          args: ${{ steps.tauri_build_args.outputs.args }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "true"
+          CSC_NAME: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm --dir desktop exec electron-builder --mac --arm64 --publish never
+
+      - name: Package Windows artifacts
+        if: matrix.platform == 'windows-2022'
+        shell: pwsh
+        env:
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm --dir desktop exec electron-builder --win nsis --x64 --publish never
 
       - name: Verify signed macOS release artifact
         if: matrix.platform == 'macos-15'
         shell: bash
         run: |
-          # Tripwire: reject an unsigned or ad-hoc artifact before it is trusted.
-          bundle_dir="target/${{ matrix.target }}/release/bundle/macos"
-          if [ ! -d "$bundle_dir" ]; then
-            bundle_dir="$(find target src-tauri/target -type d -name macos -path '*/release/bundle/*' 2>/dev/null | head -n 1 || true)"
-          fi
-          if [ -z "$bundle_dir" ] || [ ! -d "$bundle_dir" ]; then
-            echo "::error::Could not locate the macOS bundle directory"
-            exit 1
-          fi
-          app_path="$(find "$bundle_dir" -maxdepth 1 -name '*.app' -type d 2>/dev/null | head -n 1 || true)"
+          app_path="$(find desktop/release -maxdepth 3 -name 'Braid.app' -type d | head -n 1 || true)"
           if [ -z "$app_path" ]; then
-            echo "::error::Could not locate the built Braid.app in $bundle_dir"
+            echo "::error::Could not locate the built Braid.app under desktop/release"
+            find desktop/release -maxdepth 3 -print
             exit 1
           fi
           bash scripts/verify-macos-artifact.sh "$app_path"
+
+      - name: Verify signed Windows release artifact
+        if: matrix.platform == 'windows-2022'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path desktop/release -Filter 'Braid-Setup-*.exe' | Select-Object -First 1
+          if (-not $installer) {
+            Write-Error "Could not locate Braid-Setup-*.exe under desktop/release"
+            exit 1
+          }
+          powershell -File scripts/verify-windows-artifact.ps1 $installer.FullName
+
+      - name: Publish release artifacts (feed last)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          RELEASE_NAME: ${{ needs.prepare.outputs.release_name }}
+          RELEASE_BODY_FILE: release-body.md
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            prerelease_arg=""
+            if [ "$PRERELEASE" = "true" ]; then prerelease_arg="--prerelease"; fi
+            gh release create "$TAG" --title "$RELEASE_NAME" --notes-file "$RELEASE_BODY_FILE" $prerelease_arg
+          fi
+          # Upload installers, archives, blockmaps and checksums first.
+          find desktop/release -maxdepth 2 -type f \
+            \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' -o -name '*.blockmap' -o -name '*.sha256' \) \
+            -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+          # latest*.yml is uploaded last so no client observes a manifest whose
+          # artifact is missing. Nightly prereleases never publish a stable feed.
+          if [ "$PRERELEASE" != "true" ]; then
+            find desktop/release -maxdepth 2 -type f \( -name 'latest-mac.yml' -o -name 'latest.yml' \) \
+              -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+          fi

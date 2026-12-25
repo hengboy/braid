@@ -2426,7 +2426,7 @@ function AppContent({
   // The native folder picker is reachable only from the local desktop host;
   // browser and remote hosts register through the modal's path or browser.
   const localDesktopHost =
-    platformMode === "tauri" && descriptor?.kind === "local_embedded";
+    platformMode === "desktop" && descriptor?.kind === "local_embedded";
 
   const {
     tabs: workbenchTabs,
@@ -3289,6 +3289,19 @@ function AppContent({
       return;
     }
     if (!selectedProjectId) {
+      return;
+    }
+    if (command.method === "workspace_clean") {
+      // Cleaning makes the workspace inactive; refresh only the workspace
+      // lists so active-only push previews under the same prefix are not
+      // refetched into an InvalidState 409.
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.all(client.hostId),
+        predicate: (query) => {
+          const scope = query.queryKey[2];
+          return scope === "list" || scope === "sidebar";
+        },
+      });
       return;
     }
     void queryClient.invalidateQueries({
@@ -4247,7 +4260,7 @@ function AppContent({
     trayActionHandler.current = handleTrayAction;
   });
   useEffect(() => {
-    if (platformMode !== "tauri") {
+    if (platformMode !== "desktop") {
       return;
     }
     let unlisten: (() => void) | null = null;
@@ -4324,7 +4337,7 @@ function AppContent({
     approvalOpenHandler.current = openApprovalEntry;
   });
   useEffect(() => {
-    if (platformMode !== "tauri") {
+    if (platformMode !== "desktop") {
       return;
     }
     let unlisten: (() => void) | null = null;
@@ -4437,7 +4450,7 @@ function AppContent({
     };
   }, [client.http]);
 
-  const desktopHosts = platformMode === "tauri" && manager ? manager : null;
+  const desktopHosts = platformMode === "desktop" && manager ? manager : null;
 
   // One mounted switcher node serves the composer's host panel; desktop mode
   // offers it even for a single local host so operators can add a peer or open
@@ -4509,7 +4522,7 @@ function AppContent({
         requestProjectDelete(projectId);
       }}
       showRevealInFinder={
-        platformMode === "tauri" && descriptor?.kind !== "remote_headless"
+        platformMode === "desktop" && descriptor?.kind !== "remote_headless"
       }
       {...(multiHostMode
         ? {
@@ -5345,7 +5358,7 @@ function AppContent({
         <div
           className="fixed top-1/2 left-0 z-20 flex -translate-y-1/2 flex-col items-center gap-1 rounded-r-md border border-l-0 border-border bg-surface-raised/95 px-1.5 py-2 text-muted-foreground shadow-lg"
           data-testid="collapsed-sidebar-strip"
-          data-tauri-drag-region={macTitlebar ? "deep" : undefined}
+          data-drag-region={macTitlebar ? "deep" : undefined}
         >
           <BrandMark className="pointer-events-none mb-0.5 size-5 shrink-0 select-none text-foreground/90" />
           <button

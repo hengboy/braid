@@ -213,7 +213,11 @@ function SeasonalLayers({
     if (!stage || !form) {
       return;
     }
-    let pageVisible = typeof document === "undefined" ? true : !document.hidden;
+    let pageVisible =
+      typeof document === "undefined"
+        ? true
+        : !document.hidden &&
+          document.documentElement.dataset.windowVisible !== "false";
     let inView = true;
     const sync = () => {
       if (!pageVisible || !inView) {
@@ -223,11 +227,14 @@ function SeasonalLayers({
       }
     };
     const onVisibility = () => {
-      pageVisible = !document.hidden;
+      pageVisible =
+        !document.hidden &&
+        document.documentElement.dataset.windowVisible !== "false";
       sync();
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("braid:window-visibility", onVisibility);
     }
     let observer: IntersectionObserver | null = null;
     if (typeof IntersectionObserver === "function") {
@@ -241,12 +248,14 @@ function SeasonalLayers({
       observer.observe(form);
     }
     sync();
-    return () => {
+    const cleanup = () => {
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("braid:window-visibility", onVisibility);
       }
       observer?.disconnect();
     };
+    return cleanup;
   }, []);
 
   const palette = SNOW_PALETTES[theme];

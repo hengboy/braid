@@ -490,16 +490,17 @@ async fn open_preview_serves_entry_assets_and_confines_requests() {
         .iter()
         .find(|candidate| candidate["project_id"] == json!(rig.project_id))
         .expect("project space");
+    // Preview no longer mutates the project space policy: the capability
+    // URL is served by its own token-scoped listener and browser policy
+    // restrictions were removed, so the seeded compatibility fields stay put.
     let ports = updated["policy"]["allowed_localhost_ports"]
         .as_array()
         .expect("ports");
-    assert!(ports.contains(&json!(port)));
-    assert!(ports.contains(&json!(3000)));
+    assert_eq!(ports, &vec![json!(3000)]);
     let origins = updated["policy"]["trusted_dev_origins"]
         .as_array()
         .expect("origins");
-    assert!(origins.contains(&json!(origin)));
-    assert!(origins.contains(&json!("http://localhost:3000")));
+    assert_eq!(origins, &vec![json!("http://localhost:3000")]);
     let blocked = updated["policy"]["blocked_origins"]
         .as_array()
         .expect("blocked");

@@ -655,11 +655,14 @@ export default defineSuite({
               "Choosing Simplified Chinese must persist braid.preferences.language = 'zh'.",
             );
             check(
-              (await dialog.getByRole("button", { name: "完成" }).count()) ===
-                1,
+              (await dialog
+                .getByRole("button", { name: "关闭设置", exact: true })
+                .count()) === 1,
               "The Settings action should switch to Chinese immediately.",
             );
-            await dialog.getByRole("button", { name: "完成" }).click();
+            await dialog
+              .getByRole("button", { name: "关闭设置", exact: true })
+              .click();
             await dialog.waitFor({
               state: "hidden",
               timeout: DEFAULT_TIMEOUT,

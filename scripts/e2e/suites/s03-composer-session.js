@@ -387,7 +387,9 @@ export default defineSuite({
             );
             check(
               created.length === 1 &&
-                /^other\/[0-9a-f]{6}$/.test(created[0].branch_name),
+                /^(?:fix|feature|refactor|docs|test|chore|other)\/[a-z0-9]+(?:-[a-z0-9]+){0,3}$/.test(
+                  created[0].branch_name,
+                ),
               `Unexpected worktree branch: ${created.map((workspace) => workspace.branch_name).join(", ")}`,
             );
           },
@@ -435,7 +437,9 @@ export default defineSuite({
             );
             check(
               created.every((workspace) =>
-                /^other\/[0-9a-f]{6}$/.test(workspace.branch_name),
+                /^(?:fix|feature|refactor|docs|test|chore|other)\/[a-z0-9]+(?:-[a-z0-9]+){0,3}$/.test(
+                  workspace.branch_name,
+                ),
               ),
               `Unexpected worktree branches: ${created.map((workspace) => workspace.branch_name).join(", ")}`,
             );

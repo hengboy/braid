@@ -11,3 +11,6 @@ e2e-report/
 src-tauri/gen/
 opencode.json
 
+desktop/dist/
+desktop/release/
+desktop/build/sidecar/

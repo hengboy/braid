@@ -51,7 +51,7 @@ export function useTrayMenu(input: {
   // has no tray, and a peer that predates the route reads as an empty section
   // instead of an error, so the read never surfaces a banner.
   const recentThreadsEnabled =
-    platformMode === "tauri" && Boolean(client.http.listRecentThreads);
+    platformMode === "desktop" && Boolean(client.http.listRecentThreads);
   const recentThreadsQuery = useQuery({
     queryKey: threadKeys.recent(client.hostId, MAX_TRAY_THREADS).queryKey,
     queryFn: async () => {
@@ -124,7 +124,7 @@ export function useTrayMenu(input: {
     projectsPending === false &&
     (!recentThreadsEnabled || recentThreadsQuery.isPending === false);
   useEffect(() => {
-    if (platformMode !== "tauri" || !trayReady) {
+    if (platformMode !== "desktop" || !trayReady) {
       return;
     }
     const signature = trayMenuSignature(trayModel);

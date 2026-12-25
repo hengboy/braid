@@ -9,7 +9,8 @@
     "!.localdocs",
     "!.worktrees",
     "!.idea",
-    "!src-tauri/gen"
+    "!desktop/dist",
+    "!desktop/release"
   ],
   "entries": [
     {

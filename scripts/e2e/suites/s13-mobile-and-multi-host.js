@@ -1,15 +1,15 @@
 // S13 covers the two surfaces that sit outside the plain browser workbench:
 // the 390x844 narrow shell (drawer navigation, composer cascade and a measured
 // approval round trip) and the desktop federation surface (one local embedded
-// host plus two remote headless peers behind the injected Tauri bridge).
+// host plus two remote headless peers behind the injected Electron bridge).
 //
 // Ported from `scripts/verify-browser-e2e.js`:
 //   * the mobile 390x844 flow of the pure-browser profile, including
 //     `measuredApprovalRoundTrip` and its raw `global_subscribe` pending count;
-//   * the desktop-bridge profile: the `__TAURI_INTERNALS__` bridge and its
-//     invoke/event recording, the switcher status waits, the tray badge/menu
-//     readers, the cross-host approval aggregation, peer disconnect and
-//     restart, and the Reveal in Finder bridge call.
+//   * the desktop-bridge profile: the `window.braidDesktop` preload bridge and
+//     its invoke/event recording, the switcher status waits, the tray
+//     badge/menu readers, the cross-host approval aggregation, peer disconnect
+//     and restart, and the Reveal in Finder bridge call.
 //
 // Adapted for the sandbox API:
 //   * the desktop local host is started here from `sandbox.createHome` and
@@ -45,7 +45,6 @@ import {
   projectByName,
   projectFolder,
   selectCodexModel,
-  selectProject,
   submitViaForm,
   waitForThreadIdle,
   waitForWorkbench,
@@ -219,10 +218,11 @@ function harnessRpc(wsUrl, token, method, params, timeout = 20_000) {
 }
 
 /**
- * Ported desktop shell bridge. Every native command the federation surface
- * needs is answered and recorded on `window`, so a step can assert what the
- * shell was asked to do. An unknown command still rejects, exactly as the old
- * profile did, so a renamed bridge call is visible instead of silent.
+ * Ported desktop shell bridge. The Electron preload exposes `window.braidDesktop`;
+ * every native method the federation surface needs is answered and recorded on
+ * `window`, so a step can assert what the shell was asked to do. Unknown
+ * methods are absent from the bridge, so a renamed bridge call is visible
+ * instead of silent.
  */
 function installDesktopBridge({ endpoint }) {
   window.__trayCalls = [];
@@ -233,70 +233,78 @@ function installDesktopBridge({ endpoint }) {
   window.__invokedCommands = [];
   window.__eventCallbacks = new Map();
   window.__eventListeners = new Map();
-  let nextCallbackId = 1;
   let nextEventId = 1;
-  window.__TAURI_INTERNALS__ = {
-    transformCallback: (callback, once) => {
-      const id = nextCallbackId;
-      nextCallbackId += 1;
-      window.__eventCallbacks.set(id, { callback, once });
-      return id;
-    },
-    unregisterCallback: (id) => {
+  const registerListener = (name, listener) => {
+    const id = nextEventId;
+    nextEventId += 1;
+    window.__eventCallbacks.set(id, { callback: listener, once: false });
+    window.__eventListeners.set(id, { event: name, handler: listener });
+    return () => {
       window.__eventCallbacks.delete(id);
-    },
-    invoke: async (command, args) => {
-      window.__invokedCommands.push(command);
-      if (command === "get_local_host_endpoint") return endpoint;
-      if (command === "update_tray_badge") {
-        window.__trayCalls.push(args?.count ?? null);
-        return null;
-      }
-      if (command === "update_tray_menu") {
-        window.__trayMenuCalls.push(args?.model);
-        return null;
-      }
-      if (command === "pick_directory") return null;
-      if (command === "reveal_in_file_manager") {
-        window.__revealCalls.push(args?.path ?? null);
-        return null;
-      }
-      if (
-        command === "open_in_external_editor" ||
-        command === "window_control"
-      ) {
-        return null;
-      }
-      if (command === "plugin:event|listen") {
-        const eventId = nextEventId;
-        nextEventId += 1;
-        window.__eventListeners.set(eventId, {
-          event: args?.event,
-          handler: args?.handler,
-        });
-        return eventId;
-      }
-      if (command === "plugin:event|unlisten") {
-        window.__eventListeners.delete(args?.eventId);
-        return null;
-      }
-      throw new Error(`unexpected desktop command: ${command}`);
-    },
+      window.__eventListeners.delete(id);
+    };
   };
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-    unregisterListener: (_event, eventId) => {
-      window.__eventListeners.delete(eventId);
+  window.braidDesktop = {
+    getLocalHostEndpoint: async () => endpoint,
+    pickDirectory: async () => null,
+    pickExternalPath: async () => null,
+    saveTextFile: async () => null,
+    openInExternalEditor: async () => undefined,
+    revealInFileManager: async (path) => {
+      window.__invokedCommands.push("reveal_in_file_manager");
+      window.__revealCalls.push(path ?? null);
     },
+    openExternalUrl: async () => undefined,
+    windowControl: async () => undefined,
+    getMainWindowBounds: async () => ({
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+    }),
+    logWebview: async () => undefined,
+    updateTrayBadge: async (count) => {
+      window.__invokedCommands.push("update_tray_badge");
+      window.__trayCalls.push(count ?? null);
+    },
+    updateTrayMenu: async (model) => {
+      window.__invokedCommands.push("update_tray_menu");
+      window.__trayMenuCalls.push(model);
+    },
+    onTrayAction: (listener) => registerListener("tray_action", listener),
+    showApprovalPopover: async () => undefined,
+    hideApprovalPopover: async () => undefined,
+    holdApprovalPopover: async () => undefined,
+    getApprovalPopoverState: async () => [],
+    resizeApprovalPopover: async () => undefined,
+    openApprovalPopoverEntry: async () => undefined,
+    onApprovalOpen: (listener) => registerListener("approval_open", listener),
+    getDesktopEnvironment: async () => ({
+      os: "macos",
+      arch: "arm64",
+      appleSilicon: true,
+    }),
+    checkAppUpdate: async () => null,
+    downloadAndInstallAppUpdate: async () => undefined,
+    relaunchApp: async () => undefined,
+    getNotificationPreferences: async () => ({
+      banners: true,
+      sound: true,
+      quietFocused: false,
+    }),
+    setNotificationPreferences: async (preferences) => preferences,
+    migrationBootstrap: () => ({ status: "none", entries: {} }),
+    migrationComplete: () => true,
   };
 }
 
 /** Opens the workbench as the desktop shell: bridge first, then navigation. */
 async function openDesktopWorkbench(ctx, local, pageErrors) {
-  // The real desktop shell runs under the Tauri CSP (connect-src permits
-  // ws:/wss:), while this emulated desktop page is served by the headless web
-  // host whose strict CSP lists only peers registered at document response
-  // time. Bypass CSP enforcement for this desktop-emulation context only; the
-  // production web CSP stays untouched.
+  // The real desktop shell runs under the Electron app CSP (connect-src
+  // permits ws:/wss:), while this emulated desktop page is served by the
+  // headless web host whose strict CSP lists only peers registered at document
+  // response time. Bypass CSP enforcement for this desktop-emulation context
+  // only; the production web CSP stays untouched.
   const page = await ctx.newPage({
     viewport: DESKTOP_VIEWPORT,
     authenticated: false,
@@ -345,9 +353,8 @@ async function registerExistingProject(page, rootPath) {
     .getByRole("button", { name: "Create project", exact: true })
     .click();
   await dialog.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
-  await page
-    .locator(`[data-folder-header][aria-label=${JSON.stringify(name)}]`)
-    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+  // Empty projects stay hidden in the grouped sidebar until they have a
+  // conversation; callers that need the folder header seed one first.
 }
 
 /**
@@ -467,7 +474,7 @@ async function selectHost(page, name) {
   );
 }
 
-/** Reads the latest tray badge value the injected Tauri bridge recorded. */
+/** Reads the latest tray badge value the injected Electron bridge recorded. */
 async function trayBadge(page) {
   return page.evaluate(() => {
     const calls = window.__trayCalls ?? [];
@@ -490,7 +497,7 @@ async function waitForTrayBadge(page, predicate, description, timeout, check) {
   return badge;
 }
 
-/** Reads the last tray menu model the injected Tauri bridge recorded. */
+/** Reads the last tray menu model the injected Electron bridge recorded. */
 async function trayMenu(page) {
   return page.evaluate(() => {
     const calls = window.__trayMenuCalls ?? [];
@@ -1008,7 +1015,32 @@ export default defineSuite({
             mkdirSync(remoteRoot, { recursive: true });
 
             await registerExistingProject(page, localRoot);
-            await selectProject(page, "Local Project");
+            await chooseProject(page, "Local Project");
+            const localProjectsResponse = await harnessJson(
+              local.host.baseUrl,
+              local.token,
+              "GET",
+              "/api/projects",
+            );
+            const localProject = (localProjectsResponse.projects ?? []).find(
+              (project) => project.name === "Local Project",
+            );
+            if (localProject) {
+              await harnessRpc(
+                wsUrlOf(local.host),
+                local.token,
+                "thread_create",
+                {
+                  project_id: localProject.project_id,
+                  title: "Local scope seed",
+                  provider: "codex",
+                  model: "",
+                  reasoning_effort: null,
+                  permission_mode: "supervised",
+                  interaction_mode: "normal",
+                },
+              );
+            }
             check(
               (await projectFolder(page, "Remote One Project").count()) === 0,
               "A peer project leaked into the local project list.",
@@ -1016,7 +1048,7 @@ export default defineSuite({
 
             await selectHost(page, "Remote One");
             await registerExistingProject(page, remoteRoot);
-            await selectProject(page, "Remote One Project");
+            await chooseProject(page, "Remote One Project");
             check(
               (await projectFolder(page, "Local Project").count()) === 0,
               "A local project leaked into the peer project list.",
@@ -1048,7 +1080,7 @@ export default defineSuite({
             mkdirSync(remoteRoot, { recursive: true });
             await selectHost(page, "Remote Two");
             await registerExistingProject(page, remoteRoot);
-            await selectProject(page, "Remote Two Project");
+            await chooseProject(page, "Remote Two Project");
             await selectCodexModel(page);
             await submitViaForm(page, "federation warmup");
             await page.waitForFunction(
@@ -1187,8 +1219,9 @@ export default defineSuite({
           "Resolve the peer approval inline and clear the tray badge",
           async ({ check }) => {
             await selectHost(page, "Remote Two");
-            await selectProject(page, "Remote Two Project");
-            const waitingCard = page
+            await chooseProject(page, "Remote Two Project");
+            const waitingCard = projectFolder(page, "Remote Two Project")
+              .locator("xpath=ancestor::li[1]")
               .locator("[data-thread-card] > button")
               .first();
             await waitingCard.waitFor({
@@ -1296,6 +1329,41 @@ export default defineSuite({
             const root = path.join(local.home, "projects", "Local Project");
             mkdirSync(root, { recursive: true });
             await registerExistingProject(page, root);
+            const localProjectsResponse = await harnessJson(
+              local.host.baseUrl,
+              local.token,
+              "GET",
+              "/api/projects",
+            );
+            const localProject = (localProjectsResponse.projects ?? []).find(
+              (project) => project.name === "Local Project",
+            );
+            check(
+              localProject !== undefined,
+              "The local host persisted no Local Project row.",
+            );
+            // Empty projects are hidden in the sidebar until they have a
+            // conversation; seed one so the folder header is actionable.
+            await harnessRpc(
+              wsUrlOf(local.host),
+              local.token,
+              "thread_create",
+              {
+                project_id: localProject.project_id,
+                title: "Local reveal seed",
+                provider: "codex",
+                model: "",
+                reasoning_effort: null,
+                permission_mode: "supervised",
+                interaction_mode: "normal",
+              },
+            );
+            await page.reload({ waitUntil: "networkidle" });
+            await waitForWorkbench(page);
+            await page
+              .locator('[aria-label^="Switch host:"]')
+              .first()
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             await projectFolder(page, "Local Project").waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,

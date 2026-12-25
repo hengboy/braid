@@ -5258,7 +5258,7 @@ async fn wake_attach_buffer_overflow_fails_new_turn_explicitly() {
         .expect("start overflow wake turn");
     let _ = collect_to_completion(&mut rx).await;
     server.send(parent_job("job-1", "completed"));
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = rx.recv().await {
             if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
                 && update.status == BackgroundTaskStatus::Completed
@@ -5328,7 +5328,7 @@ async fn cancelled_background_job_does_not_request_a_wake_turn() {
         .expect("start cancelled-job wake turn");
     let _ = collect_to_completion(&mut rx).await;
     server.send(parent_job("job-1", "cancelled"));
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = rx.recv().await {
             if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
                 && update.status == BackgroundTaskStatus::Cancelled

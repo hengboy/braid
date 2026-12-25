@@ -2,7 +2,7 @@ use super::*;
 use crate::sync::MutexRecovery;
 
 use crate::ports::WaitOutcome;
-use crate::storage::TurnWaitStart;
+use crate::storage::{TurnWaitStart, TurnWaitUpdate};
 use braid_protocol::domain::TurnWaitKind;
 
 /// Minimum spacing between two persisted non-terminal progress events of the same tool call.
@@ -2398,13 +2398,15 @@ impl Actor {
         let mut transaction = self.storage.begin_write().await?;
         let affected = Storage::update_turn_wait_in_tx(
             &mut transaction,
-            &turn_id,
-            &wait_id,
-            fields.kind,
-            &summary,
-            &references,
-            fields.deadline_at,
-            now,
+            TurnWaitUpdate {
+                turn_id: &turn_id,
+                wait_id: &wait_id,
+                kind: fields.kind,
+                summary: &summary,
+                references: &references,
+                deadline_at: fields.deadline_at,
+                now,
+            },
         )
         .await?;
         if !affected {

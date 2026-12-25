@@ -29,7 +29,7 @@ export type DesktopUpdatePhase =
     };
 
 export type DesktopUpdateController = {
-  /** True only on Tauri when the resolved platform exposes checkAppUpdate. */
+  /** True only on desktop when the resolved platform exposes checkAppUpdate. */
   supported: boolean;
   phase: DesktopUpdatePhase;
   busy: boolean;
@@ -40,7 +40,7 @@ export type DesktopUpdateController = {
 };
 
 /**
- * Desktop (Tauri) Braid app-update state machine shared by the sidebar update
+ * Desktop (Electron) Braid app-update state machine shared by the sidebar update
  * center and Settings -> About. Resolves the optional updater bridge lazily
  * and stays unsupported in browser mode or without update methods.
  */
@@ -60,7 +60,7 @@ export function useDesktopUpdate(
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
-    if (platformMode !== "tauri") {
+    if (platformMode !== "desktop") {
       return () => {
         active = false;
         mountedRef.current = false;

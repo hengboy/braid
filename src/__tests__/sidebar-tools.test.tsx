@@ -23,7 +23,7 @@ import type { AppUpdateInfo, DesktopEnvironment } from "../platform";
 import { makeHostDescriptor } from "./host-fixtures";
 
 const platformHarness = vi.hoisted(() => ({
-  mode: "web" as "tauri" | "web",
+  mode: "web" as "desktop" | "web",
   getDesktopEnvironment: vi.fn(
     async (): Promise<DesktopEnvironment> => ({
       os: "macos",
@@ -3512,7 +3512,7 @@ describe("provider update chrome", () => {
 
   it("updates the Braid app and all agent tools in parallel", async () => {
     const user = userEvent.setup();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.checkAppUpdate.mockResolvedValue({
       currentVersion: "0.8.4",
       version: "0.9.0",
@@ -4004,7 +4004,7 @@ describe("provider update chrome", () => {
 
   it("re-checks the Braid app from the update center header", async () => {
     const user = userEvent.setup();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.checkAppUpdate.mockResolvedValue(null);
     const client = createFakeClient();
     client.store.setHostDescriptor(HOST_ID, descriptor());

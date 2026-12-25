@@ -436,6 +436,17 @@ pub struct Storage {
     read_pool: SqlitePool,
 }
 
+/// Fields refreshed on one live waiting turn wait.
+pub(crate) struct TurnWaitUpdate<'a> {
+    pub turn_id: &'a str,
+    pub wait_id: &'a str,
+    pub kind: TurnWaitKind,
+    pub summary: &'a str,
+    pub references: &'a [String],
+    pub deadline_at: i64,
+    pub now: i64,
+}
+
 impl Storage {
     /// Open (and migrate) the database inside `config.data_dir`.
     pub async fn open(config: StorageConfig) -> Result<Self, CoreError> {
@@ -3030,27 +3041,21 @@ impl Storage {
     /// Refresh one waiting turn wait, reporting whether the row was still waiting.
     pub(crate) async fn update_turn_wait_in_tx(
         transaction: &mut Transaction<'_, Sqlite>,
-        turn_id: &str,
-        wait_id: &str,
-        kind: TurnWaitKind,
-        summary: &str,
-        references: &[String],
-        deadline_at: i64,
-        now: i64,
+        update: TurnWaitUpdate<'_>,
     ) -> Result<bool, CoreError> {
-        let refs_json = serde_json::to_string(references)?;
+        let refs_json = serde_json::to_string(update.references)?;
         let affected = sqlx::query(
             "UPDATE proj_turn_waits SET kind = ?, summary = ?, refs_json = ?, \
              last_activity_at = ?, deadline_at = ? \
              WHERE turn_id = ? AND wait_id = ? AND status = 'waiting'",
         )
-        .bind(kind.as_str())
-        .bind(summary)
+        .bind(update.kind.as_str())
+        .bind(update.summary)
         .bind(&refs_json)
-        .bind(now)
-        .bind(deadline_at)
-        .bind(turn_id)
-        .bind(wait_id)
+        .bind(update.now)
+        .bind(update.deadline_at)
+        .bind(update.turn_id)
+        .bind(update.wait_id)
         .execute(&mut **transaction)
         .await?
         .rows_affected();

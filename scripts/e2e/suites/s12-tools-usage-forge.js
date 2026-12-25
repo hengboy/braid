@@ -1549,6 +1549,24 @@ export default defineSuite({
                 state: "visible",
                 timeout: DEFAULT_TIMEOUT,
               });
+              const footer = page.locator("[data-picker-quota-footer]");
+              await footer.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              const agentFooter = footer.locator("[data-picker-quota-agent]");
+              const waitAgentFooter = async (name) => {
+                await page.waitForFunction(
+                  (label) =>
+                    (
+                      document.querySelector("[data-picker-quota-agent]")
+                        ?.textContent ?? ""
+                    ).includes(label),
+                  name,
+                  { timeout: LONG_TIMEOUT },
+                );
+                return agentFooter;
+              };
               const claudeOption = agents
                 .getByRole("option", { name: /^Claude Code/ })
                 .first();
@@ -1556,6 +1574,8 @@ export default defineSuite({
                 state: "visible",
                 timeout: DEFAULT_TIMEOUT,
               });
+              await claudeOption.click();
+              const claudeFooter = await waitAgentFooter("Claude Code");
               const claude = quota?.snapshots?.find(
                 (snapshot) => snapshot.provider_id === "claude",
               );
@@ -1576,7 +1596,7 @@ export default defineSuite({
               const weeklyRemaining = Math.round(
                 weeklyWindow.remaining_percent,
               );
-              const summary = claudeOption.locator(
+              const summary = claudeFooter.locator(
                 '[data-picker-quota-summary="ready"]',
               );
               await summary.waitFor({
@@ -1586,24 +1606,27 @@ export default defineSuite({
               const summaryText = ((await summary.textContent()) ?? "").trim();
               check(
                 !summaryText.startsWith("Remaining ") &&
-                  summaryText.includes(`5h ${sessionRemaining}%`) &&
-                  summaryText.includes(`Weekly ${weeklyRemaining}%`),
+                  summaryText.includes("5h") &&
+                  summaryText.includes(`${sessionRemaining}%`) &&
+                  summaryText.includes("Weekly") &&
+                  summaryText.includes(`${weeklyRemaining}%`),
                 `The picker Claude quota line was not the concise 5h/Weekly summary: "${summaryText}".`,
               );
               check(
-                (await claudeOption
-                  .locator("[data-picker-quota-dot]")
-                  .count()) === 1,
+                (await footer.locator("[data-picker-quota-dot]").count()) >= 1,
                 "The picker quota row did not render its status dot.",
               );
+
               const codexOption = agents
                 .getByRole("option", { name: /^Codex/ })
                 .first();
+              await codexOption.click();
+              const codexFooter = await waitAgentFooter("Codex");
               const codexText = (
-                (await codexOption.textContent()) ?? ""
+                (await codexFooter.textContent()) ?? ""
               ).trim();
               check(
-                /\bPlus\b/.test(codexText),
+                codexText.includes("Plus"),
                 `The Codex picker row did not show its plan label: "${codexText}".`,
               );
 
@@ -1614,6 +1637,8 @@ export default defineSuite({
                 state: "visible",
                 timeout: DEFAULT_TIMEOUT,
               });
+              await antigravityOption.click();
+              const antigravityFooter = await waitAgentFooter("Antigravity");
               const antigravity = quota?.snapshots?.find(
                 (snapshot) => snapshot.provider_id === "antigravity",
               );
@@ -1636,7 +1661,7 @@ export default defineSuite({
                 inlineSession && inlineWeekly,
                 "The Antigravity Gemini snapshot lost its 5-hour or weekly window.",
               );
-              const inlineSummary = antigravityOption.locator(
+              const inlineSummary = antigravityFooter.locator(
                 '[data-picker-quota-summary="ready"]',
               );
               await inlineSummary.waitFor({
@@ -1647,16 +1672,18 @@ export default defineSuite({
                 (await inlineSummary.textContent()) ?? ""
               ).trim();
               check(
-                inlineSummaryText.includes(
-                  `5h ${Math.round(inlineSession.remaining_percent)}%`,
-                ) &&
+                inlineSummaryText.includes("5h") &&
                   inlineSummaryText.includes(
-                    `Weekly ${Math.round(inlineWeekly.remaining_percent)}%`,
+                    `${Math.round(inlineSession.remaining_percent)}%`,
+                  ) &&
+                  inlineSummaryText.includes("Weekly") &&
+                  inlineSummaryText.includes(
+                    `${Math.round(inlineWeekly.remaining_percent)}%`,
                   ) &&
                   !inlineSummaryText.includes("Claude"),
                 `The Antigravity picker summary was not limited to the Gemini group: "${inlineSummaryText}".`,
               );
-              const antigravityInfo = antigravityOption.getByRole("button", {
+              const antigravityInfo = antigravityFooter.getByRole("button", {
                 name: "More quota details",
               });
               await antigravityInfo.hover();
@@ -1667,7 +1694,8 @@ export default defineSuite({
               });
               const tooltipText = ((await tooltip.textContent()) ?? "").trim();
               check(
-                tooltipText.includes("Remaining quota and reset times") &&
+                tooltipText.includes("5-hour window") &&
+                  tooltipText.includes("Weekly window") &&
                   tooltipText.includes("Gemini Models") &&
                   tooltipText.includes("Claude and GPT models") &&
                   tooltipText.includes("Remaining 64%") &&
@@ -1679,11 +1707,6 @@ export default defineSuite({
               );
               await page.mouse.move(2, 2);
 
-              const footer = page.locator("[data-picker-quota-footer]");
-              await footer.waitFor({
-                state: "visible",
-                timeout: LONG_TIMEOUT,
-              });
               const footerText = ((await footer.textContent()) ?? "").trim();
               check(
                 footerText.includes(
@@ -1698,9 +1721,12 @@ export default defineSuite({
                 state: "visible",
                 timeout: DEFAULT_TIMEOUT,
               });
-              const refreshLabel = ((await refresh.textContent()) ?? "").trim();
+              const refreshLabel =
+                (await refresh.getAttribute("aria-label")) ??
+                (await refresh.getAttribute("title")) ??
+                "";
               check(
-                /^Refresh quota$/.test(refreshLabel) &&
+                /^Refresh quota$/.test(refreshLabel.trim()) &&
                   !(await refresh.isDisabled()),
                 `The picker footer refresh control was not an enabled Refresh quota button: "${refreshLabel}".`,
               );

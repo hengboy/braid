@@ -1,5 +1,5 @@
 /** How the workbench reaches its host. */
-export type PlatformMode = "tauri" | "web";
+export type PlatformMode = "desktop" | "web";
 
 /** Native window operations exposed by the desktop shell. */
 export type WindowControlAction = "minimize" | "maximize" | "close" | "reload";
@@ -132,7 +132,7 @@ export type NotificationPreferences = {
 
 /**
  * Platform boundary between the workbench and its host environment. Native
- * desktop IPC stays behind the Tauri adapter.
+ * desktop IPC stays behind the Electron adapter.
  */
 export interface Platform {
   readonly mode: PlatformMode;

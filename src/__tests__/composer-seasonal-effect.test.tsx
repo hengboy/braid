@@ -283,6 +283,24 @@ describe("composer seasonal effect", () => {
     }
   });
 
+  it("pauses when Electron reports the window hidden through the visibility bridge", () => {
+    render(<ComposerHarness />);
+    const stage = document.querySelector("[data-composer-seasonal-stage]");
+    expect(stage).not.toHaveAttribute("data-paused");
+
+    act(() => {
+      document.documentElement.dataset.windowVisible = "false";
+      window.dispatchEvent(new Event("braid:window-visibility"));
+    });
+    expect(stage).toHaveAttribute("data-paused", "true");
+
+    act(() => {
+      delete document.documentElement.dataset.windowVisible;
+      window.dispatchEvent(new Event("braid:window-visibility"));
+    });
+    expect(stage).not.toHaveAttribute("data-paused");
+  });
+
   it("switches the painted palette with the resolved theme", () => {
     window.localStorage.setItem("braid.theme", "dark");
     render(

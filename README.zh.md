@@ -10,9 +10,10 @@ Braid 是一个本地跨 Harness 协作的编排工具。一个 Rust 宿主进�
 让工作通过可移植交接在它们之间继续，把全部状态持久化到单个 SQLite 数据库，并通过回环 HTTP 与
 WebSocket 接口提供 React 工作台界面。
 
-- **一套宿主，两个入口。** 无界面的 `braid` 二进制与 Tauri 桌面外壳装配同一份核心运行时和同一个
-  HTTP/WebSocket 路由。两者都不重写持久化、调度或线协议，而且无界面二进制可以把工作台内嵌进自身，
-  因此单个文件在没有 `dist/`、Node 或 Bun 的机器上也能运行。
+- **一套宿主，两个入口。** 无界面的 `braid` 二进制与 Electron 桌面外壳背后的
+  `braid-desktop-host` sidecar 装配同一份核心运行时和同一个 HTTP/WebSocket 路由。两者都不重写持久化、
+  调度或线协议，而且无界面二进制可以把工作台内嵌进自身，因此单个文件在没有 `dist/`、Node 或 Bun
+  的机器上也能运行。
 - **联邦对等宿主。** 桌面外壳可把其他 Braid 宿主注册为对等宿主，在它们之间切换、聚合待决审批，并把
   总数同步到托盘角标。对等宿主令牌只存在于系统钥匙串或宿主密钥文件中，绝不进入浏览器存储；浏览器
   构建仍然只与自身同源宿主通信。
@@ -56,23 +57,24 @@ Braid 已跑通完整的本地闭环：注册项目、创建线程、提交消�
 | L3c 终端 | `crates/braid-pty` | 有界的交互式与 Quick Action 终端会话 |
 | L4 服务端 | `crates/braid-server` | `axum` 路由、`/ws/rpc`、`/api`（含受限工作区文件预览）、静态托管、Origin 与配对校验 |
 | L5 入口 | `crates/braid-cli` | 无界面 `serve`、`pair`、`auth`、`tools` 命令，内嵌 Web 客户端 |
-| L5b 桌面外壳 | `src-tauri` | Tauri 2 窗口、内嵌宿主、对等宿主管理、原生 IPC、系统钥匙串凭据 |
+| L5b 桌面外壳 | `desktop/` + `desktop-host/` | Electron 45.8.2 主进程、沙箱预加载与 `app://braid` 上的 React 渲染进程；`braid-desktop-host` sidecar 提供内嵌宿主、对等宿主管理、原生辅助与钥匙串凭据 |
 | S1 可选 sidecar | `sidecars/sdk-bridge` | 基于 Claude Agent SDK 的 Bun/TypeScript 桥接，仅在启用时构建 |
 | F1 绑定 | `packages/protocol-ts` | 生成的 TypeScript 声明 |
 | F2 客户端运行时 | `packages/client-runtime` | 按宿主隔离的状态存储（含子代理投影）、多宿主连接池、JSON-RPC、HTTP 与 PTY 客户端、查询键 |
-| F3 平台边界 | `src/platform` | 环境边界：浏览器适配器、Tauri 适配器、端点契约 |
+| F3 平台边界 | `src/platform` | `desktop`/`web` 模式边界：浏览器适配器、基于 `window.braidDesktop` 的 Electron 适配器、端点契约 |
 | F4 工作台 | `src/` | React 应用、功能视图、会话详情、撰写器宿主切换器、持久化的撰写器默认值、审批收件箱、共享组件 |
 
-`braid-protocol` 不声明任何 `braid-*` 依赖。`crates/*` 不得声明 `tauri`、`tauri-build` 或
-`tauri-plugin-*`，桌面外壳是唯一的 Tauri 使用方。`packages/client-runtime` 不得声明 `react`、
-`react-dom` 或 `@tauri-apps/*`，且 `@tauri-apps/*` 只允许在 `src/platform/tauri-adapter.ts`
-中导入。无界面宿主在运行时不需要 Node、Bun 或 `dist/` 目录：只有可选的 SDK 桥接子进程使用
+`braid-protocol` 不声明任何 `braid-*` 依赖。`desktop-host` 只依赖共享宿主 crate，任何 workspace
+crate 或清单都不再声明 Tauri 依赖；旧的 Tauri 外壳已删除。`packages/client-runtime` 不得声明
+`react`、`react-dom`、`electron` 或 `@tauri-apps/*`，渲染进程也绝不导入 Electron 或
+`@tauri-apps/*`：桌面能力只通过 `window.braidDesktop` 与 `src/platform/electron-adapter.ts`
+进入。无界面宿主在运行时不需要 Node、Bun 或 `dist/` 目录：只有可选的 SDK 桥接子进程使用
 JavaScript 运行时，而桌面外壳仍然加载其打包的客户端。
 
 ## 整体架构设计
 
 Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联邦若干这样的宿主，同时不合并它们的状态。
-单个 Rust 进程持有数据库、智能体子进程与调度权；浏览器或 WebView 只能经由 HTTP 与 WebSocket 接口
+单个 Rust 进程持有数据库、智能体子进程与调度权；浏览器或 Electron 渲染进程只能经由 HTTP 与 WebSocket 接口
 访问它。这一形态由五条约束推出：
 
 | 约束 | 落点 |
@@ -89,8 +91,10 @@ Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联�
 监听地址。不同的只是监听器外面的那层进程。
 
 ```text
-  braid serve | pair | auth           src-tauri (Tauri 2)
-  \                                   /
+  braid serve | pair | auth        desktop-host (braid-desktop-host sidecar)
+  \                                  ^
+  \                         NDJSON stdio | from desktop/ (Electron 45)
+  \                                  /
       `--------- same assembly path ---------'
                        |
                       braid-server
@@ -107,8 +111,9 @@ Braid 以「一台机器一个宿主」为单位，而桌面工作台可以联�
         pairing_codes.json  secret
 ```
 
-无界面二进制从 `BRAID_AUTH_TOKEN` 或 `secret` 文档取得凭据。桌面外壳改为按进程生成 256 位随机
-令牌，只保留在内存中，并通过一条原生 IPC 命令交给 WebView，因此永不落盘。
+无界面二进制从 `BRAID_AUTH_TOKEN` 或 `secret` 文档取得凭据。桌面 sidecar 改为按进程生成 256 位随机
+令牌，只保留在进程内存中，并通过 ready 握手管道交给 Electron 主进程；沙箱预加载再把端点交给渲染进程，
+因此令牌永不落盘，也不进入 argv 或环境变量。
 
 ### 运行时组件
 
@@ -148,10 +153,11 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 - `braid-core` 只依赖线协议 crate：不依赖适配器、不依赖传输层、不依赖桌面外壳。
 - `braid-adapters` 可以调用 `braid-core` 的 Ports，但从不打开数据库。
 - `braid-server` 可以读取核心 API，但不持有自己的持久状态。
-- `src-tauri` 只保留原生 IPC 组（端点、目录与编辑器、窗口控制、托盘徽标与状态菜单、审批浮层、
-  通知偏好）；业务逻辑留在 HTTP 与 WebSocket 接口之后，因此对等宿主管理不增加原生命令。
-- `packages/client-runtime` 按宿主 id 保持互相隔离的状态，不导入 React 与任何 Tauri 包，也绝不把
-  宿主令牌写入浏览器存储。
+- `desktop/` 与 `desktop-host/` 只保留原生外壳与 IPC 职责（窗口、托盘状态菜单、审批浮层、更新器、
+  通知展示、端点与环境、对话框、编辑器与文件管理器启动、通知偏好）；业务逻辑留在 HTTP 与 WebSocket
+  接口之后，因此对等宿主管理不增加原生命令。
+- `packages/client-runtime` 按宿主 id 保持互相隔离的状态，不导入 React、Electron 与任何 Tauri 包，
+  也绝不把宿主令牌写入浏览器存储。
 
 ### 联邦、适配器与生成文本
 
@@ -186,7 +192,7 @@ WAL 模式、来自 `braid_core::now_ms` 的毫秒时间戳与 UUIDv7 标识，�
 助手 Markdown 保留原始 HTML 惰性规则，但有一个很窄的例外：单行或块级 `<details>`/`<summary>`
 披露块会预解析为受控披露，其他一切仍是纯文本。代码块共享按需高亮器并带复制与换行开关，图片打开
 共享灯箱，超过 800 字符的用户消息折叠显示。`http`/`https` 图片在桌面 `img-src 'self' data: blob:
-https:` 策略下以 `referrerPolicy="no-referrer"` 加载；桌面 WebView 的请求经过宿主回环网络中继，
+https:` 策略下以 `referrerPolicy="no-referrer"` 加载；桌面 Electron 渲染进程的请求经过宿主回环网络中继，
 因此远端源看到的是代理的请求，不携带 referrer（浏览器模式仍遵循浏览器自身的代理设置）。结构化问题逐题作答，每个候选项独占一行并带序号、推荐标记，末行是
 自定义输入项；已解决的问题作为读者自己的回复气泡出现在该轮末尾、助手输出（含运行中轮次的实时输出）
 之下，因此回答始终留在刚提交的位置，轮次结束时也不会移动。
@@ -216,7 +222,7 @@ Braid 按载荷形态而不是按方便程度划分通道。控制流量小、�
 | `/ws/rpc` | WebSocket 上的 JSON-RPC 2.0 | 双向 | 命令、线程与宿主级订阅、子代理与会话边界事件、已提交与瞬时事件 |
 | `/api/*` | HTTP/JSON | 请求/响应 | 身份、配对、设备管理、读投影、最近会话读取、对等宿主注册表、目录列举、诊断、pull request、提交消息、受限工作区文件预览、blob 字节 |
 | 静态资源 | HTTP | 请求/响应 | 构建产物工作台（`dist/`）或编译进二进制的副本 |
-| Tauri IPC | `invoke` | WebView → 外壳 | 端点、目录与编辑器、窗口控制、托盘徽标与状态菜单 |
+| Electron IPC | 预加载白名单（`invoke` / `sendSync`） | 渲染进程 → Electron 主进程 → sidecar | 端点、目录/路径/编辑器/URL 启动、窗口控制、托盘徽标与状态菜单、审批浮层、通知偏好、更新器 |
 
 只有 `/api/health` 与 `/api/auth/pair` 不需要认证；其余 `/api` 路由与 `/ws/rpc` 都需要有效凭据：
 内存宿主令牌、已配对设备令牌或同源会话 Cookie。所有路由都启用响应压缩，并限制请求体为 16 MiB。
@@ -370,7 +376,7 @@ provider 会话时上报 `supports_session_fork`。OpenCode 上报全部五项�
 | `codex`、`claude` | 任意已登录版本 | 运行时可选，实时验收套件必需 |
 | `gh` | 任意已登录版本 | 可选；未安装时 pull request 栈保持为空 |
 | Bun | 1.x | 仅构建或测试可选的 `sidecars/sdk-bridge` 时需要 |
-| Tauri CLI | 2.x | 仅构建或打包桌面外壳时需要 |
+| Electron + electron-builder | 45.8.2 / 26.18 | workspace 开发依赖；仅运行、构建或打包 `desktop/` 时需要 |
 
 只运行宿主所需的是 Rust crate。前端产物是一个静态目录，由宿主直接托管。
 
@@ -418,26 +424,41 @@ BRAID_REQUIRE_EMBEDDED_WEB_DIST=1 cargo build --release -p braid-cli --locked
 
 ### 桌面外壳
 
-桌面外壳读取 `src-tauri/tauri.conf.json`：调试构建从 `build.devUrl`（`http://localhost:5173`）加载
-Vite 开发服务器，因此必须在调试版 `cargo run` 旁边同时运行 `pnpm dev`；打包构建则内嵌
-`build.frontendDist` 指向的 `../dist`，因此 `cargo tauri build` 之前先执行 `pnpm build`。它会在
-随机的回环端口上启动同一套内嵌服务端，生成仅存在于本进程内存、从不落盘的令牌，注册基于系统
-钥匙串的密钥存储（`keyring-core`：Apple Keychain、Windows Credential Manager、Linux keyutils），
-拥有对等宿主注册表，并把聚合后的待决审批数量同步到托盘角标。关闭主窗口只会隐藏它而不会退出，因此内嵌
-宿主、运行中的轮次与活动终端继续工作；状态菜单中的 **Open Braid**、Dock 图标与应用重新打开都会显示、
-取消最小化并聚焦同一窗口。自动化测试使用内存 mock 存储，因此不会触发钥匙串授权弹窗。窗口授予
-`core:window:allow-start-dragging`，在 macOS 上侧边栏顶栏、工作区顶栏与折叠侧边栏条都是深层拖拽区，
-且侧边栏顶栏保留红绿灯内缩；浏览器标签页或非 macOS 外壳既不渲染拖拽区也不保留内缩，继续使用原生
-窗口边框。
+桌面外壳是 `desktop/`（Electron 45.8.2 主进程、沙箱 CommonJS 预加载与 React 渲染进程），围绕
+`desktop-host/` 的 Rust `braid-desktop-host` sidecar 运行：sidecar 在随机的回环端口上启动同一套内嵌
+宿主。Electron 主进程通过 stdin/stdout 的 NDJSON 与 sidecar 通信：ready 握手返回端点、宿主描述、
+桌面环境与通知偏好，按进程生成的 256 位令牌只存在于进程内存与管道中，永不落盘，也不进入
+argv 或环境变量。渲染进程只从 `app://braid` 提供构建后的 `dist/`，并应用严格内容策略
+（`default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none';
+connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob: https:;
+font-src 'self' data:; style-src 'self' 'unsafe-inline'`）；沙箱预加载只暴露
+`window.braidDesktop` 方法白名单，每个 IPC 处理函数都校验发送方来源与窗口。默认会话只为应用来源允许
+经清理的剪贴板写入，阻止新窗口、外部导航、webview 与 `file:` 请求，把下载保存到 `~/.braid/downloads`，
+并把 Chromium `userData` 固定在 `~/.braid/electron`；渲染进程会话与更新器分区都走宿主中继并绕过回环，
+同时禁用 QUIC/WebRTC/preconnect。sidecar 注册基于系统钥匙串的密钥存储（`keyring-core`：Apple
+Keychain、Windows Credential Manager、Linux keyutils；自动化测试使用内存 mock 存储），拥有对等宿主
+注册表，规划并对通知去重，并且是 `~/.braid/desktop-preferences.json` 的唯一写入者。关闭主窗口只会
+隐藏到托盘而不会退出，因此宿主、运行中的轮次与活动终端继续工作；托盘中的 **Open Braid**、Dock 图标的
+应用重新打开都会显示、取消最小化并聚焦同一窗口，活动轮次或运行中的终端会在菜单或托盘退出前触发一次
+原生确认。macOS 使用隐藏标题栏、`trafficLightPosition` 12/14，以及映射到 `-webkit-app-region` 的
+`data-drag-region="deep"` 拖拽区；浏览器标签页或非 macOS 外壳既不渲染拖拽区，也保留原生窗口边框。
+一次性桥接版本界面状态迁移由 `public/desktop-migration.js` 在模块脚本之前执行：它只把
+`~/.braid/desktop-ui-state.json` 中缺失的 `braid.*` 键导入 `app://braid` 的 localStorage，写入
+`~/.braid/desktop-ui-state.migrated.json` 并删除源文件；导出损坏或跳过桥接版本时会显示明确提示。
+发布、签名、更新源切换、回滚与卸载见 `docs/desktop-release-runbook.md`。
 
 ```bash
-# 调试：两个终端都必需
-pnpm dev                                         # 终端 1：提供 build.devUrl
-cargo run --manifest-path src-tauri/Cargo.toml   # 终端 2：调试版外壳
-
-# 打包：内嵌 ../dist
+# 构建渲染进程、Electron 主进程/预加载与 sidecar
 pnpm build
-cargo tauri build                                # 需要 Tauri CLI
+cargo build -p braid-desktop-host --locked
+
+# 开发运行桌面外壳（可设置 BRAID_ELECTRON_DEV_URL=http://localhost:5173）
+pnpm dev
+pnpm --dir desktop start
+
+# 打包安装包
+pnpm --dir desktop pack:mac   # macOS arm64 dmg/zip
+pnpm --dir desktop pack:win   # Windows x64 NSIS
 ```
 
 ### 托盘状态菜单
@@ -445,19 +466,19 @@ cargo tauri build                                # 需要 Tauri CLI
 托盘图标承载一个状态菜单，它由工作台发布的有界、不含凭据的模型构建；窗口隐藏时其原生条目依然可用。
 
 - **宿主标题**显示当前活动宿主；**Open Braid** 显示、取消最小化并聚焦窗口。
-- **Approvals** 显示跨宿主的待决总数与每个宿主的数量；**Open Inbox** 在不切换宿主的前提下打开聚合
-  收件箱。
 - **Hosts** 用勾选标记当前活动宿主，凭据兑换失败的对等宿主保持列出但不可选，并提供 **Add Remote
   Host…**，它会打开位于 Hosts 分组的设置并同时打开添加远程宿主对话框。
 - **Recent Threads** 至多列出活动宿主各项目中的八个会话，通过追加式
   `GET /api/recent-threads?limit=<n>` 路由读取（默认 8，钳制在 `1..=20`）。早于该路由的对等宿主显示
   空分区，而不是报错。
 - **Settings…**、**About Braid**（原生对话框，显示应用版本、协议版本与宿主身份）与 **Quit Braid**，
-  后者与 macOS 的 Cmd+Q 共用退出确认弹框，并在退出前关闭内嵌宿主。
+  后者与 macOS 的 Cmd+Q 共用退出确认弹框，并在退出前停止 sidecar。
 
-工作台至多发布 12 个宿主与 8 个最近会话，标签截断到 60 个字符，仅在签名变化时发布，因此内容未变的菜单
-不会重建，并把选中的条目通过双命令托盘 IPC 组（`update_tray_badge`、`update_tray_menu`）或
-`braid://tray-action` 事件回传。原生外壳只接收标签、id 与计数，绝不接收端点或凭据。
+托盘角标（macOS 菜单栏标题与提示）和 Dock 图标同步显示聚合后的待决审批数量。工作台至多发布 12 个宿主
+与 8 个最近会话，标签截断到 60 个字符，仅在签名变化时通过 `Platform.updateTrayMenu`（预加载
+`updateTrayMenu`、IPC `braid:update-tray-menu`）发布，通过 `Platform.updateTrayBadge`
+（`braid:update-tray-badge`）同步数量，并通过 `braid://tray-action` 事件接收选中的条目。原生外壳只接收
+标签、id 与计数，绝不接收端点或凭据。
 
 ## 侧边栏、工具页与更新
 
@@ -537,31 +558,36 @@ cargo tauri build                                # 需要 Tauri CLI
   `opencode upgrade` 与 `agy update`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。
   ACP 智能体与 Claude Agent SDK 桥接没有描述符，报告不支持。
-- **桌面更新。** 桌面外壳仍注册 Tauri updater 与 process 插件，授予 `updater:default` 与
-  `process:allow-restart`，并通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志。
-  Braid 自身的应用更新检查、下载安装与重启控件同时出现在桌面端的设置 → About & Diagnostics 与
-  侧边栏 Updates 弹层中；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
-  设置 → Providers 显示 provider 的版本、状态、命令确认、任务输出与不支持的行。
+- **桌面更新。** 桌面外壳通过 `desktop_environment` 报告操作系统、架构与 Apple Silicon 硬件标志，
+  并通过 `electron-updater` 的固定状态机（`idle → checking → up_to_date | available → downloading →
+  restart | error`）执行 Braid 自身的应用更新检查、下载与重启；`autoDownload=false`、
+  `autoInstallOnAppQuit=false`，只有用户的重启动作会先停止 sidecar 再调用 `quitAndInstall(false, true)`。
+  这些控件同时出现在桌面端的设置 → About & Diagnostics 与侧边栏 Updates 弹层中；浏览器构建隐藏
+  Braid 应用行，但仍显示 Agent CLI 的 provider 更新。发布、签名与更新源细节见
+  `docs/desktop-release-runbook.md`。设置 → Providers 显示 provider 的版本、状态、命令确认、任务输出与
+  不支持的行。
 
 ## 桌面通知
 
-桌面外壳会为本地内嵌 Host 发送系统原生通知：登录失效与轮次的终态。横幅包含“动作 + 项目 + 会话 +
-具体对象”，但不包含 Host 显示名。工具审批与结构化提问留在菜单栏审批浮层中，浏览器审批停留在会话内的
-浏览器卡片中，两者都不发送桌面横幅。完成、中断和取消的轮次发出静音横幅；登录失效与失败的轮次会响铃。
-点击横幅会显示并聚焦 Braid 窗口。macOS 首次启动时会请求通知权限。
+`braid-desktop-host` sidecar 负责规划并过滤本地内嵌 Host 的原生系统通知，Electron 主进程负责展示：
+登录失效与轮次的终态。横幅包含“动作 + 项目 + 会话 + 具体对象”，但不包含 Host 显示名。工具审批与
+结构化提问留在菜单栏审批浮层中，浏览器审批停留在会话内的浏览器卡片中，两者都不发送桌面横幅。完成、
+中断和取消的轮次发出静音横幅；登录失效与失败的轮次会响铃。点击横幅会显示并聚焦 Braid 窗口。macOS
+首次启动时会请求通知权限。
 
-设置 → Notifications 编辑持久化偏好 —— 横幅、提示音与“Braid 聚焦时静默”—— 保存在
-`<data_dir>/desktop-preferences.json`（默认横幅开、提示音开、聚焦时静默关），并通过
-`get_notification_preferences` 与 `set_notification_preferences` 命令读写；浏览器构建改为显示桌面端
-专属提示。关闭横幅会抑制所有原生通知，关闭提示音会保留横幅但去掉声音，聚焦时静默只在主窗口聚焦期间
-抑制横幅。
+设置 → Notifications 编辑持久化偏好 —— 横幅、提示音与“Braid 聚焦时静默”—— 以 camelCase JSON 保存在
+`~/.braid/desktop-preferences.json`（默认横幅开、提示音开、聚焦时静默关），由 sidecar 的
+`get_desktop_preferences`/`set_desktop_preferences` 命令读写，并以
+`getNotificationPreferences`/`setNotificationPreferences` 暴露给工作台；sidecar 是唯一写入者，并通过
+`set_window_focused` 接收窗口聚焦状态。浏览器构建改为显示桌面端专属提示。关闭横幅会抑制所有原生通知，
+关闭提示音会保留横幅但去掉声音，聚焦时静默只在主窗口聚焦期间抑制横幅。
 
 通知只针对本地 Host。远程无头 Host 不会在桌面机器上弹横幅：远端与浏览器客户端在宿主事件流上收到相同的
 可通知观察事件，并折叠进客户端运行时的有界 attention 流，而原生桌面横幅与审批浮层仍只保留在本地。
-桌面通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subscribe_hook_events()`）的内置订阅者：
-`auth.required` 与 `turn.ended` 驱动横幅和提示音，偏好仍保存在 `<data_dir>/desktop-preferences.json`；
-等待中的工具审批和结构化提问留在菜单栏浮层，浏览器审批留在会话内浏览器卡片，两者都不发送桌面横幅。
-Host 级 Hook 仍是无头自动化的合适工具。
+sidecar 的通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subscribe_hook_events()`）的内置订阅者：
+它规划、过滤并对 `auth.required` 与 `turn.ended` 去重，同时从 `~/.braid/desktop-preferences.json`
+读取偏好，由 Electron 主进程把接受的草稿展示为原生 `Notification`；等待中的工具审批和结构化提问留在
+菜单栏浮层，浏览器审批留在会话内浏览器卡片，两者都不发送桌面横幅。Host 级 Hook 仍是无头自动化的合适工具。
 
 ## 会话 Hook
 
@@ -651,10 +677,16 @@ Host 级 Hook 仍是无头自动化的合适工具。
 | `tools/` | 已安装的注册表工具，每个都经校验并原子解包 |
 | `trusted_actions.json` | `0600` 的 action 摘要，加锁并原子替换 |
 | `network-proxy.json` | `0600` 的宿主出站代理模式与可选手动代理地址（默认自动检测） |
+| `desktop-preferences.json` | 桌面通知偏好 camelCase JSON，由 sidecar 写入 |
+| `electron/` | 固定的 Chromium `userData` 目录；与 `app://braid` 共同构成 `localStorage` 命名空间，发布后不可更改 |
+| `downloads/` | 默认 Electron 下载目录 |
+| `desktop-ui-state.json` | 一次性桥接版本界面状态导出，导入后删除 |
+| `desktop-ui-state.migrated.json` | `0600` 标记，记录一次性界面状态导入已完成 |
 
 运行时状态永不进入 Git。无界面宿主优先从环境变量 `BRAID_AUTH_TOKEN` 读取本次运行的凭据，其次
-回退到 `secret` 文档；桌面外壳把会话令牌保留在进程内存中，把对等宿主设备令牌与 provider 凭据存入
-系统钥匙串。
+回退到 `secret` 文档；桌面 sidecar 把会话令牌保留在进程内存中（永不落盘，也不进入 argv 或环境变量），
+并通过 stdio 管道交给 Electron 主进程，对等宿主设备令牌与 provider 凭据则存入服务名
+`dev.braid.app` 下的系统钥匙串。
 
 ## 开发命令
 
@@ -663,7 +695,11 @@ Host 级 Hook 仍是无头自动化的合适工具。
 | Rust 构建检查 | `cargo check` |
 | 全部 Rust 测试 | `cargo test --locked` |
 | 单个 crate 测试 | `cargo test -p braid-core --test hot_buffer_and_subscribe_tests` |
-| 桌面外壳测试 | `cargo test --manifest-path src-tauri/Cargo.toml` |
+| 桌面 sidecar 测试 | `cargo test --manifest-path desktop-host/Cargo.toml` |
+| 桌面外壳构建 | `pnpm --dir desktop build`（根目录 `pnpm build` 还会构建 Vite 渲染进程） |
+| Electron 主进程单测 | `pnpm --dir desktop test` |
+| Electron E2E | `pnpm test:e2e:electron`（`--suite`、`--build`） |
+| 打包桌面端 | `pnpm --dir desktop pack:mac` 或 `pnpm --dir desktop pack:win` |
 | 前端测试 | `pnpm test` |
 | 客户端运行时测试 | `pnpm --filter @braid/client-runtime test` |
 | 类型检查 | `pnpm typecheck` |
@@ -787,19 +823,18 @@ bash scripts/verify-protocol-ts.sh             # 检查漂移并做类型检查
 - provider 探测有 4 秒启动预算；超时的探测转入后台继续，宿主描述会在之后刷新。
 - provider 更新会对全局安装的 CLI 执行真实的编译内置命令，只报告结果、绝不回滚；ACP 智能体与 Claude
   Agent SDK 桥接没有更新描述符，保持不支持。
-- 已签名的桌面更新路径在桌面端的设置 → About & Diagnostics 与侧边栏 Updates 弹层中呈现，
-  由它们检查、安装并重启签名构建；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
-  提交的桌面配置将更新器指向 `https://github.com/hengboy/braid/releases/latest/download/latest.json`，
-  带有公开 minisign 公钥并启用签名更新产物；打标签的发布由 `.github/workflows/release.yml`
-  使用仓库签名密钥发布，每晚构建则保持为预发布、不出现在 `releases/latest` 中。
-  `src-tauri/tauri.updater.example.json` 记录了其他发布主机所需的配置形态。
+- Electron 桌面更新路径在桌面端的设置 → About & Diagnostics 与侧边栏 Updates 弹层中呈现，由它们检查、
+  下载并重启签名构建；浏览器构建隐藏 Braid 应用行，但仍显示 Agent CLI 的 provider 更新。
+  `electron-updater` 绝不会自行下载或安装，打标签的发布由 `.github/workflows/release.yml` 发布
+  `latest-mac.yml`/`latest.yml` 与 blockmap，每晚构建则保持为预发布。打包、签名、更新源切换、回滚与
+  卸载见 `docs/desktop-release-runbook.md`。
 - 侧边栏搜索是对标题与已持久化轮次文本的有界 `LIKE` 读取（至多 50 行），不是全文搜索。用量最多覆盖
   最近 365 天。拉取请求与议题页需要已登录的 `gh` 与 GitHub 远端，否则显示明确的不可用状态。
 - 崩溃恢复保留未完成轮次已持久化的消息、附件与 provider 会话：轮次先在监听器绑定前变为
   `interrupted`，随后宿主自动恢复每个未归档且工作区仍活跃的线程中最新被中断的轮次——已开始的
   轮次只收到一条续跑提示，尚未开始的轮次则重放原始消息；已归档线程、非活跃工作区、已回滚的轮次以及
   已被后续轮次取代的旧轮次保持 `interrupted`，等待操作者决定。
-- `src-tauri/gen/` 在构建期生成，不纳入版本控制。
+- `desktop/dist/`、`desktop/release/` 与 `desktop/build/sidecar/` 在构建与打包期生成，不纳入版本控制。
 
 ## 文档索引
 

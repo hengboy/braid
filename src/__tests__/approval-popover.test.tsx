@@ -31,9 +31,9 @@ const platformMock = vi.hoisted(() => ({
 }));
 
 vi.mock("../platform", () => ({
-  platformMode: "tauri",
+  platformMode: "desktop",
   getPlatform: vi.fn(async () => ({
-    mode: "tauri",
+    mode: "desktop",
     getApprovalPopoverState: platformMock.getApprovalPopoverState,
     showApprovalPopover: platformMock.showApprovalPopover,
     resizeApprovalPopover: platformMock.resizeApprovalPopover,

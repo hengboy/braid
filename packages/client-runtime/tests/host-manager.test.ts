@@ -14,6 +14,7 @@ import type {
 } from "@braid/protocol-ts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  formatRemoteFailure,
   HostManager,
   type HostManagerOptions,
   MAX_GLOBAL_APPROVAL_HISTORY,
@@ -1607,5 +1608,22 @@ describe("HostManager refresh, cleanup and cross-host routing", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("formats actionable origin guidance for remote connection failures", () => {
+    for (const message of [
+      "origin is not accepted",
+      "HTTP 403 forbidden",
+      "Failed to fetch",
+      "socket error",
+      "connection closed during session.hello",
+    ]) {
+      const formatted = formatRemoteFailure(message);
+      expect(formatted).toContain(message);
+      expect(formatted).toContain("app://braid");
+      expect(formatted).toContain("allowed_origins");
+      expect(formatted).toContain("config.toml");
+    }
+    expect(formatRemoteFailure("protocol mismatch")).toBe("protocol mismatch");
   });
 });

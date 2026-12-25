@@ -994,7 +994,7 @@ pub(super) async fn insert_turn(
 
 /// Outcome of validating one pending provider background wake for dispatch.
 pub(super) enum PendingWakeDispatch {
-    Dispatched(DispatchedWake),
+    Dispatched(Box<DispatchedWake>),
     Cancelled { provider: String, wake_key: String },
     Deferred,
 }
@@ -1070,11 +1070,11 @@ pub(super) async fn plan_pending_wake_dispatch(
         .await?
         .ok_or(CoreError::NotFound)?;
     let cwd = thread_cwd(transaction, &thread_after).await?;
-    Ok(PendingWakeDispatch::Dispatched(DispatchedWake {
+    Ok(PendingWakeDispatch::Dispatched(Box::new(DispatchedWake {
         turn,
         thread: thread_after,
         cwd,
-    }))
+    })))
 }
 
 pub(super) async fn load_thread(

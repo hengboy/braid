@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import tauriCommandRegistry from "../rules/tauri-command-registry.js";
+import electronIpcContract from "../rules/electron-ipc-contract.js";
 
 const sourceRoot = path.resolve(import.meta.dirname, "../..");
 
@@ -314,49 +314,63 @@ test("command incidents pass when expect.exit matches and fail on mismatch", (t)
   assert.equal(zeroResult.status, 1, combined(zeroResult));
 });
 
-test("tauri-command-registry records blind spots for interpolated templates, dynamic internals invoke and aliases", async (t) => {
+test("electron-ipc-contract records blind spots for dynamic channels and dynamic bridge access", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "braid-ipc-blindspots-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
+  fs.mkdirSync(path.join(root, "desktop", "electron"), { recursive: true });
   fs.mkdirSync(path.join(root, "src", "platform"), { recursive: true });
-  fs.mkdirSync(path.join(root, "src-tauri", "src", "commands"), {
-    recursive: true,
-  });
 
   fs.writeFileSync(
-    path.join(root, "src", "platform", "bridge.jsx"),
+    path.join(root, "desktop", "electron", "preload.cts"),
     [
-      'import { invoke } from "@tauri-apps/api/core";',
-      "const call = invoke;",
-      "let fn = invoke;",
-      "export async function run(name) {",
-      `  await invoke(\`alpha_\${name}\`);`,
-      "  await window.__TAURI_INTERNALS__.invoke(name);",
-      '  await call("alpha");',
-      '  await fn("alpha");',
+      'const { contextBridge, ipcRenderer } = require("electron");',
+      "const bridge = {",
+      '  alpha: () => ipcRenderer.invoke("braid:alpha"),',
+      "};",
+      'contextBridge.exposeInMainWorld("braidDesktop", bridge);',
+      "export function dynamic(name: string) {",
+      "  return ipcRenderer.invoke(name);",
       "}",
       "",
     ].join("\n"),
   );
   fs.writeFileSync(
-    path.join(root, "src-tauri", "src", "commands", "mod.rs"),
-    "/* block comment\n   lines */\n#[tauri::command]\npub fn alpha() {}\n",
+    path.join(root, "desktop", "electron", "commands.ts"),
+    [
+      'import { ipcMain } from "electron";',
+      'ipcMain.handle("braid:alpha", () => null);',
+      "export function dynamic(name: string) {",
+      "  return ipcMain.handle(name, () => null);",
+      "}",
+      "",
+    ].join("\n"),
   );
   fs.writeFileSync(
-    path.join(root, "src-tauri", "src", "lib.rs"),
-    "pub fn build() {\n    tauri::generate_handler![commands::alpha];\n}\n",
+    path.join(root, "src", "platform", "electron-adapter.ts"),
+    [
+      "declare function bridge(): Record<string, (...args: unknown[]) => unknown>;",
+      "export function calls() {",
+      "  return bridge().alpha();",
+      "}",
+      "export function dynamic(name: string) {",
+      "  return (bridge() as any)[name]();",
+      "}",
+      "",
+    ].join("\n"),
   );
 
-  const result = await tauriCommandRegistry({ root, changedFiles: null });
+  const result = await electronIpcContract({ root, changedFiles: null });
   assert.equal(result.ok, true);
   assert.deepEqual(result.findings, []);
   assert.equal(
     result.blindSpots.length,
-    4,
-    `expected 4 blind spots, got ${JSON.stringify(result.blindSpots)}`,
+    3,
+    `expected 3 blind spots, got ${JSON.stringify(result.blindSpots)}`,
   );
-  assert.deepEqual(
-    result.blindSpots.map((spot) => spot.line),
-    [2, 3, 5, 6],
-  );
+  assert.deepEqual(result.blindSpots.map((spot) => spot.path).sort(), [
+    "desktop/electron/commands.ts",
+    "desktop/electron/preload.cts",
+    "src/platform/electron-adapter.ts",
+  ]);
 });

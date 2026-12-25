@@ -1866,7 +1866,7 @@ impl Actor {
                 return Ok(None);
             };
             match plan_pending_wake_dispatch(transaction, &wake, now).await? {
-                PendingWakeDispatch::Dispatched(dispatched) => return Ok(Some(dispatched)),
+                PendingWakeDispatch::Dispatched(dispatched) => return Ok(Some(*dispatched)),
                 PendingWakeDispatch::Cancelled { provider, wake_key } => {
                     actions.push(Action::CancelWake { provider, wake_key })
                 }

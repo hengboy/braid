@@ -55,7 +55,7 @@ async function loadHosts(): Promise<HostsModule> {
 }
 
 const platformHarness = vi.hoisted(() => ({
-  mode: "tauri" as "tauri" | "web",
+  mode: "desktop" as "desktop" | "web",
   pickDirectory: vi.fn(async (): Promise<string | null> => null),
   updateTrayBadge: vi.fn(),
   updateTrayMenu: vi.fn(async () => undefined),
@@ -305,7 +305,7 @@ function createFakeClient() {
 describe("multi-host and phase 3 workbench", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.updateTrayBadge.mockClear();
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
@@ -691,7 +691,7 @@ function renderTrayApp(h: TrayHarness) {
 describe("workbench tray publication and action routing", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.updateTrayBadge.mockClear();
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
@@ -1006,7 +1006,7 @@ describe("remote filesystem browsing and capability degradation", () => {
       selectedProjectId: null,
       onSelectProject: vi.fn(),
       onCreateProject: vi.fn(async () => undefined),
-      mode: "tauri" as const,
+      mode: "desktop" as const,
     };
 
     const supported = render(
@@ -1043,7 +1043,7 @@ describe("remote filesystem browsing and capability degradation", () => {
 
     const pickDirectory = vi.fn(async () => "/local/checkout");
     vi.mocked(getPlatform).mockImplementationOnce(async () => ({
-      mode: "tauri",
+      mode: "desktop",
       getLocalHostEndpoint: vi.fn(async () => ({
         base_url: "http://127.0.0.1:1",
         ws_url: "ws://127.0.0.1:1",
@@ -1717,7 +1717,7 @@ function renderWiredApp(harness: WiredHarness) {
 describe("real App workbench wiring", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.updateTrayBadge.mockClear();
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
@@ -2174,7 +2174,7 @@ let adminOriginalFetch: typeof fetch;
 describe("desktop remote host administration", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.updateTrayBadge.mockClear();
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
@@ -2642,7 +2642,7 @@ function timelineAnswers(
 describe("timeline questionnaire answering", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.updateTrayBadge.mockClear();
     platformHarness.updateTrayMenu.mockClear();
     platformHarness.onTrayAction.mockClear();
@@ -3147,7 +3147,7 @@ describe("settings project policy", () => {
 describe("project actions reveal visibility by host", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.revealInFileManager.mockClear();
     // Project headers are the only sidebar arrangement; groups render by default.
   });
@@ -3213,7 +3213,7 @@ describe("project actions reveal visibility by host", () => {
     expect(menuHas(/reveal in finder/i)).toBe(false);
     web.unmount();
 
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     const remote = createWiredHarness("thread-2");
     remote.client.store.setHostDescriptor(remote.client.hostId, {
       ...(remote.client.store.getState().hosts[remote.client.hostId]
@@ -3417,7 +3417,7 @@ describe("provider refresh across hosts", () => {
 
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
   });
 
   it("ac006_a_refresh_resolved_after_a_host_switch_updates_only_the_issuing_host", async () => {
@@ -3488,7 +3488,7 @@ describe("provider refresh across hosts", () => {
 describe("Step 8 arrangement on the active host", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
   });
 
   it("dispatches pin with the active host's thread id and no host override", async () => {
@@ -3655,7 +3655,7 @@ function updateCalls(client: UpdateMockClient): number {
 describe("provider update host isolation", () => {
   beforeEach(() => {
     localStorage.clear();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
   });
 
   it("checks the active host only and applies the behind result after a switch", async () => {
@@ -3764,7 +3764,7 @@ describe("Step 4 local-folder flow across hosts", () => {
 
   it("local desktop Local folder picks a directory natively and registers it", async () => {
     const user = userEvent.setup();
-    platformHarness.mode = "tauri";
+    platformHarness.mode = "desktop";
     platformHarness.pickDirectory.mockResolvedValueOnce("/local/checkout");
     const client = modalClient(wiredDescriptor(false));
     client.http.createProject.mockResolvedValueOnce({

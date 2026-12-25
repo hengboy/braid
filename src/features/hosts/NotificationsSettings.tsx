@@ -92,7 +92,7 @@ const NOTIFICATION_RULES: readonly {
 export function NotificationsSettingsPanel() {
   const t = useT();
   const [loadState, setLoadState] = useState<LoadState>(
-    platformMode === "tauri" ? "loading" : "unavailable",
+    platformMode === "desktop" ? "loading" : "unavailable",
   );
   const [adapter, setAdapter] = useState<NotificationAdapter | null>(null);
   const [preferences, setPreferences] =
@@ -104,7 +104,7 @@ export function NotificationsSettingsPanel() {
 
   useEffect(() => {
     mounted.current = true;
-    if (platformMode !== "tauri") {
+    if (platformMode !== "desktop") {
       setLoadState("unavailable");
       return () => {
         mounted.current = false;

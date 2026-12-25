@@ -138,7 +138,7 @@ export function freshnessReport(repoRoot, artifacts) {
   }
   const rustNewest = Math.max(
     newestMtime(path.join(repoRoot, "crates"), [".rs", ".toml"]),
-    newestMtime(path.join(repoRoot, "src-tauri"), [".rs", ".toml"]),
+    newestMtime(path.join(repoRoot, "desktop-host"), [".rs", ".toml"]),
   );
   const binMtime = statSync(artifacts.binary).mtimeMs;
   if (rustNewest > binMtime) {

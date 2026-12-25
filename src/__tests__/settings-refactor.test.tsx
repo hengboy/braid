@@ -37,7 +37,7 @@ type NotificationPreferences = {
  */
 const platformHarness = vi.hoisted(() => {
   const harness = {
-    mode: "tauri" as "tauri" | "web",
+    mode: "desktop" as "desktop" | "web",
     notificationPreferences: {
       banners: true,
       sound: true,
@@ -215,7 +215,7 @@ function categoryButton(label: string): HTMLElement {
 }
 
 beforeEach(() => {
-  platformHarness.mode = "tauri";
+  platformHarness.mode = "desktop";
   platformHarness.notificationPreferences = {
     banners: true,
     sound: true,

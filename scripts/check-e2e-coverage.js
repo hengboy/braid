@@ -91,6 +91,40 @@ function checkFeatures(manifest) {
   };
 }
 
+/** Checks the Electron E2E suite files and their minimum check floor. */
+function checkDesktopSuites(manifest) {
+  const desktopDir = path.join(REPO_ROOT, "desktop", "e2e");
+  const declared = manifest.desktop;
+  if (!declared || typeof declared !== "object") {
+    fail("MANIFEST desktop must declare the Electron E2E suite floor");
+    return;
+  }
+  const listed = Array.isArray(declared.suites) ? declared.suites : [];
+  if (listed.length === 0) {
+    fail("MANIFEST desktop.suites must list Electron suites");
+  }
+  for (const suite of listed) {
+    const file = path.join(desktopDir, `${suite}.spec.mjs`);
+    if (!readFileSync(file, "utf8").includes("export async function run")) {
+      fail(`DESKTOP suite ${suite} has no run export at ${file}`);
+    }
+  }
+  const runner = readFileSync(path.join(desktopDir, "runner.mjs"), "utf8");
+  for (const suite of listed) {
+    if (!new RegExp(`\\b${suite}\\s*:`).test(runner)) {
+      fail(
+        `DESKTOP suite ${suite} is not registered in desktop/e2e/runner.mjs`,
+      );
+    }
+  }
+  const minimum = declared.minimums?.suites;
+  if (typeof minimum !== "number" || listed.length < minimum) {
+    fail(
+      `MINIMUM desktop suites is ${listed.length}, below the manifest floor ${minimum}`,
+    );
+  }
+}
+
 /** Checks suite ordering, uniqueness and case id grammar. */
 function checkSuites() {
   const seenSuites = new Set();
@@ -205,6 +239,7 @@ function checkMinimums(minimums, totals) {
 const { manifest, ok } = readManifest();
 const features = ok ? checkFeatures(manifest) : { total: 0, mapped: 0 };
 const caseCount = checkSuites();
+checkDesktopSuites(manifest);
 const stepCount = checkSteps();
 checkMinimums(manifest.minimums ?? {}, {
   suites: suites.length,

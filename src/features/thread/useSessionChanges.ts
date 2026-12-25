@@ -108,7 +108,21 @@ export function useWorkspaceChangeRefetch(
     if (!active) {
       return;
     }
-    const timer = setTimeout(refetch, REFRESH_DELAY_MS);
+    const timer = setTimeout(() => {
+      // A clean/reopen transition can arrive during the debounce window; read
+      // the latest store row so an active-only query does not refetch after
+      // the workspace has become inactive and answer 409 InvalidState.
+      const host = store?.getState().hosts[hostId];
+      const latest = host
+        ? Object.values(host.workspacesByProject)
+            .flat()
+            .find((item) => item.workspace_id === workspaceId)
+        : undefined;
+      if (latest && latest.status !== "active") {
+        return;
+      }
+      refetch();
+    }, REFRESH_DELAY_MS);
     return () => clearTimeout(timer);
   }, [active, fileChangeVersion, refetch, workspaceId]);
 }

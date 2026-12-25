@@ -3275,7 +3275,7 @@ export function BrowserPanel({
           cancellingIds={cancellingDownloadIdSet}
           uploadBusy={uploadStagingBusy}
           uploadError={uploadStagingError}
-          canPickUploadFile={platformMode === "tauri"}
+          canPickUploadFile={platformMode === "desktop"}
           onCancelDownload={(downloadId) => void cancelDownload(downloadId)}
           onReveal={(path) => void revealDownload(path)}
           onDismissItem={(download: BrowserDownload) => {
@@ -3689,7 +3689,7 @@ export function BrowserPanel({
           cancellingIds={cancellingDownloadIdSet}
           uploadBusy={uploadStagingBusy}
           uploadError={uploadStagingError}
-          canPickUploadFile={platformMode === "tauri"}
+          canPickUploadFile={platformMode === "desktop"}
           onRefresh={() => {
             void refreshDownloads();
             void refreshUploads();

@@ -76,10 +76,10 @@
       "command": ["node", "scripts/check-notes.js"]
     },
     {
-      "id": "tauri-command-registry",
+      "id": "electron-ipc-contract",
       "kind": "rule",
       "tier": "fast",
-      "module": "checks/rules/tauri-command-registry.js"
+      "module": "checks/rules/electron-ipc-contract.js"
     },
     {
       "id": "suppressions",
@@ -146,7 +146,7 @@
         "cargo",
         "test",
         "--manifest-path",
-        "src-tauri/Cargo.toml",
+        "desktop-host/Cargo.toml",
         "--locked"
       ]
     },

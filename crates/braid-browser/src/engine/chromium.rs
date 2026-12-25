@@ -2851,7 +2851,7 @@ impl BrowserEngine for ChromiumEngine {
                 .unwrap_or_else(|| (request.url.clone(), session.title.clone(), None));
         let final_url_blocked = final_url.starts_with("chrome-error://")
             || PolicyEngine::new()
-                .evaluate_url(&policy, &final_url, BrowserActionPermission::ExecuteUrl)
+                .evaluate_url(policy, &final_url, BrowserActionPermission::ExecuteUrl)
                 .decision
                 == PolicyDecision::Deny;
         if final_url_blocked {

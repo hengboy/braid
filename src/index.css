@@ -130,6 +130,26 @@
   }
 
   /*
+   * Electron's macOS hidden title bar lets content extend under the traffic
+   * lights; the workbench marks deep drag regions on the top bars. Interactive
+   * controls inside a drag region opt back out so they stay clickable.
+   */
+  [data-drag-region="deep"] {
+    -webkit-app-region: drag;
+  }
+
+  [data-drag-region="deep"] button,
+  [data-drag-region="deep"] a,
+  [data-drag-region="deep"] input,
+  [data-drag-region="deep"] select,
+  [data-drag-region="deep"] textarea,
+  [data-drag-region="deep"] [role="button"],
+  [data-drag-region="deep"] [role="menuitem"],
+  [data-drag-region="deep"] [role="tab"] {
+    -webkit-app-region: no-drag;
+  }
+
+  /*
    * Enabled buttons and button-role controls advertise clickability, while a
    * disabled control keeps the native not-allowed cursor even when a primitive
    * removes pointer events. Plain text form labels stay unaffected.
