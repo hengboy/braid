@@ -862,10 +862,27 @@ impl GitWorkspace {
         }
         let common = common_dir(&canonical)?;
         let main_root = main_checkout_root(&common)?;
-        if !initialized_submodules(&canonical, &main_root)?.is_empty() {
-            return Err(GitError::worktree_conflict(
-                "worktrees with initialized submodules cannot be renamed",
-            ));
+        let submodules = initialized_submodules(&canonical, &main_root)?;
+        let mut states: Vec<RenameSubmoduleState> = Vec::new();
+        for submodule in &submodules {
+            let old_path = canonical.join(&submodule.path);
+            if !submodule_moves_with_parent(&old_path, submodule)? {
+                continue;
+            }
+            let was_locked = checkout_is_locked(&submodule.main, &old_path)
+                .map_err(|error| with_submodule_context(&submodule.path, error))?;
+            let renames_branch =
+                checkout_branch(&old_path).as_deref() == Some(request.branch_name.as_str());
+            states.push(RenameSubmoduleState {
+                path: submodule.path.clone(),
+                main: submodule.main.clone(),
+                old_path,
+                new_path: PathBuf::new(),
+                staging_path: PathBuf::new(),
+                was_locked,
+                renames_branch,
+                moved_to_new: false,
+            });
         }
         let repo_name = repository_root
             .file_name()
@@ -883,15 +900,13 @@ impl GitWorkspace {
                 format!("{}-{suffix}", request.proposed_branch)
             };
             let candidate_path = parent.join(worktree_directory_name(&candidate_branch));
-            let branch_exists = git_succeeds(
-                &repository_root,
-                &args(&[
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{candidate_branch}"),
-                ]),
-            );
+            let mut branch_exists = local_branch_exists(&repository_root, &candidate_branch);
+            for state in &states {
+                if branch_exists {
+                    break;
+                }
+                branch_exists = local_branch_exists(&state.main, &candidate_branch);
+            }
             let path_taken = match std::fs::symlink_metadata(&candidate_path) {
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -907,69 +922,130 @@ impl GitWorkspace {
                 ));
             }
         };
+        let staging = create_rename_staging_dir(&parent)?;
+        for (index, state) in states.iter_mut().enumerate() {
+            state.new_path = worktree_path.join(&state.path);
+            state.staging_path = staging.join(format!("sub-{index}"));
+        }
+        let submodule_depth = |path: &str| path.split('/').filter(|part| !part.is_empty()).count();
+        let mut staging_order: Vec<usize> = (0..states.len()).collect();
+        staging_order.sort_by_key(|&index| std::cmp::Reverse(submodule_depth(&states[index].path)));
+        let mut final_order: Vec<usize> = (0..states.len()).collect();
+        final_order.sort_by_key(|&index| submodule_depth(&states[index].path));
 
-        let was_locked = checkout_is_locked(&repository_root, &canonical)?;
-        if was_locked {
-            let output = git_capture(&repository_root, &unlock_args(&canonical))?;
+        let parent_was_locked = checkout_is_locked(&repository_root, &canonical)?;
+        let lock_reason = braid_core::ports::worktree_lock_reason(&request.workspace_id);
+        let mut moves: Vec<WorktreeMoveRecord> = Vec::new();
+        let mut branch_renames: Vec<BranchRenameRecord> = Vec::new();
+        let mut parent_moved = false;
+        let result: Result<WorktreeRenameOutcome, GitError> = (|| {
+            if parent_was_locked {
+                unlock_checkout(&repository_root, &canonical)?;
+            }
+            for state in states.iter_mut() {
+                if state.was_locked {
+                    unlock_checkout(&state.main, &state.old_path)
+                        .map_err(|error| with_submodule_context(&state.path, error))?;
+                }
+            }
+            for &index in &staging_order {
+                let state = &mut states[index];
+                move_linked_worktree(&state.main, &state.old_path, &state.staging_path)
+                    .map_err(|error| with_submodule_context(&state.path, error))?;
+                moves.push(WorktreeMoveRecord {
+                    runner: state.main.clone(),
+                    from: state.old_path.clone(),
+                    to: state.staging_path.clone(),
+                });
+            }
+            move_linked_worktree(&repository_root, &canonical, &worktree_path)?;
+            moves.push(WorktreeMoveRecord {
+                runner: repository_root.clone(),
+                from: canonical.clone(),
+                to: worktree_path.clone(),
+            });
+            parent_moved = true;
+            for &index in &final_order {
+                let state = &mut states[index];
+                move_linked_worktree(&state.main, &state.staging_path, &state.new_path)
+                    .map_err(|error| with_submodule_context(&state.path, error))?;
+                moves.push(WorktreeMoveRecord {
+                    runner: state.main.clone(),
+                    from: state.staging_path.clone(),
+                    to: state.new_path.clone(),
+                });
+                state.moved_to_new = true;
+            }
+            let branch_args = args(&["branch", "-m", "--", &request.branch_name, &branch_name]);
+            let output = git_capture(&repository_root, &branch_args)?;
             if !output.status.success() {
                 return Err(GitError::git_unavailable(git_failure_message(
-                    &unlock_args(&canonical),
+                    &branch_args,
                     &output,
                 )));
             }
-        }
-        let relock_old = |this: &Self| -> Result<(), GitError> {
-            if was_locked {
-                this.lock_checkout(
-                    &repository_root,
-                    &canonical,
-                    &braid_core::ports::worktree_lock_reason(&request.workspace_id),
-                )?;
-            }
-            Ok(())
-        };
-        let mut move_args = args(&["worktree", "move"]);
-        move_args.push(canonical.to_string_lossy().into_owned());
-        move_args.push(worktree_path.to_string_lossy().into_owned());
-        let output = git_capture(&repository_root, &move_args)?;
-        if !output.status.success() {
-            let message = git_failure_message(&move_args, &output);
-            let _ = relock_old(self);
-            return Err(if looks_like_worktree_conflict(&message) {
-                GitError::worktree_conflict(message)
-            } else {
-                GitError::git_unavailable(message)
+            branch_renames.push(BranchRenameRecord {
+                runner: repository_root.clone(),
+                from: request.branch_name.clone(),
+                to: branch_name.clone(),
             });
+            for state in states.iter_mut() {
+                if !state.renames_branch {
+                    continue;
+                }
+                let branch_args = args(&["branch", "-m", "--", &request.branch_name, &branch_name]);
+                let output = git_capture(&state.main, &branch_args)
+                    .map_err(|error| with_submodule_context(&state.path, error))?;
+                if !output.status.success() {
+                    return Err(GitError::git_unavailable(format!(
+                        "submodule `{}`: {}",
+                        state.path,
+                        git_failure_message(&branch_args, &output)
+                    )));
+                }
+                branch_renames.push(BranchRenameRecord {
+                    runner: state.main.clone(),
+                    from: request.branch_name.clone(),
+                    to: branch_name.clone(),
+                });
+            }
+            self.lock_checkout(&repository_root, &worktree_path, &lock_reason)?;
+            for state in states.iter() {
+                if state.was_locked {
+                    self.lock_checkout(&state.main, &state.new_path, &lock_reason)
+                        .map_err(|error| with_submodule_context(&state.path, error))?;
+                }
+            }
+            Ok(WorktreeRenameOutcome {
+                branch_name: branch_name.clone(),
+                worktree_path: worktree_path.clone(),
+            })
+        })();
+        match result {
+            Ok(outcome) => {
+                // Only remove the staging directory when it is empty, so no moved checkout is lost.
+                let _ = std::fs::remove_dir(&staging);
+                self.remember_repository(&request.project_id, &repository_root);
+                Ok(outcome)
+            }
+            Err(error) => {
+                let rollback = RenameRollback {
+                    repository_root: &repository_root,
+                    canonical: &canonical,
+                    worktree_path: &worktree_path,
+                    parent_was_locked,
+                    parent_moved,
+                    states: &states,
+                    moves: &moves,
+                    branch_renames: &branch_renames,
+                    lock_reason: &lock_reason,
+                };
+                rollback_worktree_rename(self, &rollback);
+                // A failed rollback can leave a moved submodule inside staging; never delete it.
+                let _ = std::fs::remove_dir(&staging);
+                Err(error)
+            }
         }
-        let branch_args = args(&["branch", "-m", "--", &request.branch_name, &branch_name]);
-        let output = git_capture(&repository_root, &branch_args)?;
-        if !output.status.success() {
-            let message = git_failure_message(&branch_args, &output);
-            let mut back = args(&["worktree", "move"]);
-            back.push(worktree_path.to_string_lossy().into_owned());
-            back.push(canonical.to_string_lossy().into_owned());
-            let _ = git_capture(&repository_root, &back);
-            let _ = relock_old(self);
-            return Err(GitError::git_unavailable(message));
-        }
-        let lock_reason = braid_core::ports::worktree_lock_reason(&request.workspace_id);
-        if let Err(error) = self.lock_checkout(&repository_root, &worktree_path, &lock_reason) {
-            let _ = git_capture(
-                &repository_root,
-                &args(&["branch", "-m", "--", &branch_name, &request.branch_name]),
-            );
-            let mut back = args(&["worktree", "move"]);
-            back.push(worktree_path.to_string_lossy().into_owned());
-            back.push(canonical.to_string_lossy().into_owned());
-            let _ = git_capture(&repository_root, &back);
-            let _ = relock_old(self);
-            return Err(error);
-        }
-        self.remember_repository(&request.project_id, &repository_root);
-        Ok(WorktreeRenameOutcome {
-            branch_name,
-            worktree_path,
-        })
     }
 
     async fn remove_worktree_inner(
@@ -2103,6 +2179,158 @@ fn unlock_args(worktree_path: &Path) -> Vec<String> {
     unlock
 }
 
+/// Unlock one checkout and classify a failed unlock as a Git failure.
+fn unlock_checkout(runner: &Path, worktree_path: &Path) -> Result<(), GitError> {
+    let unlock = unlock_args(worktree_path);
+    let output = git_capture(runner, &unlock)?;
+    if !output.status.success() {
+        return Err(GitError::git_unavailable(git_failure_message(
+            &unlock, &output,
+        )));
+    }
+    Ok(())
+}
+
+/// Move one linked worktree, preserving the existing conflict classification.
+fn move_linked_worktree(runner: &Path, from: &Path, to: &Path) -> Result<(), GitError> {
+    let mut move_args = args(&["worktree", "move"]);
+    move_args.push(from.to_string_lossy().into_owned());
+    move_args.push(to.to_string_lossy().into_owned());
+    let output = git_capture(runner, &move_args)?;
+    if !output.status.success() {
+        let message = git_failure_message(&move_args, &output);
+        return Err(if looks_like_worktree_conflict(&message) {
+            GitError::worktree_conflict(message)
+        } else {
+            GitError::git_unavailable(message)
+        });
+    }
+    Ok(())
+}
+
+/// Whether a local branch ref exists in one repository.
+fn local_branch_exists(runner: &Path, branch: &str) -> bool {
+    git_succeeds(
+        runner,
+        &args(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ]),
+    )
+}
+
+/// Create a unique staging directory beside the target worktree's directory.
+fn create_rename_staging_dir(parent: &Path) -> Result<PathBuf, GitError> {
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    loop {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(".braid-rename-staging-{pid}-{stamp}-{attempt}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                if attempt > 1_000 {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Whether an initialized submodule path participates in the rename as a linked worktree.
+///
+/// A missing path or an existing empty placeholder directory is skipped without blocking. Any
+/// other entry that is not a linked worktree of the submodule repository (a populated directory,
+/// a foreign checkout, a file or a symlink) cannot be relocated with the parent and is refused.
+fn submodule_moves_with_parent(
+    old_path: &Path,
+    submodule: &InitializedSubmodule,
+) -> Result<bool, GitError> {
+    if is_linked_worktree_of(old_path, &submodule.common) {
+        return Ok(true);
+    }
+    let metadata = match std::fs::symlink_metadata(old_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_dir() {
+        let mut entries = std::fs::read_dir(old_path)?;
+        if entries.next().is_none() {
+            return Ok(false);
+        }
+    }
+    Err(GitError::worktree_conflict(format!(
+        "submodule `{}` at {} is not a linked worktree and cannot move with the parent",
+        submodule.path,
+        old_path.display()
+    )))
+}
+
+/// Inputs required to undo an interrupted worktree rename.
+struct RenameRollback<'a> {
+    repository_root: &'a Path,
+    canonical: &'a Path,
+    worktree_path: &'a Path,
+    parent_was_locked: bool,
+    parent_moved: bool,
+    states: &'a [RenameSubmoduleState],
+    moves: &'a [WorktreeMoveRecord],
+    branch_renames: &'a [BranchRenameRecord],
+    lock_reason: &'a str,
+}
+
+/// Undo every completed branch rename, worktree move and lock release after a failed rename.
+///
+/// Moves are undone in reverse through the exact recorded stack so nested submodule worktrees
+/// return to their original parent paths before their ancestors move back.
+fn rollback_worktree_rename(workspace: &GitWorkspace, rollback: &RenameRollback<'_>) {
+    let RenameRollback {
+        repository_root,
+        canonical,
+        worktree_path,
+        parent_was_locked,
+        parent_moved,
+        states,
+        moves,
+        branch_renames,
+        lock_reason,
+    } = *rollback;
+    for record in branch_renames.iter().rev() {
+        let undo = args(&["branch", "-m", "--", &record.to, &record.from]);
+        let _ = git_capture(&record.runner, &undo);
+    }
+    if parent_moved {
+        let _ = git_capture(repository_root, &unlock_args(worktree_path));
+    }
+    for state in states {
+        if state.moved_to_new {
+            let _ = git_capture(&state.main, &unlock_args(&state.new_path));
+        }
+    }
+    for record in moves.iter().rev() {
+        let mut back = args(&["worktree", "move"]);
+        back.push(record.to.to_string_lossy().into_owned());
+        back.push(record.from.to_string_lossy().into_owned());
+        let _ = git_capture(&record.runner, &back);
+    }
+    if parent_was_locked {
+        let _ = workspace.lock_checkout(repository_root, canonical, lock_reason);
+    }
+    for state in states {
+        if state.was_locked {
+            let _ = workspace.lock_checkout(&state.main, &state.old_path, lock_reason);
+        }
+    }
+}
+
 /// Bound recursive submodule traversal so a malformed repository graph cannot recurse forever.
 const MAX_SUBMODULE_DEPTH: usize = 16;
 
@@ -2122,12 +2350,12 @@ pub(crate) struct InitializedSubmodule {
 }
 
 /// One direct (non-recursive) initialized submodule of a checkout.
-struct DirectSubmodule {
-    path: String,
-    main: PathBuf,
-    common: PathBuf,
+pub(crate) struct DirectSubmodule {
+    pub(crate) path: String,
+    pub(crate) main: PathBuf,
+    pub(crate) common: PathBuf,
     /// Commit recorded by the gitlink in this checkout's index.
-    gitlink: String,
+    pub(crate) gitlink: String,
 }
 
 /// One submodule worktree created by the current operation, for failure rollback.
@@ -2136,6 +2364,33 @@ struct CreatedSubmoduleWorktree {
     worktree_path: PathBuf,
     branch: String,
     previous_branch: Option<String>,
+}
+
+/// Pre-rename state of one linked submodule worktree moved with its parent.
+struct RenameSubmoduleState {
+    /// Full path relative to the root worktree, using Git's `/` separators.
+    path: String,
+    main: PathBuf,
+    old_path: PathBuf,
+    new_path: PathBuf,
+    staging_path: PathBuf,
+    was_locked: bool,
+    renames_branch: bool,
+    moved_to_new: bool,
+}
+
+/// A completed `git worktree move` recorded so a failure can undo it in reverse order.
+struct WorktreeMoveRecord {
+    runner: PathBuf,
+    from: PathBuf,
+    to: PathBuf,
+}
+
+/// A completed `git branch -m` recorded so a failure can rename the branch back.
+struct BranchRenameRecord {
+    runner: PathBuf,
+    from: String,
+    to: String,
 }
 
 fn join_git_path(prefix: &str, local: &str) -> String {
@@ -2151,7 +2406,7 @@ fn join_git_path(prefix: &str, local: &str) -> String {
 /// The repository's main checkout is the only place a submodule repository can live, so each
 /// gitlink path is resolved against `main_root`. Uninitialized submodules are skipped: their
 /// directory has no `.git`, and its Git probe would otherwise resolve the parent repository.
-fn direct_initialized_submodules(
+pub(crate) fn direct_initialized_submodules(
     worktree: &Path,
     main_root: &Path,
 ) -> Result<Vec<DirectSubmodule>, GitError> {
@@ -2327,7 +2582,7 @@ fn with_submodule_context(sub_path: &str, error: GitError) -> GitError {
 }
 
 /// Whether a checkout path is a linked worktree sharing the given repository common directory.
-fn is_linked_worktree_of(worktree_path: &Path, main_common: &Path) -> bool {
+pub(crate) fn is_linked_worktree_of(worktree_path: &Path, main_common: &Path) -> bool {
     if !worktree_path.join(".git").exists() {
         return false;
     }
@@ -2441,6 +2696,7 @@ fn looks_like_worktree_conflict(message: &str) -> bool {
         || message.contains("already registered")
         || message.contains("missing but already registered")
         || message.contains("missing but locked worktree")
+        || message.contains("working trees containing submodules cannot be moved or removed")
 }
 
 /// Whether a managed worktree or any of its initialized submodule worktrees has changes.

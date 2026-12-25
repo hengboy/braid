@@ -3292,8 +3292,7 @@ function AppContent({
       return;
     }
     void queryClient.invalidateQueries({
-      queryKey: workspaceKeys.byProject(client.hostId, selectedProjectId)
-        .queryKey,
+      queryKey: workspaceKeys.all(client.hostId),
     });
   };
 
@@ -3599,7 +3598,7 @@ function AppContent({
       setNewThreadProjectId(projectId);
       setExplicitProjectId(projectId);
       await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.byProject(client.hostId, projectId).queryKey,
+        queryKey: workspaceKeys.all(client.hostId),
       });
     }
     setAtHome(false);

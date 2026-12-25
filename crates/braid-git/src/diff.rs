@@ -8,10 +8,16 @@ use std::path::{Path, PathBuf};
 use braid_protocol::http::{DiffFilePatch, DiffFileSummary, PaginatedDiffResponse};
 
 use crate::error::GitError;
+use crate::worktree::{
+    common_dir, direct_initialized_submodules, is_linked_worktree_of, main_checkout_root,
+};
 use crate::{args, git_capture, git_succeeds, git_text, zlist};
 
 /// The empty tree object every Git repository already contains.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Bound recursive submodule traversal so a malformed repository graph cannot recurse forever.
+const MAX_SUBMODULE_DEPTH: usize = 16;
 
 /// One diff request, independent of the transport that triggered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,37 +142,35 @@ fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
         let worktree = canonical_repository(&worktree)?;
         reject_live_diff_while_operation_in_progress(&worktree)?;
         let head_before = live_head(&worktree);
+        let mut participants: Vec<(PathBuf, Option<String>)> =
+            vec![(worktree.clone(), head_before.clone())];
         let base = match &request.base_ref {
             Some(base_ref) => resolve_commit(&worktree, base_ref)?,
             None => head_before.clone().unwrap_or_else(|| EMPTY_TREE.to_owned()),
         };
         files = numstat(&worktree, &args(&["diff", "--numstat", "-z", &base]))?;
         reject_live_diff_while_operation_in_progress(&worktree)?;
-
-        let mut untracked = Vec::new();
-        for path in zlist(&git_capture(
-            &worktree,
-            &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
-        )?)? {
-            if let Some(file_path) = &request.file_path
-                && &path != file_path
-            {
-                continue;
-            }
-            untracked.push(path);
+        for file in &mut files {
+            file.origin = Some(FileOrigin::Tracked {
+                repo: worktree.clone(),
+                base: base.clone(),
+                relative_path: file.path.clone(),
+                prefix: None,
+            });
         }
+        push_untracked_changes(&worktree, None, &mut files)?;
+        let main_root = main_checkout_root(&common_dir(&worktree)?)?;
+        collect_submodule_changes(
+            &worktree,
+            &main_root,
+            &base,
+            "",
+            0,
+            &mut participants,
+            &mut files,
+        )?;
         if let Some(file_path) = &request.file_path {
             files.retain(|file| &file.path == file_path);
-        }
-        let untracked = untracked.into_iter().collect::<Vec<_>>();
-        for path in &untracked {
-            let absolute = worktree.join(path);
-            let content = std::fs::read_to_string(&absolute).unwrap_or_default();
-            files.push(ChangedFile {
-                path: path.clone(),
-                additions: content.lines().count() as u32,
-                deletions: 0,
-            });
         }
         sort_and_dedupe(&mut files);
         total = files.len();
@@ -174,26 +178,19 @@ fn diff_page(request: &DiffRequest) -> Result<PaginatedDiffResponse, GitError> {
         let page = paginate(&files, limit, request.cursor);
         if request.include_patches {
             for file in page {
-                let patch = if untracked.contains(&file.path) {
-                    new_file_patch(&file.path, &worktree.join(&file.path))
-                } else {
-                    let output = git_capture(
-                        &worktree,
-                        &args(&["diff", "--no-color", "-U3", &base, "--", &file.path]),
-                    )?;
-                    String::from_utf8_lossy(&output.stdout).into_owned()
-                };
                 patches.push(DiffFilePatch {
                     path: file.path.clone(),
-                    patch,
+                    patch: build_patch(file)?,
                 });
             }
         }
-        reject_live_diff_while_operation_in_progress(&worktree)?;
-        if live_head(&worktree) != head_before {
-            return Err(GitError::invalid_state(
-                "a live diff is unavailable while repository HEAD is changing",
-            ));
+        for (checkout, starting_head) in &participants {
+            reject_live_diff_while_operation_in_progress(checkout)?;
+            if &live_head(checkout) != starting_head {
+                return Err(GitError::invalid_state(
+                    "a live diff is unavailable while repository HEAD is changing",
+                ));
+            }
         }
         files = page.to_vec();
     }
@@ -216,6 +213,26 @@ struct ChangedFile {
     path: String,
     additions: u32,
     deletions: u32,
+    origin: Option<FileOrigin>,
+}
+
+/// Where one live diff file lives and how its patch is rendered.
+#[derive(Clone, Debug)]
+enum FileOrigin {
+    Tracked {
+        /// Owning worktree or submodule checkout.
+        repo: PathBuf,
+        /// Resolved base commit for that checkout.
+        base: String,
+        /// Path relative to the owning checkout.
+        relative_path: String,
+        /// Display prefix for a submodule checkout, `None` for the root worktree.
+        prefix: Option<String>,
+    },
+    Untracked {
+        repo: PathBuf,
+        relative_path: String,
+    },
 }
 
 impl ChangedFile {
@@ -226,6 +243,171 @@ impl ChangedFile {
             deletions: self.deletions,
         }
     }
+}
+
+fn join_prefix(prefix: &str, path: &str) -> String {
+    if prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{prefix}/{path}")
+    }
+}
+
+fn push_untracked_changes(
+    repo: &Path,
+    prefix: Option<&str>,
+    files: &mut Vec<ChangedFile>,
+) -> Result<(), GitError> {
+    let listing = git_capture(
+        repo,
+        &args(&["ls-files", "--others", "--exclude-standard", "-z"]),
+    )?;
+    for relative_path in zlist(&listing)? {
+        let absolute = repo.join(&relative_path);
+        let content = std::fs::read_to_string(&absolute).unwrap_or_default();
+        let path = match prefix {
+            Some(prefix) => join_prefix(prefix, &relative_path),
+            None => relative_path.clone(),
+        };
+        files.push(ChangedFile {
+            path,
+            additions: content.lines().count() as u32,
+            deletions: 0,
+            origin: Some(FileOrigin::Untracked {
+                repo: repo.to_path_buf(),
+                relative_path,
+            }),
+        });
+    }
+    Ok(())
+}
+
+/// Include every initialized linked submodule worktree below `worktree`, recursively.
+///
+/// A submodule path that is missing, unlinked or belongs to a foreign repository is left as the
+/// parent's existing gitlink entry instead of recursing or failing.
+fn collect_submodule_changes(
+    worktree: &Path,
+    main_root: &Path,
+    parent_base: &str,
+    prefix: &str,
+    depth: usize,
+    participants: &mut Vec<(PathBuf, Option<String>)>,
+    files: &mut Vec<ChangedFile>,
+) -> Result<(), GitError> {
+    if depth >= MAX_SUBMODULE_DEPTH {
+        return Ok(());
+    }
+    for submodule in direct_initialized_submodules(worktree, main_root)? {
+        let sub_worktree = worktree.join(&submodule.path);
+        if !is_linked_worktree_of(&sub_worktree, &submodule.common) {
+            continue;
+        }
+        reject_live_diff_while_operation_in_progress(&sub_worktree)?;
+        participants.push((sub_worktree.clone(), live_head(&sub_worktree)));
+        let display_prefix = join_prefix(prefix, &submodule.path);
+        // Drop the parent's gitlink entry for this recursed submodule before expanding it.
+        files.retain(|file| file.path != display_prefix);
+        let sub_base =
+            resolve_submodule_base(worktree, &sub_worktree, parent_base, &submodule.path);
+        let mut sub_files = numstat(
+            &sub_worktree,
+            &args(&["diff", "--numstat", "-z", &sub_base]),
+        )?;
+        for file in &mut sub_files {
+            let relative_path = std::mem::take(&mut file.path);
+            file.path = join_prefix(&display_prefix, &relative_path);
+            file.origin = Some(FileOrigin::Tracked {
+                repo: sub_worktree.clone(),
+                base: sub_base.clone(),
+                relative_path,
+                prefix: Some(display_prefix.clone()),
+            });
+        }
+        files.extend(sub_files);
+        push_untracked_changes(&sub_worktree, Some(&display_prefix), files)?;
+        collect_submodule_changes(
+            &sub_worktree,
+            &submodule.main,
+            &sub_base,
+            &display_prefix,
+            depth + 1,
+            participants,
+            files,
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolve a submodule's diff base from the parent base tree gitlink, falling back to its HEAD.
+fn resolve_submodule_base(
+    parent_repo: &Path,
+    sub_worktree: &Path,
+    parent_base: &str,
+    local_path: &str,
+) -> String {
+    let recorded = git_text(
+        parent_repo,
+        &args(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{parent_base}:{local_path}"),
+        ]),
+    )
+    .ok();
+    if let Some(commit) = recorded
+        && commit_exists_in(sub_worktree, &commit)
+    {
+        return commit;
+    }
+    live_head(sub_worktree).unwrap_or_else(|| EMPTY_TREE.to_owned())
+}
+
+fn commit_exists_in(repo: &Path, commit: &str) -> bool {
+    git_succeeds(
+        repo,
+        &args(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{commit}^{{commit}}"),
+        ]),
+    )
+}
+
+fn build_patch(file: &ChangedFile) -> Result<String, GitError> {
+    let origin = file.origin.as_ref().ok_or_else(|| {
+        GitError::new(
+            braid_protocol::error::ErrorCode::Internal,
+            "live diff file is missing its source",
+        )
+    })?;
+    Ok(match origin {
+        FileOrigin::Untracked {
+            repo,
+            relative_path,
+        } => new_file_patch(&file.path, &repo.join(relative_path)),
+        FileOrigin::Tracked {
+            repo,
+            base,
+            relative_path,
+            prefix,
+        } => {
+            let mut arguments = args(&["diff", "--no-color", "-U3"]);
+            if let Some(prefix) = prefix {
+                arguments.push(format!("--src-prefix=a/{prefix}/"));
+                arguments.push(format!("--dst-prefix=b/{prefix}/"));
+            }
+            arguments.push(base.clone());
+            arguments.push("--".to_owned());
+            arguments.push(relative_path.clone());
+            let output = git_capture(repo, &arguments)?;
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    })
 }
 
 fn paginate(files: &[ChangedFile], limit: Option<usize>, cursor: u64) -> &[ChangedFile] {
@@ -295,6 +477,7 @@ fn numstat(dir: &Path, arguments: &[String]) -> Result<Vec<ChangedFile>, GitErro
             path: path.to_owned(),
             additions: additions.parse().unwrap_or(0),
             deletions: deletions.parse().unwrap_or(0),
+            origin: None,
         });
     }
     Ok(files)
