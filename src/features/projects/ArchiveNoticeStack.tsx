@@ -44,15 +44,28 @@ function archivedTitle(
     : t("{summary} {count} threads", { summary: t("Archived"), count });
 }
 
-function GhostLayers() {
+/** Ghost cards sit behind the main card; one archived thread needs none. */
+function ghostLayerCount(count: number): number {
+  if (count <= 1) {
+    return 0;
+  }
+  return count === 2 ? 1 : 2;
+}
+
+function GhostLayers({ count }: { count: number }) {
+  if (count === 0) {
+    return null;
+  }
   return (
     <>
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-x-4 top-0 h-16 origin-bottom scale-[.94] rounded-[14px] border border-border bg-surface-muted opacity-60 transition-transform duration-200 group-hover:-translate-y-1"
-      >
-        <span className="mx-auto mt-1.5 block h-0.5 w-6 rounded-full bg-border-strong" />
-      </div>
+      {count >= 2 ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-4 top-0 h-16 origin-bottom scale-[.94] rounded-[14px] border border-border bg-surface-muted opacity-60 transition-transform duration-200 group-hover:-translate-y-1"
+        >
+          <span className="mx-auto mt-1.5 block h-0.5 w-6 rounded-full bg-border-strong" />
+        </div>
+      ) : null}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-x-2 top-2.5 h-16 origin-bottom scale-[.97] rounded-[14px] border border-border bg-surface-muted opacity-85 transition-transform duration-200 group-hover:-translate-y-0.5"
@@ -109,6 +122,7 @@ export function ArchiveNoticeStack({
 
   if (pending.length > 0) {
     const count = pending.length;
+    const layers = ghostLayerCount(items.length + pending.length);
     const title =
       count === 1
         ? t("Archiving {count} thread…", { count })
@@ -120,9 +134,11 @@ export function ArchiveNoticeStack({
       <div
         data-archive-notice=""
         role="status"
-        className="group pointer-events-auto relative pt-[26px]"
+        className={`group pointer-events-auto relative${
+          layers > 0 ? " pt-[26px]" : ""
+        }`}
       >
-        <GhostLayers />
+        <GhostLayers count={layers} />
         <div
           className={`relative overflow-hidden rounded-[14px] border border-border bg-surface-raised ${CARD_SHADOW}`}
         >
@@ -324,13 +340,16 @@ export function ArchiveNoticeStack({
     });
   }
 
+  const layers = ghostLayerCount(items.length);
   return (
     <div
       data-archive-notice=""
       role="status"
-      className="group pointer-events-auto relative pt-[26px]"
+      className={`group pointer-events-auto relative${
+        layers > 0 ? " pt-[26px]" : ""
+      }`}
     >
-      <GhostLayers />
+      <GhostLayers count={layers} />
       <div
         className={`relative overflow-hidden rounded-[14px] border border-border bg-surface-raised ${CARD_SHADOW}`}
       >

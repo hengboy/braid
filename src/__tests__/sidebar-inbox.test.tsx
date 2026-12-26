@@ -4387,7 +4387,8 @@ describe("project groups, sections and row interactions", () => {
     );
     expect(collapsedProgress).not.toBeNull();
     expect(collapsedProgress?.style.width).toMatch(/%$/);
-    expect(ghostLayers(notice)).toHaveLength(2);
+    expect(ghostLayers(notice)).toHaveLength(0);
+    expect(notice).not.toHaveClass("pt-[26px]");
     expect(
       within(notice).queryByRole("button", { name: "Undo all" }),
     ).toBeNull();
@@ -4449,7 +4450,7 @@ describe("project groups, sections and row interactions", () => {
     expect(
       within(notice).getByRole("button", { name: "Undo" }),
     ).toBeInTheDocument();
-    expect(ghostLayers(notice)).toHaveLength(2);
+    expect(ghostLayers(notice)).toHaveLength(0);
 
     await user.click(
       within(notice).getByRole("button", {
@@ -4496,11 +4497,19 @@ describe("project groups, sections and row interactions", () => {
     const root = await sidebar();
     await waitFor(() => expect(card("t5")).not.toBeNull());
 
-    for (const id of ["t1", "t2", "t3", "t4", "t5"]) {
+    for (const id of ["t1", "t2", "t3"]) {
       await archiveRow(user, client, id);
     }
     let notice = await waitForArchiveNotice(root);
+    await waitFor(() => expect(notice).toHaveTextContent("Archived 3 threads"));
+    expect(ghostLayers(notice)).toHaveLength(2);
+
+    for (const id of ["t4", "t5"]) {
+      await archiveRow(user, client, id);
+    }
+    notice = await waitForArchiveNotice(root);
     await waitFor(() => expect(notice).toHaveTextContent("Archived 5 threads"));
+    expect(ghostLayers(notice)).toHaveLength(2);
     expect(notice.querySelectorAll("[data-archive-row]")).toHaveLength(0);
 
     await user.click(
@@ -4641,6 +4650,7 @@ describe("project groups, sections and row interactions", () => {
         notice = archiveNotice(root) as HTMLElement;
         expect(notice).toHaveTextContent("Archived 2 threads");
       });
+      expect(ghostLayers(notice)).toHaveLength(1);
       expect(root.querySelectorAll("[data-archive-notice]")).toHaveLength(1);
 
       await user.click(
@@ -4731,6 +4741,7 @@ describe("project groups, sections and row interactions", () => {
     await waitFor(() =>
       expect(loading).toHaveTextContent("Archiving 2 threads…"),
     );
+    expect(ghostLayers(loading)).toHaveLength(1);
     expect(loading).toHaveAttribute("role", "status");
     expect(within(loading).queryByRole("button", { name: "Undo" })).toBeNull();
     expect(
