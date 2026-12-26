@@ -2,6 +2,7 @@ import { ArrowDownToLine, ArrowUpToLine } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { forwardVerticalWheel } from "./wheelScroll";
 
 export type TimelineScrollButtonsProps = {
   /** Scroll element the buttons observe; the virtualizer remains scroll authority. */
@@ -122,6 +123,7 @@ export function TimelineScrollButtons({
         data-hidden={topHidden ? "true" : "false"}
         aria-hidden={topHidden ? true : undefined}
         tabIndex={topHidden ? -1 : undefined}
+        onWheel={(event) => forwardVerticalWheel(event, scrollRef.current)}
         onClick={onScrollToTop}
         className={cn(
           buttonClassName,
@@ -146,6 +148,7 @@ export function TimelineScrollButtons({
         data-hidden={bottomHidden ? "true" : "false"}
         aria-hidden={bottomHidden ? true : undefined}
         tabIndex={bottomHidden ? -1 : undefined}
+        onWheel={(event) => forwardVerticalWheel(event, scrollRef.current)}
         onClick={onScrollToBottom}
         className={cn(
           buttonClassName,

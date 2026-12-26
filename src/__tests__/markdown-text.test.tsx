@@ -1438,16 +1438,17 @@ describe("session link interception", () => {
 });
 
 describe("nested scroll containment", () => {
-  it("stops overscroll on the expanded ThoughtRow body", () => {
+  it("lets vertical scrolling chain past the expanded ThoughtRow body", () => {
     const { container } = render(
       <ThoughtRow reasoning="Inspecting the layout." defaultExpanded />,
     );
     const body = container.querySelector("details > div");
     expect(body).toHaveClass("overflow-auto");
-    expect(body).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+    expect(body).toHaveClass("overscroll-x-contain");
+    expect(body).not.toHaveClass("overscroll-y-none");
   });
 
-  it("stops overscroll on the markdown table wrapper", () => {
+  it("lets vertical scrolling chain past the markdown table wrapper", () => {
     const { container } = render(
       <MarkdownText
         text={["| Name | Value |", "| --- | --- |", "| alpha | 1 |"].join("\n")}
@@ -1455,6 +1456,7 @@ describe("nested scroll containment", () => {
     );
     const wrapper = container.querySelector(".chat-markdown-table-container");
     expect(wrapper).toHaveClass("overflow-x-auto");
-    expect(wrapper).toHaveClass("overscroll-x-contain", "overscroll-y-none");
+    expect(wrapper).toHaveClass("overscroll-x-contain");
+    expect(wrapper).not.toHaveClass("overscroll-y-none");
   });
 });
