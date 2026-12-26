@@ -528,7 +528,7 @@ export function InstalledView({
           <section
             data-testid="installed-panel"
             aria-label={t("Installed plugins")}
-            className="flex flex-col divide-y divide-border overflow-hidden rounded-card border border-border bg-surface"
+            className="flex flex-col divide-y divide-border rounded-card border border-border bg-surface"
           >
             {visible.map((plugin) => (
               <InstalledPluginRow
