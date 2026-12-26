@@ -70,7 +70,9 @@ for required in \
   "$resources/app.asar" \
   "$resources/app-update.yml" \
   "$resources/renderer/index.html" \
-  "$resources/bin/braid-desktop-host"; do
+  "$resources/bin/braid-desktop-host" \
+  "$resources/plugins/catalog/braid-catalog.json" \
+  "$resources/plugins/collaboration/bin/collab-sidecar.mjs"; do
   if [ ! -e "$required" ]; then
     echo "error: missing required bundle resource: $required" >&2
     exit 1
@@ -78,6 +80,10 @@ for required in \
 done
 if [ ! -x "$resources/bin/braid-desktop-host" ]; then
   echo "error: sidecar is not executable: $resources/bin/braid-desktop-host" >&2
+  exit 1
+fi
+if [ ! -x "$resources/plugins/collaboration/bin/collab-sidecar.mjs" ]; then
+  echo "error: collaboration plugin sidecar is not executable: $resources/plugins/collaboration/bin/collab-sidecar.mjs" >&2
   exit 1
 fi
 verify_signature "$resources/bin/braid-desktop-host" "desktop sidecar"

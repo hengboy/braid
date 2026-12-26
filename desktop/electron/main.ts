@@ -21,6 +21,7 @@ import { registerCommandHandlers } from "./commands";
 import {
   APP_ID,
   APP_ORIGIN,
+  buildSidecarEnv,
   configureAppPaths,
   dataDir,
   isAllowedRendererUrl,
@@ -135,6 +136,7 @@ async function start(): Promise<void> {
 
   const client = new SidecarClient({
     binaryPath: sidecarBinaryPath(),
+    env: buildSidecarEnv(),
     onLog: (line) => process.stderr.write(`[braid-desktop-host] ${line}\n`),
   });
   sidecar = client;

@@ -18,6 +18,10 @@ extraResources:
     to: bin
     filter:
       - "braid-desktop-host*"
+  - from: ../plugins
+    to: plugins
+    filter:
+      - "**/*"
 beforePack: scripts/before-pack.cjs
 afterPack: scripts/after-pack.cjs
 mac:

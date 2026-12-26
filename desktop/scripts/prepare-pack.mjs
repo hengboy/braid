@@ -86,3 +86,24 @@ if (process.platform !== "win32") {
   chmodSync(staged, 0o755);
 }
 console.log(`prepare-pack: staged ${staged}`);
+
+const pluginsDir = path.join(repoRoot, "plugins");
+const catalogPath = path.join(pluginsDir, "catalog", "braid-catalog.json");
+if (!existsSync(catalogPath)) {
+  throw new Error(`prepare-pack: missing official plugin catalog ${catalogPath}`);
+}
+const collabSidecar = path.join(
+  pluginsDir,
+  "collaboration",
+  "bin",
+  "collab-sidecar.mjs",
+);
+if (!existsSync(collabSidecar)) {
+  throw new Error(
+    `prepare-pack: missing collaboration plugin sidecar ${collabSidecar}`,
+  );
+}
+if (process.platform !== "win32") {
+  chmodSync(collabSidecar, 0o755);
+}
+console.log(`prepare-pack: verified official plugins at ${pluginsDir}`);
