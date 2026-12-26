@@ -12,7 +12,8 @@ use braid_protocol::plugin::{
     PluginCommandContribution, PluginContributions, PluginEngines, PluginExecutionProfile,
     PluginInstallSource, PluginInstallSourceKind, PluginManifest, PluginMcpServerContribution,
     PluginPanelContribution, PluginPanelUiKind, PluginRoleContribution, PluginSettingContribution,
-    PluginSettingType,
+    PluginSettingControl, PluginSettingDependency, PluginSettingType, PluginSettingsScope,
+    PluginSettingsSectionContribution, PluginSettingsSectionMode,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -55,6 +56,8 @@ pub struct StrictPluginContributions {
     pub panels: Vec<StrictPluginPanel>,
     #[serde(default)]
     pub settings: Vec<StrictPluginSetting>,
+    #[serde(default, rename = "settingsSections", alias = "settings_sections")]
+    pub settings_sections: Vec<StrictPluginSettingsSection>,
     #[serde(default, rename = "composerMentions", alias = "composer_mentions")]
     pub composer_mentions: Vec<String>,
     #[serde(default)]
@@ -91,6 +94,55 @@ pub struct StrictPluginSetting {
     pub default_value: Option<Value>,
     #[serde(default, rename = "enum")]
     pub enum_values: Vec<String>,
+    #[serde(default)]
+    pub control: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default, rename = "dependsOn", alias = "depends_on")]
+    pub depends_on: Option<StrictPluginSettingDependency>,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// Strict dependency condition for one setting.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictPluginSettingDependency {
+    pub key: String,
+    pub equals: Value,
+}
+
+/// Strict settings section contribution.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictPluginSettingsSection {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub order: Option<u32>,
+    #[serde(default, rename = "parentId", alias = "parent_id")]
+    pub parent_id: Option<String>,
+    pub mode: String,
+    #[serde(default, rename = "panelId", alias = "panel_id")]
+    pub panel_id: Option<String>,
+    #[serde(default, rename = "settingKeys", alias = "setting_keys")]
+    pub setting_keys: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 /// Strict command contribution.
@@ -301,6 +353,18 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
 
     let mut settings = Vec::with_capacity(contributions.settings.len());
     for setting in &contributions.settings {
+        let control = setting
+            .control
+            .as_deref()
+            .map(parse_setting_control)
+            .transpose()?;
+        let depends_on = setting
+            .depends_on
+            .as_ref()
+            .map(|dependency| PluginSettingDependency {
+                key: dependency.key.clone(),
+                equals: dependency.equals.clone(),
+            });
         settings.push(PluginSettingContribution {
             key: setting.key.clone(),
             title: setting.title.clone(),
@@ -308,6 +372,39 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
             setting_type: parse_setting_type(&setting.setting_type)?,
             default_value: setting.default_value.clone(),
             enum_values: setting.enum_values.clone(),
+            control,
+            placeholder: setting.placeholder.clone(),
+            min: setting.min,
+            max: setting.max,
+            step: setting.step,
+            group: setting.group.clone(),
+            depends_on,
+            secret: setting.secret,
+        });
+    }
+
+    let mut settings_sections = Vec::with_capacity(contributions.settings_sections.len());
+    for section in &contributions.settings_sections {
+        let mode = parse_settings_section_mode(&section.mode)?;
+        let mut scopes = Vec::with_capacity(section.scopes.len());
+        for scope in &section.scopes {
+            scopes.push(parse_settings_scope(scope)?);
+        }
+        if scopes.is_empty() {
+            scopes.push(PluginSettingsScope::Global);
+        }
+        settings_sections.push(PluginSettingsSectionContribution {
+            id: section.id.clone(),
+            title: section.title.clone(),
+            description: section.description.clone(),
+            icon: section.icon.clone(),
+            order: section.order.unwrap_or(500),
+            parent_id: section.parent_id.clone(),
+            mode,
+            panel_id: section.panel_id.clone(),
+            setting_keys: section.setting_keys.clone(),
+            scopes,
+            keywords: section.keywords.clone(),
         });
     }
 
@@ -359,6 +456,7 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
         contributes: PluginContributions {
             panels,
             settings,
+            settings_sections,
             composer_mentions: contributions.composer_mentions.clone(),
             commands,
             mcp_servers,
@@ -404,9 +502,51 @@ pub fn parse_capability(raw: &str) -> PluginResult<PluginCapability> {
 pub fn parse_panel_ui(raw: &str) -> PluginResult<PluginPanelUiKind> {
     match raw {
         "components" => Ok(PluginPanelUiKind::Components),
-        "html" => Ok(PluginPanelUiKind::Html),
+        "html" => Err(PluginError::Validation(
+            "panel ui kind `html` is not supported; panels must use ui `components`".into(),
+        )),
         other => Err(PluginError::Validation(format!(
             "unknown panel ui kind `{other}`"
+        ))),
+    }
+}
+
+/// Parse a closed settings section mode spelling.
+pub fn parse_settings_section_mode(raw: &str) -> PluginResult<PluginSettingsSectionMode> {
+    match raw {
+        "form" => Ok(PluginSettingsSectionMode::Form),
+        "panel" => Ok(PluginSettingsSectionMode::Panel),
+        "hybrid" => Ok(PluginSettingsSectionMode::Hybrid),
+        other => Err(PluginError::Validation(format!(
+            "unknown settings section mode `{other}`"
+        ))),
+    }
+}
+
+/// Parse a closed settings scope spelling.
+pub fn parse_settings_scope(raw: &str) -> PluginResult<PluginSettingsScope> {
+    match raw {
+        "global" => Ok(PluginSettingsScope::Global),
+        "project" => Ok(PluginSettingsScope::Project),
+        "thread" => Ok(PluginSettingsScope::Thread),
+        other => Err(PluginError::Validation(format!(
+            "unknown settings scope `{other}`"
+        ))),
+    }
+}
+
+/// Parse a closed setting control spelling.
+pub fn parse_setting_control(raw: &str) -> PluginResult<PluginSettingControl> {
+    match raw {
+        "text" => Ok(PluginSettingControl::Text),
+        "textarea" => Ok(PluginSettingControl::Textarea),
+        "password" => Ok(PluginSettingControl::Password),
+        "number" => Ok(PluginSettingControl::Number),
+        "select" => Ok(PluginSettingControl::Select),
+        "switch" => Ok(PluginSettingControl::Switch),
+        "checkbox" => Ok(PluginSettingControl::Checkbox),
+        other => Err(PluginError::Validation(format!(
+            "unknown setting control `{other}`"
         ))),
     }
 }

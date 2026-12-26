@@ -12,6 +12,7 @@ import type {
   CollabPolicy,
   HostDescriptor,
   NetworkProxyStatus,
+  PluginSettingContribution,
   PluginSummary,
   Project,
   ProviderSummary,
@@ -23,7 +24,6 @@ import type {
 } from "@braid/protocol-ts";
 import {
   Bell,
-  Blocks,
   Check,
   Folder,
   Globe,
@@ -63,8 +63,14 @@ import {
 } from "../collab";
 import {
   COLLAB_PLUGIN_KEY,
-  getActiveDeclarativeSettingsPlugins,
+  flattenPluginSettingsEntries,
+  getActivePluginSettingsEntries,
+  getPluginSectionIcon,
+  type PluginPanelClient,
+  PluginPanelView,
   type PluginSettingsClient,
+  type PluginSettingsEntry,
+  type PluginSettingsEntryScope,
   PluginSettingsForm,
 } from "../plugins";
 import { AboutSettingsPanel } from "./AboutSettings";
@@ -202,6 +208,10 @@ export type HostSettingsDialogProps = {
   plugins?: readonly PluginSummary[];
   /** Client for declarative plugin settings; omitted disables plugin forms. */
   pluginSettingsClient?: PluginSettingsClient | null;
+  /** Client for embedded plugin panels; omitted shows an unavailable notice. */
+  pluginPanelClient?: PluginPanelClient | null;
+  /** Generic context forwarded to plugin settings sections and panels. */
+  initialSettingsContext?: HostSettingsContext;
   /** Active host descriptor used by Hosts and About panes. */
   descriptor?: HostDescriptor | null;
   composerDefaults?: ComposerDefaultPreferences;
@@ -220,13 +230,40 @@ export type HostSettingsDialogProps = {
   desktopUpdate?: DesktopUpdateController;
 };
 
+export type HostSettingsScope = "global" | "project" | "thread";
+
+/** Generic context a Settings entry point forwards to plugin sections. */
+export type HostSettingsContext = {
+  projectId?: string | null;
+  threadId?: string | null;
+  scope?: HostSettingsScope | "unknown";
+};
+
 type SettingsCategoryDefinition = {
   id: SettingsCategory;
   label: string;
   description: string;
   icon: LucideIcon;
   plugin?: PluginSummary;
+  /** Settings section metadata carried by `plugin:` categories. */
+  pluginEntry?: PluginSettingsEntry;
+  /** Navigation depth of a plugin section: 0 top-level, 1 child. */
+  depth?: number;
 };
+
+const SETTINGS_SCOPE_LABELS: Record<HostSettingsScope, string> = {
+  global: "Global",
+  project: "Project",
+  thread: "Thread",
+};
+
+function normalizeSettingsScope(
+  scope: string | null | undefined,
+): HostSettingsScope | null {
+  return scope === "global" || scope === "project" || scope === "thread"
+    ? scope
+    : null;
+}
 
 type BuiltinSettingsCategoryDefinition = SettingsCategoryDefinition & {
   id: Exclude<SettingsCategory, `plugin:${string}`>;
@@ -441,6 +478,8 @@ export function HostSettingsDialog({
   onCollabPolicyUpdated,
   plugins = [],
   pluginSettingsClient = null,
+  pluginPanelClient = null,
+  initialSettingsContext,
   descriptor,
   composerDefaults,
   onComposerDefaultsChange,
@@ -465,27 +504,33 @@ export function HostSettingsDialog({
       setCategory(initialCategory);
     }
   }, [initialCategory]);
-  const pluginSettingsPlugins = useMemo(
+  const pluginEntries = useMemo(
     () =>
-      getActiveDeclarativeSettingsPlugins(plugins).filter(
-        (plugin) => plugin.qualified_key !== COLLAB_PLUGIN_KEY,
+      getActivePluginSettingsEntries(plugins).filter(
+        (entry) => entry.qualifiedKey !== COLLAB_PLUGIN_KEY,
       ),
     [plugins],
+  );
+  const flatPluginEntries = useMemo(
+    () => flattenPluginSettingsEntries(pluginEntries),
+    [pluginEntries],
   );
   const settingsCategories = useMemo<SettingsCategoryDefinition[]>(() => {
     const builtin = SETTINGS_CATEGORIES.filter(
       (entry) => entry.id !== "collaboration" || collabPluginActive,
     );
-    const pluginEntries: SettingsCategoryDefinition[] =
-      pluginSettingsPlugins.map((plugin) => ({
-        id: `plugin:${plugin.qualified_key}` as SettingsCategory,
-        label: plugin.name,
-        description: plugin.description || "Declarative plugin settings.",
-        icon: Blocks,
-        plugin,
+    const pluginCategories: SettingsCategoryDefinition[] =
+      flatPluginEntries.map(({ entry, depth }) => ({
+        id: entry.category,
+        label: entry.title,
+        description: entry.description,
+        icon: getPluginSectionIcon(entry.icon),
+        plugin: entry.plugin,
+        pluginEntry: entry,
+        depth,
       }));
-    return [...builtin, ...pluginEntries];
-  }, [collabPluginActive, pluginSettingsPlugins]);
+    return [...builtin, ...pluginCategories];
+  }, [collabPluginActive, flatPluginEntries]);
   useEffect(() => {
     if (category === "collaboration" && !collabPluginActive) {
       setCategory("appearance");
@@ -495,6 +540,39 @@ export function HostSettingsDialog({
       setCategory("appearance");
     }
   }, [category, collabPluginActive, settingsCategories]);
+  const contextProjectId =
+    initialSettingsContext?.projectId ?? collabProjectId ?? null;
+  const contextThreadId =
+    initialSettingsContext?.threadId ?? collabThreadId ?? null;
+  const activePluginEntry = useMemo(
+    () =>
+      category.startsWith("plugin:")
+        ? flatPluginEntries.find(({ entry }) => entry.category === category)
+            ?.entry
+        : undefined,
+    [category, flatPluginEntries],
+  );
+  const activePluginSettings = useMemo(() => {
+    if (!activePluginEntry) {
+      return [];
+    }
+    const allSettings = activePluginEntry.plugin.contributes?.settings ?? [];
+    if (activePluginEntry.settingKeys.length === 0) {
+      return allSettings;
+    }
+    return allSettings.filter((setting) =>
+      activePluginEntry.settingKeys.includes(setting.key),
+    );
+  }, [activePluginEntry]);
+  const preferredScope =
+    normalizeSettingsScope(
+      initialSettingsContext?.scope ?? initialCollabScope,
+    ) ?? "global";
+  const [pluginScope, setPluginScope] =
+    useState<HostSettingsScope>(preferredScope);
+  useEffect(() => {
+    setPluginScope(preferredScope);
+  }, [category, preferredScope]);
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -704,24 +782,112 @@ export function HostSettingsDialog({
     );
   };
 
-  const renderCategory = () => {
-    const pluginCategory = category.startsWith("plugin:")
-      ? pluginSettingsPlugins.find(
-          (plugin) => `plugin:${plugin.qualified_key}` === category,
-        )
-      : undefined;
-    if (pluginCategory) {
-      return pluginSettingsClient ? (
+  const renderPluginCategory = (
+    entry: PluginSettingsEntry,
+    filteredSettings: readonly PluginSettingContribution[],
+  ) => {
+    const plugin = entry.plugin;
+    const scopes: readonly PluginSettingsEntryScope[] =
+      entry.scopes.length > 0 ? entry.scopes : ["global"];
+    const effectiveScope = scopes.includes(pluginScope)
+      ? pluginScope
+      : scopes[0];
+
+    const renderForm = () => {
+      if (!pluginSettingsClient) {
+        return (
+          <p className="text-xs text-muted-foreground">
+            {t("Plugin settings are unavailable on this host.")}
+          </p>
+        );
+      }
+      if (filteredSettings.length === 0) {
+        return (
+          <p className="text-xs text-muted-foreground">
+            {t("This section has no declarative settings.")}
+          </p>
+        );
+      }
+      return (
         <PluginSettingsForm
           client={pluginSettingsClient}
-          pluginKey={pluginCategory.qualified_key}
-          settings={pluginCategory.contributes.settings}
+          pluginKey={plugin.qualified_key}
+          settings={filteredSettings}
         />
-      ) : (
-        <p className="text-xs text-muted-foreground">
-          {t("Plugin settings are unavailable on this host.")}
-        </p>
       );
+    };
+
+    const renderEmbeddedPanel = () => {
+      if (!pluginPanelClient || !entry.panelId) {
+        return (
+          <p className="text-xs text-muted-foreground">
+            {t("Plugin panel is unavailable on this host.")}
+          </p>
+        );
+      }
+      return (
+        <PluginPanelView
+          client={pluginPanelClient}
+          pluginKey={plugin.qualified_key}
+          panelId={entry.panelId}
+          title={entry.title}
+          threadId={contextThreadId}
+          projectId={contextProjectId}
+          surface="settings_section"
+          scope={effectiveScope}
+        />
+      );
+    };
+
+    const body =
+      entry.mode === "panel" ? (
+        renderEmbeddedPanel()
+      ) : entry.mode === "hybrid" ? (
+        <div className="flex flex-col gap-4">
+          {filteredSettings.length > 0 ? renderForm() : null}
+          {renderEmbeddedPanel()}
+        </div>
+      ) : (
+        renderForm()
+      );
+
+    return (
+      <div className="flex flex-col gap-4">
+        {scopes.length > 1 ? (
+          <fieldset
+            aria-label={t("Scope")}
+            className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
+          >
+            {scopes.map((scope) => {
+              const selected = effectiveScope === scope;
+              return (
+                <button
+                  key={scope}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setPluginScope(scope)}
+                  className={cn(
+                    "rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    selected
+                      ? "border-accent bg-surface-raised text-foreground ring-2 ring-accent"
+                      : "border-border text-muted-foreground hover:border-border-strong hover:bg-surface-muted hover:text-foreground",
+                  )}
+                >
+                  {t(SETTINGS_SCOPE_LABELS[scope])}
+                </button>
+              );
+            })}
+          </fieldset>
+        ) : null}
+        {body}
+      </div>
+    );
+  };
+
+  const renderCategory = () => {
+    if (activePluginEntry) {
+      return renderPluginCategory(activePluginEntry, activePluginSettings);
     }
     switch (category) {
       case "appearance":
@@ -1083,40 +1249,67 @@ export function HostSettingsDialog({
         </div>
         <nav
           aria-label={t("Settings categories")}
-          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto"
+          className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto"
         >
-          {settingsCategories.map((entry) => {
-            const Icon = entry.icon;
-            const count = categoryCounts[entry.id] ?? 0;
-            return (
-              <button
-                key={entry.id}
-                type="button"
-                aria-current={category === entry.id ? "page" : undefined}
-                onClick={() => setCategory(entry.id)}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors",
-                  "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                  category === entry.id
-                    ? "bg-surface-raised font-medium text-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                )}
-              >
-                <Icon aria-hidden="true" className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">
-                  {t(entry.label)}
-                </span>
-                {count > 0 ? (
-                  <span
-                    aria-hidden="true"
-                    className="rounded-full border border-border bg-surface-muted px-1.5 py-0.5 text-[0.6rem] font-medium text-muted-foreground tabular-nums"
-                  >
-                    {count}
+          {(() => {
+            const renderNavButton = (entry: SettingsCategoryDefinition) => {
+              const Icon = entry.icon;
+              const count = categoryCounts[entry.id] ?? 0;
+              const depth = entry.pluginEntry ? (entry.depth ?? 0) : 0;
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  aria-current={category === entry.id ? "page" : undefined}
+                  data-plugin-depth={entry.pluginEntry ? depth : undefined}
+                  onClick={() => setCategory(entry.id)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md py-1.5 pr-2.5 text-left text-sm transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    depth > 0 ? "pl-6" : "pl-2.5",
+                    category === entry.id
+                      ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                      : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                  )}
+                >
+                  <Icon aria-hidden="true" className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {t(entry.label)}
                   </span>
-                ) : null}
-              </button>
+                  {count > 0 ? (
+                    <span
+                      aria-hidden="true"
+                      className="rounded-full border border-border bg-surface-muted px-1.5 py-0.5 text-[0.6rem] font-medium text-muted-foreground tabular-nums"
+                    >
+                      {count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            };
+            const systemEntries = settingsCategories.filter(
+              (entry) => !entry.id.startsWith("plugin:"),
             );
-          })}
+            const dynamicEntries = settingsCategories.filter((entry) =>
+              entry.id.startsWith("plugin:"),
+            );
+            return (
+              <div className="flex flex-col gap-0.5">
+                <h3 className="px-2.5 pt-1 pb-1 text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
+                  {t("System")}
+                </h3>
+                {systemEntries.map(renderNavButton)}
+                {dynamicEntries.length > 0 ? (
+                  <>
+                    <h3 className="px-2.5 pt-2 pb-1 text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Plugins")}
+                    </h3>
+                    {dynamicEntries.map(renderNavButton)}
+                  </>
+                ) : null}
+              </div>
+            );
+          })()}
         </nav>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">

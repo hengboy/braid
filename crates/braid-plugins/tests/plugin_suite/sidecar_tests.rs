@@ -78,6 +78,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
             PluginPanelRenderRequest {
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
+                ..Default::default()
             },
         )
         .await
@@ -109,6 +110,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
                 payload: None,
                 thread_id: Some("thread-1".into()),
                 project_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -138,6 +140,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
                 payload: Some(json!({ "origin": "test" })),
                 thread_id: None,
                 project_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -154,6 +157,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
                 payload: None,
                 thread_id: None,
                 project_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -294,7 +298,12 @@ process.stdin.on("data", (chunk) => {
         },
       };
     } else if (message.method === "panel.render") {
-      result = { title: "Env", nodes: [{ kind: "text", text: "probe", children: [] }] };
+      result = {
+        title: "Env",
+        nodes: [{ kind: "text", text: JSON.stringify(message.params.context), children: [] }],
+      };
+    } else if (message.method === "panel.action") {
+      result = { ok: true, message: JSON.stringify(message.params.context), nodes: [] };
     } else if (message.method === "deactivate") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
       continue;
@@ -360,6 +369,54 @@ process.stdin.on("data", (chunk) => {
         .await
         .unwrap();
     assert_eq!(rendered.nodes[0].kind, "text");
+    let render_context: Value =
+        serde_json::from_str(rendered.nodes[0].text.as_deref().unwrap()).unwrap();
+    assert_eq!(render_context["surface"], Value::Null);
+    assert_eq!(render_context["scope"], Value::Null);
+
+    // Surface and scope are forwarded to the sidecar panel.render context.
+    let rendered = service
+        .render_panel(
+            key,
+            "env-panel",
+            PluginPanelRenderRequest {
+                thread_id: Some("thread-9".into()),
+                project_id: Some("project-9".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("project".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let render_context: Value =
+        serde_json::from_str(rendered.nodes[0].text.as_deref().unwrap()).unwrap();
+    assert_eq!(render_context["surface"], json!("settings_section"));
+    assert_eq!(render_context["scope"], json!("project"));
+    assert_eq!(render_context["thread_id"], json!("thread-9"));
+    assert_eq!(render_context["project_id"], json!("project-9"));
+
+    // Surface and scope are forwarded to the sidecar panel.action context.
+    let acted = service
+        .invoke_panel_action(
+            key,
+            "env-panel",
+            PluginPanelActionRequest {
+                action_id: "env.action".into(),
+                payload: None,
+                thread_id: Some("thread-9".into()),
+                project_id: Some("project-9".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(acted.ok);
+    let action_context: Value = serde_json::from_str(acted.message.as_deref().unwrap()).unwrap();
+    assert_eq!(action_context["surface"], json!("settings_section"));
+    assert_eq!(action_context["scope"], json!("thread"));
+    assert_eq!(action_context["thread_id"], json!("thread-9"));
+    assert_eq!(action_context["project_id"], json!("project-9"));
     service.uninstall(key, true).await.unwrap();
 }
 

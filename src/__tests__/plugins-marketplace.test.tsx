@@ -7,6 +7,7 @@ import type {
   PluginPanelRenderRequest,
   PluginSettingContribution,
   PluginSettingsResponse,
+  PluginSettingsSectionContribution,
   PluginSettingsUpdateRequest,
   PluginSummary,
   PluginUiTreeNode,
@@ -16,22 +17,32 @@ import type {
 } from "@braid/protocol-ts";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Blocks, Users } from "lucide-react";
 import { describe, expect, it, vi } from "vitest";
 import {
   COLLAB_PLUGIN_KEY,
   countAvailablePluginUpdates,
   countInstalledPlugins,
+  flattenPluginSettingsEntries,
   getActiveDeclarativeSettingsPlugins,
   getActivePluginPanels,
+  getActivePluginSettingsEntries,
+  getPluginPrimarySettingsCategory,
+  getPluginSectionIcon,
+  getPluginSettingsCategoryEntries,
   getPluginSummary,
   isPluginActive,
   isPluginUpdateAvailable,
+  normalizePluginSettingScopes,
+  PLUGIN_ICON_MAP,
+  PLUGIN_ICON_TOKENS,
   PluginComponentsRenderer,
   type PluginMarketplaceClient,
   PluginMarketplacePage,
   PluginPanelView,
   type PluginSettingsClient,
   PluginSettingsForm,
+  pluginHasSettingsPage,
 } from "../features/plugins";
 
 function contributions(
@@ -40,6 +51,7 @@ function contributions(
   return {
     panels: [],
     settings: [],
+    settings_sections: [],
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
@@ -72,6 +84,41 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     ...overrides,
   };
   return merged;
+}
+
+function setting(
+  overrides: Partial<PluginSettingContribution> & {
+    key: string;
+    title: string;
+    type: PluginSettingContribution["type"];
+  },
+): PluginSettingContribution {
+  return {
+    enum: [],
+    default: null,
+    secret: false,
+    ...overrides,
+  };
+}
+
+function settingsSection(
+  overrides: Partial<PluginSettingsSectionContribution> & {
+    id: string;
+    title: string;
+  },
+): PluginSettingsSectionContribution {
+  return {
+    description: null,
+    icon: null,
+    order: 500,
+    parent_id: null,
+    mode: "form",
+    panel_id: null,
+    setting_keys: [],
+    scopes: ["global"],
+    keywords: [],
+    ...overrides,
+  };
 }
 
 function actionResponse(
@@ -212,6 +259,7 @@ describe("plugin registry helpers", () => {
             type: "boolean",
             enum: [],
             default: null,
+            secret: false,
           },
         ],
       }),
@@ -230,6 +278,7 @@ describe("plugin registry helpers", () => {
             type: "boolean",
             enum: [],
             default: null,
+            secret: false,
           },
         ],
       }),
@@ -271,6 +320,226 @@ describe("plugin registry helpers", () => {
     expect(isPluginUpdateAvailable(updatable)).toBe(true);
     expect(countAvailablePluginUpdates(plugins)).toBe(1);
     expect(countInstalledPlugins(plugins)).toBe(3);
+  });
+});
+
+describe("plugin settings icon whitelist", () => {
+  it("maps the 24 controlled tokens and falls back to Blocks", () => {
+    expect(PLUGIN_ICON_TOKENS).toHaveLength(24);
+    expect(new Set(PLUGIN_ICON_TOKENS).size).toBe(24);
+    for (const token of PLUGIN_ICON_TOKENS) {
+      const Icon = getPluginSectionIcon(token);
+      expect(Icon).toBe(PLUGIN_ICON_MAP[token]);
+      expect(Icon).toBeTruthy();
+    }
+    expect(getPluginSectionIcon("users")).toBe(Users);
+    expect(getPluginSectionIcon("blocks")).toBe(Blocks);
+    expect(getPluginSectionIcon("https://evil.example/icon.svg")).toBe(Blocks);
+    expect(getPluginSectionIcon("<svg></svg>")).toBe(Blocks);
+    expect(getPluginSectionIcon("toString")).toBe(Blocks);
+    expect(getPluginSectionIcon(null)).toBe(Blocks);
+    expect(getPluginSectionIcon(undefined)).toBe(Blocks);
+  });
+});
+
+describe("plugin settings section registry", () => {
+  it("synthesizes a default form entry for settings-only plugins", () => {
+    const notes = plugin({
+      qualified_key: "braid.workspace-notes",
+      name: "Workspace Notes",
+      description: "",
+      contributes: contributions({
+        settings: [
+          setting({
+            key: "note_style",
+            title: "Note style",
+            type: "string",
+          }),
+        ],
+      }),
+    });
+    const entries = getPluginSettingsCategoryEntries(notes);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      category: "plugin:braid.workspace-notes",
+      title: "Workspace Notes",
+      description: "Declarative plugin settings.",
+      icon: "blocks",
+      order: 500,
+      mode: "form",
+      panelId: null,
+      settingKeys: [],
+      scopes: ["global"],
+      parentCategory: null,
+      sectionId: null,
+    });
+    expect(entries[0]?.children).toEqual([]);
+    expect(getPluginPrimarySettingsCategory(notes)).toBe(
+      "plugin:braid.workspace-notes",
+    );
+    expect(pluginHasSettingsPage(notes)).toBe(true);
+    expect(
+      pluginHasSettingsPage(
+        plugin({ contributes: contributions({ settings: [] }) }),
+      ),
+    ).toBe(false);
+  });
+
+  it("orders and nests declared sections deterministically and tolerates bad parents", () => {
+    const pluginA = plugin({
+      qualified_key: "acme.alpha",
+      official: false,
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({ id: "main", title: "Main", order: 20 }),
+          settingsSection({ id: "zeta", title: "Zeta", order: 10 }),
+          settingsSection({ id: "alpha", title: "Alpha", order: 10 }),
+          settingsSection({
+            id: "child-b",
+            title: "Child B",
+            order: 5,
+            parent_id: "main",
+          }),
+          settingsSection({
+            id: "child-a",
+            title: "Child A",
+            order: 5,
+            parent_id: "main",
+          }),
+          settingsSection({
+            id: "orphan",
+            title: "Orphan",
+            order: 30,
+            parent_id: "missing",
+          }),
+          settingsSection({
+            id: "grandchild",
+            title: "Grandchild",
+            order: 35,
+            parent_id: "child-a",
+          }),
+          settingsSection({
+            id: "cycle-a",
+            title: "Cycle A",
+            order: 40,
+            parent_id: "cycle-b",
+          }),
+          settingsSection({
+            id: "cycle-b",
+            title: "Cycle B",
+            order: 41,
+            parent_id: "cycle-a",
+          }),
+          settingsSection({
+            id: "self",
+            title: "Self",
+            order: 42,
+            parent_id: "self",
+          }),
+        ],
+      }),
+    });
+    const official = plugin({
+      qualified_key: "zeta.official",
+      official: true,
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({
+            id: "panel",
+            title: "Panel",
+            order: 10,
+            mode: "panel",
+            panel_id: "panel-id",
+            scopes: ["global", "project", "unknown"],
+            icon: "terminal",
+          }),
+        ],
+      }),
+    });
+    const beta = plugin({
+      qualified_key: "beta.unofficial",
+      official: false,
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({ id: "only", title: "Only", order: 10 }),
+        ],
+      }),
+    });
+    const disabled = plugin({
+      qualified_key: "acme.disabled",
+      enabled: false,
+      status: "disabled",
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({ id: "gone", title: "Gone", order: 1 }),
+        ],
+      }),
+    });
+
+    const entries = getActivePluginSettingsEntries([
+      pluginA,
+      official,
+      beta,
+      disabled,
+    ]);
+    expect(entries.map((entry) => entry.category)).toEqual([
+      "plugin:zeta.official:panel",
+      "plugin:acme.alpha:alpha",
+      "plugin:acme.alpha:zeta",
+      "plugin:beta.unofficial:only",
+      "plugin:acme.alpha:main",
+      "plugin:acme.alpha:orphan",
+      "plugin:acme.alpha:grandchild",
+      "plugin:acme.alpha:cycle-a",
+      "plugin:acme.alpha:cycle-b",
+      "plugin:acme.alpha:self",
+    ]);
+    const byCategory = new Map(entries.map((entry) => [entry.category, entry]));
+    const panel = byCategory.get("plugin:zeta.official:panel");
+    expect(panel).toMatchObject({
+      mode: "panel",
+      panelId: "panel-id",
+      scopes: ["global", "project"],
+      icon: "terminal",
+    });
+    const main = byCategory.get("plugin:acme.alpha:main");
+    expect(main?.children.map((child) => child.sectionId)).toEqual([
+      "child-a",
+      "child-b",
+    ]);
+    expect(
+      main?.children.every((child) => child.parentCategory === main?.category),
+    ).toBe(true);
+    for (const id of ["orphan", "grandchild", "cycle-a", "cycle-b", "self"]) {
+      const entry = byCategory.get(`plugin:acme.alpha:${id}`);
+      expect(entry?.parentCategory).toBeNull();
+    }
+    const flat = flattenPluginSettingsEntries(entries);
+    const mainIndex = flat.findIndex(
+      ({ entry }) => entry.category === "plugin:acme.alpha:main",
+    );
+    expect(flat[mainIndex]?.depth).toBe(0);
+    expect(flat[mainIndex + 1]?.entry.sectionId).toBe("child-a");
+    expect(flat[mainIndex + 1]?.depth).toBe(1);
+    expect(flat[mainIndex + 2]?.entry.sectionId).toBe("child-b");
+    expect(
+      entries.some((entry) => entry.qualifiedKey === "acme.disabled"),
+    ).toBe(false);
+    expect(getPluginPrimarySettingsCategory(pluginA)).toBe(
+      "plugin:acme.alpha:alpha",
+    );
+    expect(getPluginPrimarySettingsCategory(official)).toBe(
+      "plugin:zeta.official:panel",
+    );
+    expect(pluginHasSettingsPage(official)).toBe(true);
+    expect(pluginHasSettingsPage(disabled)).toBe(true);
+    expect(
+      pluginHasSettingsPage(plugin({ contributes: contributions() })),
+    ).toBe(false);
+    expect(normalizePluginSettingScopes(["unknown"])).toEqual(["global"]);
+    expect(
+      normalizePluginSettingScopes(["thread", "global", "thread"]),
+    ).toEqual(["thread", "global"]);
   });
 });
 
@@ -868,7 +1137,7 @@ describe("PluginPanelView", () => {
     expect(renderPluginPanel).toHaveBeenCalledWith(
       COLLAB_PLUGIN_KEY,
       "collab-overview",
-      { thread_id: null, project_id: null },
+      { thread_id: null, project_id: null, surface: null, scope: null },
     );
     await user.click(screen.getByRole("button", { name: "Ping" }));
     await waitFor(() =>
@@ -880,6 +1149,8 @@ describe("PluginPanelView", () => {
           payload: {},
           thread_id: null,
           project_id: null,
+          surface: null,
+          scope: null,
         },
       ),
     );
@@ -899,6 +1170,7 @@ describe("PluginSettingsForm", () => {
         type: "boolean",
         enum: [],
         default: null,
+        secret: false,
       },
       {
         key: "mode",
@@ -906,6 +1178,7 @@ describe("PluginSettingsForm", () => {
         type: "string",
         enum: ["fast", "slow"],
         default: null,
+        secret: false,
       },
       {
         key: "retries",
@@ -913,6 +1186,7 @@ describe("PluginSettingsForm", () => {
         type: "integer",
         enum: [],
         default: null,
+        secret: false,
       },
     ];
     const getPluginSettings = vi.fn(
@@ -971,5 +1245,419 @@ describe("PluginSettingsForm", () => {
       }),
     );
     expect(await screen.findByText("Settings saved.")).toBeInTheDocument();
+  });
+});
+
+describe("PluginPanelView surface forwarding", () => {
+  it("forwards surface and scope in render and action requests", async () => {
+    const user = userEvent.setup();
+    const renderPluginPanel = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request?: PluginPanelRenderRequest,
+      ) => ({
+        title: "Panel",
+        nodes: [
+          { kind: "text", text: "Panel body", children: [] },
+          {
+            kind: "button",
+            action_id: "ping",
+            label: "Ping",
+            children: [],
+          },
+        ],
+        updated_at: 1,
+      }),
+    );
+    const invokePluginPanelAction = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request: PluginPanelActionRequest,
+      ) => ({
+        ok: true,
+        message: "Pong",
+        nodes: null,
+      }),
+    );
+    render(
+      <PluginPanelView
+        client={{ renderPluginPanel, invokePluginPanelAction }}
+        pluginKey="acme.settings"
+        panelId="settings-panel"
+        surface="settings_section"
+        scope="project"
+        threadId="thread-1"
+        projectId="proj-1"
+      />,
+    );
+    expect(await screen.findByText("Panel body")).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledWith(
+      "acme.settings",
+      "settings-panel",
+      {
+        thread_id: "thread-1",
+        project_id: "proj-1",
+        surface: "settings_section",
+        scope: "project",
+      },
+    );
+    await user.click(screen.getByRole("button", { name: "Ping" }));
+    await waitFor(() =>
+      expect(invokePluginPanelAction).toHaveBeenCalledWith(
+        "acme.settings",
+        "settings-panel",
+        {
+          action_id: "ping",
+          payload: {},
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "project",
+        },
+      ),
+    );
+  });
+});
+
+describe("PluginMarketplacePage Configure", () => {
+  it("shows Configure only for enabled plugins with a settings page", async () => {
+    const user = userEvent.setup();
+    const configurable = plugin({
+      qualified_key: "acme.notes",
+      id: "notes",
+      publisher: "acme",
+      name: "Notes",
+      official: false,
+      contributes: contributions({
+        settings: [setting({ key: "style", title: "Style", type: "string" })],
+      }),
+    });
+    const bare = plugin({
+      qualified_key: "acme.bare",
+      id: "bare",
+      publisher: "acme",
+      name: "Bare",
+      official: false,
+    });
+    const disabled = plugin({
+      qualified_key: "acme.off",
+      id: "off",
+      publisher: "acme",
+      name: "Off",
+      official: false,
+      enabled: false,
+      status: "disabled",
+      contributes: contributions({
+        settings_sections: [settingsSection({ id: "main", title: "Main" })],
+      }),
+    });
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [configurable, bare, disabled],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+    });
+    const onConfigurePlugin = vi.fn();
+    render(
+      <PluginMarketplacePage
+        client={client}
+        onConfigurePlugin={onConfigurePlugin}
+        onBack={vi.fn()}
+      />,
+    );
+    await screen.findByRole("article", { name: "Notes" });
+    expect(
+      within(screen.getByRole("complementary")).getByRole("button", {
+        name: "Configure",
+      }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(screen.getByRole("complementary")).getByRole("button", {
+        name: "Configure",
+      }),
+    );
+    expect(onConfigurePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "acme.notes" }),
+    );
+
+    await user.click(screen.getByRole("article", { name: "Bare" }));
+    expect(
+      within(screen.getByRole("complementary")).queryByRole("button", {
+        name: "Configure",
+      }),
+    ).toBeNull();
+
+    await user.click(screen.getByRole("article", { name: "Off" }));
+    expect(
+      within(screen.getByRole("complementary")).queryByRole("button", {
+        name: "Configure",
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("PluginSettingsForm enhanced fields", () => {
+  it("renders explicit controls, placeholders, bounds and masked secrets", async () => {
+    const user = userEvent.setup();
+    const settings: PluginSettingContribution[] = [
+      setting({
+        key: "name",
+        title: "Name",
+        type: "string",
+        control: "text",
+        placeholder: "Plugin name",
+      }),
+      setting({
+        key: "notes",
+        title: "Notes",
+        type: "string",
+        control: "textarea",
+        placeholder: "Write notes",
+      }),
+      setting({
+        key: "token",
+        title: "API token",
+        type: "string",
+        secret: true,
+      }),
+      setting({
+        key: "threshold",
+        title: "Threshold",
+        type: "number",
+        control: "number",
+        placeholder: "0",
+        min: 1,
+        max: 10,
+        step: 0.5,
+      }),
+      setting({
+        key: "retries",
+        title: "Retries",
+        type: "integer",
+        min: 0,
+        max: 5,
+      }),
+      setting({
+        key: "mode",
+        title: "Mode",
+        type: "string",
+        enum: ["fast", "slow"],
+      }),
+      setting({
+        key: "enabled",
+        title: "Enabled",
+        type: "boolean",
+        control: "switch",
+        group: "General",
+      }),
+      setting({
+        key: "strict",
+        title: "Strict",
+        type: "boolean",
+        control: "checkbox",
+      }),
+    ];
+    const getPluginSettings = vi.fn(
+      async (key: string): Promise<PluginSettingsResponse> => ({
+        qualified_key: key,
+        values: {
+          name: "Plugin",
+          notes: "Line",
+          token: "super-secret-token",
+          threshold: 7,
+          retries: 3,
+          mode: "fast",
+          enabled: true,
+          strict: false,
+        },
+      }),
+    );
+    const updatePluginSettings = vi.fn(
+      async (
+        key: string,
+        request: PluginSettingsUpdateRequest,
+      ): Promise<PluginSettingsResponse> => ({
+        qualified_key: key,
+        values: request.values,
+      }),
+    );
+    const view = render(
+      <PluginSettingsForm
+        client={{ getPluginSettings, updatePluginSettings }}
+        pluginKey="acme.secure"
+        settings={settings}
+      />,
+    );
+
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    expect(name).toHaveAttribute("placeholder", "Plugin name");
+    expect(name).toHaveValue("Plugin");
+
+    const notes = screen.getByLabelText("Notes");
+    expect(notes.tagName).toBe("TEXTAREA");
+    expect(notes).toHaveAttribute("placeholder", "Write notes");
+    expect(notes).toHaveValue("Line");
+
+    const token = screen.getByLabelText("API token");
+    expect(token).toHaveAttribute("type", "password");
+    expect(token).toHaveValue("super-secret-token");
+    expect(view.container.textContent).not.toContain("super-secret-token");
+
+    const threshold = screen.getByRole("spinbutton", { name: "Threshold" });
+    expect(threshold).toHaveAttribute("placeholder", "0");
+    expect(threshold).toHaveAttribute("min", "1");
+    expect(threshold).toHaveAttribute("max", "10");
+    expect(threshold).toHaveAttribute("step", "0.5");
+
+    const retries = screen.getByRole("spinbutton", { name: "Retries" });
+    expect(retries).toHaveAttribute("min", "0");
+    expect(retries).toHaveAttribute("max", "5");
+    expect(retries).toHaveAttribute("step", "1");
+
+    expect(screen.getByRole("combobox", { name: "Mode" })).toHaveValue("fast");
+    const enabled = screen.getByRole("switch", { name: "Enabled" });
+    expect(enabled).toHaveAttribute("aria-checked", "true");
+    await user.click(enabled);
+    expect(enabled).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("checkbox", { name: "Strict" })).not.toBeChecked();
+    expect(
+      screen.getByRole("heading", { level: 3, name: "General" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() =>
+      expect(updatePluginSettings).toHaveBeenCalledWith("acme.secure", {
+        values: {
+          name: "Plugin",
+          notes: "Line",
+          token: "super-secret-token",
+          threshold: 7,
+          retries: 3,
+          mode: "fast",
+          enabled: false,
+          strict: false,
+        },
+      }),
+    );
+  });
+
+  it("groups fields, honors depends_on visibility and keeps integer truncation", async () => {
+    const user = userEvent.setup();
+    const settings: PluginSettingContribution[] = [
+      setting({
+        key: "grouped",
+        title: "Grouped field",
+        type: "string",
+        group: "General",
+      }),
+      setting({ key: "plain", title: "Plain field", type: "string" }),
+      setting({
+        key: "advanced",
+        title: "Advanced option",
+        type: "string",
+        group: "Advanced",
+        depends_on: { key: "enabled", equals: true },
+      }),
+      setting({
+        key: "enabled",
+        title: "Enabled",
+        type: "boolean",
+        control: "switch",
+        group: "General",
+      }),
+      setting({
+        key: "orphan",
+        title: "Orphan dependent",
+        type: "string",
+        depends_on: { key: "missing", equals: true },
+      }),
+      setting({
+        key: "retries",
+        title: "Retries",
+        type: "integer",
+      }),
+    ];
+    const getPluginSettings = vi.fn(
+      async (key: string): Promise<PluginSettingsResponse> => ({
+        qualified_key: key,
+        values: {
+          grouped: "g",
+          plain: "p",
+          advanced: "hidden",
+          enabled: false,
+          orphan: "shown",
+          retries: 2,
+        },
+      }),
+    );
+    const updatePluginSettings = vi.fn(
+      async (
+        key: string,
+        request: PluginSettingsUpdateRequest,
+      ): Promise<PluginSettingsResponse> => ({
+        qualified_key: key,
+        values: request.values,
+      }),
+    );
+    render(
+      <PluginSettingsForm
+        client={{ getPluginSettings, updatePluginSettings }}
+        pluginKey="acme.grouped"
+        settings={settings}
+      />,
+    );
+
+    await screen.findByLabelText("Grouped field");
+    expect(screen.queryByLabelText("Advanced option")).toBeNull();
+    expect(screen.getByLabelText("Orphan dependent")).toHaveValue("shown");
+
+    const plain = screen.getByLabelText("Plain field");
+    const general = screen.getByRole("heading", {
+      level: 3,
+      name: "General",
+    });
+    expect(
+      screen.queryByRole("heading", { level: 3, name: "Advanced" }),
+    ).toBeNull();
+    expect(
+      plain.compareDocumentPosition(general) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.click(screen.getByRole("switch", { name: "Enabled" }));
+    const advancedField = await screen.findByLabelText("Advanced option");
+    const advanced = screen.getByRole("heading", {
+      level: 3,
+      name: "Advanced",
+    });
+    expect(
+      general.compareDocumentPosition(advanced) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(advancedField).toHaveValue("hidden");
+    await user.clear(advancedField);
+    await user.type(advancedField, "now");
+
+    const retries = screen.getByRole("spinbutton", { name: "Retries" });
+    await user.clear(retries);
+    await user.type(retries, "4.9");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+
+    await waitFor(() =>
+      expect(updatePluginSettings).toHaveBeenCalledWith("acme.grouped", {
+        values: {
+          grouped: "g",
+          plain: "p",
+          advanced: "now",
+          enabled: true,
+          orphan: "shown",
+          retries: 4,
+        },
+      }),
+    );
   });
 });

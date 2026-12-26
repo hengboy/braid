@@ -38,6 +38,7 @@ import {
   countAvailablePluginUpdates,
   countInstalledPlugins,
   isPluginUpdateAvailable,
+  pluginHasSettingsPage,
 } from "./plugin-registry";
 
 /** Marketplace filter tabs. */
@@ -96,6 +97,8 @@ export type PluginMarketplacePageProps = {
   onBack?: () => void;
   /** Opens a plugin-contributed panel in the right-hand workbench. */
   onOpenPanel?: (plugin: PluginSummary, panel: PluginPanelContribution) => void;
+  /** Opens Settings at the plugin's primary settings section. */
+  onConfigurePlugin?: (plugin: PluginSummary) => void;
   className?: string;
 };
 
@@ -404,6 +407,7 @@ export function PluginMarketplacePage({
   onPluginsChanged,
   onBack,
   onOpenPanel,
+  onConfigurePlugin,
   className,
 }: PluginMarketplacePageProps) {
   const pathInputId = useId();
@@ -1188,6 +1192,17 @@ export function PluginMarketplacePage({
                     </Button>
                   ) : (
                     <>
+                      {selectedPlugin.enabled &&
+                      pluginHasSettingsPage(selectedPlugin) ? (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!onConfigurePlugin}
+                          onClick={() => onConfigurePlugin?.(selectedPlugin)}
+                        >
+                          Configure
+                        </Button>
+                      ) : null}
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1362,7 +1377,9 @@ export function PluginMarketplacePage({
                   selectedPlugin.contributes.commands.length === 0 &&
                   selectedPlugin.contributes.mcp_servers.length === 0 &&
                   selectedPlugin.contributes.roles.length === 0 &&
-                  selectedPlugin.contributes.settings.length === 0 ? (
+                  selectedPlugin.contributes.settings.length === 0 &&
+                  (selectedPlugin.contributes.settings_sections?.length ??
+                    0) === 0 ? (
                     <p className="text-xs text-muted-foreground">
                       No extension points declared.
                     </p>

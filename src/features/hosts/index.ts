@@ -17,8 +17,10 @@ export {
   type HooksSettingsPanelProps,
 } from "./HooksSettingsPanel";
 export {
+  type HostSettingsContext,
   HostSettingsDialog,
   type HostSettingsDialogProps,
+  type HostSettingsScope,
   type SettingsCategory,
 } from "./HostSettingsDialog";
 export {

@@ -144,7 +144,7 @@ import {
   providerDisplayName,
 } from "../features/agent-setup";
 import type { BrowserOpenUrlRequest } from "../features/browser";
-import type { CollaborationRpc, CollabScope } from "../features/collab";
+import type { CollaborationRpc } from "../features/collab";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { BrandMark } from "../features/host-status/BrandMark";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -152,6 +152,7 @@ import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
   type HostConnectionStatus,
+  type HostSettingsContext,
   type HostSwitcherHost,
   type RemoteHostDialogMode,
   type SettingsCategory,
@@ -164,6 +165,7 @@ import {
   COLLAB_PLUGIN_KEY,
   countAvailablePluginUpdates,
   countInstalledPlugins,
+  getPluginPrimarySettingsCategory,
   isPluginActive,
   type PluginMarketplaceClient,
   PluginMarketplacePage,
@@ -1585,8 +1587,9 @@ function AppContent({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] =
     useState<SettingsCategory>("appearance");
-  const [settingsCollabScope, setSettingsCollabScope] =
-    useState<CollabScope>("global");
+  const [settingsContext, setSettingsContext] = useState<HostSettingsContext>({
+    scope: "global",
+  });
   const [agentSetupOpen, setAgentSetupOpen] = useState<{
     open: boolean;
     providerId?: string;
@@ -4292,21 +4295,27 @@ function AppContent({
     });
   };
 
-  const openSettingsCategory = (category: SettingsCategory) => {
-    hostSettingsDialog.preload();
-    setFocusedProjectId(null);
-    setSettingsCollabScope("global");
-    setSettingsCategory(category);
-    setSettingsOpen(true);
-  };
+  const openSettingsCategory = useCallback(
+    (category: SettingsCategory, context?: HostSettingsContext) => {
+      hostSettingsDialog.preload();
+      setFocusedProjectId(null);
+      setSettingsContext({
+        projectId: context?.projectId ?? null,
+        threadId: context?.threadId ?? null,
+        scope:
+          context?.scope === "project" || context?.scope === "thread"
+            ? context.scope
+            : "global",
+      });
+      setSettingsCategory(category);
+      setSettingsOpen(true);
+    },
+    [],
+  );
 
   const openCollaborationRoles = useCallback(() => {
-    hostSettingsDialog.preload();
-    setFocusedProjectId(null);
-    setSettingsCollabScope("thread");
-    setSettingsCategory("collaboration");
-    setSettingsOpen(true);
-  }, []);
+    openSettingsCategory("collaboration", { scope: "thread" });
+  }, [openSettingsCategory]);
 
   const openSettings = () => {
     openSettingsCategory("appearance");
@@ -5109,6 +5118,18 @@ function AppContent({
             panel.title || plugin.name,
           );
         }}
+        onConfigurePlugin={(plugin) => {
+          const category =
+            plugin.qualified_key === COLLAB_PLUGIN_KEY
+              ? "collaboration"
+              : getPluginPrimarySettingsCategory(plugin);
+          if (!category) {
+            return;
+          }
+          setToolNavTarget(null);
+          setToolPage(null);
+          openSettingsCategory(category);
+        }}
       />
     ) : null;
 
@@ -5850,7 +5871,24 @@ function AppContent({
             open
             hostId={client.hostId}
             initialCategory={settingsCategory}
-            initialCollabScope={settingsCollabScope}
+            initialCollabScope={
+              settingsContext.scope === "project" ||
+              settingsContext.scope === "thread"
+                ? settingsContext.scope
+                : "global"
+            }
+            initialSettingsContext={{
+              projectId:
+                settingsContext.projectId ??
+                (selectedThread && selectedThread.project_id !== NO_PROJECT_ID
+                  ? selectedThread.project_id
+                  : selectedProjectId && selectedProjectId !== NO_PROJECT_ID
+                    ? selectedProjectId
+                    : null),
+              threadId:
+                settingsContext.threadId ?? selectedThread?.thread_id ?? null,
+              scope: settingsContext.scope ?? "global",
+            }}
             collabRpc={collabRpc}
             collabProjectId={
               selectedThread && selectedThread.project_id !== NO_PROJECT_ID
@@ -5864,6 +5902,7 @@ function AppContent({
             collabPluginActive={collabPluginActive}
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}
+            pluginPanelClient={pluginPanelClient}
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}
             onComposerDefaultsChange={updateComposerDefaults}

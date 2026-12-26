@@ -49,7 +49,7 @@
       "releases": [
         {
           "version": "1.0.0",
-          "contentHash": "f9fee76470daab55544ceda02f71a10d4481b0a27ef66d304bacd25c24c1b005",
+          "contentHash": "8db9e4426d9c4fd3ac5e55a9e1e17fb17c25bd7d07f6e59d1543ce0eda50d3f2",
           "execution": "declarative",
           "minimumBraid": "0.1.0",
           "changelog": "Initial declarative quick prompt commands and settings.",
@@ -70,7 +70,7 @@
       "releases": [
         {
           "version": "1.0.0",
-          "contentHash": "3fd77a461862b6c4be6a9b0cad49d7d55dca284fba00f16346c24e338ac898c3",
+          "contentHash": "0e22a96a6115e3801658547054e3a214200f1ece83fe7e9a35e68d34aac8951e",
           "execution": "sandboxed-ui",
           "minimumBraid": "0.1.0",
           "changelog": "Initial sandboxed component-tree notes panel.",

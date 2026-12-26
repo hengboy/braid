@@ -1,5 +1,7 @@
 import type {
   PluginPanelContribution,
+  PluginSettingsScope,
+  PluginSettingsSectionContribution,
   PluginSummary,
 } from "@braid/protocol-ts";
 
@@ -11,6 +13,279 @@ export type ActivePluginPanel = {
   plugin: PluginSummary;
   panel: PluginPanelContribution;
 };
+
+/** Icon token used by an implicit default settings entry. */
+const DEFAULT_SETTINGS_ICON = "blocks";
+/** Default sort order shared by implicit entries and manifests without `order`. */
+const DEFAULT_SETTINGS_ORDER = 500;
+/** Fallback description of an implicit default settings entry. */
+export const DEFAULT_PLUGIN_SETTINGS_DESCRIPTION =
+  "Declarative plugin settings.";
+
+/** Normalized render mode of one settings section. */
+export type PluginSettingsEntryMode = "form" | "panel" | "hybrid";
+
+/** Scopes a settings section accepts after dropping unknown wire values. */
+export type PluginSettingsEntryScope = "global" | "project" | "thread";
+
+/** One normalized settings page in the Settings dialog navigation. */
+export type PluginSettingsEntry = {
+  /** Full category id: `plugin:<qualified_key>` or `plugin:<qualified_key>:<section>`. */
+  category: `plugin:${string}`;
+  plugin: PluginSummary;
+  qualifiedKey: string;
+  /** Declared section id; null for an implicit default entry. */
+  sectionId: string | null;
+  title: string;
+  description: string;
+  /** Controlled icon token resolved by `plugin-icons` at render time. */
+  icon: string;
+  order: number;
+  /** Declared parent section id, tolerated as null when it cannot be resolved. */
+  parentId: string | null;
+  /** Category id of the top-level parent section this entry nests under. */
+  parentCategory: `plugin:${string}` | null;
+  mode: PluginSettingsEntryMode;
+  panelId: string | null;
+  settingKeys: string[];
+  scopes: PluginSettingsEntryScope[];
+  keywords: string[];
+  official: boolean;
+};
+
+/** Top-level settings entry together with its sorted second-level children. */
+export type PluginSettingsNavEntry = PluginSettingsEntry & {
+  children: PluginSettingsEntry[];
+};
+
+function compareStrings(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
+/** A parent must itself be top-level and different from the child, so orphans,
+ * cycles and three-level chains can never attach under another child. */
+function resolveParentSectionId(
+  section: PluginSettingsSectionContribution,
+  unique: readonly PluginSettingsSectionContribution[],
+): string | null {
+  const parentId = section.parent_id;
+  if (!parentId || parentId === section.id) {
+    return null;
+  }
+  const parent = unique.find((candidate) => candidate.id === parentId);
+  if (!parent || parent.parent_id) {
+    return null;
+  }
+  return parent.id;
+}
+
+/**
+ * Deterministic ordering within one navigation level: order ASC, official
+ * DESC, qualified key ASC, section id ASC.
+ */
+export function comparePluginSettingsEntries(
+  a: PluginSettingsEntry,
+  b: PluginSettingsEntry,
+): number {
+  if (a.order !== b.order) {
+    return a.order - b.order;
+  }
+  if (a.official !== b.official) {
+    return a.official ? -1 : 1;
+  }
+  const key = compareStrings(a.qualifiedKey, b.qualifiedKey);
+  if (key !== 0) {
+    return key;
+  }
+  return compareStrings(a.sectionId ?? "", b.sectionId ?? "");
+}
+
+function normalizeMode(
+  mode: PluginSettingsSectionContribution["mode"] | undefined,
+): PluginSettingsEntryMode {
+  return mode === "panel" || mode === "hybrid" ? mode : "form";
+}
+
+/** Filters unknown/duplicate scopes and falls back to global-only. */
+export function normalizePluginSettingScopes(
+  scopes: readonly PluginSettingsScope[] | null | undefined,
+): PluginSettingsEntryScope[] {
+  const normalized: PluginSettingsEntryScope[] = [];
+  for (const scope of scopes ?? []) {
+    if (
+      (scope === "global" || scope === "project" || scope === "thread") &&
+      !normalized.includes(scope)
+    ) {
+      normalized.push(scope);
+    }
+  }
+  return normalized.length > 0 ? normalized : ["global"];
+}
+
+/** Whether a plugin declares a settings page, either via sections or fields. */
+export function pluginHasSettingsPage(plugin: PluginSummary): boolean {
+  return (
+    (plugin.contributes?.settings_sections?.length ?? 0) > 0 ||
+    (plugin.contributes?.settings?.length ?? 0) > 0
+  );
+}
+
+function implicitDefaultEntry(plugin: PluginSummary): PluginSettingsEntry {
+  return {
+    category: `plugin:${plugin.qualified_key}`,
+    plugin,
+    qualifiedKey: plugin.qualified_key,
+    sectionId: null,
+    title: plugin.name || plugin.qualified_key,
+    description: plugin.description || DEFAULT_PLUGIN_SETTINGS_DESCRIPTION,
+    icon: DEFAULT_SETTINGS_ICON,
+    order: DEFAULT_SETTINGS_ORDER,
+    parentId: null,
+    parentCategory: null,
+    mode: "form",
+    panelId: null,
+    settingKeys: [],
+    scopes: ["global"],
+    keywords: [],
+    official: plugin.official,
+  };
+}
+
+function sectionEntry(
+  plugin: PluginSummary,
+  section: PluginSettingsSectionContribution,
+  parentId: string | null,
+): PluginSettingsEntry {
+  const baseCategory = `plugin:${plugin.qualified_key}` as const;
+  const description = section.description?.trim()
+    ? section.description
+    : plugin.description || DEFAULT_PLUGIN_SETTINGS_DESCRIPTION;
+  return {
+    category: `${baseCategory}:${section.id}`,
+    plugin,
+    qualifiedKey: plugin.qualified_key,
+    sectionId: section.id,
+    title: section.title || plugin.name || section.id,
+    description,
+    icon: section.icon ?? DEFAULT_SETTINGS_ICON,
+    order:
+      typeof section.order === "number"
+        ? section.order
+        : DEFAULT_SETTINGS_ORDER,
+    parentId,
+    parentCategory:
+      parentId === null
+        ? null
+        : (`${baseCategory}:${parentId}` as `plugin:${string}`),
+    mode: normalizeMode(section.mode),
+    panelId: section.panel_id ?? null,
+    settingKeys: [...(section.setting_keys ?? [])],
+    scopes: normalizePluginSettingScopes(section.scopes),
+    keywords: [...(section.keywords ?? [])],
+    official: plugin.official,
+  };
+}
+
+/**
+ * Parses one plugin's declared settings pages into globally deterministic
+ * top-level navigation entries with up to one level of children.
+ *
+ * - `contributes.settings_sections` wins when non-empty.
+ * - Otherwise a non-empty `contributes.settings` list synthesizes one implicit
+ *   top-level form entry at `plugin:<qualified_key>`.
+ * - A `parent_id` only nests when it names a top-level section of the same
+ *   plugin; orphans, cycles and too-deep chains degrade safely to top-level.
+ */
+export function getPluginSettingsCategoryEntries(
+  plugin: PluginSummary,
+): PluginSettingsNavEntry[] {
+  const sections = plugin.contributes?.settings_sections ?? [];
+  if (sections.length === 0) {
+    if ((plugin.contributes?.settings?.length ?? 0) === 0) {
+      return [];
+    }
+    return [{ ...implicitDefaultEntry(plugin), children: [] }];
+  }
+
+  const seen = new Set<string>();
+  const unique: PluginSettingsSectionContribution[] = [];
+  for (const section of sections) {
+    if (seen.has(section.id)) {
+      continue;
+    }
+    seen.add(section.id);
+    unique.push(section);
+  }
+  const entries: PluginSettingsEntry[] = unique.map((section) =>
+    sectionEntry(plugin, section, resolveParentSectionId(section, unique)),
+  );
+  const topLevel = entries
+    .filter((entry) => entry.parentCategory === null)
+    .sort(comparePluginSettingsEntries);
+  const childrenByParent = new Map<`plugin:${string}`, PluginSettingsEntry[]>();
+  for (const entry of entries) {
+    if (entry.parentCategory === null) {
+      continue;
+    }
+    const siblings = childrenByParent.get(entry.parentCategory) ?? [];
+    siblings.push(entry);
+    childrenByParent.set(entry.parentCategory, siblings);
+  }
+  return topLevel.map((entry) => ({
+    ...entry,
+    children: (childrenByParent.get(entry.category) ?? []).sort(
+      comparePluginSettingsEntries,
+    ),
+  }));
+}
+
+function isPluginActiveSummary(plugin: PluginSummary): boolean {
+  return plugin.installed && plugin.enabled;
+}
+
+/**
+ * Every active plugin's ordered settings navigation entries. Top-level entries
+ * of all plugins are sorted together by the deterministic comparator, while
+ * each entry keeps its own sorted children.
+ */
+export function getActivePluginSettingsEntries(
+  plugins: readonly PluginSummary[],
+): PluginSettingsNavEntry[] {
+  const topLevel: PluginSettingsNavEntry[] = [];
+  for (const plugin of plugins) {
+    if (!isPluginActiveSummary(plugin)) {
+      continue;
+    }
+    topLevel.push(...getPluginSettingsCategoryEntries(plugin));
+  }
+  return topLevel.sort(comparePluginSettingsEntries);
+}
+
+/** Flattens nested navigation entries in visual order with their depth. */
+export function flattenPluginSettingsEntries(
+  entries: readonly PluginSettingsNavEntry[],
+): { entry: PluginSettingsEntry; depth: number }[] {
+  const flat: { entry: PluginSettingsEntry; depth: number }[] = [];
+  for (const entry of entries) {
+    const { children, ...base } = entry;
+    flat.push({ entry: base, depth: 0 });
+    for (const child of children) {
+      flat.push({ entry: child, depth: 1 });
+    }
+  }
+  return flat;
+}
+
+/** Category id of a plugin's first top-level settings page, or null. */
+export function getPluginPrimarySettingsCategory(
+  plugin: PluginSummary,
+): `plugin:${string}` | null {
+  const entries = getPluginSettingsCategoryEntries(plugin);
+  return entries[0]?.category ?? null;
+}
 
 /** Finds one plugin summary by its qualified `<publisher>.<id>` key. */
 export function getPluginSummary(

@@ -32,6 +32,10 @@ export type PluginPanelViewProps = {
   title?: string;
   threadId?: string | null;
   projectId?: string | null;
+  /** Host surface requesting the render, e.g. `settings_section`. */
+  surface?: string | null;
+  /** Scope of a settings section render, e.g. `global`, `project`, `thread`. */
+  scope?: string | null;
   className?: string;
 };
 
@@ -49,6 +53,8 @@ export function PluginPanelView({
   title,
   threadId,
   projectId,
+  surface,
+  scope,
   className,
 }: PluginPanelViewProps) {
   const [panel, setPanel] = useState<PluginPanelRenderResponse | null>(null);
@@ -65,6 +71,8 @@ export function PluginPanelView({
       .renderPluginPanel(pluginKey, panelId, {
         thread_id: threadId ?? null,
         project_id: projectId ?? null,
+        surface: surface ?? null,
+        scope: scope ?? null,
       })
       .then((response) => {
         if (cancelled) {
@@ -84,7 +92,16 @@ export function PluginPanelView({
     return () => {
       cancelled = true;
     };
-  }, [client, panelId, pluginKey, projectId, retryTick, threadId]);
+  }, [
+    client,
+    panelId,
+    pluginKey,
+    projectId,
+    retryTick,
+    scope,
+    surface,
+    threadId,
+  ]);
 
   const handleAction = useCallback(
     async (actionId: string, payload?: Record<string, unknown>) => {
@@ -98,6 +115,8 @@ export function PluginPanelView({
             payload: payload ?? {},
             thread_id: threadId ?? null,
             project_id: projectId ?? null,
+            surface: surface ?? null,
+            scope: scope ?? null,
           },
         );
         if (result.nodes) {
@@ -122,7 +141,7 @@ export function PluginPanelView({
         });
       }
     },
-    [client, panelId, pluginKey, projectId, threadId, title],
+    [client, panelId, pluginKey, projectId, scope, surface, threadId, title],
   );
 
   const heading = panel?.title || title || "Plugin panel";

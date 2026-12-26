@@ -43,7 +43,7 @@ export type PluginCommandContribution = { id: string, title: string, };
 /**
  * Every UI, command, MCP and role surface a plugin contributes.
  */
-export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, };
+export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, };
 
 /**
  * Host engine ranges a plugin manifest declares compatibility with.
@@ -88,7 +88,7 @@ export type PluginMcpServerContribution = { name: string, transport: string, com
 /**
  * Request to invoke one action from a rendered plugin panel.
  */
-export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, };
+export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };
 
 /**
  * Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.
@@ -103,7 +103,7 @@ export type PluginPanelContribution = { id: string, title: string, ui: PluginPan
 /**
  * Request to render one plugin panel for a thread or project context.
  */
-export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, };
+export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };
 
 /**
  * Rendered plugin panel: title plus declarative UI tree.
@@ -121,9 +121,19 @@ export type PluginPanelUiKind = "components" | "html" | "unknown";
 export type PluginRoleContribution = { role_id: string, display_name: string, can_delegate: boolean, max_child_depth: number, system_prompt?: string | null, };
 
 /**
+ * Optional rendering hint for one plugin setting control.
+ */
+export type PluginSettingControl = "text" | "textarea" | "password" | "number" | "select" | "switch" | "checkbox" | "unknown";
+
+/**
  * One settings field a plugin contributes.
  */
-export type PluginSettingContribution = { key: string, title: string, description?: string | null, type: PluginSettingType, default?: Record<string, unknown> | null, enum: Array<string>, };
+export type PluginSettingContribution = { key: string, title: string, description?: string | null, type: PluginSettingType, default?: Record<string, unknown> | null, enum: Array<string>, control?: PluginSettingControl | null, placeholder?: string | null, min?: number | null, max?: number | null, step?: number | null, group?: string | null, depends_on?: PluginSettingDependency | null, secret: boolean, };
+
+/**
+ * Simple visibility condition referencing another setting's value.
+ */
+export type PluginSettingDependency = { key: string, equals: unknown, };
 
 /**
  * Declared type of one plugin setting.
@@ -134,6 +144,21 @@ export type PluginSettingType = "string" | "number" | "integer" | "boolean" | "u
  * Current persisted values of one plugin's settings.
  */
 export type PluginSettingsResponse = { qualified_key: string, values: unknown, };
+
+/**
+ * One scope a plugin settings section can be configured for.
+ */
+export type PluginSettingsScope = "global" | "project" | "thread" | "unknown";
+
+/**
+ * One settings section a plugin contributes to the host settings dialog.
+ */
+export type PluginSettingsSectionContribution = { id: string, title: string, description?: string | null, icon?: string | null, order: number, parent_id?: string | null, mode: PluginSettingsSectionMode, panel_id?: string | null, setting_keys: Array<string>, scopes: Array<PluginSettingsScope>, keywords: Array<string>, };
+
+/**
+ * How a plugin settings section renders its content.
+ */
+export type PluginSettingsSectionMode = "form" | "panel" | "hybrid" | "unknown";
 
 /**
  * Request to update one plugin's settings values.

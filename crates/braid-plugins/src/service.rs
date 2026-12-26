@@ -715,15 +715,36 @@ impl PluginService {
             let revision = self
                 .reconcile_locked(&mut state, "settings", "operator")
                 .await?;
+            let mut public_keys = Vec::new();
+            let mut secret_count = 0usize;
+            for key in updates.keys() {
+                let is_secret = manifest
+                    .contributes
+                    .settings
+                    .iter()
+                    .any(|setting| setting.key == *key && setting.secret);
+                if is_secret {
+                    secret_count += 1;
+                } else {
+                    public_keys.push(key.clone());
+                }
+            }
+            let detail = if secret_count == 0 {
+                format!("updated settings keys: {}", public_keys.join(", "))
+            } else if public_keys.is_empty() {
+                format!("updated {secret_count} secret setting(s)")
+            } else {
+                format!(
+                    "updated settings keys: {}; updated {secret_count} secret setting(s)",
+                    public_keys.join(", ")
+                )
+            };
             self.audit(make_audit_entry(
                 "operator",
                 key,
                 "settings_update",
                 "ok",
-                format!(
-                    "updated settings keys: {}",
-                    updates.keys().cloned().collect::<Vec<_>>().join(", ")
-                ),
+                detail,
             ));
             let response = PluginSettingsResponse {
                 qualified_key: key.to_owned(),
@@ -768,6 +789,8 @@ impl PluginService {
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
+            "surface": request.surface,
+            "scope": request.scope,
         });
         if manifest.execution == PluginExecutionProfile::Sidecar {
             let response = {
@@ -842,6 +865,8 @@ impl PluginService {
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
+            "surface": request.surface,
+            "scope": request.scope,
         });
         let response = if manifest.execution == PluginExecutionProfile::Sidecar {
             let result = {
@@ -1983,6 +2008,26 @@ fn validate_settings_update(
                 setting.setting_type.as_str()
             )));
         }
+        if let Some(number) = number_setting_value(value) {
+            if let Some(min) = setting.min
+                && number < min
+            {
+                return Err(PluginError::Validation(if setting.secret {
+                    format!("setting `{key}` is below the minimum {min}")
+                } else {
+                    format!("setting `{key}` value {number} is below the minimum {min}")
+                }));
+            }
+            if let Some(max) = setting.max
+                && number > max
+            {
+                return Err(PluginError::Validation(if setting.secret {
+                    format!("setting `{key}` is above the maximum {max}")
+                } else {
+                    format!("setting `{key}` value {number} is above the maximum {max}")
+                }));
+            }
+        }
         if !setting.enum_values.is_empty() {
             let value_text = value.as_str().ok_or_else(|| {
                 PluginError::Validation(format!("setting `{key}` has an enum constraint"))
@@ -1992,13 +2037,23 @@ fn validate_settings_update(
                 .iter()
                 .any(|allowed| allowed == value_text)
             {
-                return Err(PluginError::Validation(format!(
-                    "setting `{key}` value `{value_text}` is not in the declared enum"
-                )));
+                return Err(PluginError::Validation(if setting.secret {
+                    format!("setting `{key}` is not in the declared enum")
+                } else {
+                    format!("setting `{key}` value `{value_text}` is not in the declared enum")
+                }));
             }
         }
     }
     Ok(())
+}
+
+fn number_setting_value(value: &Value) -> Option<f64> {
+    if value.is_number() {
+        value.as_f64().filter(|number| number.is_finite())
+    } else {
+        None
+    }
 }
 
 fn render_static_panel(

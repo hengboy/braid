@@ -29,8 +29,61 @@ export type PluginSettingsFormProps = {
 
 type FieldValue = string | boolean;
 
+type SettingControl =
+  | "text"
+  | "textarea"
+  | "password"
+  | "number"
+  | "select"
+  | "switch"
+  | "checkbox";
+
+const EXPLICIT_CONTROLS: readonly SettingControl[] = [
+  "text",
+  "textarea",
+  "password",
+  "number",
+  "select",
+  "switch",
+  "checkbox",
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolves which native control renders one setting. An explicit `control` wins
+ * unless it is absent/unknown; otherwise the declared type infers the control.
+ * `secret` always masks the value behind a password input.
+ */
+export function resolvePluginSettingControl(
+  setting: PluginSettingContribution,
+): SettingControl {
+  if (setting.secret && setting.type !== "boolean") {
+    return "password";
+  }
+  const explicit = setting.control;
+  if (
+    explicit &&
+    explicit !== "unknown" &&
+    (EXPLICIT_CONTROLS as readonly string[]).includes(explicit)
+  ) {
+    return explicit as SettingControl;
+  }
+  if (setting.type === "boolean") {
+    return "checkbox";
+  }
+  if (
+    (setting.type === "string" || setting.type === "unknown") &&
+    setting.enum.length > 0
+  ) {
+    return "select";
+  }
+  if (setting.type === "number" || setting.type === "integer") {
+    return "number";
+  }
+  return "text";
 }
 
 function defaultFieldValue(setting: PluginSettingContribution): FieldValue {
@@ -115,8 +168,103 @@ function serializeValues(
   return serialized;
 }
 
+function coerceBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    return value === "true" || value === "1";
+  }
+  if (typeof value === "number") {
+    return value !== 0;
+  }
+  return Boolean(value);
+}
+
+function dependencyMatches(
+  controlling: PluginSettingContribution,
+  current: FieldValue | undefined,
+  expected: unknown,
+): boolean {
+  if (controlling.type === "boolean") {
+    return coerceBoolean(current) === coerceBoolean(expected);
+  }
+  if (
+    controlling.type === "number" ||
+    controlling.type === "integer" ||
+    typeof expected === "number"
+  ) {
+    const raw =
+      typeof current === "string" && current.trim() === ""
+        ? Number.NaN
+        : Number(current);
+    const target = Number(expected);
+    if (Number.isFinite(raw) && Number.isFinite(target)) {
+      return raw === target;
+    }
+  }
+  return String(current ?? "") === String(expected ?? "");
+}
+
+/**
+ * `depends_on` hides a field when the referenced setting does not equal
+ * `depends_on.equals`. A missing dependency key keeps the field visible so a
+ * partially declared manifest never hides its own controls.
+ */
+function dependencySatisfied(
+  setting: PluginSettingContribution,
+  settings: readonly PluginSettingContribution[],
+  values: Record<string, FieldValue>,
+): boolean {
+  const dependency = setting.depends_on;
+  if (!dependency) {
+    return true;
+  }
+  const controlling = settings.find((entry) => entry.key === dependency.key);
+  if (!controlling) {
+    return true;
+  }
+  return dependencyMatches(
+    controlling,
+    values[dependency.key],
+    dependency.equals,
+  );
+}
+
+type SettingGroup = {
+  name: string | null;
+  settings: PluginSettingContribution[];
+};
+
+function groupSettings(
+  settings: readonly PluginSettingContribution[],
+): SettingGroup[] {
+  const groups: SettingGroup[] = [];
+  const ungrouped = settings.filter((setting) => !setting.group?.trim());
+  if (ungrouped.length > 0) {
+    groups.push({ name: null, settings: ungrouped });
+  }
+  const byName = new Map<string, PluginSettingContribution[]>();
+  for (const setting of settings) {
+    const name = setting.group?.trim();
+    if (!name) {
+      continue;
+    }
+    const bucket = byName.get(name) ?? [];
+    bucket.push(setting);
+    byName.set(name, bucket);
+  }
+  for (const [name, entries] of byName) {
+    groups.push({ name, settings: entries });
+  }
+  return groups;
+}
+
 const SELECT_CLASS =
   "h-9 w-full rounded-md border border-border bg-surface-raised px-2 text-sm text-foreground transition-colors hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";
+
+const TEXTAREA_CLASS =
+  "min-h-20 w-full resize-y rounded-md border border-border bg-surface-raised px-2 py-1.5 text-sm text-foreground transition-colors placeholder:text-muted-foreground/70 hover:border-border-strong focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45";
 
 /**
  * Declarative settings form generated from `PluginSettingContribution[]`.
@@ -238,6 +386,154 @@ export function PluginSettingsForm({
     }
   };
 
+  const disabled = readOnly || saving;
+  const visible = settings.filter((setting) =>
+    dependencySatisfied(setting, settings, values),
+  );
+  const groups = groupSettings(visible);
+
+  const renderLabel = (setting: PluginSettingContribution, inputId: string) => (
+    <label htmlFor={inputId} className="flex flex-col gap-0.5 text-xs">
+      <span className="font-medium text-foreground">{setting.title}</span>
+      {setting.description ? (
+        <span className="text-muted-foreground">{setting.description}</span>
+      ) : null}
+    </label>
+  );
+
+  const renderControl = (
+    setting: PluginSettingContribution,
+    inputId: string,
+  ) => {
+    const value = values[setting.key];
+    const control = resolvePluginSettingControl(setting);
+    const placeholder = setting.placeholder ?? undefined;
+    const textValue = typeof value === "string" ? value : String(value);
+
+    if (control === "checkbox" || control === "switch") {
+      return (
+        <div className="flex items-start justify-between gap-3">
+          <label
+            htmlFor={inputId}
+            className="flex min-w-0 flex-col gap-0.5 text-xs"
+          >
+            <span className="font-medium text-foreground">{setting.title}</span>
+            {setting.description ? (
+              <span className="text-muted-foreground">
+                {setting.description}
+              </span>
+            ) : null}
+          </label>
+          {control === "checkbox" ? (
+            <Checkbox
+              id={inputId}
+              aria-label={setting.title}
+              checked={Boolean(value)}
+              disabled={disabled}
+              onCheckedChange={(checked) => updateValue(setting.key, checked)}
+            />
+          ) : (
+            <button
+              type="button"
+              id={inputId}
+              role="switch"
+              aria-label={setting.title}
+              aria-checked={value === true}
+              disabled={disabled}
+              onClick={() => updateValue(setting.key, value !== true)}
+              className={cn(
+                "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors",
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                "disabled:cursor-not-allowed disabled:opacity-45",
+                value === true
+                  ? "border-accent bg-accent"
+                  : "border-border bg-surface-muted",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "inline-block size-3.5 rounded-full shadow-sm transition-transform",
+                  value === true
+                    ? "translate-x-4 bg-accent-foreground"
+                    : "translate-x-0.5 bg-surface-raised",
+                )}
+              />
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <>
+        {renderLabel(setting, inputId)}
+        {control === "textarea" ? (
+          <textarea
+            id={inputId}
+            aria-label={setting.title}
+            className={TEXTAREA_CLASS}
+            placeholder={placeholder}
+            value={textValue}
+            disabled={disabled}
+            onChange={(event) =>
+              updateValue(setting.key, event.currentTarget.value)
+            }
+          />
+        ) : control === "select" ? (
+          <select
+            id={inputId}
+            aria-label={setting.title}
+            className={SELECT_CLASS}
+            value={textValue}
+            disabled={disabled}
+            onChange={(event) =>
+              updateValue(setting.key, event.currentTarget.value)
+            }
+          >
+            {!setting.enum.includes(textValue) ? (
+              <option value={textValue}>
+                {textValue.length > 0 ? textValue : "Select…"}
+              </option>
+            ) : null}
+            {setting.enum.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
+          </select>
+        ) : control === "number" ? (
+          <Input
+            id={inputId}
+            aria-label={setting.title}
+            type="number"
+            placeholder={placeholder}
+            min={setting.min ?? undefined}
+            max={setting.max ?? undefined}
+            step={setting.step ?? (setting.type === "integer" ? 1 : undefined)}
+            value={textValue}
+            disabled={disabled}
+            onChange={(event) =>
+              updateValue(setting.key, event.currentTarget.value)
+            }
+          />
+        ) : (
+          <Input
+            id={inputId}
+            aria-label={setting.title}
+            type={control === "password" ? "password" : "text"}
+            placeholder={placeholder}
+            value={textValue}
+            disabled={disabled}
+            onChange={(event) =>
+              updateValue(setting.key, event.currentTarget.value)
+            }
+          />
+        )}
+      </>
+    );
+  };
+
   return (
     <form
       className={cn("flex flex-col gap-3", className)}
@@ -246,101 +542,29 @@ export function PluginSettingsForm({
         void save();
       }}
     >
-      {settings.map((setting) => {
-        const inputId = `${idPrefix}-${setting.key}`;
-        const value = values[setting.key];
-        return (
-          <div
-            key={setting.key}
-            className="flex flex-col gap-1 rounded-lg border border-border bg-surface p-3"
-          >
-            {setting.type === "boolean" ? (
-              <div className="flex items-start justify-between gap-3">
-                <label
-                  htmlFor={inputId}
-                  className="flex min-w-0 flex-col gap-0.5 text-xs"
-                >
-                  <span className="font-medium text-foreground">
-                    {setting.title}
-                  </span>
-                  {setting.description ? (
-                    <span className="text-muted-foreground">
-                      {setting.description}
-                    </span>
-                  ) : null}
-                </label>
-                <Checkbox
-                  id={inputId}
-                  aria-label={setting.title}
-                  checked={Boolean(value)}
-                  disabled={readOnly || saving}
-                  onCheckedChange={(checked) =>
-                    updateValue(setting.key, checked)
-                  }
-                />
+      {groups.map((group) => (
+        <div
+          key={group.name ?? "__ungrouped__"}
+          className="flex flex-col gap-2"
+        >
+          {group.name ? (
+            <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+              {group.name}
+            </h3>
+          ) : null}
+          {group.settings.map((setting) => {
+            const inputId = `${idPrefix}-${setting.key}`;
+            return (
+              <div
+                key={setting.key}
+                className="flex flex-col gap-1 rounded-lg border border-border bg-surface p-3"
+              >
+                {renderControl(setting, inputId)}
               </div>
-            ) : (
-              <>
-                <label
-                  htmlFor={inputId}
-                  className="flex flex-col gap-0.5 text-xs"
-                >
-                  <span className="font-medium text-foreground">
-                    {setting.title}
-                  </span>
-                  {setting.description ? (
-                    <span className="text-muted-foreground">
-                      {setting.description}
-                    </span>
-                  ) : null}
-                </label>
-                {setting.enum.length > 0 &&
-                (setting.type === "string" || setting.type === "unknown") ? (
-                  <select
-                    id={inputId}
-                    aria-label={setting.title}
-                    className={SELECT_CLASS}
-                    value={typeof value === "string" ? value : ""}
-                    disabled={readOnly || saving}
-                    onChange={(event) =>
-                      updateValue(setting.key, event.currentTarget.value)
-                    }
-                  >
-                    {!setting.enum.includes(String(value)) ? (
-                      <option value={typeof value === "string" ? value : ""}>
-                        {typeof value === "string" && value.length > 0
-                          ? value
-                          : "Select…"}
-                      </option>
-                    ) : null}
-                    {setting.enum.map((option) => (
-                      <option key={option} value={option}>
-                        {option}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <Input
-                    id={inputId}
-                    aria-label={setting.title}
-                    type={
-                      setting.type === "number" || setting.type === "integer"
-                        ? "number"
-                        : "text"
-                    }
-                    step={setting.type === "integer" ? 1 : undefined}
-                    value={typeof value === "string" ? value : String(value)}
-                    disabled={readOnly || saving}
-                    onChange={(event) =>
-                      updateValue(setting.key, event.currentTarget.value)
-                    }
-                  />
-                )}
-              </>
-            )}
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      ))}
 
       {feedback ? (
         <div

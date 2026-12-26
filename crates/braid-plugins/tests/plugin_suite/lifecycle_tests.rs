@@ -342,10 +342,11 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
     let rendered = service
         .render_panel(
             key,
-            "workspace-notes",
+            "notes-board",
             PluginPanelRenderRequest {
                 thread_id: Some("thread-1".into()),
                 project_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -362,12 +363,13 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
     let action = service
         .invoke_panel_action(
             key,
-            "workspace-notes",
+            "notes-board",
             PluginPanelActionRequest {
                 action_id: "workspace-notes.refresh".into(),
                 payload: Some(json!({ "draft": "hello" })),
                 thread_id: Some("thread-1".into()),
                 project_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -386,14 +388,14 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
     // Disabled sandboxed-ui panels refuse to render until hot-enabled again.
     service.disable(key).await.unwrap();
     let error = service
-        .render_panel(key, "workspace-notes", PluginPanelRenderRequest::default())
+        .render_panel(key, "notes-board", PluginPanelRenderRequest::default())
         .await
         .unwrap_err();
     assert_eq!(error.category(), "invalid_state");
     service.enable(key).await.unwrap();
     assert!(
         service
-            .render_panel(key, "workspace-notes", PluginPanelRenderRequest::default())
+            .render_panel(key, "notes-board", PluginPanelRenderRequest::default())
             .await
             .is_ok()
     );
@@ -504,6 +506,112 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
     assert_eq!(listed.plugins[0].status, PluginStatus::Available);
     assert!(!plugin_store_dir(&data_dir, "braid.collaboration").exists());
     assert!(!restarted.is_plugin_active("braid.collaboration"));
+}
+
+#[tokio::test]
+async fn settings_enforce_min_max_and_mask_secret_audit_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("guarded-source");
+    let mut manifest = base_manifest("guarded", "acme", "Guarded", "1.0.0", "declarative");
+    manifest["capabilities"] = json!(["settings:own"]);
+    manifest["contributes"]["settings"] = json!([
+        {
+            "key": "threshold",
+            "title": "Threshold",
+            "type": "integer",
+            "default": 5,
+            "min": 1,
+            "max": 10
+        },
+        {
+            "key": "temperature",
+            "title": "Temperature",
+            "type": "number",
+            "default": 0.5,
+            "min": 0,
+            "max": 1,
+            "step": 0.1
+        },
+        {
+            "key": "api_token",
+            "title": "API token",
+            "type": "string",
+            "default": "",
+            "secret": true
+        }
+    ]);
+    write_plugin(&source, &manifest, &[("README.md", "# Guarded\n")]);
+
+    let service = test_service(&data_dir).await;
+    let key = "acme.guarded";
+    service.install(local_request(&source)).await.unwrap();
+
+    for (updates, expected) in [
+        (json!({ "threshold": 0 }), "below the minimum"),
+        (json!({ "threshold": 11 }), "above the maximum"),
+        (json!({ "temperature": -0.1 }), "below the minimum"),
+        (json!({ "temperature": 1.1 }), "above the maximum"),
+    ] {
+        let error = service.update_settings(key, updates).await.unwrap_err();
+        assert_eq!(error.category(), "validation");
+        assert!(
+            error.to_string().contains(expected),
+            "unexpected error: {error}"
+        );
+    }
+
+    let updated = service
+        .update_settings(key, json!({ "threshold": 10, "temperature": 0.4 }))
+        .await
+        .unwrap();
+    assert_eq!(updated.values["threshold"], json!(10));
+    assert_eq!(updated.values["temperature"], json!(0.4));
+
+    service
+        .update_settings(key, json!({ "api_token": "super-secret-value" }))
+        .await
+        .unwrap();
+    let audit = service.list_audit(100);
+    let latest = audit
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.plugin_key == key && entry.action == "settings_update")
+        .expect("settings update audit entry");
+    assert_eq!(latest.detail, "updated 1 secret setting(s)");
+    assert!(!latest.detail.contains("api_token"));
+    assert!(!latest.detail.contains("super-secret-value"));
+
+    service
+        .update_settings(
+            key,
+            json!({ "threshold": 7, "api_token": "another-secret" }),
+        )
+        .await
+        .unwrap();
+    let audit = service.list_audit(100);
+    let latest = audit
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.plugin_key == key && entry.action == "settings_update")
+        .expect("settings update audit entry");
+    assert!(latest.detail.contains("threshold"), "{}", latest.detail);
+    assert!(
+        latest.detail.contains("1 secret setting(s)"),
+        "{}",
+        latest.detail
+    );
+    assert!(!latest.detail.contains("api_token"), "{}", latest.detail);
+    for entry in &audit.entries {
+        assert!(
+            !entry.detail.contains("super-secret-value")
+                && !entry.detail.contains("another-secret"),
+            "secret setting value leaked into audit entry: {}",
+            entry.detail
+        );
+    }
 }
 
 #[tokio::test]

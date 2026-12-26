@@ -33,6 +33,7 @@ function contributions(
   return {
     panels: [],
     settings: [],
+    settings_sections: [],
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
@@ -77,6 +78,7 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
           type: "boolean",
           enum: [],
           default: null,
+          secret: false,
         },
       ],
       roles: [
@@ -123,6 +125,7 @@ function workspaceNotesPlugin(
           type: "string",
           enum: [],
           default: null,
+          secret: false,
         },
       ],
     }),
@@ -240,10 +243,10 @@ function pluginDescriptor() {
   });
 }
 
-function installPluginHarness() {
+function installPluginHarness(initialPlugins?: PluginSummary[]) {
   const client = createFakeClient();
   let revision = 1;
-  let plugins = [pluginSummary(), workspaceNotesPlugin()];
+  let plugins = initialPlugins ?? [pluginSummary(), workspaceNotesPlugin()];
   const listPlugins = vi.fn(
     async (): Promise<PluginListResponse> => ({
       revision,
@@ -547,7 +550,12 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(harness.renderPluginPanel).toHaveBeenCalledWith(
       "braid.workspace-notes",
       "notes",
-      { thread_id: "thread-1", project_id: "proj-1" },
+      {
+        thread_id: "thread-1",
+        project_id: "proj-1",
+        surface: null,
+        scope: null,
+      },
     );
 
     await user.click(pluginsButton);
@@ -729,5 +737,151 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(panelView.getByTestId("collab-run-panel")).toHaveTextContent(
       "Auto-returned to lead",
     );
+  });
+
+  it("opens Settings at a plugin's primary section from marketplace Configure with thread context", async () => {
+    const user = userEvent.setup();
+    const panelPlugin = workspaceNotesPlugin({
+      qualified_key: "acme.settings-panel",
+      id: "settings-panel",
+      publisher: "acme",
+      name: "Settings Panel",
+      description: "Panel settings.",
+      official: false,
+      status: "active",
+      installed: true,
+      enabled: true,
+      categories: ["notes"],
+      contributes: contributions({
+        panels: [],
+        settings: [],
+        settings_sections: [
+          {
+            id: "main",
+            title: "Panel Settings",
+            description: "Panel settings page",
+            icon: "terminal",
+            order: 10,
+            parent_id: null,
+            mode: "panel",
+            panel_id: "settings-panel",
+            setting_keys: [],
+            scopes: ["global", "project", "thread"],
+            keywords: [],
+          },
+        ],
+      }),
+    });
+    const harness = installPluginHarness([panelPlugin]);
+    const { client } = harness;
+    client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([harnessThread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("1"),
+    );
+    await openThread("Auth refactor");
+
+    await user.click(within(sidebar).getByRole("button", { name: "Plugins" }));
+    const marketplace = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const card = await within(marketplace).findByRole("article", {
+      name: "Settings Panel",
+    });
+    await user.click(card);
+    await user.click(
+      await within(marketplace).findByRole("button", { name: "Configure" }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(
+      await within(dialog).findByRole("heading", {
+        level: 2,
+        name: "Panel Settings",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(harness.renderPluginPanel).toHaveBeenCalledWith(
+        "acme.settings-panel",
+        "settings-panel",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "global",
+        },
+      ),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Thread" }));
+    await waitFor(() =>
+      expect(harness.renderPluginPanel).toHaveBeenLastCalledWith(
+        "acme.settings-panel",
+        "settings-panel",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "thread",
+        },
+      ),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Plugin marketplace" }),
+    ).toBeNull();
+  });
+
+  it("opens the native Collaboration category from marketplace Configure for the bundled plugin", async () => {
+    const user = userEvent.setup();
+    const harness = installPluginHarness();
+    const { client } = harness;
+    client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([harnessThread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("2"),
+    );
+    await openThread("Auth refactor");
+
+    await user.click(within(sidebar).getByRole("button", { name: "Plugins" }));
+    const marketplace = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const card = await within(marketplace).findByRole("article", {
+      name: "Collaboration",
+    });
+    await user.click(card);
+    await user.click(
+      await within(marketplace).findByRole("button", { name: "Configure" }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(
+      await within(dialog).findByRole("heading", {
+        level: 2,
+        name: "Collaboration",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await within(dialog).findByTestId("collab-role-scout"),
+    ).toBeInTheDocument();
   });
 });

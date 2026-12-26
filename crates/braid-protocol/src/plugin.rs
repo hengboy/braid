@@ -67,6 +67,40 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How a plugin settings section renders its content.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginSettingsSectionMode {
+        Form => "form",
+        Panel => "panel",
+        Hybrid => "hybrid",
+    }
+}
+
+wire_enum! {
+    /// One scope a plugin settings section can be configured for.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginSettingsScope {
+        Global => "global",
+        Project => "project",
+        Thread => "thread",
+    }
+}
+
+wire_enum! {
+    /// Optional rendering hint for one plugin setting control.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginSettingControl {
+        Text => "text",
+        Textarea => "textarea",
+        Password => "password",
+        Number => "number",
+        Select => "select",
+        Switch => "switch",
+        Checkbox => "checkbox",
+    }
+}
+
+wire_enum! {
     /// Lifecycle state of a plugin on a host.
     #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
     PluginStatus {
@@ -112,6 +146,60 @@ pub struct PluginPanelContribution {
     pub icon: Option<String>,
 }
 
+/// Simple visibility condition referencing another setting's value.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSettingDependency {
+    pub key: String,
+    #[ts(type = "unknown")]
+    pub equals: Value,
+}
+
+/// One settings section a plugin contributes to the host settings dialog.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSettingsSectionContribution {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub icon: Option<String>,
+    pub order: u32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_id: Option<String>,
+    pub mode: PluginSettingsSectionMode,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub panel_id: Option<String>,
+    pub setting_keys: Vec<String>,
+    pub scopes: Vec<PluginSettingsScope>,
+    pub keywords: Vec<String>,
+}
+
+impl Default for PluginSettingsSectionContribution {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            description: None,
+            icon: None,
+            order: 500,
+            parent_id: None,
+            mode: PluginSettingsSectionMode::Unknown,
+            panel_id: None,
+            setting_keys: Vec::new(),
+            scopes: Vec::new(),
+            keywords: Vec::new(),
+        }
+    }
+}
+
 /// One settings field a plugin contributes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -130,6 +218,28 @@ pub struct PluginSettingContribution {
     pub default_value: Option<Value>,
     #[serde(rename = "enum")]
     pub enum_values: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub control: Option<PluginSettingControl>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub group: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub depends_on: Option<PluginSettingDependency>,
+    pub secret: bool,
 }
 
 /// One command a plugin contributes to the command palette.
@@ -175,6 +285,7 @@ pub struct PluginRoleContribution {
 pub struct PluginContributions {
     pub panels: Vec<PluginPanelContribution>,
     pub settings: Vec<PluginSettingContribution>,
+    pub settings_sections: Vec<PluginSettingsSectionContribution>,
     pub composer_mentions: Vec<String>,
     pub commands: Vec<PluginCommandContribution>,
     pub mcp_servers: Vec<PluginMcpServerContribution>,
@@ -444,6 +555,12 @@ pub struct PluginPanelRenderRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<String>,
 }
 
 /// Rendered plugin panel: title plus declarative UI tree.
@@ -471,6 +588,12 @@ pub struct PluginPanelActionRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<String>,
 }
 
 /// Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.

@@ -36,6 +36,7 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
     contributes: {
       panels: [],
       settings: [],
+      settings_sections: [],
       composer_mentions: [],
       commands: [],
       mcp_servers: [],
@@ -179,12 +180,16 @@ describe("HttpClient plugin surface", () => {
     await expect(
       client.renderPluginPanel("braid.collab", "overview", {
         thread_id: "thread-1",
+        surface: "settings_section",
+        scope: "project",
       }),
     ).resolves.toEqual(panel);
     await expect(
       client.invokePluginPanelAction("braid.collab", "overview", {
         action_id: "refresh",
         payload: { tab: "all" },
+        surface: "settings_section",
+        scope: "thread",
       }),
     ).resolves.toEqual(panelAction);
     await expect(client.listPluginAudit(5)).resolves.toEqual(audit);
@@ -238,12 +243,21 @@ describe("HttpClient plugin surface", () => {
     expect(calls[10]).toEqual({
       url: "http://127.0.0.1:9000/api/plugins/braid.collab/panels/overview/render",
       method: "POST",
-      body: { thread_id: "thread-1" },
+      body: {
+        thread_id: "thread-1",
+        surface: "settings_section",
+        scope: "project",
+      },
     });
     expect(calls[11]).toEqual({
       url: "http://127.0.0.1:9000/api/plugins/braid.collab/panels/overview/action",
       method: "POST",
-      body: { action_id: "refresh", payload: { tab: "all" } },
+      body: {
+        action_id: "refresh",
+        payload: { tab: "all" },
+        surface: "settings_section",
+        scope: "thread",
+      },
     });
     expect(calls[12]?.url).toBe(
       "http://127.0.0.1:9000/api/plugins/audit?limit=5",

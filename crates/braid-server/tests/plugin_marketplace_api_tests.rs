@@ -575,7 +575,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
     let (status, rendered) = rig
         .http(
             "POST",
-            "/api/plugins/braid.workspace-notes/panels/workspace-notes/render",
+            "/api/plugins/braid.workspace-notes/panels/notes-board/render",
             Some(json!({ "thread_id": rig.thread_id })),
         )
         .await;
@@ -589,7 +589,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
     let (status, acted) = rig
         .http(
             "POST",
-            "/api/plugins/braid.workspace-notes/panels/workspace-notes/action",
+            "/api/plugins/braid.workspace-notes/panels/notes-board/action",
             Some(json!({
                 "action_id": "workspace-notes.refresh",
                 "payload": { "draft": "hello" },

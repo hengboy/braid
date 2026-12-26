@@ -4,12 +4,15 @@ use std::fs;
 use std::path::Path;
 
 use braid_plugins::{
-    hash_plugin_tree, host_version, load_catalog_file, validate_plugin_directory,
-    validate_plugin_path,
+    hash_plugin_tree, host_version, load_catalog_file, load_validated_manifest,
+    validate_plugin_directory, validate_plugin_path,
 };
-use braid_protocol::plugin::{PluginExecutionProfile, PluginValidationReport};
+use braid_protocol::plugin::{
+    PluginExecutionProfile, PluginSettingControl, PluginSettingsScope, PluginSettingsSectionMode,
+    PluginValidationReport,
+};
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn failed_codes(report: &PluginValidationReport) -> Vec<String> {
     report
@@ -439,4 +442,630 @@ fn missing_path_reports_invalid_without_panicking() {
     let report = validate_plugin_path(Path::new("/definitely/not/a/plugin/path"));
     assert!(!report.valid);
     assert_eq!(report.checks[0].code, "package_root");
+}
+
+fn section_base_manifest(id: &str) -> Value {
+    let mut manifest = base_manifest(id, "acme", "Sections", "1.0.0", "sandboxed-ui");
+    manifest["contributes"]["panels"] = json!([{
+        "id": "board",
+        "title": "Board",
+        "ui": "components",
+        "entry": "ui/panel.json"
+    }]);
+    manifest["contributes"]["settings"] = json!([
+        {
+            "key": "alpha",
+            "title": "Alpha",
+            "type": "string",
+            "default": "a",
+            "enum": ["a", "b"],
+            "control": "select",
+            "placeholder": "choose",
+            "group": "General"
+        },
+        {
+            "key": "beta",
+            "title": "Beta",
+            "type": "integer",
+            "default": 1,
+            "min": 0,
+            "max": 10,
+            "step": 1
+        }
+    ]);
+    manifest
+}
+
+fn report_for_sections(temp: &Path, name: &str, sections: Value) -> PluginValidationReport {
+    let mut manifest = section_base_manifest(name);
+    manifest["contributes"]["settingsSections"] = sections;
+    let dir = temp.join(name);
+    write_plugin(&dir, &manifest, &[("ui/panel.json", "{\"kind\":\"text\"}")]);
+    validate_plugin_directory(&dir)
+}
+
+#[test]
+fn settings_sections_accept_camel_and_snake_case_and_apply_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let mut camel = section_base_manifest("sections-camel");
+    camel["contributes"]["settingsSections"] = json!([
+        {
+            "id": "custom-section",
+            "title": "Custom",
+            "description": "Custom settings",
+            "icon": "sparkles",
+            "order": 100,
+            "parentId": null,
+            "mode": "hybrid",
+            "panelId": "board",
+            "settingKeys": ["alpha"],
+            "scopes": ["global", "project", "thread"],
+            "keywords": ["custom", "settings"]
+        },
+        {
+            "id": "child-section",
+            "title": "Child",
+            "parentId": "custom-section",
+            "mode": "form",
+            "settingKeys": ["beta"]
+        },
+        {
+            "id": "default-section",
+            "title": "Defaults",
+            "mode": "form"
+        },
+        {
+            "id": "panel-section",
+            "title": "Panel",
+            "mode": "panel",
+            "panelId": "board"
+        }
+    ]);
+    let camel_dir = temp.path().join("sections-camel");
+    write_plugin(
+        &camel_dir,
+        &camel,
+        &[("ui/panel.json", "{\"kind\":\"text\"}")],
+    );
+    let report = validate_plugin_directory(&camel_dir);
+    assert!(report.valid, "{:?}", report.checks);
+    let manifest = load_validated_manifest(&camel_dir).expect("manifest must convert");
+    assert_eq!(manifest.contributes.settings_sections.len(), 4);
+    let custom = &manifest.contributes.settings_sections[0];
+    assert_eq!(custom.id, "custom-section");
+    assert_eq!(custom.order, 100);
+    assert_eq!(custom.mode, PluginSettingsSectionMode::Hybrid);
+    assert_eq!(custom.panel_id.as_deref(), Some("board"));
+    assert_eq!(custom.setting_keys, vec!["alpha".to_string()]);
+    assert_eq!(
+        custom.scopes,
+        vec![
+            PluginSettingsScope::Global,
+            PluginSettingsScope::Project,
+            PluginSettingsScope::Thread
+        ]
+    );
+    assert_eq!(
+        custom.keywords,
+        vec!["custom".to_string(), "settings".to_string()]
+    );
+    let child = &manifest.contributes.settings_sections[1];
+    assert_eq!(child.parent_id.as_deref(), Some("custom-section"));
+    let defaults = &manifest.contributes.settings_sections[2];
+    assert_eq!(defaults.order, 500);
+    assert_eq!(defaults.scopes, vec![PluginSettingsScope::Global]);
+    assert_eq!(defaults.description, None);
+    assert_eq!(defaults.icon, None);
+    assert!(defaults.setting_keys.is_empty());
+    assert!(defaults.keywords.is_empty());
+    let alpha = &manifest.contributes.settings[0];
+    assert_eq!(alpha.control, Some(PluginSettingControl::Select));
+    assert_eq!(alpha.placeholder.as_deref(), Some("choose"));
+    assert_eq!(alpha.group.as_deref(), Some("General"));
+    assert!(!alpha.secret);
+    let beta = &manifest.contributes.settings[1];
+    assert_eq!(beta.min, Some(0.0));
+    assert_eq!(beta.max, Some(10.0));
+    assert_eq!(beta.step, Some(1.0));
+
+    let mut snake = section_base_manifest("sections-snake");
+    snake["contributes"]["settings"] = json!([
+        {
+            "key": "alpha",
+            "title": "Alpha",
+            "type": "string",
+            "default": "a",
+            "secret": false
+        },
+        {
+            "key": "secret_token",
+            "title": "Secret",
+            "type": "string",
+            "secret": true,
+            "depends_on": { "key": "alpha", "equals": "a" }
+        }
+    ]);
+    snake["contributes"]["settings_sections"] = json!([
+        {
+            "id": "snake-section",
+            "title": "Snake",
+            "parent_id": null,
+            "mode": "form",
+            "setting_keys": ["alpha", "secret_token"],
+            "scopes": ["project"],
+            "keywords": ["snake"]
+        }
+    ]);
+    let snake_dir = temp.path().join("sections-snake");
+    write_plugin(
+        &snake_dir,
+        &snake,
+        &[("ui/panel.json", "{\"kind\":\"text\"}")],
+    );
+    let report = validate_plugin_directory(&snake_dir);
+    assert!(report.valid, "{:?}", report.checks);
+    let manifest = load_validated_manifest(&snake_dir).expect("manifest must convert");
+    let secret = &manifest.contributes.settings[1];
+    assert!(secret.secret);
+    assert_eq!(
+        secret
+            .depends_on
+            .as_ref()
+            .map(|dependency| dependency.key.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(
+        secret
+            .depends_on
+            .as_ref()
+            .map(|dependency| dependency.equals.clone()),
+        Some(json!("a"))
+    );
+    let section = &manifest.contributes.settings_sections[0];
+    assert_eq!(section.order, 500);
+    assert_eq!(section.scopes, vec![PluginSettingsScope::Project]);
+}
+
+#[test]
+fn rejects_unknown_fields_in_settings_sections_and_dependencies() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let mut unknown_section = section_base_manifest("unknown-section");
+    unknown_section["contributes"]["settingsSections"] = json!([{
+        "id": "custom",
+        "title": "Custom",
+        "mode": "form",
+        "mystery": true
+    }]);
+    let dir = temp.path().join("unknown-section");
+    write_plugin(&dir, &unknown_section, &[("ui/panel.json", "{}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    assert!(failed_codes(&report).contains(&"manifest_strict".to_string()));
+
+    let mut unknown_dependency = section_base_manifest("unknown-dependency");
+    unknown_dependency["contributes"]["settings"][1]["dependsOn"] = json!({
+        "key": "alpha",
+        "equals": "a",
+        "extra": 1
+    });
+    let dir = temp.path().join("unknown-dependency");
+    write_plugin(&dir, &unknown_dependency, &[("ui/panel.json", "{}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    assert!(failed_codes(&report).contains(&"manifest_strict".to_string()));
+}
+
+#[test]
+fn rejects_invalid_settings_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "bad-id",
+            json!([{ "id": "Bad_ID", "title": "Bad", "mode": "form" }]),
+        ),
+        (
+            "duplicate-id",
+            json!([
+                { "id": "same-id", "title": "One", "mode": "form" },
+                { "id": "same-id", "title": "Two", "mode": "form" }
+            ]),
+        ),
+        (
+            "empty-title",
+            json!([{ "id": "no-title", "title": "   ", "mode": "form" }]),
+        ),
+        (
+            "long-title",
+            json!([{ "id": "long-title", "title": "x".repeat(49), "mode": "form" }]),
+        ),
+        (
+            "long-description",
+            json!([{
+                "id": "long-desc",
+                "title": "Long",
+                "description": "x".repeat(201),
+                "mode": "form"
+            }]),
+        ),
+        (
+            "icon-url",
+            json!([{
+                "id": "bad-icon",
+                "title": "Icon",
+                "icon": "https://evil.example/icon.svg",
+                "mode": "form"
+            }]),
+        ),
+        (
+            "icon-unknown",
+            json!([{
+                "id": "bad-icon-name",
+                "title": "Icon",
+                "icon": "rocket",
+                "mode": "form"
+            }]),
+        ),
+        (
+            "order-high",
+            json!([{ "id": "order", "title": "Order", "order": 1001, "mode": "form" }]),
+        ),
+        (
+            "parent-missing",
+            json!([{
+                "id": "orphan",
+                "title": "Orphan",
+                "parentId": "missing-parent",
+                "mode": "form"
+            }]),
+        ),
+        (
+            "parent-self",
+            json!([{ "id": "self-parent", "title": "Self", "parentId": "self-parent", "mode": "form" }]),
+        ),
+        (
+            "three-levels",
+            json!([
+                { "id": "top-level", "title": "Top", "mode": "form" },
+                { "id": "mid-level", "title": "Mid", "parentId": "top-level", "mode": "form" },
+                { "id": "deep-level", "title": "Deep", "parentId": "mid-level", "mode": "form" }
+            ]),
+        ),
+        (
+            "parent-cycle",
+            json!([
+                { "id": "cycle-a", "title": "A", "parentId": "cycle-b", "mode": "form" },
+                { "id": "cycle-b", "title": "B", "parentId": "cycle-a", "mode": "form" }
+            ]),
+        ),
+        (
+            "unknown-mode",
+            json!([{ "id": "dialog-mode", "title": "Mode", "mode": "dialog" }]),
+        ),
+        (
+            "panel-missing-panel-id",
+            json!([{ "id": "panel-no-id", "title": "Panel", "mode": "panel" }]),
+        ),
+        (
+            "panel-missing-panel",
+            json!([{
+                "id": "panel-missing",
+                "title": "Panel",
+                "mode": "panel",
+                "panelId": "does-not-exist"
+            }]),
+        ),
+        (
+            "panel-html",
+            json!([{
+                "id": "panel-html",
+                "title": "Panel",
+                "mode": "panel",
+                "panelId": "html-panel"
+            }]),
+        ),
+        (
+            "form-with-panel-id",
+            json!([{
+                "id": "form-panel",
+                "title": "Form",
+                "mode": "form",
+                "panelId": "board"
+            }]),
+        ),
+        (
+            "panel-with-setting-keys",
+            json!([{
+                "id": "panel-keys",
+                "title": "Panel",
+                "mode": "panel",
+                "panelId": "board",
+                "settingKeys": ["alpha"]
+            }]),
+        ),
+        (
+            "hybrid-without-panel-id",
+            json!([{ "id": "hybrid-no-panel", "title": "Hybrid", "mode": "hybrid" }]),
+        ),
+        (
+            "unknown-setting-key",
+            json!([{
+                "id": "unknown-key",
+                "title": "Keys",
+                "mode": "form",
+                "settingKeys": ["missing_setting"]
+            }]),
+        ),
+        (
+            "empty-setting-key",
+            json!([{
+                "id": "empty-key",
+                "title": "Keys",
+                "mode": "form",
+                "settingKeys": ["  "]
+            }]),
+        ),
+        (
+            "unknown-scope",
+            json!([{
+                "id": "bad-scope",
+                "title": "Scope",
+                "mode": "form",
+                "scopes": ["workspace"]
+            }]),
+        ),
+        (
+            "duplicate-scope",
+            json!([{
+                "id": "dup-scope",
+                "title": "Scope",
+                "mode": "form",
+                "scopes": ["global", "global"]
+            }]),
+        ),
+        (
+            "too-many-keywords",
+            json!([{
+                "id": "many-keywords",
+                "title": "Keywords",
+                "mode": "form",
+                "keywords": (0..17).map(|index| format!("kw-{index}")).collect::<Vec<_>>()
+            }]),
+        ),
+        (
+            "long-keyword",
+            json!([{
+                "id": "long-keyword",
+                "title": "Keywords",
+                "mode": "form",
+                "keywords": ["x".repeat(33)]
+            }]),
+        ),
+        (
+            "empty-keyword",
+            json!([{
+                "id": "empty-keyword",
+                "title": "Keywords",
+                "mode": "form",
+                "keywords": [""]
+            }]),
+        ),
+    ];
+
+    for (name, sections) in cases {
+        let report = report_for_sections(temp.path(), name, sections);
+        assert!(!report.valid, "case {name} must be rejected");
+        let codes = failed_codes(&report);
+        assert!(
+            codes.contains(&"settings_sections".to_string()),
+            "case {name} must fail settings_sections, got {codes:?}: {:?}",
+            report.checks
+        );
+    }
+
+    // A panel mode referencing an html panel fails both panel_entries and settings_sections.
+    let mut html_manifest = section_base_manifest("panel-html-check");
+    html_manifest["contributes"]["panels"] = json!([{
+        "id": "html-panel",
+        "title": "HTML",
+        "ui": "html",
+        "entry": "ui/panel.json"
+    }]);
+    html_manifest["contributes"]["settingsSections"] = json!([{
+        "id": "panel-html-target",
+        "title": "Panel",
+        "mode": "panel",
+        "panelId": "html-panel"
+    }]);
+    let dir = temp.path().join("panel-html-check");
+    write_plugin(&dir, &html_manifest, &[("ui/panel.json", "{}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    let codes = failed_codes(&report);
+    assert!(codes.contains(&"panel_entries".to_string()), "{codes:?}");
+    assert!(
+        codes.contains(&"settings_sections".to_string()),
+        "{codes:?}"
+    );
+    let panel_check = report
+        .checks
+        .iter()
+        .find(|check| check.code == "panel_entries")
+        .unwrap();
+    assert!(
+        panel_check.message.contains("html") && panel_check.message.contains("components"),
+        "{}",
+        panel_check.message
+    );
+}
+
+#[test]
+fn rejects_html_panel_ui() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut manifest = base_manifest("html-panel", "acme", "HTML", "1.0.0", "sandboxed-ui");
+    manifest["contributes"]["panels"] = json!([{
+        "id": "p",
+        "title": "P",
+        "ui": "html",
+        "entry": "ui/p.json"
+    }]);
+    let dir = temp.path().join("html-panel");
+    write_plugin(&dir, &manifest, &[("ui/p.json", "{\"kind\":\"text\"}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    assert!(failed_codes(&report).contains(&"panel_entries".to_string()));
+    let message = &report
+        .checks
+        .iter()
+        .find(|check| check.code == "panel_entries")
+        .unwrap()
+        .message;
+    assert!(message.contains("`html` is not supported"), "{message}");
+}
+
+#[test]
+fn rejects_invalid_setting_enhancements() {
+    let temp = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, Value, Value)> = vec![
+        (
+            "enum-on-integer",
+            json!([{
+                "key": "count",
+                "title": "Count",
+                "type": "integer",
+                "enum": ["1", "2"]
+            }]),
+            json!([]),
+        ),
+        (
+            "enum-empty-entry",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "enum": ["a", ""],
+                "default": "a"
+            }]),
+            json!([]),
+        ),
+        (
+            "default-outside-enum",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "enum": ["a", "b"],
+                "default": "c"
+            }]),
+            json!([]),
+        ),
+        (
+            "unknown-control",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "control": "color"
+            }]),
+            json!([]),
+        ),
+        (
+            "long-placeholder",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "placeholder": "x".repeat(121)
+            }]),
+            json!([]),
+        ),
+        (
+            "min-greater-than-max",
+            json!([{
+                "key": "count",
+                "title": "Count",
+                "type": "number",
+                "min": 5,
+                "max": 1
+            }]),
+            json!([]),
+        ),
+        (
+            "step-zero",
+            json!([{
+                "key": "count",
+                "title": "Count",
+                "type": "number",
+                "step": 0
+            }]),
+            json!([]),
+        ),
+        (
+            "step-negative",
+            json!([{
+                "key": "count",
+                "title": "Count",
+                "type": "number",
+                "step": -1
+            }]),
+            json!([]),
+        ),
+        (
+            "depends-on-missing",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "dependsOn": { "key": "missing", "equals": true }
+            }]),
+            json!([]),
+        ),
+        (
+            "depends-on-self",
+            json!([{
+                "key": "mode",
+                "title": "Mode",
+                "type": "string",
+                "dependsOn": { "key": "mode", "equals": true }
+            }]),
+            json!([]),
+        ),
+        (
+            "depends-on-cycle",
+            json!([
+                {
+                    "key": "first",
+                    "title": "First",
+                    "type": "string",
+                    "dependsOn": { "key": "second", "equals": true }
+                },
+                {
+                    "key": "second",
+                    "title": "Second",
+                    "type": "string",
+                    "dependsOn": { "key": "first", "equals": true }
+                }
+            ]),
+            json!([]),
+        ),
+    ];
+
+    for (name, settings, sections) in cases {
+        let mut manifest = base_manifest(name, "acme", "Settings", "1.0.0", "declarative");
+        manifest["contributes"]["settings"] = settings;
+        if sections.as_array().is_some_and(|items| !items.is_empty()) {
+            manifest["contributes"]["settingsSections"] = sections;
+        }
+        let dir = temp.path().join(name);
+        write_plugin(&dir, &manifest, &[]);
+        let report = validate_plugin_directory(&dir);
+        assert!(!report.valid, "case {name} must be rejected");
+        let codes = failed_codes(&report);
+        assert!(
+            codes.contains(&"settings".to_string()),
+            "case {name} must fail settings, got {codes:?}: {:?}",
+            report.checks
+        );
+    }
 }

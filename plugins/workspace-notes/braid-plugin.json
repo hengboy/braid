@@ -13,10 +13,21 @@
   "contributes": {
     "panels": [
       {
-        "id": "workspace-notes",
+        "id": "notes-board",
         "title": "Workspace Notes",
         "ui": "components",
         "entry": "ui/panel.json"
+      }
+    ],
+    "settingsSections": [
+      {
+        "id": "workspace-notes",
+        "title": "Workspace Notes",
+        "description": "Configure note defaults and browse workspace notes in a native panel.",
+        "icon": "notebook",
+        "order": 200,
+        "mode": "hybrid",
+        "panelId": "notes-board"
       }
     ],
     "settings": [

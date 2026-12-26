@@ -1,12 +1,13 @@
 //! Strict plugin package validation and safe archive extraction.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use braid_protocol::plugin::{
-    PluginCapability, PluginExecutionProfile, PluginManifest, PluginSettingType,
-    PluginValidationCheck, PluginValidationReport,
+    PluginCapability, PluginExecutionProfile, PluginManifest, PluginPanelUiKind, PluginSettingType,
+    PluginSettingsSectionMode, PluginValidationCheck, PluginValidationReport,
 };
 use flate2::read::GzDecoder;
 use serde_json::Value;
@@ -14,9 +15,38 @@ use serde_json::Value;
 use crate::error::{PluginError, PluginResult};
 use crate::hash::{MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, hash_plugin_tree};
 use crate::manifest::{
-    StrictPluginManifest, parse_capability, parse_execution_profile, parse_panel_ui,
-    parse_setting_type, parse_strict_manifest_file, strict_manifest_to_protocol,
+    StrictPluginManifest, StrictPluginSetting, parse_capability, parse_execution_profile,
+    parse_panel_ui, parse_setting_control, parse_setting_type, parse_settings_scope,
+    parse_settings_section_mode, parse_strict_manifest_file, strict_manifest_to_protocol,
 };
+
+/// Controlled icon tokens a settings section may reference.
+const SETTINGS_SECTION_ICONS: [&str; 24] = [
+    "blocks",
+    "users",
+    "sparkles",
+    "notebook",
+    "wrench",
+    "terminal",
+    "bot",
+    "git-branch",
+    "database",
+    "globe",
+    "shield",
+    "bell",
+    "code",
+    "file-text",
+    "folder",
+    "layers",
+    "layout-grid",
+    "message-square",
+    "search",
+    "sliders",
+    "zap",
+    "cpu",
+    "key",
+    "workflow",
+];
 
 /// Running Braid host version advertised to plugin engine ranges.
 pub fn host_version() -> &'static str {
@@ -334,7 +364,7 @@ fn validate_strict(
     checks.push(main_check);
 
     let mut panel_failures = Vec::new();
-    let mut panel_ids = std::collections::HashSet::new();
+    let mut panel_ids = HashSet::new();
     for panel in &strict.contributes.panels {
         if panel.id.trim().is_empty() {
             panel_failures.push("panel id must not be empty".to_string());
@@ -376,18 +406,26 @@ fn validate_strict(
         },
     });
 
+    let declared_setting_keys: HashSet<String> = strict
+        .contributes
+        .settings
+        .iter()
+        .filter(|setting| !setting.key.trim().is_empty())
+        .map(|setting| setting.key.clone())
+        .collect();
     let mut setting_failures = Vec::new();
-    let mut setting_keys = std::collections::HashSet::new();
+    let mut setting_keys = HashSet::new();
     for setting in &strict.contributes.settings {
-        if setting.key.trim().is_empty() {
+        let key = setting.key.clone();
+        if key.trim().is_empty() {
             setting_failures.push("setting key must not be empty".to_string());
             continue;
         }
-        if !setting_keys.insert(setting.key.clone()) {
-            setting_failures.push(format!("duplicate setting key `{}`", setting.key));
+        if !setting_keys.insert(key.clone()) {
+            setting_failures.push(format!("duplicate setting key `{key}`"));
         }
         if setting.title.trim().is_empty() {
-            setting_failures.push(format!("setting `{}` title must not be empty", setting.key));
+            setting_failures.push(format!("setting `{key}` title must not be empty"));
         }
         match parse_setting_type(&setting.setting_type) {
             Ok(setting_type) => {
@@ -395,13 +433,96 @@ fn validate_strict(
                     && !value_matches_setting_type(default, setting_type)
                 {
                     setting_failures.push(format!(
-                        "setting `{}` default does not match type `{}`",
-                        setting.key, setting.setting_type
+                        "setting `{key}` default does not match type `{}`",
+                        setting.setting_type
                     ));
                 }
+                if !setting.enum_values.is_empty() {
+                    if setting_type != PluginSettingType::String {
+                        setting_failures.push(format!(
+                            "setting `{key}` enum is only allowed for type `string`, found `{}`",
+                            setting.setting_type
+                        ));
+                    }
+                    if setting
+                        .enum_values
+                        .iter()
+                        .any(|entry| entry.trim().is_empty())
+                    {
+                        setting_failures
+                            .push(format!("setting `{key}` enum entries must not be empty"));
+                    }
+                    if let Some(default) = &setting.default_value {
+                        let in_enum = default.as_str().is_some_and(|text| {
+                            setting.enum_values.iter().any(|allowed| allowed == text)
+                        });
+                        if !in_enum {
+                            setting_failures.push(format!(
+                                "setting `{key}` default must be a string present in the declared enum"
+                            ));
+                        }
+                    }
+                }
             }
-            Err(error) => setting_failures.push(format!("setting `{}`: {error}", setting.key)),
+            Err(error) => setting_failures.push(format!("setting `{key}`: {error}")),
         }
+        if let Some(control) = &setting.control
+            && let Err(error) = parse_setting_control(control)
+        {
+            setting_failures.push(format!("setting `{key}`: {error}"));
+        }
+        if let Some(placeholder) = &setting.placeholder
+            && placeholder.chars().count() > 120
+        {
+            setting_failures.push(format!(
+                "setting `{key}` placeholder must be at most 120 characters"
+            ));
+        }
+        for (name, value) in [
+            ("min", setting.min),
+            ("max", setting.max),
+            ("step", setting.step),
+        ] {
+            if let Some(number) = value
+                && !number.is_finite()
+            {
+                setting_failures.push(format!("setting `{key}` {name} must be a finite number"));
+            }
+        }
+        if let (Some(min), Some(max)) = (setting.min, setting.max)
+            && min.is_finite()
+            && max.is_finite()
+            && min > max
+        {
+            setting_failures.push(format!(
+                "setting `{key}` min {min} must not exceed max {max}"
+            ));
+        }
+        if let Some(step) = setting.step
+            && step.is_finite()
+            && step <= 0.0
+        {
+            setting_failures.push(format!("setting `{key}` step must be greater than 0"));
+        }
+        if let Some(dependency) = &setting.depends_on {
+            if dependency.key.trim().is_empty() {
+                setting_failures.push(format!("setting `{key}` dependsOn key must not be empty"));
+            } else if dependency.key == key {
+                setting_failures.push(format!(
+                    "setting `{key}` dependsOn must reference another setting"
+                ));
+            } else if !declared_setting_keys.contains(&dependency.key) {
+                setting_failures.push(format!(
+                    "setting `{key}` dependsOn references undeclared setting `{}`",
+                    dependency.key
+                ));
+            }
+        }
+    }
+    if let Some(cycle_key) = find_setting_dependency_cycle(&strict.contributes.settings) {
+        setting_failures.push(format!(
+            "setting dependency cycle detected involving `{cycle_key}`"
+        ));
     }
     checks.push(PluginValidationCheck {
         code: "settings".into(),
@@ -413,6 +534,181 @@ fn validate_strict(
             )
         } else {
             setting_failures.join("; ")
+        },
+    });
+
+    let mut section_failures = Vec::new();
+    let component_panel_ids: HashSet<String> = strict
+        .contributes
+        .panels
+        .iter()
+        .filter(|panel| matches!(parse_panel_ui(&panel.ui), Ok(PluginPanelUiKind::Components)))
+        .map(|panel| panel.id.clone())
+        .collect();
+    let all_section_ids: HashSet<String> = strict
+        .contributes
+        .settings_sections
+        .iter()
+        .filter(|section| !section.id.trim().is_empty())
+        .map(|section| section.id.clone())
+        .collect();
+    let mut seen_section_ids = HashSet::new();
+    for section in &strict.contributes.settings_sections {
+        let label = if section.id.trim().is_empty() {
+            "<empty>"
+        } else {
+            section.id.as_str()
+        };
+        if !identity_segment_valid(&section.id) {
+            section_failures.push(format!(
+                "settings section id `{}` must match ^[a-z0-9][a-z0-9-]{{1,47}}$",
+                section.id
+            ));
+        } else if !seen_section_ids.insert(section.id.clone()) {
+            section_failures.push(format!("duplicate settings section id `{}`", section.id));
+        }
+        let title_len = section.title.trim().chars().count();
+        if title_len == 0 {
+            section_failures.push(format!(
+                "settings section `{label}` title must not be empty"
+            ));
+        } else if title_len > 48 {
+            section_failures.push(format!(
+                "settings section `{label}` title must be at most 48 characters"
+            ));
+        }
+        if let Some(description) = &section.description
+            && description.chars().count() > 200
+        {
+            section_failures.push(format!(
+                "settings section `{label}` description must be at most 200 characters"
+            ));
+        }
+        if let Some(icon) = &section.icon
+            && !SETTINGS_SECTION_ICONS.contains(&icon.as_str())
+        {
+            section_failures.push(format!(
+                "settings section `{label}` icon `{icon}` is not in the approved icon set"
+            ));
+        }
+        if let Some(order) = section.order
+            && order > 1000
+        {
+            section_failures.push(format!(
+                "settings section `{label}` order {order} exceeds the maximum of 1000"
+            ));
+        }
+        if let Some(parent_id) = &section.parent_id {
+            if parent_id == &section.id {
+                section_failures.push(format!(
+                    "settings section `{label}` cannot be its own parent"
+                ));
+            } else if !all_section_ids.contains(parent_id) {
+                section_failures.push(format!(
+                    "settings section `{label}` parentId `{parent_id}` must reference another declared settings section"
+                ));
+            } else if strict
+                .contributes
+                .settings_sections
+                .iter()
+                .find(|candidate| &candidate.id == parent_id)
+                .is_some_and(|parent| parent.parent_id.is_some())
+            {
+                section_failures.push(format!(
+                    "settings section `{label}` parentId `{parent_id}` must be a top-level section; nesting deeper than 2 levels is not allowed"
+                ));
+            }
+        }
+        match parse_settings_section_mode(&section.mode) {
+            Ok(mode) => {
+                match mode {
+                    PluginSettingsSectionMode::Form => {
+                        if section.panel_id.is_some() {
+                            section_failures.push(format!(
+                                "settings section `{label}` mode `form` must not declare panelId"
+                            ));
+                        }
+                    }
+                    PluginSettingsSectionMode::Panel => {
+                        match &section.panel_id {
+                            Some(panel_id) if component_panel_ids.contains(panel_id) => {}
+                            Some(panel_id) => section_failures.push(format!(
+                                "settings section `{label}` panelId `{panel_id}` must reference a declared panel with ui `components`"
+                            )),
+                            None => section_failures.push(format!(
+                                "settings section `{label}` mode `panel` requires panelId"
+                            )),
+                        }
+                        if !section.setting_keys.is_empty() {
+                            section_failures.push(format!(
+                                "settings section `{label}` mode `panel` must not declare settingKeys"
+                            ));
+                        }
+                    }
+                    PluginSettingsSectionMode::Hybrid => match &section.panel_id {
+                        Some(panel_id) if component_panel_ids.contains(panel_id) => {}
+                        Some(panel_id) => section_failures.push(format!(
+                            "settings section `{label}` panelId `{panel_id}` must reference a declared panel with ui `components`"
+                        )),
+                        None => section_failures.push(format!(
+                            "settings section `{label}` mode `hybrid` requires panelId"
+                        )),
+                    },
+                    PluginSettingsSectionMode::Unknown => {}
+                }
+                if !matches!(mode, PluginSettingsSectionMode::Panel) {
+                    for key in &section.setting_keys {
+                        if key.trim().is_empty() {
+                            section_failures.push(format!(
+                                "settings section `{label}` settingKeys must not contain empty keys"
+                            ));
+                        } else if !declared_setting_keys.contains(key) {
+                            section_failures.push(format!(
+                                "settings section `{label}` settingKeys references undeclared setting `{key}`"
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(error) => section_failures.push(format!("settings section `{label}`: {error}")),
+        }
+        let mut seen_scopes = HashSet::new();
+        for scope in &section.scopes {
+            match parse_settings_scope(scope) {
+                Ok(parsed) => {
+                    if !seen_scopes.insert(parsed) {
+                        section_failures.push(format!(
+                            "settings section `{label}` has duplicate scope `{scope}`"
+                        ));
+                    }
+                }
+                Err(error) => section_failures.push(format!("settings section `{label}`: {error}")),
+            }
+        }
+        if section.keywords.len() > 16 {
+            section_failures.push(format!(
+                "settings section `{label}` may declare at most 16 keywords"
+            ));
+        }
+        for keyword in &section.keywords {
+            let length = keyword.chars().count();
+            if !(1..=32).contains(&length) {
+                section_failures.push(format!(
+                    "settings section `{label}` keyword `{keyword}` must be 1..=32 characters"
+                ));
+            }
+        }
+    }
+    checks.push(PluginValidationCheck {
+        code: "settings_sections".into(),
+        passed: section_failures.is_empty(),
+        message: if section_failures.is_empty() {
+            format!(
+                "{} declared settings sections are well-formed",
+                strict.contributes.settings_sections.len()
+            )
+        } else {
+            section_failures.join("; ")
         },
     });
 
@@ -579,6 +875,29 @@ fn check_main_entry(
             message: "cannot verify main entrypoint for an unknown execution profile".into(),
         },
     }
+}
+
+fn find_setting_dependency_cycle(settings: &[StrictPluginSetting]) -> Option<String> {
+    let dependencies: HashMap<&str, &str> = settings
+        .iter()
+        .filter_map(|setting| {
+            setting
+                .depends_on
+                .as_ref()
+                .map(|dependency| (setting.key.as_str(), dependency.key.as_str()))
+        })
+        .collect();
+    for start in dependencies.keys() {
+        let mut visited = HashSet::new();
+        let mut current = Some(*start);
+        while let Some(node) = current {
+            if !visited.insert(node) {
+                return Some(node.to_string());
+            }
+            current = dependencies.get(node).copied();
+        }
+    }
+    None
 }
 
 fn value_matches_setting_type(value: &Value, setting_type: PluginSettingType) -> bool {

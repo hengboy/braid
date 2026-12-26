@@ -29,6 +29,16 @@
       }
     ],
     "composerMentions": ["@prompt:explain", "@prompt:review", "@prompt:verify"],
+    "settingsSections": [
+      {
+        "id": "quick-prompts",
+        "title": "Quick Prompts",
+        "description": "Configure default prompt tone and verification behavior for preset commands.",
+        "icon": "sparkles",
+        "order": 100,
+        "mode": "form"
+      }
+    ],
     "commands": [
       {
         "id": "quick-prompts.explain",

@@ -6,8 +6,10 @@ use braid_protocol::host::HostCapabilities;
 use braid_protocol::plugin::{
     PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease, PluginContributions,
     PluginExecutionProfile, PluginInstallSource, PluginInstallSourceKind, PluginManifest,
-    PluginPanelRenderResponse, PluginPanelUiKind, PluginSettingContribution, PluginSettingType,
-    PluginStatus, PluginSummary, PluginUiTreeNode,
+    PluginPanelActionRequest, PluginPanelRenderRequest, PluginPanelRenderResponse,
+    PluginPanelUiKind, PluginSettingContribution, PluginSettingControl, PluginSettingDependency,
+    PluginSettingType, PluginSettingsScope, PluginSettingsSectionContribution,
+    PluginSettingsSectionMode, PluginStatus, PluginSummary, PluginUiTreeNode,
 };
 use braid_protocol::rpc::{CollabPolicyUpdateParams, CollabRunSpawnTarget};
 
@@ -44,6 +46,30 @@ fn plugin_manifest_round_trips() {
                 setting_type: PluginSettingType::Integer,
                 default_value: Some(json!({"min": 0})),
                 enum_values: vec!["a".into(), "b".into()],
+                control: Some(PluginSettingControl::Number),
+                placeholder: Some("0".into()),
+                min: Some(0.0),
+                max: Some(10.0),
+                step: Some(1.0),
+                group: Some("General".into()),
+                depends_on: Some(PluginSettingDependency {
+                    key: "enabled".into(),
+                    equals: json!(true),
+                }),
+                secret: false,
+            }],
+            settings_sections: vec![PluginSettingsSectionContribution {
+                id: "review".into(),
+                title: "Review".into(),
+                description: Some("Review settings".into()),
+                icon: Some("sparkles".into()),
+                order: 100,
+                parent_id: None,
+                mode: PluginSettingsSectionMode::Form,
+                panel_id: None,
+                setting_keys: vec!["depth".into()],
+                scopes: vec![PluginSettingsScope::Global, PluginSettingsScope::Project],
+                keywords: vec!["depth".into()],
             }],
             composer_mentions: vec!["@reviewer".into()],
             commands: vec![braid_protocol::plugin::PluginCommandContribution {
@@ -227,6 +253,24 @@ fn unknown_plugin_enum_values_degrade_to_unknown() {
     let source_kind: PluginInstallSourceKind = serde_json::from_value(json!("git")).unwrap();
     assert_eq!(source_kind, PluginInstallSourceKind::Unknown);
     assert_eq!(serde_json::to_value(source_kind).unwrap(), json!("unknown"));
+
+    let section_mode: PluginSettingsSectionMode = serde_json::from_value(json!("dialog"))
+        .expect("unknown settings section mode degrades to Unknown");
+    assert_eq!(section_mode, PluginSettingsSectionMode::Unknown);
+    assert_eq!(
+        serde_json::to_value(section_mode).unwrap(),
+        json!("unknown")
+    );
+
+    let scope: PluginSettingsScope =
+        serde_json::from_value(json!("workspace")).expect("unknown scope degrades to Unknown");
+    assert_eq!(scope, PluginSettingsScope::Unknown);
+    assert_eq!(serde_json::to_value(scope).unwrap(), json!("unknown"));
+
+    let control: PluginSettingControl =
+        serde_json::from_value(json!("color")).expect("unknown control degrades to Unknown");
+    assert_eq!(control, PluginSettingControl::Unknown);
+    assert_eq!(serde_json::to_value(control).unwrap(), json!("unknown"));
 }
 
 #[test]
@@ -263,6 +307,37 @@ fn plugin_enum_wire_values_round_trip() {
         ("html", PluginPanelUiKind::Html),
     ] {
         let decoded: PluginPanelUiKind = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("form", PluginSettingsSectionMode::Form),
+        ("panel", PluginSettingsSectionMode::Panel),
+        ("hybrid", PluginSettingsSectionMode::Hybrid),
+    ] {
+        let decoded: PluginSettingsSectionMode = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("global", PluginSettingsScope::Global),
+        ("project", PluginSettingsScope::Project),
+        ("thread", PluginSettingsScope::Thread),
+    ] {
+        let decoded: PluginSettingsScope = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("text", PluginSettingControl::Text),
+        ("textarea", PluginSettingControl::Textarea),
+        ("password", PluginSettingControl::Password),
+        ("number", PluginSettingControl::Number),
+        ("select", PluginSettingControl::Select),
+        ("switch", PluginSettingControl::Switch),
+        ("checkbox", PluginSettingControl::Checkbox),
+    ] {
+        let decoded: PluginSettingControl = serde_json::from_value(json!(wire)).unwrap();
         assert_eq!(decoded, value);
         assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
     }
@@ -315,6 +390,51 @@ fn plugin_manifest_missing_optional_and_collection_fields_default() {
     assert_eq!(manifest.engines.braid, "");
     assert!(manifest.capabilities.is_empty());
     assert_eq!(manifest.contributes, PluginContributions::default());
+}
+
+#[test]
+fn plugin_setting_and_section_additive_fields_default_when_missing() {
+    let setting: PluginSettingContribution = serde_json::from_value(json!({
+        "key": "depth",
+        "title": "Depth",
+        "type": "integer"
+    }))
+    .expect("minimal setting must decode");
+    assert_eq!(setting.control, None);
+    assert_eq!(setting.placeholder, None);
+    assert_eq!(setting.min, None);
+    assert_eq!(setting.max, None);
+    assert_eq!(setting.step, None);
+    assert_eq!(setting.group, None);
+    assert_eq!(setting.depends_on, None);
+    assert!(!setting.secret);
+
+    let section: PluginSettingsSectionContribution = serde_json::from_value(json!({
+        "id": "review",
+        "title": "Review",
+        "mode": "form"
+    }))
+    .expect("minimal settings section must decode");
+    assert_eq!(section.order, 500);
+    assert_eq!(section.description, None);
+    assert_eq!(section.icon, None);
+    assert_eq!(section.parent_id, None);
+    assert_eq!(section.panel_id, None);
+    assert!(section.setting_keys.is_empty());
+    assert!(section.scopes.is_empty());
+    assert!(section.keywords.is_empty());
+    assert_eq!(PluginSettingsSectionContribution::default().order, 500);
+
+    let render: PluginPanelRenderRequest =
+        serde_json::from_value(json!({})).expect("empty render request must decode");
+    assert_eq!(render.surface, None);
+    assert_eq!(render.scope, None);
+    let action: PluginPanelActionRequest = serde_json::from_value(json!({
+        "action_id": "review.run"
+    }))
+    .expect("minimal action request must decode");
+    assert_eq!(action.surface, None);
+    assert_eq!(action.scope, None);
 }
 
 #[test]
@@ -468,9 +588,50 @@ fn generated_plugin_bindings_match_wire_names() {
 
     assert!(
         bindings.contains(
-            "export type PluginSettingContribution = { key: string, title: string, description?: string | null, type: PluginSettingType, default?: Record<string, unknown> | null, enum: Array<string>, };"
+            "export type PluginSettingContribution = { key: string, title: string, description?: string | null, type: PluginSettingType, default?: Record<string, unknown> | null, enum: Array<string>, control?: PluginSettingControl | null, placeholder?: string | null, min?: number | null, max?: number | null, step?: number | null, group?: string | null, depends_on?: PluginSettingDependency | null, secret: boolean, };"
         ),
-        "setting contribution TS type must use renamed wire keys `type`, `default` and `enum`"
+        "setting contribution TS type must use renamed wire keys and additive enhancement fields"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginSettingsSectionContribution = { id: string, title: string, description?: string | null, icon?: string | null, order: number, parent_id?: string | null, mode: PluginSettingsSectionMode, panel_id?: string | null, setting_keys: Array<string>, scopes: Array<PluginSettingsScope>, keywords: Array<string>, };"
+        ),
+        "settings section contribution TS type must be generated"
+    );
+    assert!(
+        bindings
+            .contains("export type PluginSettingDependency = { key: string, equals: unknown, };"),
+        "setting dependency TS type must be generated with an unknown equals value"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginSettingsSectionMode = \"form\" | \"panel\" | \"hybrid\" | \"unknown\";"
+        ),
+        "settings section mode TS union must contain form, panel and hybrid"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginSettingsScope = \"global\" | \"project\" | \"thread\" | \"unknown\";"
+        ),
+        "settings scope TS union must contain global, project and thread"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginSettingControl = \"text\" | \"textarea\" | \"password\" | \"number\" | \"select\" | \"switch\" | \"checkbox\" | \"unknown\";"
+        ),
+        "setting control TS union must contain the closed control set"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };"
+        ),
+        "panel render request TS type must include surface and scope"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };"
+        ),
+        "panel action request TS type must include surface and scope"
     );
     assert!(
         bindings.contains(
