@@ -964,7 +964,7 @@ describe("collaborative workbench UI", () => {
     );
     expect(screen.queryByText("Subagents")).toBeNull();
     expect(screen.queryByText("No subagents")).toBeNull();
-    expect(screen.getByText("Plugin actions")).toBeVisible();
+    expect(screen.getByText("Plugins")).toBeVisible();
     await user.click(
       screen.getByRole("button", { name: "Collaboration roles..." }),
     );

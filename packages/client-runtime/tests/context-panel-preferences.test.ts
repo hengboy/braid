@@ -28,6 +28,7 @@ describe("persisted context panel preferences", () => {
       "artifacts",
       "subagents",
       "backgroundTasks",
+      "plugins",
     ]);
   });
 

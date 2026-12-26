@@ -17,6 +17,7 @@ import type {
   CollabRunItem,
   CollabRunSummary,
   HostDescriptor,
+  PluginSummary,
   Project,
   ProjectBranchesResponse,
   SubagentItem,
@@ -278,6 +279,8 @@ export type ThreadWorkspaceProps = {
   onOpenCollabRun?: (runId: string, title?: string) => void;
   /** Opens one collaborative run worktree diff tab. */
   onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
+  /** Plugin summaries installed on the host; non-installed entries are ignored. */
+  plugins?: readonly PluginSummary[];
   /** Plugin commands contributed to the thread actions surface. */
   pluginThreadActionCommands?: readonly ActivePluginCommand[];
   /** Invokes one thread-actions plugin command for the selected thread. */
@@ -608,6 +611,7 @@ export function ThreadWorkspace({
   onLoadCollabHistory,
   onOpenCollabRun,
   onOpenCollabDiff,
+  plugins = [],
   pluginThreadActionCommands,
   onPluginThreadAction,
   pluginSessionContextCommands,
@@ -2011,6 +2015,7 @@ export function ThreadWorkspace({
                 onOpenCollabRun={
                   collabEnabled ? openCollabFromPanel : undefined
                 }
+                plugins={plugins}
                 pluginCommands={pluginSessionContextCommands}
                 onPluginCommand={
                   onPluginSessionContextCommand

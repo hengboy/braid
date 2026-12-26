@@ -1082,13 +1082,19 @@ export default defineSuite({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
+            const backgroundTasksToggle = page.getByTestId(
+              "session-context-background-tasks-toggle",
+            );
             check(
-              (
+              (await backgroundTasksToggle.textContent()) ===
+                "Background Tasks" &&
+                (await page
+                  .getByTestId("session-context-background-tasks-running")
+                  .count()) === 0 &&
                 (await page
                   .getByTestId("session-context-background-tasks-summary")
-                  .textContent()) ?? ""
-              ).includes("0 running"),
-              "A finished task must count as no running work.",
+                  .count()) === 0,
+              "The Background Tasks header must not show a running label.",
             );
             await page
               .locator("[data-session-context-bg-history-toggle]")

@@ -6,6 +6,7 @@ import type {
   BackgroundTaskSummary,
   CollabPolicy,
   CollabRunSummary,
+  PluginSummary,
   SubagentSummary,
   ToolTodoItem,
   Workspace,
@@ -23,6 +24,7 @@ import {
   ListTodo,
   type LucideIcon,
   Pencil,
+  Puzzle,
   SlidersHorizontal,
   Square,
   TriangleAlert,
@@ -120,6 +122,8 @@ export type SessionContextPanelProps = {
   collabEnabled?: boolean;
   /** Opens or focuses one collaborative child run trace tab. */
   onOpenCollabRun?: (runId: string, title?: string) => void;
+  /** Installed plugins listed in the panel; non-installed entries are ignored. */
+  plugins?: readonly PluginSummary[];
   /** Plugin commands contributed to the session context surface. */
   pluginCommands?: readonly ActivePluginCommand[];
   /** Invoked with the selected plugin command entry. */
@@ -162,6 +166,7 @@ const CONTEXT_PANEL_ITEM_LABELS: Record<ContextPanelItem, string> = {
   artifacts: "Artifacts",
   subagents: "Subagents",
   backgroundTasks: "Background Tasks",
+  plugins: "Plugins",
 };
 
 /** Tone of the read-only host status dot. */
@@ -344,7 +349,8 @@ export function SessionContextPanel({
   collabPolicy = null,
   collabEnabled = true,
   onOpenCollabRun,
-  pluginCommands,
+  plugins = [],
+  pluginCommands = [],
   onPluginCommand,
   backgroundTasks = [],
   onOpenBackgroundTask,
@@ -414,6 +420,26 @@ export function SessionContextPanel({
       );
     });
   const showsBackgroundTasks = backgroundTasks.length > 0;
+  const installedPlugins: PluginSummary[] = [];
+  const listedPluginKeys = new Set<string>();
+  for (const plugin of plugins) {
+    if (!plugin.installed || listedPluginKeys.has(plugin.qualified_key)) {
+      continue;
+    }
+    listedPluginKeys.add(plugin.qualified_key);
+    installedPlugins.push(plugin);
+  }
+  const commandsByPlugin = new Map<string, ActivePluginCommand[]>();
+  for (const entry of pluginCommands) {
+    const key = entry.plugin.qualified_key;
+    if (!listedPluginKeys.has(key)) {
+      listedPluginKeys.add(key);
+      installedPlugins.push(entry.plugin);
+    }
+    const entries = commandsByPlugin.get(key) ?? [];
+    entries.push(entry);
+    commandsByPlugin.set(key, entries);
+  }
   // A task keeps its stop disabled until the projected list reports the same
   // task in another state; the signature strings stay cheap to compare so the
   // panel's own array identity cannot clear the marks every render.
@@ -1224,25 +1250,6 @@ export function SessionContextPanel({
             <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground">
               {t("Background Tasks")}
             </span>
-            {runningBackgroundTasks.length > 0 ? (
-              <Badge
-                tone="info"
-                data-testid="session-context-background-tasks-running"
-                className="shrink-0 gap-1 px-1.5 py-0 text-[0.575rem] leading-[13px]"
-              >
-                <StatusIcon kind="running" size="xs" />
-                {t("{count} running", {
-                  count: runningBackgroundTasks.length,
-                })}
-              </Badge>
-            ) : (
-              <span
-                data-testid="session-context-background-tasks-summary"
-                className="shrink-0 text-2xs text-muted-foreground"
-              >
-                {t("0 running")}
-              </span>
-            )}
             <ChevronRight
               aria-hidden="true"
               className={cn(
@@ -1376,45 +1383,89 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {pluginCommands && pluginCommands.length > 0 && onPluginCommand ? (
+      {installedPlugins.length > 0 && !hiddenSet.has("plugins") ? (
         <div
           className="border-t border-border"
-          data-testid="session-context-plugin-commands"
+          data-testid="session-context-plugins"
         >
           <div className="px-2.5 pt-2 pb-1 text-xs font-semibold text-foreground">
-            {t("Plugin actions")}
+            {t("Plugins")}
           </div>
-          <div className="flex flex-col pb-1">
-            {pluginCommands.map((entry) => {
-              const Icon = entry.command.icon
-                ? getPluginSectionIcon(entry.command.icon)
-                : null;
+          <ul
+            aria-label={t("Installed plugins")}
+            className="flex flex-col pb-1"
+          >
+            {installedPlugins.map((plugin) => {
+              const commands = commandsByPlugin.get(plugin.qualified_key) ?? [];
+              const pluginName = plugin.name || plugin.qualified_key;
               return (
-                <button
-                  key={`${entry.plugin.qualified_key}:${entry.command.id}`}
-                  type="button"
-                  data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
-                  title={entry.command.description ?? undefined}
-                  onClick={() => onPluginCommand(entry)}
-                  className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                <li
+                  key={plugin.qualified_key}
+                  data-plugin-key={plugin.qualified_key}
                 >
-                  {Icon ? (
-                    <Icon
+                  <div
+                    data-testid="session-context-plugin"
+                    title={plugin.description || undefined}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
+                  >
+                    <Puzzle
                       aria-hidden="true"
                       className="size-3.5 shrink-0 text-muted-foreground"
                     />
+                    <span
+                      className={cn(
+                        "min-w-0 flex-1 truncate text-foreground",
+                        plugin.enabled === false && "text-muted-foreground",
+                      )}
+                    >
+                      {pluginName}
+                    </span>
+                    {plugin.enabled === false ? (
+                      <span className="shrink-0 text-2xs text-muted-foreground">
+                        {t("Disabled")}
+                      </span>
+                    ) : null}
+                  </div>
+                  {commands.length > 0 && onPluginCommand ? (
+                    <div
+                      data-testid="session-context-plugin-commands"
+                      className="flex flex-col"
+                    >
+                      {commands.map((entry) => {
+                        const Icon = entry.command.icon
+                          ? getPluginSectionIcon(entry.command.icon)
+                          : null;
+                        return (
+                          <button
+                            key={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                            type="button"
+                            data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                            title={entry.command.description ?? undefined}
+                            onClick={() => onPluginCommand(entry)}
+                            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                          >
+                            {Icon ? (
+                              <Icon
+                                aria-hidden="true"
+                                className="size-3.5 shrink-0 text-muted-foreground"
+                              />
+                            ) : null}
+                            <span className="min-w-0 flex-1 truncate text-foreground">
+                              {entry.command.title}
+                            </span>
+                            <ChevronRight
+                              aria-hidden="true"
+                              className="size-3 shrink-0 text-muted-foreground"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
                   ) : null}
-                  <span className="min-w-0 flex-1 truncate text-foreground">
-                    {entry.command.title}
-                  </span>
-                  <ChevronRight
-                    aria-hidden="true"
-                    className="size-3 shrink-0 text-muted-foreground"
-                  />
-                </button>
+                </li>
               );
             })}
-          </div>
+          </ul>
         </div>
       ) : null}
 

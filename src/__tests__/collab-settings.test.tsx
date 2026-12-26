@@ -467,7 +467,7 @@ describe("Collaboration plugin command slots", () => {
       screen.getByTestId("session-context-plugin-commands"),
     ).findByRole("button", { name: "Collaboration roles..." });
     expect(commandButton).toBeInTheDocument();
-    expect(within(contextPanel).getByText("Plugin actions")).toBeVisible();
+    expect(within(contextPanel).getByText("Plugins")).toBeVisible();
     await user.click(commandButton);
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(

@@ -851,7 +851,7 @@ describe("session context panel", () => {
     ).toBeNull();
   });
 
-  it("omits the Subagents and plugin action sections for a zero-turn conversation", async () => {
+  it("omits the Subagents and Plugins sections for a zero-turn conversation", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { thread: { title: "Empty chat" } });
@@ -866,7 +866,7 @@ describe("session context panel", () => {
       within(panel).queryByRole("button", { name: "Collaboration roles..." }),
     ).toBeNull();
     expect(
-      panel.querySelector('[data-testid="session-context-plugin-commands"]'),
+      panel.querySelector('[data-testid="session-context-plugins"]'),
     ).toBeNull();
     expect(within(panel).queryByText("No subagents")).toBeNull();
     expect(
@@ -1973,17 +1973,11 @@ describe("session context panel", () => {
     );
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveTextContent("Background Tasks");
-    const runningBadge = within(panel).getByTestId(
-      "session-context-background-tasks-running",
-    );
-    expect(runningBadge).toHaveTextContent("1 running");
-    const runningBadgeRing = runningBadge.querySelector(
-      '[data-status-ring="running"]',
-    );
-    expect(runningBadgeRing).not.toBeNull();
+    expect(toggle).not.toHaveTextContent(/running/i);
     expect(
-      runningBadgeRing?.querySelector(".braid-status-spin"),
-    ).not.toBeNull();
+      within(panel).queryByTestId("session-context-background-tasks-running"),
+    ).toBeNull();
+    expect(toggle.querySelector('[data-status-ring="running"]')).toBeNull();
 
     const body = within(panel).getByTestId(
       "session-context-background-tasks-body",
@@ -2017,15 +2011,13 @@ describe("session context panel", () => {
     ).map((row) => row.getAttribute("data-session-context-history-bg-task"));
     expect(historyIds).toEqual(["bg-fail", "bg-review", "bg-stop"]);
 
-    // Collapsing the section keeps the running badge visible in the header.
+    // Collapsing the section keeps the task list out of the header.
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(
       within(panel).queryByTestId("session-context-background-tasks-body"),
     ).toBeNull();
-    expect(
-      within(panel).getByTestId("session-context-background-tasks-running"),
-    ).toHaveTextContent("1 running");
+    expect(toggle).not.toHaveTextContent(/running/i);
     await user.click(toggle);
     const reopenedRunningRow = panel.querySelector(
       '[data-session-context-running-bg-task="bg-run"]',

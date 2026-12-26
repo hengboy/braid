@@ -175,6 +175,7 @@ export const CONTEXT_PANEL_ITEMS = [
   "artifacts",
   "subagents",
   "backgroundTasks",
+  "plugins",
 ] as const;
 export type ContextPanelItem = (typeof CONTEXT_PANEL_ITEMS)[number];
 

@@ -424,13 +424,39 @@ describe("plugin command slot components", () => {
       />,
     );
 
-    const actions = screen.getByTestId("session-context-plugin-commands");
-    expect(within(actions).getByText("Plugin actions")).toBeInTheDocument();
+    const actions = screen.getByTestId("session-context-plugins");
+    expect(within(actions).getByText("Plugins")).toBeInTheDocument();
+    expect(within(actions).getByText("Quick Plugin")).toBeInTheDocument();
     const button = within(actions).getByRole("button", {
       name: "Open action board",
     });
     await user.click(button);
     expect(onPluginCommand).toHaveBeenCalledWith(entries[1]);
+  });
+
+  it("lists installed plugins in the session context panel and ignores available ones", () => {
+    const available = pluginSummary({
+      qualified_key: "acme.available",
+      id: "available",
+      name: "Available Plugin",
+      installed: false,
+      status: "available",
+    });
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        plugins={[quickPlugin(), disabledPlugin(), available]}
+      />,
+    );
+
+    const section = screen.getByTestId("session-context-plugins");
+    expect(within(section).getByText("Plugins")).toBeInTheDocument();
+    expect(within(section).getByText("Quick Plugin")).toBeInTheDocument();
+    expect(within(section).getByText("Hidden Plugin")).toBeInTheDocument();
+    expect(within(section).getByText("Disabled")).toBeInTheDocument();
+    expect(within(section).queryByText("Available Plugin")).toBeNull();
   });
 });
 
@@ -457,6 +483,9 @@ describe("App plugin command surfaces", () => {
     ).toBeNull();
 
     const contextPanel = screen.getByTestId("session-context-panel");
+    expect(within(contextPanel).getByText("Plugins")).toBeInTheDocument();
+    expect(within(contextPanel).getByText("Quick Plugin")).toBeInTheDocument();
+    expect(within(contextPanel).getByText("Hidden Plugin")).toBeInTheDocument();
     await user.click(
       within(contextPanel).getByRole("button", {
         name: "Open quick settings",

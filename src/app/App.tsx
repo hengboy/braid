@@ -5348,6 +5348,7 @@ function AppContent({
             ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
             : undefined
         }
+        plugins={pluginsState.items}
         pluginThreadActionCommands={pluginThreadActionCommands}
         onPluginThreadAction={(pluginKey, commandId) => {
           void runPluginCommand(pluginKey, commandId, {

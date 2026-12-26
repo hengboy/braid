@@ -2,7 +2,6 @@ export const zhThreadTimeline: Record<string, string> = {
   "(None)": "（无）",
   "(worktree)": "（工作树）",
   "+{count} more": "还有 {count} 个",
-  "0 running": "0 个运行中",
   "1 file": "1 个文件",
   "Add attachment": "添加附件",
   "Add guidance to this running subagent…": "为这个运行中的子代理补充指引…",

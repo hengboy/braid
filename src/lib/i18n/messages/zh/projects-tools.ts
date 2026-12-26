@@ -288,4 +288,5 @@ export const zhProjectsTools: Record<string, string> = {
   "{count} plugin updates available": "有 {count} 个插件更新可用",
   "Could not load plugins.": "无法加载插件。",
   "Plugin actions are unavailable on this host.": "此主机不支持插件操作。",
+  "Installed plugins": "已安装的插件",
 };

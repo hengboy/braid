@@ -4,6 +4,7 @@ import {
 } from "@braid/client-runtime";
 import type {
   BackgroundTaskSummary,
+  PluginSummary,
   SubagentSummary,
   Workspace,
 } from "@braid/protocol-ts";
@@ -93,6 +94,14 @@ const fullProps: Partial<SessionContextPanelProps> = {
   artifacts: [{ path: "notes.md", updatedAt: 1 }],
   subagents: [subagent],
   backgroundTasks: [backgroundTask],
+  plugins: [
+    {
+      qualified_key: "acme.quick",
+      name: "Quick Plugin",
+      installed: true,
+      enabled: true,
+    } as PluginSummary,
+  ],
 };
 
 /** Opens the customize popover through its header trigger. */
@@ -216,6 +225,7 @@ describe("session context customize", () => {
       artifacts: "Artifacts",
       subagents: "Subagents",
       backgroundTasks: "Background Tasks",
+      plugins: "Plugins",
     };
     for (const item of CONTEXT_PANEL_ITEMS) {
       expect(
@@ -297,6 +307,7 @@ describe("session context customize", () => {
     expect(
       within(panel).queryByTestId("session-context-background-tasks"),
     ).toBeNull();
+    expect(within(panel).queryByTestId("session-context-plugins")).toBeNull();
     expect(within(panel).queryByText("Subagents")).toBeNull();
     expect(within(panel).queryByTestId("session-context-shortcuts")).toBeNull();
     // Host name, status dot and the customize trigger stay.
@@ -307,6 +318,25 @@ describe("session context customize", () => {
     expect(
       within(panel).getByTestId("session-context-customize"),
     ).toBeInTheDocument();
+  });
+
+  it("toggles the Plugins section from the customize dialog", () => {
+    const onHiddenItemsChange = vi.fn<(hidden: ContextPanelItem[]) => void>();
+    renderPanel({ ...fullProps, onHiddenItemsChange });
+    expect(screen.getByTestId("session-context-plugins")).toBeInTheDocument();
+
+    const dialog = openCustomize();
+    const plugins = within(dialog).getByRole("checkbox", { name: "Plugins" });
+    expect(plugins).toBeChecked();
+    fireEvent.click(plugins);
+    expect(plugins).not.toBeChecked();
+    expect(screen.queryByTestId("session-context-plugins")).toBeNull();
+    expect(onHiddenItemsChange).toHaveBeenLastCalledWith(["plugins"]);
+
+    fireEvent.click(plugins);
+    expect(plugins).toBeChecked();
+    expect(screen.getByTestId("session-context-plugins")).toBeInTheDocument();
+    expect(onHiddenItemsChange).toHaveBeenLastCalledWith([]);
   });
 
   it("hides the merged Changes row when reviewChanges is hidden", () => {
