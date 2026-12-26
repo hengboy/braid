@@ -33,8 +33,8 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
-    Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope, MessageSubmitParams,
-    SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeResult,
+    CollabRunSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope,
+    MessageSubmitParams, SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
@@ -261,6 +261,7 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
+            plugin_gate: config.plugin_gate.clone(),
             host_id: config.host_id.clone(),
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
@@ -578,6 +579,15 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     /// Apply one command through the serial actor and wait for its receipt.
     pub async fn submit(&self, envelope: CommandEnvelope) -> Result<CommandResponse, CoreError> {
+        self.submit_with_caller(envelope, None).await
+    }
+
+    /// Apply one command issued by a collaborative child run through a scoped surface.
+    pub async fn submit_with_caller(
+        &self,
+        envelope: CommandEnvelope,
+        caller_run_id: Option<String>,
+    ) -> Result<CommandResponse, CoreError> {
         // A subscription is a read-only snapshot, so it is served outside the serial actor loop
         // and never records a receipt.
         if let Command::ThreadSubscribe(params) = &envelope.command {
@@ -603,6 +613,7 @@ impl RuntimeHandle {
             .tx
             .send(RuntimeRequest::Command {
                 envelope,
+                caller_run_id,
                 reply,
                 queued_at,
             })
@@ -619,11 +630,76 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
     }
 
+    /// Spawn collaborative child runs on behalf of a delegating child run, or the lead when `None`.
+    pub async fn spawn_collab_runs_for_caller(
+        &self,
+        params: CollabRunSpawnParams,
+        caller_run_id: Option<String>,
+    ) -> Result<CommandResponse, CoreError> {
+        self.submit_with_caller(
+            CommandEnvelope {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                command: Command::CollabRunSpawn(params),
+            },
+            caller_run_id,
+        )
+        .await
+    }
+
+    /// List collaborative child runs, restricted to the direct children of `caller_run_id` when set.
+    pub async fn list_collab_runs_scoped(
+        &self,
+        thread_id: &str,
+        caller_run_id: Option<&str>,
+    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+        match caller_run_id {
+            Some(parent_run_id) => {
+                self.storage
+                    .list_collab_child_runs(thread_id, parent_run_id)
+                    .await
+            }
+            None => self.storage.list_collab_runs(thread_id).await,
+        }
+    }
+
+    /// Read one collaborative child run, returning `None` outside the caller's scoped subtree.
+    pub async fn get_collab_run_scoped(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        caller_run_id: Option<&str>,
+    ) -> Result<Option<CollabRunSummary>, CoreError> {
+        let Some(run) = self.storage.get_collab_run(run_id).await? else {
+            return Ok(None);
+        };
+        if run.parent_thread_id != thread_id {
+            return Ok(None);
+        }
+        if let Some(parent_run_id) = caller_run_id
+            && run.parent_run_id.as_deref() != Some(parent_run_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(run))
+    }
+
     /// Wait until every named collaborative child run reached a terminal state.
     pub async fn wait_collab_runs(
         &self,
         thread_id: &str,
         run_ids: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+        self.wait_collab_runs_scoped(thread_id, run_ids, None, timeout)
+            .await
+    }
+
+    /// Wait for child runs restricted to the caller's direct subtree when `caller_run_id` is set.
+    pub async fn wait_collab_runs_scoped(
+        &self,
+        thread_id: &str,
+        run_ids: &[String],
+        caller_run_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<CollabRunSummary>, CoreError> {
         if run_ids.is_empty() {
@@ -635,10 +711,8 @@ impl RuntimeHandle {
             let mut all_terminal = true;
             for run_id in run_ids {
                 let run = self
-                    .storage
-                    .get_collab_run(run_id)
+                    .get_collab_run_scoped(thread_id, run_id, caller_run_id)
                     .await?
-                    .filter(|run| run.parent_thread_id == thread_id)
                     .ok_or(CoreError::NotFound)?;
                 if !collab_run_is_terminal(run.status) {
                     all_terminal = false;
@@ -655,6 +729,11 @@ impl RuntimeHandle {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Broadcast a plugin runtime revision change to every subscriber.
+    pub fn publish_plugins_changed(&self, revision: u64, reason: impl Into<String>) {
+        self.bus.publish_plugins_changed(revision, reason);
     }
 
     /// Live stream of committed and transient events.
@@ -1070,6 +1149,8 @@ enum RuntimeRequest {
     /// A client command and the channel its receipt is sent on.
     Command {
         envelope: CommandEnvelope,
+        /// Collaborative child run that issued this command when it came from a scoped MCP call.
+        caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
         /// When the command entered the actor queue, for the wait-time histogram.
         queued_at: std::time::Instant,
@@ -1748,6 +1829,28 @@ const BUILTIN_SUBSCRIBERS: &[BuiltinSubscriber] = &[
     },
 ];
 
+/// Whether a command belongs to the Collaboration plugin surface.
+fn is_collab_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::CollabRoleList(_)
+            | Command::CollabRoleUpsert(_)
+            | Command::CollabRoleReset(_)
+            | Command::CollabRoleDelete(_)
+            | Command::CollabRolePreviewPrompt(_)
+            | Command::CollabRunSpawn(_)
+            | Command::CollabRunHistory(_)
+            | Command::CollabRunSteer(_)
+            | Command::CollabRunFollowup(_)
+            | Command::CollabRunCancel(_)
+            | Command::CollabRunRetry(_)
+            | Command::CollabRunHandoff(_)
+            | Command::CollabWorktreeMerge(_)
+            | Command::CollabWorktreeDiscard(_)
+            | Command::CollabPolicyUpdate(_)
+    )
+}
+
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
@@ -1765,6 +1868,8 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
+    /// Live gate deciding whether plugin-contributed commands are enabled.
+    plugin_gate: Arc<dyn crate::ports::PluginRuntimeGate>,
     /// Stable host identity addressed by host-scoped events.
     host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
@@ -1793,6 +1898,12 @@ struct Actor {
 }
 
 impl Actor {
+    /// Whether the Collaboration plugin is currently active on this host.
+    fn collab_plugin_active(&self) -> bool {
+        self.plugin_gate
+            .is_plugin_active(crate::ports::COLLAB_PLUGIN_KEY)
+    }
+
     fn insert_pending_provider_wake(&self, wake: PendingProviderWake) {
         let thread_id = wake.source_turn.thread_id.clone();
         self.pending_provider_wakes
@@ -1905,6 +2016,7 @@ impl Actor {
             match request {
                 RuntimeRequest::Command {
                     envelope,
+                    caller_run_id,
                     reply,
                     queued_at,
                 } => {
@@ -1966,19 +2078,21 @@ impl Actor {
                                 .await;
                         }
                         Command::CollabWorktreeMerge(params) => {
-                            Box::pin(
-                                self.handle_collab_worktree_merge_command(
-                                    command_id, params, reply,
-                                ),
-                            )
+                            Box::pin(self.handle_collab_worktree_merge_command(
+                                command_id,
+                                params,
+                                caller_run_id,
+                                reply,
+                            ))
                             .await;
                         }
                         Command::CollabWorktreeDiscard(params) => {
-                            Box::pin(
-                                self.handle_collab_worktree_discard_command(
-                                    command_id, params, reply,
-                                ),
-                            )
+                            Box::pin(self.handle_collab_worktree_discard_command(
+                                command_id,
+                                params,
+                                caller_run_id,
+                                reply,
+                            ))
                             .await;
                         }
                         Command::WorkspaceReopen {
@@ -2124,10 +2238,13 @@ impl Actor {
                             .await;
                         }
                         command => {
-                            let result = Box::pin(self.handle_command(CommandEnvelope {
-                                command_id,
-                                command,
-                            }))
+                            let result = Box::pin(self.handle_command(
+                                CommandEnvelope {
+                                    command_id,
+                                    command,
+                                },
+                                caller_run_id,
+                            ))
                             .await;
                             let _ = reply.send(result);
                         }
@@ -2780,8 +2897,21 @@ impl Actor {
     async fn handle_command(
         &self,
         envelope: CommandEnvelope,
+        caller_run_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         let command_id = envelope.command_id.clone();
+        if is_collab_command(&envelope.command) && !self.collab_plugin_active() {
+            return Ok(CommandResponse {
+                command_id,
+                status: CommandStatus::Rejected,
+                data: Value::Null,
+                error: Some(ErrorBody {
+                    code: ErrorCode::InvalidRequest,
+                    message: collab::PLUGIN_DISABLED_MESSAGE.to_owned(),
+                    detail: None,
+                }),
+            });
+        }
         // A subscription is a transport concern rather than a state change, so it is served
         // directly and never records a receipt: the same client connection re-subscribing twice
         // must observe each thread's own snapshot.
@@ -2839,7 +2969,7 @@ impl Actor {
         }
         if let Command::CollabRunHistory(params) = &envelope.command {
             return self
-                .handle_collab_run_history(command_id, params.clone())
+                .handle_collab_run_history(command_id, params.clone(), caller_run_id.as_deref())
                 .await;
         }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
@@ -2997,28 +3127,38 @@ impl Actor {
             | Command::QuickActionRun { .. }
             | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
             Command::CollabRunSpawn(params) => {
-                self.plan_collab_run_spawn(&mut transaction, params, now)
+                self.plan_collab_run_spawn(&mut transaction, params, now, caller_run_id)
                     .await?
             }
             Command::CollabRunSteer(params) => {
-                self.plan_collab_run_steer(&mut transaction, params, now)
+                self.plan_collab_run_steer(&mut transaction, params, now, caller_run_id.as_deref())
                     .await?
             }
             Command::CollabRunFollowup(params) => {
-                self.plan_collab_run_followup(&mut transaction, params, now)
-                    .await?
+                self.plan_collab_run_followup(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
             }
             Command::CollabRunCancel(params) => {
-                self.plan_collab_run_cancel(&mut transaction, params, now)
+                self.plan_collab_run_cancel(&mut transaction, params, now, caller_run_id.as_deref())
                     .await?
             }
             Command::CollabRunRetry(params) => {
-                self.plan_collab_run_retry(&mut transaction, params, now)
+                self.plan_collab_run_retry(&mut transaction, params, now, caller_run_id.as_deref())
                     .await?
             }
             Command::CollabRunHandoff(params) => {
-                self.plan_collab_run_handoff(&mut transaction, params, now)
-                    .await?
+                self.plan_collab_run_handoff(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
             }
             Command::CollabWorktreeMerge(_)
             | Command::CollabWorktreeDiscard(_)

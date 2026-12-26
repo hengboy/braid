@@ -1498,6 +1498,9 @@ pub struct CollabRunSpawnTarget {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub auto_feedback: Option<bool>,
     pub task_packet: CollabTaskPacket,
 }
 
@@ -1656,4 +1659,7 @@ pub struct CollabPolicyUpdateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub review_rounds_limit: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub auto_feedback_to_lead: Option<bool>,
 }

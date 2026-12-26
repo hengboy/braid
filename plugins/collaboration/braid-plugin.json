@@ -1,0 +1,102 @@
+{
+  "schema": "braid-plugin",
+  "id": "collaboration",
+  "publisher": "braid",
+  "name": "Collaboration",
+  "version": "1.0.0",
+  "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
+  "execution": "sidecar",
+  "engines": {
+    "braid": ">=0.1.0"
+  },
+  "main": "bin/collab-sidecar.mjs",
+  "capabilities": [
+    "thread:read",
+    "thread:wakeup",
+    "agent:spawn",
+    "role:orchestrate",
+    "worktree:manage",
+    "approval:request",
+    "workspace:read",
+    "storage:own",
+    "settings:own",
+    "mcp:register",
+    "notifications:show"
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "collab-overview",
+        "title": "Collaboration",
+        "ui": "components",
+        "entry": "ui/panel.json"
+      }
+    ],
+    "settings": [
+      {
+        "key": "auto_feedback_to_lead",
+        "title": "Auto-feedback results to lead session",
+        "description": "Automatically return completed @agent / @role outputs to the main thread and wake the lead agent.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "default_permission_policy",
+        "title": "Default child-run permission policy",
+        "description": "Permission policy applied to delegated child runs unless a role overrides it.",
+        "type": "string",
+        "default": "isolated_write",
+        "enum": ["read_only", "auto_write", "isolated_write"]
+      }
+    ],
+    "composerMentions": [
+      "@agent",
+      "@role:orchestrator",
+      "@role:scout",
+      "@role:implementer",
+      "@role:reviewer"
+    ],
+    "commands": [
+      {
+        "id": "collaboration.open_roles",
+        "title": "Open Collaboration Roles"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "braid-collaboration",
+        "transport": "host-bridge"
+      }
+    ],
+    "roles": [
+      {
+        "roleId": "orchestrator",
+        "displayName": "Orchestrator",
+        "canDelegate": true,
+        "maxChildDepth": 1,
+        "systemPrompt": "You coordinate cross-agent work in one thread. Decompose the goal, delegate to scout, implementer and reviewer roles within your child subtree, wait for their results and synthesize one final answer for the lead session."
+      },
+      {
+        "roleId": "scout",
+        "displayName": "Scout",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You gather bounded, evidence-backed context before implementation. Report concrete file paths and findings."
+      },
+      {
+        "roleId": "implementer",
+        "displayName": "Implementer",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You implement the requested change within the declared write scope and verify it with reproducible commands."
+      },
+      {
+        "roleId": "reviewer",
+        "displayName": "Reviewer",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
+      }
+    ]
+  }
+}

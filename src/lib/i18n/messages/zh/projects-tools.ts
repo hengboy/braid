@@ -284,4 +284,8 @@ export const zhProjectsTools: Record<string, string> = {
   "Produced PR": "产出 PR",
   "Review complete": "评审完成",
   "Merge complete": "合并完成",
+  Plugins: "插件",
+  "{count} plugin updates available": "有 {count} 个插件更新可用",
+  "Could not load plugins.": "无法加载插件。",
+  "Plugin actions are unavailable on this host.": "此主机不支持插件操作。",
 };

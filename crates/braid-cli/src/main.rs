@@ -11,6 +11,7 @@ mod embedded_web;
 mod hooks;
 mod logging;
 mod mcp;
+mod plugins;
 mod secret_file;
 mod skills;
 mod tools;
@@ -109,6 +110,12 @@ enum Command {
         #[command(subcommand)]
         action: commands::CollabAction,
     },
+    /// Manage hot-pluggable plugins and marketplaces.
+    Plugin {
+        /// Plugin administration action.
+        #[command(subcommand)]
+        action: plugins::PluginAction,
+    },
     /// Run a stdio MCP proxy forwarding to the host's `/mcp` endpoint.
     Mcp,
 }
@@ -191,6 +198,7 @@ async fn main() -> Result<()> {
         Command::Collab { action } => {
             commands::run(commands::ClientAction::Collab { action }, &data_dir).await
         }
+        Command::Plugin { action } => plugins::run(action, &data_dir).await?,
         Command::Mcp => {
             mcp::run_mcp()?;
             0
@@ -281,6 +289,9 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
+    let plugin_service = assembly::build_plugin_service(&data_dir, None)
+        .await
+        .context("start the plugin service")?;
     let mut runtime_config = assembly::runtime_config(
         &config,
         limits,
@@ -290,6 +301,9 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
         &proxy,
     );
     runtime_config.cli_env = Some(Arc::clone(&cli_env));
+    runtime_config.plugin_gate = Arc::new(assembly::PluginServiceGate::new(Arc::clone(
+        &plugin_service,
+    )));
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -348,6 +362,7 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
             embedded_web,
             provider_maintenance: Some(provider_maintenance),
             proxy: Some(Arc::clone(&proxy)),
+            plugin_service: Some(Arc::clone(&plugin_service)),
             ..ServerCollaborators::default()
         },
     );
@@ -518,6 +533,7 @@ mod tests {
     use super::{Cli, Command};
     use crate::commands::CollabAction;
     use crate::hooks::HooksAction;
+    use crate::plugins::PluginAction;
     use clap::Parser;
 
     fn parse_hooks(args: &[&str]) -> HooksAction {
@@ -768,6 +784,101 @@ mod tests {
             CollabAction::Discard { thread, run, .. } => {
                 assert_eq!(thread, "thread-1");
                 assert_eq!(run, "run-1");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    fn parse_plugin(args: &[&str]) -> PluginAction {
+        let mut argv = vec!["braid", "plugin"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("plugin args should parse");
+        match cli.command {
+            Command::Plugin { action } => action,
+            other => panic!("expected plugin command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_plugin_validate_list_and_install() {
+        match parse_plugin(&["validate", "plugins/collaboration"]) {
+            PluginAction::Validate { path } => {
+                assert_eq!(path.as_os_str(), "plugins/collaboration");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(parse_plugin(&["list"]), PluginAction::List));
+        match parse_plugin(&["install", "braid.collaboration"]) {
+            PluginAction::Install {
+                target,
+                approve_access_growth,
+            } => {
+                assert_eq!(target, "braid.collaboration");
+                assert!(!approve_access_growth);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&[
+            "install",
+            "./plugins/collaboration",
+            "--approve-access-growth",
+        ]) {
+            PluginAction::Install {
+                target,
+                approve_access_growth,
+            } => {
+                assert_eq!(target, "./plugins/collaboration");
+                assert!(approve_access_growth);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_plugin_enable_disable_update_rollback_and_remove() {
+        match parse_plugin(&["enable", "braid.collaboration"]) {
+            PluginAction::Enable { key } => assert_eq!(key, "braid.collaboration"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["disable", "braid.collaboration"]) {
+            PluginAction::Disable { key } => assert_eq!(key, "braid.collaboration"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["update", "braid.collaboration"]) {
+            PluginAction::Update {
+                key,
+                approve_access_growth,
+            } => {
+                assert_eq!(key, "braid.collaboration");
+                assert!(!approve_access_growth);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["update", "braid.collaboration", "--approve-access-growth"]) {
+            PluginAction::Update {
+                key,
+                approve_access_growth,
+            } => {
+                assert_eq!(key, "braid.collaboration");
+                assert!(approve_access_growth);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["rollback", "braid.collaboration"]) {
+            PluginAction::Rollback { key } => assert_eq!(key, "braid.collaboration"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["remove", "braid.collaboration"]) {
+            PluginAction::Remove { key, purge_data } => {
+                assert_eq!(key, "braid.collaboration");
+                assert!(!purge_data);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["remove", "braid.collaboration", "--purge-data"]) {
+            PluginAction::Remove { key, purge_data } => {
+                assert_eq!(key, "braid.collaboration");
+                assert!(purge_data);
             }
             other => panic!("unexpected action: {other:?}"),
         }

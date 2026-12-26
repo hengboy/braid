@@ -10,6 +10,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 | `docs/runtime-invariants.md` | changing turn execution, persistence, providers, subagents, session hooks or the wire projection |
 | `docs/host-entry-points.md` | changing `braid serve`, the Electron shell or `braid-desktop-host` sidecar, desktop IPC, logging, the tray or quit handling |
 | `docs/workbench-contracts.md` | changing the composer, timeline, sidebar, command palette, review panel, hosts or settings |
+| `docs/plugin-standard.md` | changing the plugin manifest/catalog standard, plugin host runtime, sidecar protocol, marketplace or hot-pluggable plugins |
 | `docs/desktop-release-runbook.md` | packaging, signing, release feeds, self-update, rollback or migration from the bridge release |
 | `checks/README.md` | adding, editing or debugging a verification check |
 | `.ai-workflow/notes/implemented/` | needing the rationale or the rejected alternatives behind a decision |

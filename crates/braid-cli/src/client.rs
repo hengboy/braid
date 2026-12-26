@@ -148,11 +148,32 @@ impl Http {
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, CliError> {
+        self.request(reqwest::Method::GET, path, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, CliError> {
+        self.request(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value, CliError> {
+        self.request(reqwest::Method::DELETE, path, None).await
+    }
+
+    pub async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CliError> {
         let url = format!("{}{}", self.endpoint.base_url, path);
-        let response = self
+        let mut request = self
             .client
-            .get(url)
-            .bearer_auth(&self.endpoint.token)
+            .request(method, url)
+            .bearer_auth(&self.endpoint.token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| CliError::transport(format!("HTTP request failed: {error}")))?;

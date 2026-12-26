@@ -115,11 +115,12 @@ check_crate braid-adapters braid-protocol braid-core
 check_crate braid-git braid-protocol braid-core
 check_crate braid-pty braid-protocol braid-core
 check_crate braid-browser braid-protocol braid-core
-check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser
-check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server
+check_crate braid-plugins braid-protocol braid-core
+check_crate braid-server braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-plugins
+check_crate braid-cli braid-protocol braid-core braid-adapters braid-git braid-pty braid-server braid-plugins
 
 echo "== desktop-host depends only on shared host crates"
-check_manifest desktop-host/Cargo.toml braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-server
+check_manifest desktop-host/Cargo.toml braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-server braid-plugins
 
 echo "== No Tauri dependencies in any workspace crate or manifest"
 tauri_deps=$(grep -rnE '^[[:space:]]*(tauri|tauri-build|tauri-plugin[a-z0-9_-]*)[[:space:]]*=' crates/*/Cargo.toml desktop-host/Cargo.toml Cargo.toml 2>/dev/null || true)
@@ -231,7 +232,7 @@ pass "no Vercel AI SDK dependencies declared"
 
 if [ "$strict_final" -eq 1 ]; then
   echo "== Final target completeness (--strict-final)"
-  for crate in braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-server braid-cli; do
+  for crate in braid-protocol braid-core braid-adapters braid-git braid-pty braid-browser braid-plugins braid-server braid-cli; do
     if [ ! -f "crates/$crate/Cargo.toml" ]; then
       fail "strict-final: crates/$crate/Cargo.toml missing"
       continue

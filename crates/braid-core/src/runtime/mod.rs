@@ -315,7 +315,7 @@ pub struct HostCliEnv {
 }
 
 /// Tunables shared by every runtime component.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RuntimeConfig {
     /// Broadcast capacity for committed events.
     pub event_bus_capacity: usize,
@@ -360,6 +360,40 @@ pub struct RuntimeConfig {
     pub cli_env: Option<Arc<std::sync::RwLock<Option<HostCliEnv>>>>,
     /// Proxy environment pointing provider children and hooks at the host relay.
     pub proxy_env: crate::proxy::ProxyEnv,
+    /// Live gate deciding whether plugin-contributed commands are enabled.
+    pub plugin_gate: Arc<dyn crate::ports::PluginRuntimeGate>,
+}
+
+impl std::fmt::Debug for RuntimeConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeConfig")
+            .field("event_bus_capacity", &self.event_bus_capacity)
+            .field("hot_buffer_limits", &self.hot_buffer_limits)
+            .field("command_capacity", &self.command_capacity)
+            .field("resume_max_concurrency", &self.resume_max_concurrency)
+            .field("resume_budget", &self.resume_budget)
+            .field("outbox_poll_interval", &self.outbox_poll_interval)
+            .field("maintenance_interval", &self.maintenance_interval)
+            .field("events_retention_days", &self.events_retention_days)
+            .field("max_provider_processes", &self.max_provider_processes)
+            .field("checkpoint_max_file_bytes", &self.checkpoint_max_file_bytes)
+            .field("checkpoint_max_untracked", &self.checkpoint_max_untracked)
+            .field("checkpoint_max_count", &self.checkpoint_max_count)
+            .field("checkpoint_max_age_days", &self.checkpoint_max_age_days)
+            .field("trust_store_path", &self.trust_store_path)
+            .field("host_id", &self.host_id)
+            .field("data_dir", &self.data_dir)
+            .field("hooks", &self.hooks)
+            .field(
+                "lightweight_generation_timeout",
+                &self.lightweight_generation_timeout,
+            )
+            .field("cli_env", &self.cli_env)
+            .field("proxy_env", &self.proxy_env)
+            .field("plugin_gate", &"<plugin gate>")
+            .finish()
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -394,6 +428,7 @@ impl Default for RuntimeConfig {
             lightweight_generation_timeout: Duration::from_secs(15),
             cli_env: None,
             proxy_env: crate::proxy::ProxyEnv::default(),
+            plugin_gate: Arc::new(crate::ports::AllowAllPluginsGate),
         }
     }
 }

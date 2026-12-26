@@ -1,0 +1,503 @@
+use crate::common;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use braid_plugins::{PluginService, PluginServiceConfig};
+use braid_protocol::plugin::{
+    PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind, PluginPanelActionRequest,
+    PluginPanelRenderRequest, PluginStatus, PluginUiTreeNode,
+};
+use common::*;
+use serde_json::{Value, json};
+
+fn local_request(path: &Path) -> PluginInstallRequest {
+    PluginInstallRequest {
+        source: PluginInstallSource {
+            kind: PluginInstallSourceKind::LocalPath,
+            location: path.to_string_lossy().to_string(),
+        },
+        approve_access_growth: true,
+    }
+}
+
+fn collect_texts(nodes: &[PluginUiTreeNode], texts: &mut Vec<String>) {
+    for node in nodes {
+        if let Some(label) = &node.label {
+            texts.push(label.clone());
+        }
+        if let Some(text) = &node.text {
+            texts.push(text.clone());
+        }
+        if let Some(value) = &node.value {
+            texts.push(value.clone());
+        }
+        collect_texts(&node.children, texts);
+    }
+}
+
+#[tokio::test]
+async fn official_collaboration_sidecar_activate_render_action_command_deactivate() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let service = PluginService::new(PluginServiceConfig::new(&data_dir))
+        .await
+        .expect("official collaboration bootstrap must start");
+    let key = "braid.collaboration";
+
+    let listed = service.list_plugins().await.unwrap();
+    let collaboration = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == key)
+        .expect("collaboration listed");
+    assert_eq!(collaboration.version, "1.0.0");
+    assert_eq!(collaboration.status, PluginStatus::Active);
+    assert!(collaboration.installed && collaboration.enabled);
+    assert_eq!(collaboration.error_message, None);
+    assert!(service.is_plugin_active(key));
+    assert!(
+        listed
+            .plugins
+            .iter()
+            .any(|plugin| plugin.qualified_key == "braid.quick-prompts")
+    );
+    assert!(
+        listed
+            .plugins
+            .iter()
+            .any(|plugin| plugin.qualified_key == "braid.workspace-notes")
+    );
+
+    let render_started = Instant::now();
+    let rendered = service
+        .render_panel(
+            key,
+            "collab-overview",
+            PluginPanelRenderRequest {
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let render_ms = render_started.elapsed().as_millis();
+    assert!(render_ms < 5_000, "sidecar panel render took {render_ms}ms");
+    assert_eq!(rendered.title, "Collaboration");
+    assert!(!rendered.nodes.is_empty());
+    let mut texts = Vec::new();
+    collect_texts(&rendered.nodes, &mut texts);
+    for role in ["Orchestrator", "Scout", "Implementer", "Reviewer"] {
+        assert!(
+            texts.iter().any(|text| text.contains(role)),
+            "rendered panel must mention role {role}: {texts:?}"
+        );
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Auto-feedback to lead: enabled"))
+    );
+
+    let toggled = service
+        .invoke_panel_action(
+            key,
+            "collab-overview",
+            PluginPanelActionRequest {
+                action_id: "collaboration.toggle_auto_feedback".into(),
+                payload: None,
+                thread_id: Some("thread-1".into()),
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(toggled.ok);
+    assert!(toggled.message.as_deref().unwrap().contains("disabled"));
+    assert!(toggled.nodes.is_some());
+
+    let after_toggle = service
+        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    collect_texts(&after_toggle.nodes, &mut texts);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Auto-feedback to lead: disabled"))
+    );
+
+    let refreshed = service
+        .invoke_panel_action(
+            key,
+            "collab-overview",
+            PluginPanelActionRequest {
+                action_id: "collaboration.refresh_roles".into(),
+                payload: Some(json!({ "origin": "test" })),
+                thread_id: None,
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(refreshed.ok);
+    assert!(refreshed.message.as_deref().unwrap().contains('4'));
+
+    let unknown_action = service
+        .invoke_panel_action(
+            key,
+            "collab-overview",
+            PluginPanelActionRequest {
+                action_id: "collaboration.unknown".into(),
+                payload: None,
+                thread_id: None,
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!unknown_action.ok);
+
+    let command_result = service
+        .invoke_command(key, "collaboration.open_roles", json!({}))
+        .await
+        .unwrap();
+    let roles = command_result["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 4);
+    let role_ids: HashSet<&str> = roles
+        .iter()
+        .filter_map(|role| role["roleId"].as_str())
+        .collect();
+    for expected in ["orchestrator", "scout", "implementer", "reviewer"] {
+        assert!(role_ids.contains(expected));
+    }
+
+    // Settings updates persist and hot-restart the sidecar with new effective values.
+    let settings = service
+        .update_settings(key, json!({ "auto_feedback_to_lead": false }))
+        .await
+        .unwrap();
+    assert_eq!(settings.values["auto_feedback_to_lead"], json!(false));
+    let after_settings = service
+        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    collect_texts(&after_settings.nodes, &mut texts);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Auto-feedback to lead: disabled"))
+    );
+
+    let invalid_panel = service
+        .render_panel(key, "missing-panel", PluginPanelRenderRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_panel.category(), "not_found");
+
+    // Hot disable stops the sidecar; enable starts it again.
+    service.disable(key).await.unwrap();
+    assert!(!service.is_plugin_active(key));
+    let disabled_render = service
+        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_render.category(), "invalid_state");
+    let enabled = service.enable(key).await.unwrap();
+    assert_eq!(enabled.plugin.unwrap().status, PluginStatus::Active);
+    assert!(service.is_plugin_active(key));
+    assert!(
+        service
+            .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+            .await
+            .is_ok()
+    );
+
+    service.uninstall(key, false).await.unwrap();
+    assert!(!service.is_plugin_active(key));
+    let listed = service.list_plugins().await.unwrap();
+    let collaboration = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == key)
+        .unwrap();
+    assert!(!collaboration.installed);
+    assert_eq!(collaboration.status, PluginStatus::Available);
+
+    let audit = service.list_audit(100);
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "activate")
+    );
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "panel_action")
+    );
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "command_invoke")
+    );
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "settings_update")
+    );
+    eprintln!("measurement: collaboration_sidecar_panel_render_ms={render_ms}");
+}
+
+#[tokio::test]
+async fn sidecar_environment_is_allowlisted_and_command_payload_round_trips() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("env-plugin");
+    let mut manifest = base_manifest("env-probe", "acme", "Env Probe", "1.0.0", "sidecar");
+    manifest["main"] = json!("bin/env-sidecar.mjs");
+    manifest["capabilities"] = json!(["thread:read"]);
+    manifest["contributes"]["panels"] = json!([{
+        "id": "env-panel", "title": "Env", "ui": "components", "entry": "ui/panel.json"
+    }]);
+    let script = r#"
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (!line) continue;
+    const message = JSON.parse(line);
+    let result = { ok: true };
+    if (message.method === "activate") {
+      result = { ok: true, capabilities_ack: ["thread:read"] };
+    } else if (message.method === "command.invoke") {
+      result = {
+        ok: true,
+        result: {
+          env_keys: Object.keys(process.env).sort(),
+          command_id: message.params.command_id,
+          payload: message.params.payload,
+          root: process.env.BRAID_PLUGIN_ROOT,
+          data_dir: process.env.BRAID_PLUGIN_DATA_DIR,
+          key: process.env.BRAID_PLUGIN_KEY,
+        },
+      };
+    } else if (message.method === "panel.render") {
+      result = { title: "Env", nodes: [{ kind: "text", text: "probe", children: [] }] };
+    } else if (message.method === "deactivate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+  }
+});
+"#;
+    write_plugin(
+        &source,
+        &manifest,
+        &[
+            ("bin/env-sidecar.mjs", script),
+            ("ui/panel.json", "{\"kind\":\"text\"}"),
+        ],
+    );
+    let service = test_service(&data_dir).await;
+    let key = "acme.env-probe";
+    let installed = service.install(local_request(&source)).await.unwrap();
+    assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
+
+    let result: Value = service
+        .invoke_command(key, "env.probe", json!({ "hello": "world" }))
+        .await
+        .unwrap();
+    let env_keys: HashSet<String> = result["env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect();
+    for required in [
+        "BRAID_PLUGIN_KEY",
+        "BRAID_PLUGIN_DATA_DIR",
+        "BRAID_PLUGIN_ROOT",
+        "PATH",
+    ] {
+        assert!(
+            env_keys.contains(required),
+            "missing allowlisted env {required}: {env_keys:?}"
+        );
+    }
+    for forbidden in [
+        "HOME",
+        "BRAID_AUTH_TOKEN",
+        "BRAID_HOST_URL",
+        "BRAID_TOKEN",
+        "USER",
+    ] {
+        assert!(
+            !env_keys.contains(forbidden),
+            "forbidden env {forbidden} leaked: {env_keys:?}"
+        );
+    }
+    assert_eq!(result["key"], json!(key));
+    assert_eq!(result["payload"], json!({ "hello": "world" }));
+    assert_eq!(result["command_id"], json!("env.probe"));
+    let data_dir_value = result["data_dir"].as_str().unwrap();
+    assert!(data_dir_value.ends_with("acme.env-probe"));
+
+    let rendered = service
+        .render_panel(key, "env-panel", PluginPanelRenderRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(rendered.nodes[0].kind, "text");
+    service.uninstall(key, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn sidecar_rpc_failure_marks_plugin_error_without_crashing_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("crash-plugin");
+    let mut manifest = base_manifest("crasher", "acme", "Crasher", "1.0.0", "sidecar");
+    manifest["main"] = json!("bin/crash.mjs");
+    manifest["contributes"]["panels"] = json!([{
+        "id": "crash-panel", "title": "Crash", "ui": "components", "entry": "ui/panel.json"
+    }]);
+    let script = r#"
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (!line) continue;
+    const message = JSON.parse(line);
+    if (message.method === "activate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true, capabilities_ack: [] } }) + "\n");
+    } else if (message.method === "panel.render") {
+      process.exit(7);
+    } else if (message.method === "deactivate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
+    }
+  }
+});
+"#;
+    write_plugin(
+        &source,
+        &manifest,
+        &[
+            ("bin/crash.mjs", script),
+            ("ui/panel.json", "{\"kind\":\"text\"}"),
+        ],
+    );
+    let service = test_service(&data_dir).await;
+    let key = "acme.crasher";
+    let installed = service.install(local_request(&source)).await.unwrap();
+    assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
+
+    let render_error = service
+        .render_panel(key, "crash-panel", PluginPanelRenderRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(render_error.category(), "sidecar");
+
+    let listed = service.list_plugins().await.unwrap();
+    let plugin = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == key)
+        .unwrap();
+    assert_eq!(plugin.status, PluginStatus::Error);
+    assert!(plugin.error_message.is_some());
+    assert!(!service.is_plugin_active(key));
+    assert!(
+        service
+            .list_audit(100)
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "sidecar_error")
+    );
+
+    // The host remains fully operational: unrelated operations still work.
+    let _ = service.list_plugins().await.unwrap();
+    let disabled = service.disable(key).await.unwrap();
+    assert_eq!(disabled.plugin.unwrap().status, PluginStatus::Disabled);
+}
+
+#[tokio::test]
+async fn abnormal_sidecar_exit_is_detected_and_marked_error_on_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("exit-plugin");
+    let mut manifest = base_manifest("exiter", "acme", "Exiter", "1.0.0", "sidecar");
+    manifest["main"] = json!("bin/exit.mjs");
+    let script = r#"
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (!line) continue;
+    const message = JSON.parse(line);
+    if (message.method === "activate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true, capabilities_ack: [] } }) + "\n");
+      setTimeout(() => process.exit(3), 120);
+    } else if (message.method === "deactivate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
+    }
+  }
+});
+"#;
+    write_plugin(&source, &manifest, &[("bin/exit.mjs", script)]);
+    let service = test_service(&data_dir).await;
+    let key = "acme.exiter";
+    let installed = service.install(local_request(&source)).await.unwrap();
+    assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
+    assert!(service.is_plugin_active(key));
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let listed = service.list_plugins().await.unwrap();
+    let plugin = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == key)
+        .unwrap();
+    assert_eq!(plugin.status, PluginStatus::Error);
+    assert!(
+        plugin
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exited unexpectedly")
+    );
+    assert!(!service.is_plugin_active(key));
+    assert!(
+        service
+            .list_audit(100)
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_key == key && entry.action == "sidecar_error")
+    );
+
+    // Re-enabling retries activation and clears the transient error.
+    let enabled = service.enable(key).await.unwrap();
+    assert_eq!(enabled.plugin.unwrap().status, PluginStatus::Active);
+    service.disable(key).await.unwrap();
+}

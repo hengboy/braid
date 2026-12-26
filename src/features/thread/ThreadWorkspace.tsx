@@ -269,6 +269,8 @@ export type ThreadWorkspaceProps = {
   collabPolicy?: CollabPolicy | null;
   /** Effective collaborative role profiles offered by the composer. */
   collabRoles?: CollabRoleProfile[];
+  /** Whether the Collaboration plugin is active; false hides collab surfaces. */
+  collabPluginActive?: boolean;
   /** Reads one collaborative run's paginated trace history. */
   onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
   /** Opens one collaborative run trace tab without replacing the timeline. */
@@ -590,6 +592,7 @@ export function ThreadWorkspace({
   collabItemsByRun = {},
   collabPolicy = null,
   collabRoles,
+  collabPluginActive = true,
   onLoadCollabHistory,
   onOpenCollabRun,
   onOpenCollabDiff,
@@ -673,6 +676,11 @@ export function ThreadWorkspace({
   onOpenAgentSettings,
 }: ThreadWorkspaceProps) {
   const t = useT();
+  const collabEnabled = collabPluginActive !== false;
+  const visibleCollabRuns = collabEnabled ? collabRuns : [];
+  const visibleCollabItemsByRun = collabEnabled ? collabItemsByRun : {};
+  const visibleCollabRoles = collabEnabled ? collabRoles : [];
+  const visibleCollabPolicy = collabEnabled ? collabPolicy : null;
   const hasHot = (hotTurnId ?? null) !== null;
   const hotToolsSnapshot = useMemo(
     () => (hotActiveTools ? { active_tools: hotActiveTools } : undefined),
@@ -1354,7 +1362,8 @@ export function ThreadWorkspace({
                   quotaHostId={hostId}
                   onOpenUsage={onOpenUsage}
                   onLoadAgentExtensions={onLoadAgentExtensions}
-                  collabRoles={collabRoles}
+                  collabRoles={collabEnabled ? visibleCollabRoles : undefined}
+                  collabMenuEnabled={collabEnabled}
                   defaults={resolvedDefaults}
                   adoptDefaultsOnChange
                   restorePosture={false}
@@ -1593,12 +1602,14 @@ export function ThreadWorkspace({
     activities,
     subagents,
     subagentItemsByRun,
-    collabRuns,
+    collabRuns: visibleCollabRuns,
     projectRootPath,
     onOpenSubagent: openSubagentFromPanel,
-    onOpenCollabRun: openCollabFromPanel,
-    onOpenCollabDiff: onOpenCollabDiff
-      ? (runId, title) => onOpenCollabDiff(thread.thread_id, runId, title)
+    onOpenCollabRun: collabEnabled ? openCollabFromPanel : undefined,
+    onOpenCollabDiff: collabEnabled
+      ? onOpenCollabDiff
+        ? (runId, title) => onOpenCollabDiff(thread.thread_id, runId, title)
+        : undefined
       : undefined,
     onFocusPendingQuestion: focusPendingQuestionPanel,
     onOpenDiff,
@@ -1711,7 +1722,9 @@ export function ThreadWorkspace({
               onFork={
                 onForkThread ? () => onForkThread(thread.thread_id) : undefined
               }
-              onOpenCollaborationRoles={onOpenCollaborationRoles}
+              onOpenCollaborationRoles={
+                collabEnabled ? onOpenCollaborationRoles : undefined
+              }
               onDismissMergeConflict={
                 workspace?.merge_conflict && onDismissMergeConflict
                   ? () => onDismissMergeConflict(thread.thread_id)
@@ -1850,15 +1863,15 @@ export function ThreadWorkspace({
                 </Card>
               ) : null}
 
-              {!onOpenCollabRun && openCollabId ? (
+              {collabEnabled && !onOpenCollabRun && openCollabId ? (
                 <CollabRunPanel
                   threadId={thread.thread_id}
                   runId={openCollabId}
                   run={selectedCollabRun}
-                  items={collabItemsByRun[openCollabId] ?? []}
+                  items={visibleCollabItemsByRun[openCollabId] ?? []}
                   approvals={timelineApprovals}
-                  roles={collabRoles}
-                  policy={collabPolicy}
+                  roles={visibleCollabRoles}
+                  policy={visibleCollabPolicy}
                   embedded={false}
                   onClose={() => setOpenCollabId(null)}
                   onCommand={onCommand}
@@ -1895,7 +1908,7 @@ export function ThreadWorkspace({
                 !hasHot &&
                 approvals.length === 0 &&
                 (activities ?? []).length === 0 &&
-                collabRuns.length === 0 ? (
+                visibleCollabRuns.length === 0 ? (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
                   <img
                     src="/favicon.svg"
@@ -1968,10 +1981,15 @@ export function ThreadWorkspace({
                 }}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
-                collabRuns={collabRuns}
-                collabPolicy={collabPolicy}
-                onOpenCollabRun={openCollabFromPanel}
-                onOpenCollaborationRoles={onOpenCollaborationRoles}
+                collabRuns={visibleCollabRuns}
+                collabPolicy={visibleCollabPolicy}
+                collabEnabled={collabEnabled}
+                onOpenCollabRun={
+                  collabEnabled ? openCollabFromPanel : undefined
+                }
+                onOpenCollaborationRoles={
+                  collabEnabled ? onOpenCollaborationRoles : undefined
+                }
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
@@ -2012,7 +2030,7 @@ export function ThreadWorkspace({
         </div>
 
         {(!onOpenSubagent && openSubagentId) ||
-        (!onOpenCollabRun && openCollabId) ? null : (
+        (collabEnabled && !onOpenCollabRun && openCollabId) ? null : (
           <div
             className={cn(
               "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
@@ -2112,7 +2130,8 @@ export function ThreadWorkspace({
                 quotaHostId={hostId}
                 onOpenUsage={onOpenUsage}
                 onLoadAgentExtensions={onLoadAgentExtensions}
-                collabRoles={collabRoles}
+                collabRoles={collabEnabled ? visibleCollabRoles : undefined}
+                collabMenuEnabled={collabEnabled}
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}

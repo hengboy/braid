@@ -658,6 +658,7 @@ export function ThreadListColumn({
     archivedThreads,
     backgroundRunningThreadIds,
     collapsedProjectIds,
+    collabRunsByThread,
     doneThreadTimes,
     draftThreadIds,
     hostGroups,

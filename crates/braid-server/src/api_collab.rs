@@ -20,10 +20,22 @@ use crate::api_git;
 use crate::router::{ApiError, RateLimitClass, RateLimiter};
 use crate::state::ServerState;
 
+fn ensure_collab_plugin_active(state: &ServerState) -> Result<(), ApiError> {
+    if state.collab_plugin_active() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        ErrorCode::InvalidState,
+        "plugin_disabled: Collaboration plugin is disabled or not installed",
+    ))
+}
+
 pub(crate) async fn list_roles(
     State(state): State<Arc<ServerState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<CollabRoleListResult>, ApiError> {
+    ensure_collab_plugin_active(&state)?;
     let scope_kind = params
         .get("scope_kind")
         .map(String::as_str)
@@ -102,6 +114,7 @@ pub(crate) async fn collab_run_diff(
     UrlPath((thread_id, run_id)): UrlPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<PaginatedDiffResponse>, ApiError> {
+    ensure_collab_plugin_active(&state)?;
     limiter.check(RateLimitClass::Diff, &context)?;
     let thread = state
         .storage

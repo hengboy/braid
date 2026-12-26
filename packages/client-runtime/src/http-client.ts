@@ -31,6 +31,19 @@ import type {
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
+  PluginActionResponse,
+  PluginAuditResponse,
+  PluginInstallRequest,
+  PluginListResponse,
+  PluginPanelActionRequest,
+  PluginPanelActionResponse,
+  PluginPanelRenderRequest,
+  PluginPanelRenderResponse,
+  PluginSettingsResponse,
+  PluginSettingsUpdateRequest,
+  PluginUpdateRequest,
+  PluginValidateRequest,
+  PluginValidationReport,
   PrereviewResponse,
   Project,
   ProjectBranchesResponse,
@@ -896,6 +909,134 @@ export class HttpClient {
       `/api/projects/${encodeURIComponent(projectId)}/agent-extensions${queryString(
         { provider },
       )}`,
+    );
+  }
+
+  /** Lists the plugins installed on the host plus marketplace catalog entries. */
+  listPlugins(): Promise<PluginListResponse> {
+    return this.send<PluginListResponse>("GET", "/api/plugins");
+  }
+
+  /** Validates a local plugin directory or archive without installing it. */
+  validatePlugin(
+    request: PluginValidateRequest,
+  ): Promise<PluginValidationReport> {
+    return this.send<PluginValidationReport>(
+      "POST",
+      "/api/plugins/validate",
+      request,
+    );
+  }
+
+  /** Installs and hot-activates a plugin from a catalog, path or archive. */
+  installPlugin(request: PluginInstallRequest): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "POST",
+      "/api/plugins/install",
+      request,
+    );
+  }
+
+  /** Hot-enables an installed plugin without restarting the host. */
+  enablePlugin(key: string): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/enable`,
+    );
+  }
+
+  /** Hot-disables an installed plugin without restarting the host. */
+  disablePlugin(key: string): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/disable`,
+    );
+  }
+
+  /** Hot-upgrades an installed plugin; access growth needs explicit consent. */
+  updatePlugin(
+    key: string,
+    request?: PluginUpdateRequest,
+  ): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/update`,
+      request ?? { approve_access_growth: false },
+    );
+  }
+
+  /** Atomically rolls an installed plugin back to its retained version. */
+  rollbackPlugin(key: string): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/rollback`,
+    );
+  }
+
+  /** Hot-uninstalls a plugin, preserving its data unless `purgeData` is set. */
+  uninstallPlugin(
+    key: string,
+    options?: { purgeData?: boolean },
+  ): Promise<PluginActionResponse> {
+    return this.send<PluginActionResponse>(
+      "DELETE",
+      `/api/plugins/${encodeURIComponent(key)}${queryString({
+        purge_data: options?.purgeData ?? false,
+      })}`,
+    );
+  }
+
+  /** Reads the persisted declarative settings values of one plugin. */
+  getPluginSettings(key: string): Promise<PluginSettingsResponse> {
+    return this.send<PluginSettingsResponse>(
+      "GET",
+      `/api/plugins/${encodeURIComponent(key)}/settings`,
+    );
+  }
+
+  /** Persists declarative settings values of one plugin. */
+  updatePluginSettings(
+    key: string,
+    request: PluginSettingsUpdateRequest,
+  ): Promise<PluginSettingsResponse> {
+    return this.send<PluginSettingsResponse>(
+      "PUT",
+      `/api/plugins/${encodeURIComponent(key)}/settings`,
+      request,
+    );
+  }
+
+  /** Renders one declarative sandboxed-UI plugin panel tree. */
+  renderPluginPanel(
+    key: string,
+    panelId: string,
+    request?: PluginPanelRenderRequest,
+  ): Promise<PluginPanelRenderResponse> {
+    return this.send<PluginPanelRenderResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/panels/${encodeURIComponent(panelId)}/render`,
+      request ?? {},
+    );
+  }
+
+  /** Invokes one action from a rendered plugin panel. */
+  invokePluginPanelAction(
+    key: string,
+    panelId: string,
+    request: PluginPanelActionRequest,
+  ): Promise<PluginPanelActionResponse> {
+    return this.send<PluginPanelActionResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/panels/${encodeURIComponent(panelId)}/action`,
+      request,
+    );
+  }
+
+  /** Lists the most recent plugin lifecycle and consent audit entries. */
+  listPluginAudit(limit?: number): Promise<PluginAuditResponse> {
+    return this.send<PluginAuditResponse>(
+      "GET",
+      `/api/plugins/audit${queryString({ limit })}`,
     );
   }
 

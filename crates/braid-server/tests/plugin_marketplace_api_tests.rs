@@ -1,0 +1,1224 @@
+//! End-to-end coverage for the plugin marketplace HTTP surface, hot-plug collaboration gating
+//! and orchestrator MCP token scoping.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use braid_adapters::acp::browser_mcp::{BrowserMcpBinding, BrowserMcpProvider};
+use braid_core::auth::{PairingStore, TokenService};
+use braid_core::blob_store::BlobStore;
+use braid_core::host_identity::HostIdentity;
+use braid_core::ports::{
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+    CheckpointSnapshot, GitWorkspacePort, PortError, ProviderRegistry, WorktreeCheckout,
+    WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest,
+    WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+};
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
+use braid_core::storage::{Storage, StorageConfig};
+use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
+use braid_plugins::host_version;
+use braid_protocol::collab::{CollabPermissionPolicy, CollabTaskPacket};
+use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
+use braid_protocol::error::ErrorCode;
+use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::rpc::{
+    CollabRoleListParams, CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget,
+    Command, CommandEnvelope, CommandStatus, EventEnvelope, ThreadCreateParams,
+};
+use braid_server::assembly::{PluginServiceGate, build_plugin_service};
+use braid_server::mcp::BrowserGateway;
+use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tower::ServiceExt;
+
+const DEVICE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const COLLAB_KEY: &str = "braid.collaboration";
+
+fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
+    CommandEnvelope {
+        command_id: command_id.to_owned(),
+        command,
+    }
+}
+
+fn repo_plugins_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+}
+
+struct FakeGit;
+
+#[async_trait]
+impl GitWorkspacePort for FakeGit {
+    async fn create_worktree(
+        &self,
+        request: WorktreeRequest,
+    ) -> Result<WorktreeCheckout, PortError> {
+        Err(PortError::new(
+            ErrorCode::Internal,
+            format!("unexpected worktree request for {}", request.workspace_id),
+        ))
+    }
+
+    async fn remove_worktree(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _force: bool,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn reopen_worktree(
+        &self,
+        _request: WorktreeReopenRequest,
+    ) -> Result<WorktreeReopenOutcome, PortError> {
+        Err(PortError::git_unavailable("not used"))
+    }
+
+    async fn ensure_worktree_locked(
+        &self,
+        _project_id: &str,
+        _worktree_path: &Path,
+        _reason: &str,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn merge_worktree(
+        &self,
+        _request: WorktreeMergeRequest,
+    ) -> Result<WorktreeMergeOutcome, PortError> {
+        Err(PortError::git_unavailable("not used"))
+    }
+
+    async fn finish_worktree(
+        &self,
+        _request: WorktreeFinishRequest,
+    ) -> Result<WorktreeFinishOutcome, PortError> {
+        Err(PortError::git_unavailable("not used"))
+    }
+
+    async fn create_checkpoint(
+        &self,
+        request: CheckpointRequest,
+    ) -> Result<CheckpointSnapshot, PortError> {
+        Ok(CheckpointSnapshot {
+            git_ref: format!(
+                "refs/braid/checkpoints/{}/{}",
+                request.thread_id, request.checkpoint_id
+            ),
+            commit_sha: "checkpoint-sha".to_owned(),
+            skipped_files: Vec::new(),
+        })
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        _request: CheckpointRestoreRequest,
+    ) -> Result<CheckpointRestoreOutcome, PortError> {
+        Ok(CheckpointRestoreOutcome::default())
+    }
+
+    async fn delete_checkpoint(&self, _request: CheckpointDeletion) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+struct Rig {
+    _dir: TempDir,
+    data_dir: PathBuf,
+    storage: Storage,
+    state: Arc<ServerState>,
+    runtime: RuntimeHandle,
+    gateway: Arc<BrowserGateway>,
+    router: Router,
+    thread_id: String,
+    project_id: String,
+    provider: Arc<MockProvider>,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let plugins = build_plugin_service(&data_dir, Some(repo_plugins_dir()))
+            .await
+            .expect("plugin service boots");
+        let storage = Storage::open(StorageConfig {
+            data_dir: data_dir.clone(),
+            read_timeout: Duration::from_secs(5),
+            receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+        })
+        .await
+        .expect("storage opens");
+        let blobs = BlobStore::new(data_dir.join("blobs"));
+        let provider = Arc::new(MockProvider::new("alpha", ProviderCapabilities::default()));
+        let providers: Arc<dyn ProviderRegistry> =
+            Arc::new(MockRegistry::new(vec![provider.clone()]));
+        let ports = RuntimePorts {
+            git: Arc::new(FakeGit),
+            ..RuntimePorts::default()
+        };
+        let runtime = Runtime::spawn_with_ports(
+            storage.clone(),
+            providers.clone(),
+            blobs.clone(),
+            RuntimeConfig {
+                data_dir: data_dir.clone(),
+                trust_store_path: data_dir.join("trusted_actions.json"),
+                outbox_poll_interval: Duration::from_millis(10),
+                plugin_gate: Arc::new(PluginServiceGate::new(plugins.clone())),
+                ..RuntimeConfig::default()
+            },
+            ports.clone(),
+        )
+        .await
+        .expect("runtime spawns");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).expect("project root");
+        let project = storage
+            .create_project("Plugin Marketplace", root.to_str().expect("utf8"), "main")
+            .await
+            .expect("project created");
+        let created = runtime
+            .submit(envelope(
+                "thread-create",
+                Command::ThreadCreate(ThreadCreateParams {
+                    project_id: project.project_id.clone(),
+                    title: "Plugin Parent".to_owned(),
+                    provider: "alpha".to_owned(),
+                    model: "model-a".to_owned(),
+                    reasoning_effort: None,
+                    permission_mode: PermissionMode::Supervised,
+                    interaction_mode: InteractionMode::Normal,
+                    workspace_mode: None,
+                    worktree_base_branch: None,
+                }),
+            ))
+            .await
+            .expect("thread create");
+        assert_eq!(created.status, CommandStatus::Accepted, "{created:?}");
+        let thread_id = created.data["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let tokens = TokenService::with_memory_token(storage.clone(), DEVICE_TOKEN);
+        let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
+        let identity = HostIdentity::load_or_create(&data_dir.join("host.json")).expect("identity");
+        let state = ServerState::with_collaborators(
+            storage.clone(),
+            tokens,
+            pairing,
+            blobs,
+            runtime.clone(),
+            providers,
+            identity,
+            ServerConfig::loopback(),
+            ServerCollaborators {
+                data_dir: data_dir.clone(),
+                ports,
+                plugin_service: Some(plugins.clone()),
+                ..ServerCollaborators::default()
+            },
+        );
+        let gateway = BrowserGateway::new(&state);
+        state.install_browser_gateway(gateway.clone());
+        let router = build_router(state.clone());
+        Self {
+            _dir: dir,
+            data_dir,
+            storage,
+            state,
+            runtime,
+            gateway,
+            router,
+            thread_id,
+            project_id: project.project_id,
+            provider,
+        }
+    }
+
+    async fn http(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {DEVICE_TOKEN}"));
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+        };
+        (status, value)
+    }
+
+    async fn issue_mcp_token(&self, binding: BrowserMcpBinding) -> String {
+        let access = self
+            .gateway
+            .issue_access(&binding)
+            .await
+            .expect("browser access issued");
+        access.token
+    }
+}
+
+async fn mcp(rig: &Rig, token: &str, body: Value) -> Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&bytes).expect("JSON response")
+}
+
+async fn tool_names(rig: &Rig, token: &str) -> Vec<String> {
+    let body = mcp(
+        rig,
+        token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn call_tool(rig: &Rig, token: &str, name: &str, arguments: Value) -> Value {
+    let body = mcp(
+        rig,
+        token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await;
+    assert!(body.get("error").is_none(), "unexpected rpc error: {body}");
+    body["result"].clone()
+}
+
+fn result_text(result: &Value) -> String {
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn wait_until<F, Fut>(mut predicate: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..1000 {
+        if predicate().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+async fn recv_plugins_changed(rx: &mut broadcast::Receiver<EventEnvelope>) -> (u64, String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Ok(envelope)) => {
+                if let ServerEvent::PluginsChanged { revision, reason } = envelope.event {
+                    return (revision, reason);
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => break,
+            Err(_) => continue,
+        }
+    }
+    panic!("expected a PluginsChanged event");
+}
+
+fn main_token_binding(rig: &Rig, turn_id: &str) -> BrowserMcpBinding {
+    BrowserMcpBinding {
+        provider: "alpha".to_owned(),
+        actor: "agent".to_owned(),
+        thread_id: Some(rig.thread_id.clone()),
+        turn_id: Some(turn_id.to_owned()),
+        project_id: Some(rig.project_id.clone()),
+        subagent_id: None,
+        restricted_browser_only: false,
+        session_ids: Vec::new(),
+        collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
+    }
+}
+
+fn declarative_plugin_manifest(id: &str, version: &str, capabilities: Value) -> Value {
+    json!({
+        "schema": "braid-plugin",
+        "id": id,
+        "publisher": "acme",
+        "name": format!("Plugin {id}"),
+        "version": version,
+        "description": "Declarative lifecycle fixture",
+        "execution": "declarative",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "capabilities": capabilities,
+        "contributes": {
+            "panels": [],
+            "settings": [
+                {
+                    "key": "prefix",
+                    "title": "Prompt prefix",
+                    "description": "Prefix added to prompts",
+                    "type": "string",
+                    "default": "hi",
+                    "enum": []
+                }
+            ],
+            "composerMentions": [],
+            "commands": [
+                { "id": format!("{id}.run"), "title": "Run" }
+            ],
+            "mcpServers": [],
+            "roles": []
+        }
+    })
+}
+
+fn write_plugin_package(root: &Path, manifest: &Value) {
+    std::fs::create_dir_all(root).expect("package dir");
+    std::fs::write(
+        root.join("braid-plugin.json"),
+        serde_json::to_string_pretty(manifest).expect("manifest JSON"),
+    )
+    .expect("manifest written");
+    std::fs::write(root.join("README.md"), "# Test plugin\n").expect("readme written");
+}
+
+#[tokio::test]
+async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls() {
+    let rig = Rig::new().await;
+
+    let (status, listed) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let initial_revision = listed["revision"].as_u64().expect("revision");
+    assert!(initial_revision >= 1);
+    assert_eq!(listed["catalog_sources"].as_array().map(Vec::len), Some(1));
+    let plugins = listed["plugins"].as_array().expect("plugins");
+    let collaboration = plugins
+        .iter()
+        .find(|plugin| plugin["qualified_key"] == json!(COLLAB_KEY))
+        .expect("collaboration listed");
+    assert_eq!(collaboration["status"], json!("active"));
+    assert_eq!(collaboration["installed"], json!(true));
+    assert!(plugins.iter().any(
+        |plugin| plugin["qualified_key"] == json!("braid.workspace-notes")
+            && plugin["status"] == json!("available")
+            && plugin["installed"] == json!(false)
+    ));
+    assert!(
+        plugins
+            .iter()
+            .any(|plugin| plugin["qualified_key"] == json!("braid.quick-prompts"))
+    );
+
+    // Valid official package.
+    let valid_report = rig
+        .http(
+            "POST",
+            "/api/plugins/validate",
+            Some(json!({ "path": repo_plugins_dir().join("workspace-notes").to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(valid_report.0, StatusCode::OK, "{}", valid_report.1);
+    assert_eq!(valid_report.1["valid"], json!(true), "{}", valid_report.1);
+    assert!(
+        !valid_report.1["checks"]
+            .as_array()
+            .expect("checks")
+            .is_empty()
+    );
+
+    // Invalid temporary package is still a 200 with itemized failures.
+    let invalid_dir = rig._dir.path().join("invalid-package");
+    std::fs::create_dir_all(&invalid_dir).expect("invalid dir");
+    std::fs::write(
+        invalid_dir.join("braid-plugin.json"),
+        json!({
+            "schema": "braid-plugin",
+            "id": "broken",
+            "publisher": "acme",
+            "name": "Broken",
+            "version": "1.0.0",
+            "execution": "data",
+            "engines": { "braid": ">=0.1.0" },
+            "main": "bin/x.mjs",
+            "capabilities": [],
+            "contributes": {
+                "panels": [], "settings": [], "composerMentions": [],
+                "commands": [], "mcpServers": [], "roles": []
+            }
+        })
+        .to_string(),
+    )
+    .expect("invalid manifest written");
+    let invalid_report = rig
+        .http(
+            "POST",
+            "/api/plugins/validate",
+            Some(json!({ "path": invalid_dir.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(invalid_report.0, StatusCode::OK, "{}", invalid_report.1);
+    assert_eq!(
+        invalid_report.1["valid"],
+        json!(false),
+        "{}",
+        invalid_report.1
+    );
+    let failed_checks = invalid_report.1["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter(|check| check["passed"] == json!(false))
+        .count();
+    assert!(failed_checks > 0, "{}", invalid_report.1);
+
+    // Install workspace-notes from the catalog and exercise settings and panels.
+    let (status, installed) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": { "kind": "catalog", "location": "braid.workspace-notes" },
+                "approve_access_growth": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(
+        installed["plugin"]["status"],
+        json!("active"),
+        "{installed}"
+    );
+
+    let (status, settings) = rig
+        .http("GET", "/api/plugins/braid.workspace-notes/settings", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(
+        settings["values"]["note_title"],
+        json!("Workspace Notes"),
+        "{settings}"
+    );
+    let (status, updated_settings) = rig
+        .http(
+            "PUT",
+            "/api/plugins/braid.workspace-notes/settings",
+            Some(json!({ "values": { "note_title": "My Notes" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated_settings}");
+    assert_eq!(
+        updated_settings["values"]["note_title"],
+        json!("My Notes"),
+        "{updated_settings}"
+    );
+
+    let (status, rendered) = rig
+        .http(
+            "POST",
+            "/api/plugins/braid.workspace-notes/panels/workspace-notes/render",
+            Some(json!({ "thread_id": rig.thread_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["title"], json!("Workspace Notes"), "{rendered}");
+    assert_eq!(
+        rendered["nodes"][0]["id"],
+        json!("workspace-notes-root"),
+        "{rendered}"
+    );
+    let (status, acted) = rig
+        .http(
+            "POST",
+            "/api/plugins/braid.workspace-notes/panels/workspace-notes/action",
+            Some(json!({
+                "action_id": "workspace-notes.refresh",
+                "payload": { "draft": "hello" },
+                "thread_id": rig.thread_id
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{acted}");
+    assert_eq!(acted["ok"], json!(true), "{acted}");
+
+    // Collaboration sidecar panel renders and acts through its running sidecar.
+    let (status, collab_panel) = rig
+        .http(
+            "POST",
+            "/api/plugins/braid.collaboration/panels/collab-overview/render",
+            Some(json!({
+                "thread_id": rig.thread_id,
+                "project_id": rig.project_id
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{collab_panel}");
+    assert_eq!(
+        collab_panel["title"],
+        json!("Collaboration"),
+        "{collab_panel}"
+    );
+    assert!(!collab_panel["nodes"].as_array().expect("nodes").is_empty());
+    let (status, collab_acted) = rig
+        .http(
+            "POST",
+            "/api/plugins/braid.collaboration/panels/collab-overview/action",
+            Some(json!({
+                "action_id": "collaboration.refresh_roles",
+                "thread_id": rig.thread_id
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{collab_acted}");
+    assert_eq!(collab_acted["ok"], json!(true), "{collab_acted}");
+
+    // Audit includes the lifecycle entries recorded so far.
+    let (status, audit) = rig.http("GET", "/api/plugins/audit?limit=50", None).await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let entries = audit["entries"].as_array().expect("entries");
+    assert!(
+        entries.iter().any(
+            |entry| entry["plugin_key"] == json!("braid.workspace-notes")
+                && entry["action"] == json!("install")
+                && entry["outcome"] == json!("ok")
+        ),
+        "{audit}"
+    );
+    assert!(
+        entries.iter().any(
+            |entry| entry["plugin_key"] == json!("braid.workspace-notes")
+                && entry["action"] == json!("settings_update")
+        ),
+        "{audit}"
+    );
+
+    // Access growth requires explicit approval before update, then rollback restores the old version.
+    let growth_source = rig._dir.path().join("growth-source");
+    write_plugin_package(
+        &growth_source,
+        &declarative_plugin_manifest("growth", "1.0.0", json!(["settings:own"])),
+    );
+    let (status, installed_growth) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": {
+                    "kind": "local-path",
+                    "location": growth_source.to_string_lossy()
+                },
+                "approve_access_growth": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed_growth}");
+    let growth_key = "acme.growth";
+    assert_eq!(installed_growth["plugin"]["version"], json!("1.0.0"));
+    assert_eq!(installed_growth["plugin"]["status"], json!("active"));
+
+    write_plugin_package(
+        &growth_source,
+        &declarative_plugin_manifest(
+            "growth",
+            "1.1.0",
+            json!(["settings:own", "notifications:show"]),
+        ),
+    );
+    let (status, blocked) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{growth_key}/update"),
+            Some(json!({ "approve_access_growth": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert!(
+        blocked["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("access_growth"),
+        "{blocked}"
+    );
+    let (status, approved) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{growth_key}/update"),
+            Some(json!({ "approve_access_growth": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["plugin"]["version"], json!("1.1.0"), "{approved}");
+    let (status, rolled) = rig
+        .http("POST", &format!("/api/plugins/{growth_key}/rollback"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rolled}");
+    assert_eq!(rolled["plugin"]["version"], json!("1.0.0"), "{rolled}");
+
+    // Enable and disable toggle hot state.
+    let (status, disabled) = rig
+        .http("POST", "/api/plugins/braid.workspace-notes/disable", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["plugin"]["status"], json!("disabled"));
+    let (status, enabled) = rig
+        .http("POST", "/api/plugins/braid.workspace-notes/enable", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["plugin"]["status"], json!("active"));
+
+    // Uninstall preserves plugin data unless purge_data=true removes it.
+    let growth_data = rig.data_dir.join("plugins-data").join(growth_key);
+    assert!(growth_data.is_dir(), "plugin data dir exists after install");
+    std::fs::write(growth_data.join("storage.json"), "{\"note\":\"keep\"}\n")
+        .expect("storage fixture");
+    let (status, invalid_purge) = rig
+        .http(
+            "DELETE",
+            &format!("/api/plugins/{growth_key}?purge_data=maybe"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_purge}");
+    let (status, uninstalled) = rig
+        .http(
+            "DELETE",
+            &format!("/api/plugins/{growth_key}?purge_data=false"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{uninstalled}");
+    assert!(
+        growth_data.is_dir(),
+        "uninstall without purge must preserve plugin data"
+    );
+
+    let (status, reinstalled) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": {
+                    "kind": "local-path",
+                    "location": growth_source.to_string_lossy()
+                },
+                "approve_access_growth": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reinstalled}");
+    assert!(growth_data.is_dir());
+    let (status, purged) = rig
+        .http(
+            "DELETE",
+            &format!("/api/plugins/{growth_key}?purge_data=true"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{purged}");
+    assert!(
+        !growth_data.exists(),
+        "uninstall with purge_data=true must remove plugin data"
+    );
+
+    // Unknown plugin errors map to 404 while an invalid state maps to 409.
+    let (status, missing) = rig
+        .http("POST", "/api/plugins/missing.plugin/enable", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["code"], json!("not_found"), "{missing}");
+    let (status, invalid_limit) = rig.http("GET", "/api/plugins/audit?limit=bad", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_limit}");
+}
+
+#[tokio::test]
+async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
+    let rig = Rig::new().await;
+    let (status, listed) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let initial_revision = listed["revision"].as_u64().expect("revision");
+
+    let mut events = rig.state.runtime.events();
+    let controller_token = rig
+        .issue_mcp_token(main_token_binding(&rig, "turn-main"))
+        .await;
+    assert!(
+        tool_names(&rig, &controller_token)
+            .await
+            .iter()
+            .any(|name| name == "collab_list_roles"),
+        "active plugin must list collab tools"
+    );
+
+    let (status, disabled) = rig
+        .http("POST", &format!("/api/plugins/{COLLAB_KEY}/disable"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    let disabled_revision = disabled["revision"].as_u64().expect("revision");
+    assert!(disabled_revision > initial_revision);
+    let (revision, reason) = recv_plugins_changed(&mut events).await;
+    assert_eq!(reason, "disable");
+    assert!(revision > initial_revision);
+
+    let rpc = rig
+        .runtime
+        .submit(envelope(
+            "collab-role-list-disabled",
+            Command::CollabRoleList(CollabRoleListParams {
+                project_id: None,
+                thread_id: Some(rig.thread_id.clone()),
+            }),
+        ))
+        .await
+        .expect("rpc answered");
+    assert_eq!(rpc.status, CommandStatus::Rejected, "{rpc:?}");
+    assert!(
+        rpc.error
+            .as_ref()
+            .map(|error| error.message.contains("plugin_disabled"))
+            .unwrap_or(false),
+        "{rpc:?}"
+    );
+
+    let (status, roles_body) = rig
+        .http(
+            "GET",
+            &format!("/api/collab/roles?thread_id={}", rig.thread_id),
+            None,
+        )
+        .await;
+    assert!(!status.is_success(), "{roles_body}");
+    assert!(
+        roles_body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("plugin_disabled"),
+        "{roles_body}"
+    );
+
+    let names = tool_names(&rig, &controller_token).await;
+    assert!(
+        !names.iter().any(|name| name.starts_with("collab_")),
+        "disabled plugin must hide every collab tool: {names:?}"
+    );
+    let denied = call_tool(&rig, &controller_token, "collab_list_roles", json!({})).await;
+    assert_eq!(denied["isError"], json!(true), "{denied}");
+    assert!(result_text(&denied).contains("plugin_disabled"), "{denied}");
+
+    let (status, enabled) = rig
+        .http("POST", &format!("/api/plugins/{COLLAB_KEY}/enable"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let enabled_revision = enabled["revision"].as_u64().expect("revision");
+    assert!(enabled_revision > disabled_revision);
+    let (revision, reason) = recv_plugins_changed(&mut events).await;
+    assert_eq!(reason, "enable");
+    assert!(revision >= enabled_revision);
+
+    let rpc = rig
+        .runtime
+        .submit(envelope(
+            "collab-role-list-enabled",
+            Command::CollabRoleList(CollabRoleListParams {
+                project_id: None,
+                thread_id: Some(rig.thread_id.clone()),
+            }),
+        ))
+        .await
+        .expect("rpc answered");
+    assert_eq!(rpc.status, CommandStatus::Accepted, "{rpc:?}");
+
+    let (status, roles_body) = rig
+        .http(
+            "GET",
+            &format!("/api/collab/roles?thread_id={}", rig.thread_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{roles_body}");
+    assert!(
+        roles_body["roles"]
+            .as_array()
+            .is_some_and(|roles| !roles.is_empty())
+    );
+
+    let names = tool_names(&rig, &controller_token).await;
+    assert!(
+        names.iter().any(|name| name == "collab_list_roles"),
+        "re-enabled plugin must restore collab tool listing: {names:?}"
+    );
+    let listed = call_tool(&rig, &controller_token, "collab_list_roles", json!({})).await;
+    assert_eq!(listed["isError"], json!(false), "{listed}");
+
+    rig.runtime.shutdown().await;
+}
+
+fn orchestrator_target() -> CollabRunSpawnTarget {
+    CollabRunSpawnTarget {
+        role_id: Some("orchestrator".to_owned()),
+        provider: Some("alpha".to_owned()),
+        model: Some("model-a".to_owned()),
+        reasoning_effort: None,
+        permission_policy: Some(CollabPermissionPolicy::ReadOnly),
+        title: Some("Root orchestrator".to_owned()),
+        auto_feedback: None,
+        task_packet: CollabTaskPacket {
+            goal: "coordinate child work".to_owned(),
+            read_scope: vec!["crates/braid-server".to_owned()],
+            write_scope: Vec::new(),
+            anchor_refs: Vec::new(),
+            verify_commands: Vec::new(),
+            expected_verdict: Some("done".to_owned()),
+        },
+    }
+}
+
+fn scout_target(goal: &str) -> CollabRunSpawnTarget {
+    CollabRunSpawnTarget {
+        role_id: Some("scout".to_owned()),
+        provider: Some("alpha".to_owned()),
+        model: Some("model-a".to_owned()),
+        reasoning_effort: None,
+        permission_policy: Some(CollabPermissionPolicy::ReadOnly),
+        title: None,
+        auto_feedback: None,
+        task_packet: CollabTaskPacket {
+            goal: goal.to_owned(),
+            read_scope: Vec::new(),
+            write_scope: Vec::new(),
+            anchor_refs: Vec::new(),
+            verify_commands: Vec::new(),
+            expected_verdict: None,
+        },
+    }
+}
+
+async fn spawn_run(
+    rig: &Rig,
+    command_id: &str,
+    target: CollabRunSpawnTarget,
+) -> braid_protocol::collab::CollabRunSummary {
+    let response = rig
+        .runtime
+        .submit(envelope(
+            command_id,
+            Command::CollabRunSpawn(CollabRunSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: braid_protocol::collab::CollabTriggerSource::LeadMcp,
+                targets: vec![target],
+            }),
+        ))
+        .await
+        .expect("spawn answered");
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let mut result: CollabRunSpawnResult =
+        serde_json::from_value(response.data).expect("spawn result");
+    result.runs.remove(0)
+}
+
+async fn wait_run_running(rig: &Rig, run_id: &str) {
+    let running = wait_until(|| {
+        let storage = rig.storage.clone();
+        let run_id = run_id.to_owned();
+        async move {
+            storage
+                .get_collab_run(&run_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|run| run.status == braid_protocol::collab::CollabRunStatus::Running)
+        }
+    })
+    .await;
+    assert!(running, "collab run {run_id} must become running");
+}
+
+#[tokio::test]
+async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
+    let rig = Rig::new().await;
+    let held = || MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    };
+
+    // Root orchestrator run held active.
+    rig.provider.queue_turn(held());
+    let root = spawn_run(&rig, "spawn-root-orchestrator", orchestrator_target()).await;
+    assert_eq!(root.depth, 0);
+    assert!(root.parent_run_id.is_none());
+    wait_run_running(&rig, &root.run_id).await;
+
+    let orchestrator_token = rig
+        .issue_mcp_token(BrowserMcpBinding {
+            provider: "alpha".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some(format!("turn-{}", root.run_id)),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            collab_leaf: false,
+            collab_run_id: Some(root.run_id.clone()),
+            collab_depth: 0,
+            collab_can_delegate: true,
+            collab_max_child_depth: 1,
+        })
+        .await;
+
+    let names = tool_names(&rig, &orchestrator_token).await;
+    for expected in [
+        "collab_list_roles",
+        "collab_spawn",
+        "collab_wait",
+        "collab_status",
+        "collab_steer",
+        "collab_cancel",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "orchestrator must list {expected}: {names:?}"
+        );
+    }
+    assert!(
+        !names.iter().any(|name| name == "collab_merge_worktree"),
+        "orchestrator must not list collab_merge_worktree: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "background_task_notify"),
+        "orchestrator must not list background_task_notify: {names:?}"
+    );
+
+    let merge = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_merge_worktree",
+        json!({ "run_id": root.run_id }),
+    )
+    .await;
+    assert_eq!(merge["isError"], json!(true), "{merge}");
+    assert!(result_text(&merge).contains("policy_denied"), "{merge}");
+    let notify = call_tool(
+        &rig,
+        &orchestrator_token,
+        "background_task_notify",
+        json!({}),
+    )
+    .await;
+    assert_eq!(notify["isError"], json!(true), "{notify}");
+    assert!(result_text(&notify).contains("policy_denied"), "{notify}");
+
+    // Delegated direct child.
+    rig.provider.queue_turn(held());
+    let spawned = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_spawn",
+        json!({
+            "targets": [{
+                "role_id": "scout",
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "child work"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let child = &spawned["structuredContent"]["runs"][0];
+    assert_eq!(
+        child["parent_run_id"],
+        json!(root.run_id),
+        "child must point at the orchestrator run: {spawned}"
+    );
+    assert_eq!(child["depth"], json!(1), "{spawned}");
+    let child_id = child["run_id"].as_str().expect("child id").to_owned();
+    wait_run_running(&rig, &child_id).await;
+
+    // An outside lead root run is invisible to the orchestrator subtree.
+    rig.provider.queue_turn(held());
+    let outside = spawn_run(&rig, "spawn-outside-root", scout_target("outside")).await;
+    assert!(outside.parent_run_id.is_none());
+    wait_run_running(&rig, &outside.run_id).await;
+
+    let outside_status = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_status",
+        json!({ "run_ids": [outside.run_id.clone()] }),
+    )
+    .await;
+    assert_eq!(outside_status["isError"], json!(true), "{outside_status}");
+    assert!(
+        result_text(&outside_status).contains("not_found"),
+        "{outside_status}"
+    );
+
+    let scoped_status = call_tool(&rig, &orchestrator_token, "collab_status", json!({})).await;
+    assert_eq!(scoped_status["isError"], json!(false), "{scoped_status}");
+    let runs = scoped_status["structuredContent"]["runs"]
+        .as_array()
+        .expect("runs");
+    assert_eq!(
+        runs.len(),
+        1,
+        "only direct children belong to the subtree: {scoped_status}"
+    );
+    assert_eq!(runs[0]["run_id"], json!(child_id));
+
+    let steered = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_steer",
+        json!({ "run_id": child_id, "text": "scoped steer" }),
+    )
+    .await;
+    assert_eq!(steered["isError"], json!(false), "{steered}");
+
+    let cancelled = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_cancel",
+        json!({ "run_id": child_id }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
+
+    let waited = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_wait",
+        json!({ "run_ids": [child_id], "timeout_ms": 10_000 }),
+    )
+    .await;
+    assert_eq!(waited["isError"], json!(false), "{waited}");
+    assert_eq!(
+        waited["structuredContent"]["runs"][0]["status"],
+        json!("cancelled"),
+        "{waited}"
+    );
+
+    let outside_cancel = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_cancel",
+        json!({ "run_id": outside.run_id }),
+    )
+    .await;
+    assert_eq!(outside_cancel["isError"], json!(true), "{outside_cancel}");
+    assert!(
+        result_text(&outside_cancel).contains("not_found"),
+        "{outside_cancel}"
+    );
+    let outside_wait = call_tool(
+        &rig,
+        &orchestrator_token,
+        "collab_wait",
+        json!({ "run_ids": [outside.run_id], "timeout_ms": 500 }),
+    )
+    .await;
+    assert_eq!(outside_wait["isError"], json!(true), "{outside_wait}");
+    assert!(
+        result_text(&outside_wait).contains("not_found"),
+        "{outside_wait}"
+    );
+
+    // A leaf child token has no collab tooling at all.
+    let leaf_token = rig
+        .issue_mcp_token(BrowserMcpBinding {
+            provider: "alpha".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some(format!("turn-{}", child_id)),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            collab_leaf: true,
+            collab_run_id: Some(child_id.clone()),
+            collab_depth: 1,
+            collab_can_delegate: false,
+            collab_max_child_depth: 1,
+        })
+        .await;
+    let record = rig
+        .gateway
+        .verify_token(&leaf_token)
+        .expect("leaf token stored");
+    assert_eq!(record.role, "collab_leaf");
+    let leaf_names = tool_names(&rig, &leaf_token).await;
+    assert!(
+        !leaf_names.iter().any(|name| name.starts_with("collab_")),
+        "leaf token must not list collab tools: {leaf_names:?}"
+    );
+    let leaf_denied = call_tool(&rig, &leaf_token, "collab_list_roles", json!({})).await;
+    assert_eq!(leaf_denied["isError"], json!(true), "{leaf_denied}");
+    assert!(
+        result_text(&leaf_denied).contains("policy_denied"),
+        "{leaf_denied}"
+    );
+
+    rig.provider.release_start();
+    rig.provider.release_cancel();
+    rig.runtime.shutdown().await;
+}

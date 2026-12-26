@@ -3,35 +3,42 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
 use braid_core::ports::{
-    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, ProviderAdapter, ProviderRegistry,
-    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+    COLLAB_PLUGIN_KEY, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PluginRuntimeGate, PortError,
+    ProviderAdapter, ProviderRegistry, WorktreeCheckout, WorktreeFinishOutcome,
+    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
+    WorktreeReopenRequest, WorktreeRequest,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::collab::{
-    CollabIsolationMode, CollabItemKind, CollabPermissionPolicy, CollabRunStatus, CollabRunSummary,
-    CollabTaskPacket, CollabTriggerSource, CollabWorktreeMergeState,
+    CollabIsolationMode, CollabItemKind, CollabPermissionPolicy, CollabRoleScopeKind,
+    CollabRoleUpsertInput, CollabRunStatus, CollabRunSummary, CollabTaskPacket,
+    CollabTriggerSource, CollabWorktreeMergeState,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    InteractionMode, PermissionMode, ServerEvent,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, TurnOrigin,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    CollabPolicyUpdateParams, CollabRunCancelParams, CollabRunFollowupParams,
-    CollabRunHandoffParams, CollabRunHistoryParams, CollabRunHistoryResult, CollabRunRetryParams,
-    CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget, CollabRunSteerParams,
-    Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
+    CollabPolicyUpdateParams, CollabRoleDeleteParams, CollabRoleListParams,
+    CollabRolePreviewPromptParams, CollabRoleResetParams, CollabRoleUpsertParams,
+    CollabRunCancelParams, CollabRunFollowupParams, CollabRunHandoffParams, CollabRunHistoryParams,
+    CollabRunHistoryResult, CollabRunRetryParams, CollabRunSpawnParams, CollabRunSpawnResult,
+    CollabRunSpawnTarget, CollabRunSteerParams, CollabWorktreeDiscardParams,
+    CollabWorktreeMergeParams, Command, CommandEnvelope, CommandStatus, MessageSubmitParams,
+    ThreadCreateParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -186,6 +193,14 @@ struct Rig {
 
 impl Rig {
     async fn new(dir: TempDir, providers: Vec<Arc<MockProvider>>) -> Self {
+        Self::with_config(dir, providers, RuntimeConfig::default()).await
+    }
+
+    async fn with_config(
+        dir: TempDir,
+        providers: Vec<Arc<MockProvider>>,
+        config: RuntimeConfig,
+    ) -> Self {
         let storage = open_storage(dir.path()).await;
         let blobs = BlobStore::new(dir.path().join("blobs"));
         let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(providers.clone()));
@@ -195,15 +210,9 @@ impl Rig {
             }),
             ..RuntimePorts::default()
         };
-        let handle = Runtime::spawn_with_ports(
-            storage.clone(),
-            registry,
-            blobs,
-            RuntimeConfig::default(),
-            ports,
-        )
-        .await
-        .expect("runtime should spawn");
+        let handle = Runtime::spawn_with_ports(storage.clone(), registry, blobs, config, ports)
+            .await
+            .expect("runtime should spawn");
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).expect("project root");
         let project_id = storage
@@ -237,6 +246,20 @@ impl Rig {
             .as_str()
             .expect("thread_id")
             .to_owned();
+        let disable_feedback = handle
+            .submit(envelope(
+                "cmd-policy-default-feedback",
+                Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                    thread_id: thread_id.clone(),
+                    max_concurrency: None,
+                    auto_merge_if_clean: None,
+                    review_rounds_limit: None,
+                    auto_feedback_to_lead: Some(false),
+                }),
+            ))
+            .await
+            .expect("default feedback policy should submit");
+        assert_eq!(disable_feedback.status, CommandStatus::Accepted);
         Self {
             _dir: dir,
             storage,
@@ -256,6 +279,21 @@ impl Rig {
             .expect("command should be answered")
     }
 
+    async fn submit_with_caller(
+        &self,
+        command_id: &str,
+        command: Command,
+        caller_run_id: Option<&str>,
+    ) -> braid_protocol::rpc::CommandResponse {
+        self.handle
+            .submit_with_caller(
+                envelope(command_id, command),
+                caller_run_id.map(str::to_owned),
+            )
+            .await
+            .expect("command should be answered")
+    }
+
     async fn set_max_concurrency(&self, max_concurrency: u32) {
         let response = self
             .submit(
@@ -265,6 +303,7 @@ impl Rig {
                     max_concurrency: Some(max_concurrency),
                     auto_merge_if_clean: None,
                     review_rounds_limit: None,
+                    auto_feedback_to_lead: None,
                 }),
             )
             .await;
@@ -286,6 +325,7 @@ fn target(
         reasoning_effort: None,
         permission_policy: permission,
         title: None,
+        auto_feedback: None,
         task_packet: CollabTaskPacket {
             goal: goal.to_owned(),
             read_scope: vec!["crates/braid-core".to_owned()],
@@ -297,13 +337,17 @@ fn target(
     }
 }
 
-fn spawn_command(thread_id: &str, targets: Vec<CollabRunSpawnTarget>) -> Command {
-    Command::CollabRunSpawn(CollabRunSpawnParams {
+fn spawn_params(thread_id: &str, targets: Vec<CollabRunSpawnTarget>) -> CollabRunSpawnParams {
+    CollabRunSpawnParams {
         thread_id: thread_id.to_owned(),
         parent_turn_id: None,
         trigger_source: CollabTriggerSource::LeadMcp,
         targets,
-    })
+    }
+}
+
+fn spawn_command(thread_id: &str, targets: Vec<CollabRunSpawnTarget>) -> Command {
+    Command::CollabRunSpawn(spawn_params(thread_id, targets))
 }
 
 fn spawn_result(response: &braid_protocol::rpc::CommandResponse) -> CollabRunSpawnResult {
@@ -967,6 +1011,7 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
                 max_concurrency: None,
                 auto_merge_if_clean: None,
                 review_rounds_limit: Some(2),
+                auto_feedback_to_lead: None,
             }),
         )
         .await;
@@ -1103,6 +1148,9 @@ fn seeded_run(
         created_at: 100,
         started_at: None,
         finished_at: None,
+        parent_run_id: None,
+        depth: 0,
+        auto_feedback: false,
     }
 }
 
@@ -1814,5 +1862,1604 @@ async fn thread_delete_rejects_active_collab_runs() {
             }),
         )
         .await;
+    rig.handle.shutdown().await;
+}
+
+struct ToggleCollabGate(Arc<AtomicBool>);
+
+impl PluginRuntimeGate for ToggleCollabGate {
+    fn is_plugin_active(&self, plugin_key: &str) -> bool {
+        plugin_key == COLLAB_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
+    }
+}
+
+async fn enable_auto_feedback(rig: &Rig) {
+    let response = rig
+        .submit(
+            "enable-auto-feedback",
+            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                thread_id: rig.thread_id.clone(),
+                max_concurrency: None,
+                auto_merge_if_clean: None,
+                review_rounds_limit: None,
+                auto_feedback_to_lead: Some(true),
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+}
+
+async fn directed_wake_turns(rig: &Rig) -> Vec<braid_protocol::domain::Turn> {
+    rig.storage
+        .list_turns(&rig.thread_id)
+        .await
+        .expect("turns")
+        .into_iter()
+        .filter(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .collect()
+}
+
+#[tokio::test]
+async fn plugin_gate_disabled_rejects_all_collab_commands_and_enabling_restores_them() {
+    let open = Arc::new(AtomicBool::new(true));
+    let config = RuntimeConfig {
+        plugin_gate: Arc::new(ToggleCollabGate(open.clone())),
+        ..Default::default()
+    };
+    let rig = Rig::with_config(
+        tempfile::tempdir().expect("tempdir"),
+        vec![provider()],
+        config,
+    )
+    .await;
+    open.store(false, Ordering::SeqCst);
+
+    let thread_id = rig.thread_id.clone();
+    let commands: Vec<Command> = vec![
+        Command::CollabRoleList(CollabRoleListParams {
+            project_id: None,
+            thread_id: Some(thread_id.clone()),
+        }),
+        Command::CollabRolePreviewPrompt(CollabRolePreviewPromptParams {
+            thread_id: Some(thread_id.clone()),
+            role_id: "scout".to_owned(),
+            ..Default::default()
+        }),
+        Command::CollabRunHistory(CollabRunHistoryParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+            after_sequence: 0,
+            limit: None,
+        }),
+        Command::CollabRoleUpsert(CollabRoleUpsertParams {
+            input: CollabRoleUpsertInput {
+                scope_kind: CollabRoleScopeKind::Global,
+                role_id: "custom_bot".to_owned(),
+                ..Default::default()
+            },
+        }),
+        Command::CollabRoleReset(CollabRoleResetParams {
+            scope_kind: CollabRoleScopeKind::Global,
+            scope_id: None,
+            role_id: None,
+        }),
+        Command::CollabRoleDelete(CollabRoleDeleteParams {
+            scope_kind: CollabRoleScopeKind::Global,
+            scope_id: None,
+            role_id: "custom_bot".to_owned(),
+        }),
+        Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+            thread_id: thread_id.clone(),
+            max_concurrency: Some(2),
+            auto_merge_if_clean: None,
+            review_rounds_limit: None,
+            auto_feedback_to_lead: None,
+        }),
+        Command::CollabRunSpawn(spawn_params(
+            &thread_id,
+            vec![target(Some("scout"), None, None, None, "blocked")],
+        )),
+        Command::CollabRunSteer(CollabRunSteerParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+            text: "go".to_owned(),
+        }),
+        Command::CollabRunFollowup(CollabRunFollowupParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+            text: "go".to_owned(),
+        }),
+        Command::CollabRunCancel(CollabRunCancelParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+        }),
+        Command::CollabRunRetry(CollabRunRetryParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+        }),
+        Command::CollabRunHandoff(CollabRunHandoffParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+            note: None,
+        }),
+        Command::CollabWorktreeMerge(CollabWorktreeMergeParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+        }),
+        Command::CollabWorktreeDiscard(CollabWorktreeDiscardParams {
+            thread_id: thread_id.clone(),
+            run_id: "missing".to_owned(),
+        }),
+    ];
+    for (index, command) in commands.into_iter().enumerate() {
+        let response = rig.submit(&format!("blocked-{index}"), command).await;
+        assert_eq!(response.status, CommandStatus::Rejected, "command {index}");
+        let error = response.error.expect("rejection error");
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(
+            error
+                .message
+                .contains("plugin_disabled: Collaboration plugin is disabled or not installed"),
+            "explicit plugin_disabled message expected: {}",
+            error.message
+        );
+    }
+    let runs = rig
+        .storage
+        .list_collab_runs(&rig.thread_id)
+        .await
+        .expect("runs");
+    assert!(runs.is_empty(), "disabled gate must not touch collab state");
+
+    open.store(true, Ordering::SeqCst);
+    let response = rig
+        .submit(
+            "allowed-role-list",
+            Command::CollabRoleList(CollabRoleListParams {
+                project_id: None,
+                thread_id: Some(rig.thread_id.clone()),
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let list: braid_protocol::rpc::CollabRoleListResult =
+        serde_json::from_value(response.data).expect("role list");
+    assert_eq!(list.roles.len(), 4);
+    let policy = rig
+        .submit(
+            "allowed-policy",
+            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                thread_id: rig.thread_id.clone(),
+                max_concurrency: Some(2),
+                auto_merge_if_clean: None,
+                review_rounds_limit: None,
+                auto_feedback_to_lead: None,
+            }),
+        )
+        .await;
+    assert_eq!(policy.status, CommandStatus::Accepted);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn plugins_changed_event_rides_the_summary_channel() {
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![provider()]).await;
+    let mut raw = rig.handle.events();
+    let mut global = rig
+        .handle
+        .bus()
+        .open_global_subscription(&rig.storage)
+        .await
+        .expect("global subscription");
+    rig.handle.publish_plugins_changed(7, "installed");
+
+    let mut found_summary = None;
+    for _ in 0..100 {
+        if let Ok(Ok(envelope)) =
+            tokio::time::timeout(Duration::from_millis(20), global.rx.recv()).await
+            && matches!(envelope.event, ServerEvent::PluginsChanged { .. })
+        {
+            found_summary = Some(envelope);
+            break;
+        }
+    }
+    let envelope = found_summary.expect("PluginsChanged on summary channel");
+    assert_eq!(envelope.stream_id, "host:plugins");
+    assert_eq!(envelope.seq, 0);
+    match envelope.event {
+        ServerEvent::PluginsChanged { revision, reason } => {
+            assert_eq!(revision, 7);
+            assert_eq!(reason, "installed");
+        }
+        other => panic!("expected PluginsChanged, got {other:?}"),
+    }
+
+    let mut found_raw = false;
+    for _ in 0..100 {
+        if let Ok(Ok(envelope)) = tokio::time::timeout(Duration::from_millis(20), raw.recv()).await
+            && matches!(envelope.event, ServerEvent::PluginsChanged { .. })
+        {
+            found_raw = true;
+            break;
+        }
+    }
+    assert!(found_raw, "raw subscribers also receive PluginsChanged");
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    let mut events = rig.handle.events();
+    alpha.queue_turn(MockTurnScript::default());
+    alpha.queue_turn(gated_script());
+
+    let response = rig
+        .submit(
+            "spawn-feedback-idle",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "map the codebase",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    assert!(run.auto_feedback);
+    assert_eq!(run.depth, 0);
+    assert!(run.parent_run_id.is_none());
+
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("run completes");
+    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].result_summary.as_deref(), Some("ok"));
+
+    let stored = rig
+        .storage
+        .get_collab_run(&run.run_id)
+        .await
+        .expect("lookup")
+        .expect("run");
+    assert!(stored.summarized_to_lead);
+
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    let wake_turn = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("directed wake turn");
+    assert_eq!(
+        rig.storage
+            .turn_wake_key(&wake_turn.turn_id)
+            .await
+            .expect("wake key"),
+        Some(format!("collab-feedback:{}", run.run_id))
+    );
+    assert_eq!(wake_turn.provider, "alpha");
+    assert_eq!(wake_turn.model, "model-a");
+    assert!(wake_turn.user_message.text.contains("[Collab feedback:"));
+    assert!(wake_turn.user_message.text.contains("Role: scout"));
+    assert!(wake_turn.user_message.text.contains("Provider: alpha / m"));
+    assert!(wake_turn.user_message.text.contains("Status: completed"));
+    assert!(wake_turn.user_message.text.contains("Verdict: done"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Goal: map the codebase")
+    );
+    assert!(wake_turn.user_message.text.contains("> ok"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Review this collaborative result and continue processing the parent thread")
+    );
+
+    let run_updated = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::CollabRunUpdated { run } if run.run_id == finished[0].run_id && run.summarized_to_lead)
+    })
+    .await;
+    assert!(matches!(run_updated, ServerEvent::CollabRunUpdated { .. }));
+    let turn_started = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::TurnStarted { turn } if turn.origin == Some(TurnOrigin::DirectedWake))
+    })
+    .await;
+    match turn_started {
+        ServerEvent::TurnStarted { turn } => {
+            assert_eq!(turn.turn_id, wake_turn.turn_id);
+            assert!(turn.user_message.text.contains("[Collab feedback:"));
+        }
+        other => panic!("expected TurnStarted, got {other:?}"),
+    }
+    let _thread_updated = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::ThreadUpdated { thread } if thread.thread_id == rig.thread_id)
+    })
+    .await;
+
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_parent_queues_auto_feedback_wake_at_tail_without_preempting() {
+    let alpha = provider();
+    let beta = named_provider("beta");
+    let rig = Rig::new(
+        tempfile::tempdir().expect("tempdir"),
+        vec![alpha.clone(), beta.clone()],
+    )
+    .await;
+    enable_auto_feedback(&rig).await;
+    alpha.queue_turn(gated_script());
+    let submitted = rig
+        .submit(
+            "busy-parent-turn",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "lead work in progress".to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    let wait_active = wait_until(|| async {
+        rig.storage
+            .list_turns(&rig.thread_id)
+            .await
+            .map(|turns| {
+                turns.iter().any(|turn| {
+                    matches!(
+                        turn.status,
+                        TurnStatus::Preparing | TurnStatus::Running | TurnStatus::WaitingApproval
+                    )
+                })
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(wait_active, "parent turn should become active");
+    let mut events = rig.handle.events();
+
+    let response = rig
+        .submit(
+            "spawn-busy-feedback",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("beta"),
+                    Some("b"),
+                    None,
+                    "busy goal",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("child completes");
+    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    let active_turn = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::User))
+        .expect("parent user turn");
+    assert!(matches!(
+        active_turn.status,
+        TurnStatus::Preparing | TurnStatus::Running
+    ));
+    let wake_turn = turns
+        .iter()
+        .find(|turn| turn.origin == Some(TurnOrigin::DirectedWake))
+        .expect("queued wake turn");
+    assert_eq!(wake_turn.status, TurnStatus::Queued);
+    assert_eq!(wake_turn.queue_position, Some(1));
+    assert_eq!(wake_turn.provider, "alpha");
+    assert_eq!(
+        rig.storage
+            .turn_wake_key(&wake_turn.turn_id)
+            .await
+            .expect("wake key"),
+        Some(format!("collab-feedback:{}", run.run_id))
+    );
+    assert!(wake_turn.user_message.text.contains("Goal: busy goal"));
+    assert_eq!(beta.start_calls(), 1, "child provider started once");
+    assert_eq!(
+        alpha.start_calls(),
+        1,
+        "queued wake must not start while the parent turn is active"
+    );
+
+    let _queued = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::TurnQueued { turn } if turn.origin == Some(TurnOrigin::DirectedWake))
+    })
+    .await;
+    let _thread_updated = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::ThreadUpdated { thread } if thread.thread_id == rig.thread_id)
+    })
+    .await;
+    let _queue_changed = recv_matching_event(&mut events, |event| {
+        matches!(event, ServerEvent::QueueChanged { thread_id, .. } if *thread_id == rig.thread_id)
+    })
+    .await;
+
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_and_repeated_terminal_do_not_duplicate_auto_feedback_wake() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    let response = rig
+        .submit(
+            "spawn-idempotent-feedback",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "idempotent goal",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    rig.handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("first completion");
+    let wait_wake = wait_until(|| async { !directed_wake_turns(&rig).await.is_empty() }).await;
+    assert!(wait_wake);
+    let wakes_before = directed_wake_turns(&rig).await;
+    assert_eq!(wakes_before.len(), 1);
+    let turns_before = rig
+        .storage
+        .list_turns(&rig.thread_id)
+        .await
+        .expect("turns")
+        .len();
+
+    let retry = rig
+        .submit(
+            "retry-feedback-run",
+            Command::CollabRunRetry(CollabRunRetryParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: run.run_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-b".to_owned()),
+                reasoning_effort: None,
+            }),
+        )
+        .await;
+    assert_eq!(retry.status, CommandStatus::Accepted);
+    let retried = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("retry completion");
+    assert_eq!(retried[0].status, CollabRunStatus::Completed);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let wakes_after = directed_wake_turns(&rig).await;
+    assert_eq!(wakes_after.len(), 1);
+    assert_eq!(
+        wakes_after[0].turn_id, wakes_before[0].turn_id,
+        "retry must not create a duplicate wake turn"
+    );
+    let turns_after = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    assert_eq!(turns_after.len(), turns_before);
+    let stored = rig
+        .storage
+        .get_collab_run(&run.run_id)
+        .await
+        .expect("lookup")
+        .expect("run");
+    assert!(stored.summarized_to_lead);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    // Policy auto_feedback_to_lead defaults to false in this rig.
+    let response = rig
+        .submit(
+            "spawn-no-feedback-policy",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "policy off",
+                )],
+            ),
+        )
+        .await;
+    let run = spawn_result(&response).runs.remove(0);
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("run completes");
+    assert!(!finished[0].summarized_to_lead);
+    assert!(directed_wake_turns(&rig).await.is_empty());
+    let handoff = rig
+        .submit(
+            "manual-handoff-policy-off",
+            Command::CollabRunHandoff(CollabRunHandoffParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: run.run_id.clone(),
+                note: Some("manual review".to_owned()),
+            }),
+        )
+        .await;
+    assert_eq!(handoff.status, CommandStatus::Accepted);
+    assert_eq!(handoff.data["summarized_to_lead"], json!(true));
+
+    enable_auto_feedback(&rig).await;
+    let mut target_off = target(Some("scout"), Some("alpha"), Some("m"), None, "target off");
+    target_off.auto_feedback = Some(false);
+    let response = rig
+        .submit(
+            "spawn-no-feedback-target",
+            spawn_command(&rig.thread_id, vec![target_off]),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    assert!(!run.auto_feedback);
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("target-off run completes");
+    assert!(!finished[0].summarized_to_lead);
+    assert!(directed_wake_turns(&rig).await.is_empty());
+    let handoff = rig
+        .submit(
+            "manual-handoff-target-off",
+            Command::CollabRunHandoff(CollabRunHandoffParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: run.run_id.clone(),
+                note: None,
+            }),
+        )
+        .await;
+    assert_eq!(handoff.status, CommandStatus::Accepted);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_root_run_triggers_auto_feedback_with_error_details() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    alpha.queue_turn(MockTurnScript {
+        fail: Some(("child_boom".to_owned(), "child exploded".to_owned())),
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-failed-feedback",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "fail goal",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("failed run terminal");
+    assert_eq!(finished[0].status, CollabRunStatus::Failed);
+    assert_eq!(finished[0].error_code.as_deref(), Some("child_boom"));
+    let wake_turn = directed_wake_turns(&rig)
+        .await
+        .into_iter()
+        .next()
+        .expect("failed run feedback wake");
+    assert!(wake_turn.user_message.text.contains("Status: failed"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Error code: child_boom")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Error message: child exploded")
+    );
+    assert!(wake_turn.user_message.text.contains("Goal: fail goal"));
+    let stored = rig
+        .storage
+        .get_collab_run(&run.run_id)
+        .await
+        .expect("lookup")
+        .expect("run");
+    assert!(stored.summarized_to_lead);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(gated_script());
+    alpha.queue_turn(gated_script());
+
+    let response = rig
+        .submit(
+            "spawn-orchestrator",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("orchestrator"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "coordinate",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let root = spawn_result(&response).runs.remove(0);
+    assert_eq!(root.depth, 0);
+    assert!(root.parent_run_id.is_none());
+    assert!(root.auto_feedback);
+
+    let mut child_target = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        None,
+        "implement a unit",
+    );
+    child_target.auto_feedback = Some(true);
+    let child_response = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(&rig.thread_id, vec![child_target]),
+            Some(root.run_id.clone()),
+        )
+        .await
+        .expect("delegated spawn answered");
+    assert_eq!(
+        child_response.status,
+        CommandStatus::Accepted,
+        "{child_response:?}"
+    );
+    let child = spawn_result(&child_response).runs.remove(0);
+    assert_eq!(child.parent_run_id.as_deref(), Some(root.run_id.as_str()));
+    assert_eq!(child.depth, 1);
+    assert!(!child.auto_feedback, "child runs never auto-feedback");
+    assert_eq!(
+        child.permission_policy,
+        CollabPermissionPolicy::ReadOnly,
+        "read-only orchestrator clamps an implementer child to read-only"
+    );
+    assert_eq!(child.isolation_mode, CollabIsolationMode::SharedRead);
+
+    let wait_contexts = wait_until(|| async { alpha.contexts().len() >= 2 }).await;
+    assert!(
+        wait_contexts,
+        "both orchestrator and child contexts recorded"
+    );
+    let contexts = alpha.contexts();
+    let root_context = contexts
+        .iter()
+        .find(|context| context.turn_id == root.run_id)
+        .expect("root context");
+    assert!(!root_context.collab_leaf);
+    assert_eq!(
+        root_context.collab_run_id.as_deref(),
+        Some(root.run_id.as_str())
+    );
+    assert_eq!(root_context.collab_depth, 0);
+    assert!(root_context.collab_can_delegate);
+    assert_eq!(root_context.collab_max_child_depth, 1);
+    assert!(
+        !root_context
+            .env
+            .contains(&("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned())),
+        "orchestrator root keeps delegation enabled"
+    );
+    assert!(
+        !root_context
+            .env
+            .iter()
+            .any(|(key, _)| key == "BRAID_HOST_URL" || key == "BRAID_TOKEN"),
+        "collab runs never receive host admin tokens"
+    );
+    let child_context = contexts
+        .iter()
+        .find(|context| context.turn_id == child.run_id)
+        .expect("child context");
+    assert!(child_context.collab_leaf);
+    assert_eq!(
+        child_context.collab_run_id.as_deref(),
+        Some(child.run_id.as_str())
+    );
+    assert_eq!(child_context.collab_depth, 1);
+    assert!(!child_context.collab_can_delegate);
+    assert!(
+        child_context
+            .env
+            .contains(&("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned())),
+        "leaf child receives BRAID_COLLAB_LEAF=1"
+    );
+
+    let scoped = rig
+        .handle
+        .list_collab_runs_scoped(&rig.thread_id, Some(&root.run_id))
+        .await
+        .expect("scoped list");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].run_id, child.run_id);
+    assert!(
+        rig.handle
+            .get_collab_run_scoped(&rig.thread_id, &root.run_id, Some(&root.run_id))
+            .await
+            .expect("scoped root lookup")
+            .is_none()
+    );
+    let scoped_child = rig
+        .handle
+        .get_collab_run_scoped(&rig.thread_id, &child.run_id, Some(&root.run_id))
+        .await
+        .expect("scoped child lookup")
+        .expect("child in scope");
+    assert_eq!(scoped_child.run_id, child.run_id);
+    assert!(
+        rig.handle
+            .list_collab_runs_scoped(&rig.thread_id, Some("outside-run"))
+            .await
+            .expect("outside scoped list")
+            .is_empty()
+    );
+
+    let nested = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "too deep",
+                )],
+            ),
+            Some(child.run_id.clone()),
+        )
+        .await
+        .expect("nested spawn answered");
+    assert_eq!(nested.status, CommandStatus::Rejected);
+    let error = nested.error.expect("nested rejection");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error.message.contains("cannot delegate"),
+        "leaf parent rejection message: {}",
+        error.message
+    );
+
+    let sibling_response = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "sibling",
+                )],
+            ),
+            Some(root.run_id.clone()),
+        )
+        .await
+        .expect("sibling spawn answered");
+    assert_eq!(sibling_response.status, CommandStatus::Accepted);
+    let sibling = spawn_result(&sibling_response).runs.remove(0);
+    let waited = rig
+        .handle
+        .wait_collab_runs_scoped(
+            &rig.thread_id,
+            std::slice::from_ref(&sibling.run_id),
+            Some(&root.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("scoped wait");
+    assert_eq!(waited[0].run_id, sibling.run_id);
+    assert!(
+        rig.handle
+            .wait_collab_runs_scoped(
+                &rig.thread_id,
+                std::slice::from_ref(&sibling.run_id),
+                Some(&child.run_id),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err(),
+        "another caller cannot wait on a run outside its subtree"
+    );
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_delegation() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(gated_script());
+    alpha.queue_turn(gated_script());
+
+    let response = rig
+        .submit(
+            "spawn-orchestrator-depth",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("orchestrator"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "root",
+                )],
+            ),
+        )
+        .await;
+    let root = spawn_result(&response).runs.remove(0);
+    let child_response = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("orchestrator"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "child",
+                )],
+            ),
+            Some(root.run_id.clone()),
+        )
+        .await
+        .expect("child orchestrator spawn");
+    assert_eq!(child_response.status, CommandStatus::Accepted);
+    let child = spawn_result(&child_response).runs.remove(0);
+    assert_eq!(child.depth, 1);
+
+    let too_deep = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "grandchild",
+                )],
+            ),
+            Some(child.run_id.clone()),
+        )
+        .await
+        .expect("depth-limit spawn answered");
+    assert_eq!(too_deep.status, CommandStatus::Rejected);
+    let error = too_deep.error.expect("depth error");
+    assert!(
+        error.message.contains("max child depth"),
+        "depth rejection message: {}",
+        error.message
+    );
+
+    let cancel = rig
+        .submit(
+            "cancel-depth-parent",
+            Command::CollabRunCancel(CollabRunCancelParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: child.run_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    let inactive = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "inactive",
+                )],
+            ),
+            Some(child.run_id.clone()),
+        )
+        .await
+        .expect("inactive parent spawn answered");
+    assert_eq!(inactive.status, CommandStatus::Rejected);
+    assert!(
+        inactive
+            .error
+            .expect("inactive error")
+            .message
+            .contains("not active")
+    );
+
+    let current_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread")
+        .expect("thread exists");
+    let other_thread_response = rig
+        .submit(
+            "create-other-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: current_thread.project_id.clone(),
+                title: "Other Thread".to_owned(),
+                provider: "alpha".to_owned(),
+                model: "model-a".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        )
+        .await;
+    assert_eq!(other_thread_response.status, CommandStatus::Accepted);
+    let other_thread_id = other_thread_response.data["thread_id"]
+        .as_str()
+        .expect("other thread id")
+        .to_owned();
+    let foreign = seeded_run(
+        "foreign-parent-run",
+        &other_thread_id,
+        &current_thread.workspace_id,
+        CollabRunStatus::Running,
+    );
+    rig.storage
+        .insert_collab_run(&foreign)
+        .await
+        .expect("foreign run inserted");
+    let cross_thread = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "cross",
+                )],
+            ),
+            Some(foreign.run_id.clone()),
+        )
+        .await
+        .expect("cross-thread spawn answered");
+    assert_eq!(cross_thread.status, CommandStatus::Rejected);
+    assert!(
+        cross_thread
+            .error
+            .expect("cross-thread error")
+            .message
+            .contains("belongs to another thread")
+    );
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_delegating_parent_rejects_caller_spawn() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(gated_script());
+    let response = rig
+        .submit(
+            "spawn-scout-parent",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "scout root",
+                )],
+            ),
+        )
+        .await;
+    let root = spawn_result(&response).runs.remove(0);
+    let rejection = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "nested",
+                )],
+            ),
+            Some(root.run_id.clone()),
+        )
+        .await
+        .expect("non-delegating spawn answered");
+    assert_eq!(rejection.status, CommandStatus::Rejected);
+    let error = rejection.error.expect("rejection error");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(error.message.contains("cannot delegate"));
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(gated_script());
+    alpha.queue_turn(gated_script());
+
+    let caller_response = rig
+        .submit(
+            "spawn-scope-caller",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("orchestrator"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "caller",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(caller_response.status, CommandStatus::Accepted);
+    let caller = spawn_result(&caller_response).runs.remove(0);
+
+    let outside_response = rig
+        .submit(
+            "spawn-scope-outside",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "outside",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(outside_response.status, CommandStatus::Accepted);
+    let outside = spawn_result(&outside_response).runs.remove(0);
+    assert!(outside.parent_run_id.is_none());
+
+    let isolated_response = rig
+        .submit(
+            "spawn-scope-isolated",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    None,
+                    Some("alpha"),
+                    Some("m"),
+                    Some(CollabPermissionPolicy::IsolatedWrite),
+                    "isolated outside",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(isolated_response.status, CommandStatus::Accepted);
+    let isolated = spawn_result(&isolated_response).runs.remove(0);
+    let finished = rig
+        .handle
+        .wait_collab_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&isolated.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("isolated run completes");
+    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(
+        finished[0].isolation_mode,
+        CollabIsolationMode::IsolatedWorktree
+    );
+    assert_eq!(
+        finished[0].worktree_merge_state,
+        CollabWorktreeMergeState::Pending
+    );
+    let caller_id = Some(caller.run_id.as_str());
+
+    let history = rig
+        .submit_with_caller(
+            "scope-history-outside",
+            Command::CollabRunHistory(CollabRunHistoryParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+                after_sequence: 0,
+                limit: None,
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(history.status, CommandStatus::Rejected);
+    assert_eq!(
+        history.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+    assert!(
+        history
+            .error
+            .expect("history error")
+            .message
+            .contains("not found")
+    );
+
+    let steer = rig
+        .submit_with_caller(
+            "scope-steer-outside",
+            Command::CollabRunSteer(CollabRunSteerParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+                text: "hijack".to_owned(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Rejected);
+    assert_eq!(
+        steer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let followup = rig
+        .submit_with_caller(
+            "scope-followup-outside",
+            Command::CollabRunFollowup(CollabRunFollowupParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+                text: "hijack".to_owned(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(followup.status, CommandStatus::Rejected);
+    assert_eq!(
+        followup.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let cancel = rig
+        .submit_with_caller(
+            "scope-cancel-outside",
+            Command::CollabRunCancel(CollabRunCancelParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Rejected);
+    assert_eq!(
+        cancel.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let retry = rig
+        .submit_with_caller(
+            "scope-retry-outside",
+            Command::CollabRunRetry(CollabRunRetryParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-hijack".to_owned()),
+                reasoning_effort: None,
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(retry.status, CommandStatus::Rejected);
+    assert_eq!(
+        retry.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let handoff = rig
+        .submit_with_caller(
+            "scope-handoff-outside",
+            Command::CollabRunHandoff(CollabRunHandoffParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: outside.run_id.clone(),
+                note: Some("hijack".to_owned()),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(handoff.status, CommandStatus::Rejected);
+    assert_eq!(
+        handoff.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let merge = rig
+        .submit_with_caller(
+            "scope-merge-outside",
+            Command::CollabWorktreeMerge(CollabWorktreeMergeParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: isolated.run_id.clone(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(merge.status, CommandStatus::Rejected);
+    assert_eq!(
+        merge.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    let discard = rig
+        .submit_with_caller(
+            "scope-discard-outside",
+            Command::CollabWorktreeDiscard(CollabWorktreeDiscardParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: isolated.run_id.clone(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(discard.status, CommandStatus::Rejected);
+    assert_eq!(
+        discard.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    // Every rejected command left the outside target state untouched.
+    let outside_after = rig
+        .storage
+        .get_collab_run(&outside.run_id)
+        .await
+        .expect("outside lookup")
+        .expect("outside run");
+    assert_eq!(outside_after.status, outside.status);
+    assert_eq!(outside_after.provider, outside.provider);
+    assert_eq!(outside_after.model, outside.model);
+    assert_eq!(outside_after.item_count, 0);
+    assert_eq!(outside_after.last_sequence, 0);
+    assert!(!outside_after.summarized_to_lead);
+    let items = rig
+        .storage
+        .list_collab_items(&outside.run_id, 0, 20)
+        .await
+        .expect("outside items")
+        .0;
+    assert!(items.is_empty(), "rejected steer/followup added no items");
+    let isolated_after = rig
+        .storage
+        .get_collab_run(&isolated.run_id)
+        .await
+        .expect("isolated lookup")
+        .expect("isolated run");
+    assert_eq!(
+        isolated_after.worktree_merge_state,
+        CollabWorktreeMergeState::Pending
+    );
+    let workspace = rig
+        .storage
+        .get_workspace(&isolated_after.workspace_id)
+        .await
+        .expect("workspace lookup")
+        .expect("isolated workspace");
+    assert_eq!(
+        workspace.status,
+        braid_protocol::domain::WorkspaceStatus::Active
+    );
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    assert!(
+        turns.is_empty(),
+        "rejected handoff must not start a parent turn"
+    );
+
+    alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_caller_can_operate_on_direct_child_subtree() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(gated_script());
+    alpha.queue_turn(gated_script());
+
+    let caller_response = rig
+        .submit(
+            "spawn-allowed-caller",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("orchestrator"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "caller",
+                )],
+            ),
+        )
+        .await;
+    let caller = spawn_result(&caller_response).runs.remove(0);
+    let child_response = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "direct active",
+                )],
+            ),
+            Some(caller.run_id.clone()),
+        )
+        .await
+        .expect("direct child spawn");
+    assert_eq!(child_response.status, CommandStatus::Accepted);
+    let child = spawn_result(&child_response).runs.remove(0);
+    assert_eq!(child.parent_run_id.as_deref(), Some(caller.run_id.as_str()));
+    let caller_id = Some(caller.run_id.as_str());
+
+    let history = rig
+        .submit_with_caller(
+            "scope-history-child",
+            Command::CollabRunHistory(CollabRunHistoryParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: child.run_id.clone(),
+                after_sequence: 0,
+                limit: None,
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(history.status, CommandStatus::Accepted);
+
+    let steer = rig
+        .submit_with_caller(
+            "scope-steer-child",
+            Command::CollabRunSteer(CollabRunSteerParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: child.run_id.clone(),
+                text: "scoped steer".to_owned(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(steer.status, CommandStatus::Accepted);
+    let items = rig
+        .storage
+        .list_collab_items(&child.run_id, 0, 20)
+        .await
+        .expect("child items")
+        .0;
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == CollabItemKind::UserSteer && item.text == "scoped steer")
+    );
+
+    let cancel = rig
+        .submit_with_caller(
+            "scope-cancel-child",
+            Command::CollabRunCancel(CollabRunCancelParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: child.run_id.clone(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(cancel.status, CommandStatus::Accepted);
+    let cancelled = rig
+        .storage
+        .get_collab_run(&child.run_id)
+        .await
+        .expect("lookup")
+        .expect("child");
+    assert_eq!(cancelled.status, CollabRunStatus::Cancelled);
+
+    let terminal_response = rig
+        .handle
+        .spawn_collab_runs_for_caller(
+            spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "direct terminal",
+                )],
+            ),
+            Some(caller.run_id.clone()),
+        )
+        .await
+        .expect("terminal child spawn");
+    assert_eq!(terminal_response.status, CommandStatus::Accepted);
+    let terminal = spawn_result(&terminal_response).runs.remove(0);
+    rig.handle
+        .wait_collab_runs_scoped(
+            &rig.thread_id,
+            std::slice::from_ref(&terminal.run_id),
+            caller_id,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("terminal child completes");
+
+    let retry = rig
+        .submit_with_caller(
+            "scope-retry-child",
+            Command::CollabRunRetry(CollabRunRetryParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: terminal.run_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-retry".to_owned()),
+                reasoning_effort: None,
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(retry.status, CommandStatus::Accepted);
+    let retried = rig
+        .handle
+        .wait_collab_runs_scoped(
+            &rig.thread_id,
+            std::slice::from_ref(&terminal.run_id),
+            caller_id,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("retried child completes");
+    assert_eq!(retried[0].model, "model-retry");
+
+    let followup = rig
+        .submit_with_caller(
+            "scope-followup-child",
+            Command::CollabRunFollowup(CollabRunFollowupParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: terminal.run_id.clone(),
+                text: "scoped followup".to_owned(),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(followup.status, CommandStatus::Accepted);
+    rig.handle
+        .wait_collab_runs_scoped(
+            &rig.thread_id,
+            std::slice::from_ref(&terminal.run_id),
+            caller_id,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("followed-up child completes");
+    let items = rig
+        .storage
+        .list_collab_items(&terminal.run_id, 0, 20)
+        .await
+        .expect("terminal items")
+        .0;
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == CollabItemKind::UserFollowup && item.text == "scoped followup")
+    );
+
+    let handoff = rig
+        .submit_with_caller(
+            "scope-handoff-child",
+            Command::CollabRunHandoff(CollabRunHandoffParams {
+                thread_id: rig.thread_id.clone(),
+                run_id: terminal.run_id.clone(),
+                note: Some("scoped handoff".to_owned()),
+            }),
+            caller_id,
+        )
+        .await;
+    assert_eq!(handoff.status, CommandStatus::Accepted);
+    assert_eq!(handoff.data["summarized_to_lead"], json!(true));
+
+    alpha.release_start();
     rig.handle.shutdown().await;
 }

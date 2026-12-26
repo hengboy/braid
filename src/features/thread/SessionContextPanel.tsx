@@ -115,6 +115,8 @@ export type SessionContextPanelProps = {
   collabRuns?: readonly CollabRunSummary[];
   /** Effective collaboration policy supplying the concurrency slot cap. */
   collabPolicy?: CollabPolicy | null;
+  /** Whether the Collaboration plugin is active; false hides collab surfaces. */
+  collabEnabled?: boolean;
   /** Opens or focuses one collaborative child run trace tab. */
   onOpenCollabRun?: (runId: string, title?: string) => void;
   /** Opens the collaboration roles settings entry. */
@@ -337,6 +339,7 @@ export function SessionContextPanel({
   onOpenSubagent,
   collabRuns = [],
   collabPolicy = null,
+  collabEnabled = true,
   onOpenCollabRun,
   onOpenCollaborationRoles,
   backgroundTasks = [],
@@ -368,7 +371,9 @@ export function SessionContextPanel({
   /** Tasks whose stop was sent and whose status the host has not updated yet. */
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
   const running = subagents.filter((run) => run.status === "running");
-  const collabActiveCount = collabRuns.filter(collabRunActive).length;
+  const collabActiveCount = collabEnabled
+    ? collabRuns.filter(collabRunActive).length
+    : 0;
   const collabMaxConcurrency = collabPolicy?.max_concurrency ?? 4;
   const history = subagents
     .filter((run) => run.status !== "running")
@@ -542,8 +547,8 @@ export function SessionContextPanel({
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
   const showsSubagentsSection =
     subagents.length > 0 ||
-    collabRuns.length > 0 ||
-    Boolean(onOpenCollaborationRoles);
+    (collabEnabled && collabRuns.length > 0) ||
+    (collabEnabled && Boolean(onOpenCollaborationRoles));
   useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
   useEffect(() => {
     if (!customizeOpen) {
@@ -1035,7 +1040,7 @@ export function SessionContextPanel({
               <span className="text-xs font-semibold text-foreground">
                 {t("Subagents")}
               </span>
-              {collabRuns.length > 0 ? (
+              {collabEnabled && collabRuns.length > 0 ? (
                 <Badge
                   tone="neutral"
                   data-testid="session-context-collab-slots"
@@ -1050,7 +1055,7 @@ export function SessionContextPanel({
                   {t("{count} running", { count: running.length })}
                 </span>
               ) : null}
-              {onOpenCollaborationRoles ? (
+              {collabEnabled && onOpenCollaborationRoles ? (
                 <button
                   type="button"
                   data-testid="session-context-roles"
@@ -1061,7 +1066,7 @@ export function SessionContextPanel({
                 </button>
               ) : null}
             </div>
-            {collabRuns.length > 0 ? (
+            {collabEnabled && collabRuns.length > 0 ? (
               <ul
                 aria-label={t("Collaborative runs")}
                 className="flex flex-col"

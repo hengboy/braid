@@ -241,6 +241,11 @@ export type ComposerProps = {
   onLoadCollabRoles?: () => Promise<
     readonly CollabRoleProfile[] | CollabRoleListResult
   >;
+  /**
+   * Explicit switch for collaborative `@agent`/`@role` mentions; false hides
+   * the collaboration section and stops mention targets from spawning runs.
+   */
+  collabMenuEnabled?: boolean;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
   /** Posture a fresh conversation starts from, resolved from the last used one. */
@@ -597,6 +602,7 @@ export function Composer({
   onLoadAgentExtensions,
   collabRoles,
   onLoadCollabRoles,
+  collabMenuEnabled: collabMenuEnabledProp = true,
   hideContextBar = false,
   defaults,
   onDefaultsChange,
@@ -803,9 +809,34 @@ export function Composer({
     Boolean(onLoadAgentExtensions) &&
     capabilities?.supports_agent_extensions === true;
   const collabMenuEnabled =
-    collabRoles !== undefined || onLoadCollabRoles !== undefined;
+    collabMenuEnabledProp !== false &&
+    (collabRoles !== undefined || onLoadCollabRoles !== undefined);
   const effectiveCollabRoles = collabRoles ?? loadedCollabRoles ?? [];
   const extensionMenuAvailable = extensionsSupported || collabMenuEnabled;
+  // The orchestrator role leads the role list so the workflow coordinator is
+  // the first delegation option, followed by the standard specialist roles.
+  const rolePriority = (roleId: string): number => {
+    switch (roleId) {
+      case "orchestrator":
+        return 0;
+      case "scout":
+        return 1;
+      case "implementer":
+        return 2;
+      case "reviewer":
+        return 3;
+      default:
+        return 4;
+    }
+  };
+  const orderedCollabRoles = [...effectiveCollabRoles]
+    .map((role, index) => ({ role, index }))
+    .sort(
+      (left, right) =>
+        rolePriority(left.role.role_id) - rolePriority(right.role.role_id) ||
+        left.index - right.index,
+    )
+    .map((entry) => entry.role);
 
   // Column traversal focuses the first option of the requested column after the
   // state update has rendered that column.
@@ -942,17 +973,20 @@ export function Composer({
       }))
     : [];
   const rolePills: ComposerPill[] = collabMenuEnabled
-    ? effectiveCollabRoles.map((role) => ({
+    ? orderedCollabRoles.map((role) => ({
         kind: "role",
         name: role.role_id,
-        description: `${role.display_name} · ${role.provider}/${role.model}`,
+        description:
+          role.role_id === "orchestrator"
+            ? `${t("Workflow orchestrator")} · ${role.display_name} · ${role.provider}/${role.model}`
+            : `${role.display_name} · ${role.provider}/${role.model}`,
       }))
     : [];
   const visibleAgents = agentPills.filter(matchesPill);
   const visibleRoles = rolePills.filter(matchesPill);
   const visibleOptions: ComposerPill[] = [
-    ...visibleAgents,
     ...visibleRoles,
+    ...visibleAgents,
     ...visibleExtensions,
   ];
   const activeExtensionIndex = Math.min(
@@ -1609,10 +1643,9 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
-    const collabTargets = collabTargetsForMessage(
-      message,
-      effectivePermissionMode,
-    );
+    const collabTargets = collabMenuEnabled
+      ? collabTargetsForMessage(message, effectivePermissionMode)
+      : [];
     let outcome: void | boolean | Promise<void | boolean>;
     try {
       outcome = onSubmit({
@@ -2713,19 +2746,6 @@ export function Composer({
                       : t("No matching skills or commands.")}
                   </p>
                 ) : null}
-                {visibleAgents.length > 0 ? (
-                  <fieldset
-                    aria-label={t("Agents")}
-                    className="m-0 min-w-0 border-0 p-0"
-                  >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Agents")}
-                    </div>
-                    {visibleAgents.map((pill, index) =>
-                      renderExtensionMenuOption(pill, index),
-                    )}
-                  </fieldset>
-                ) : null}
                 {visibleRoles.length > 0 ? (
                   <fieldset
                     aria-label={t("Roles")}
@@ -2735,9 +2755,22 @@ export function Composer({
                       {t("Roles")}
                     </div>
                     {visibleRoles.map((pill, index) =>
+                      renderExtensionMenuOption(pill, index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleAgents.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Agents")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Agents")}
+                    </div>
+                    {visibleAgents.map((pill, index) =>
                       renderExtensionMenuOption(
                         pill,
-                        visibleAgents.length + index,
+                        visibleRoles.length + index,
                       ),
                     )}
                   </fieldset>
@@ -2745,7 +2778,7 @@ export function Composer({
                 {visibleExtensions.map((entry, index) =>
                   renderExtensionMenuOption(
                     entry,
-                    visibleAgents.length + visibleRoles.length + index,
+                    visibleRoles.length + visibleAgents.length + index,
                   ),
                 )}
               </div>

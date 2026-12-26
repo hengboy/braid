@@ -8,6 +8,9 @@ import type {
   FileSearchResponse,
   FsListResponse,
   PaginatedDiffResponse,
+  PluginAuditResponse,
+  PluginListResponse,
+  PluginSettingsResponse,
   Project,
   ProjectBranchesResponse,
   ProjectDefaultsResponse,
@@ -464,6 +467,38 @@ export const projectIssueKeys = {
   ): QueryDescriptor<ProjectIssues> =>
     descriptor([hostId, "project_issue", "list", projectId], async () =>
       requireClient(client).getProjectIssues(projectId),
+    ),
+};
+
+/** Plugin marketplace, settings and audit queries of one host. */
+export const pluginKeys = {
+  all: (hostId: HostId): BraidQueryKey => [hostId, "plugin"],
+  list: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<PluginListResponse> =>
+    descriptor([hostId, "plugin", "list"], async () =>
+      requireClient(client).listPlugins(),
+    ),
+  audit: (
+    hostId: HostId,
+    limit?: number,
+    client?: HttpClient,
+  ): QueryDescriptor<PluginAuditResponse> =>
+    descriptor(
+      scoped(
+        [hostId, "plugin", "audit"],
+        [limit === undefined ? undefined : String(limit)],
+      ),
+      async () => requireClient(client).listPluginAudit(limit),
+    ),
+  settings: (
+    hostId: HostId,
+    key: string,
+    client?: HttpClient,
+  ): QueryDescriptor<PluginSettingsResponse> =>
+    descriptor([hostId, "plugin", "settings", key], async () =>
+      requireClient(client).getPluginSettings(key),
     ),
 };
 

@@ -515,6 +515,7 @@ dependencies = [
  "braid-adapters",
  "braid-core",
  "braid-git",
+ "braid-plugins",
  "braid-protocol",
  "braid-pty",
  "braid-server",
@@ -577,6 +578,7 @@ dependencies = [
  "braid-browser",
  "braid-core",
  "braid-git",
+ "braid-plugins",
  "braid-protocol",
  "braid-pty",
  "braid-server",
@@ -605,6 +607,24 @@ dependencies = [
  "notify",
  "notify-debouncer-mini",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "braid-plugins"
+version = "0.1.0"
+dependencies = [
+ "braid-protocol",
+ "flate2",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -646,6 +666,7 @@ dependencies = [
  "braid-browser",
  "braid-core",
  "braid-git",
+ "braid-plugins",
  "braid-protocol",
  "braid-pty",
  "dirs",

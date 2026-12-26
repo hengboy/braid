@@ -25,7 +25,7 @@ pub(crate) const COLLAB_RUN_COLUMNS: &str = "run_id, parent_thread_id, parent_tu
      permission_policy, isolation_mode, workspace_id, worktree_branch, worktree_merge_state, \
      merge_conflict_json, task_packet_json, status, verdict, result_summary, error_code, \
      error_message, usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-     last_sequence, created_at, started_at, finished_at";
+     last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback";
 
 /// Selected columns of `proj_collab_items`, matching [`collab_item_from_row`].
 const COLLAB_ITEM_COLUMNS: &str = "run_id, sequence, kind, text, tool_name, created_at";
@@ -352,6 +352,27 @@ impl Storage {
         rows.iter().map(collab_run_from_row).collect()
     }
 
+    /// List every direct child collaborative run spawned by one delegating run, oldest first.
+    pub async fn list_collab_child_runs(
+        &self,
+        parent_thread_id: &str,
+        parent_run_id: &str,
+    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+             WHERE parent_thread_id = ? AND parent_run_id = ? \
+             ORDER BY created_at ASC, run_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(parent_thread_id)
+                    .bind(parent_run_id),
+            )
+            .await?;
+        rows.iter().map(collab_run_from_row).collect()
+    }
+
     /// List currently active collaborative child runs of one parent thread, oldest first.
     pub async fn list_active_collab_runs(
         &self,
@@ -577,6 +598,8 @@ pub(crate) fn collab_run_from_row(row: &SqliteRow) -> Result<CollabRunSummary, C
     };
     let review_round = u32::try_from(row.try_get::<i64, _>("review_round")?)
         .map_err(|_| CoreError::Internal("stored review_round must not be negative".to_owned()))?;
+    let depth = u32::try_from(row.try_get::<i64, _>("depth")?)
+        .map_err(|_| CoreError::Internal("stored depth must not be negative".to_owned()))?;
 
     Ok(CollabRunSummary {
         run_id: row.try_get("run_id")?,
@@ -618,6 +641,9 @@ pub(crate) fn collab_run_from_row(row: &SqliteRow) -> Result<CollabRunSummary, C
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
+        parent_run_id: row.try_get("parent_run_id")?,
+        depth,
+        auto_feedback: row.try_get::<i64, _>("auto_feedback")? != 0,
     })
 }
 
@@ -798,8 +824,8 @@ pub(crate) async fn insert_collab_run_on(
           workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
           task_packet_json, status, verdict, result_summary, error_code, error_message, \
           usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-          last_sequence, created_at, started_at, finished_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&run.run_id)
     .bind(&run.parent_thread_id)
@@ -832,6 +858,9 @@ pub(crate) async fn insert_collab_run_on(
     .bind(run.created_at)
     .bind(run.started_at)
     .bind(run.finished_at)
+    .bind(run.parent_run_id.as_deref())
+    .bind(i64::from(run.depth))
+    .bind(i64::from(run.auto_feedback))
     .execute(&mut *connection)
     .await?;
     Ok(())

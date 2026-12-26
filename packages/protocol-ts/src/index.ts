@@ -5,4 +5,5 @@ export * from "./domain";
 export * from "./error";
 export * from "./host";
 export * from "./http";
+export * from "./plugin";
 export * from "./rpc";

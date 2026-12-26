@@ -1,0 +1,39 @@
+{
+  "title": "Collaboration",
+  "nodes": [
+    {
+      "kind": "stack",
+      "id": "collab-fallback-root",
+      "children": [
+        {
+          "kind": "callout",
+          "id": "collab-fallback-note",
+          "tone": "info",
+          "text": "The Collaboration sidecar provides the dynamic panel. This static tree is the fallback when the sidecar cannot render.",
+          "children": []
+        },
+        {
+          "kind": "list",
+          "id": "collab-fallback-roles",
+          "label": "Built-in roles",
+          "children": [
+            {
+              "kind": "card",
+              "id": "collab-fallback-orchestrator",
+              "label": "Orchestrator",
+              "text": "Delegates scoped work across scout, implementer and reviewer roles.",
+              "children": []
+            },
+            {
+              "kind": "card",
+              "id": "collab-fallback-reviewer",
+              "label": "Reviewer",
+              "text": "Independently verifies changes before the lead session processes results.",
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

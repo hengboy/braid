@@ -534,4 +534,7 @@ export const zhHosts: Record<string, string> = {
   "Save proxy settings": "保存代理设置",
   "Loopback addresses stay direct. All other Braid traffic, the browser, provider CLIs and terminals use this proxy.":
     "本机回环地址始终直连；Braid 的其余流量、内置浏览器、模型 CLI 与终端都使用此代理。",
+  "Declarative plugin settings.": "声明式插件设置。",
+  "Plugin settings are unavailable on this host.": "此主机不支持插件设置。",
+  "Plugin panels are unavailable on this host.": "此主机不支持插件面板。",
 };

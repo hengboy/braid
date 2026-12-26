@@ -339,6 +339,20 @@ impl Rig {
             .await
             .expect("thread lookup")
             .expect("thread");
+        let disable_feedback = handle
+            .submit(envelope(
+                "policy-default-feedback",
+                Command::CollabPolicyUpdate(braid_protocol::rpc::CollabPolicyUpdateParams {
+                    thread_id: thread_id.clone(),
+                    max_concurrency: None,
+                    auto_merge_if_clean: None,
+                    review_rounds_limit: None,
+                    auto_feedback_to_lead: Some(false),
+                }),
+            ))
+            .await
+            .expect("default feedback policy should submit");
+        assert_eq!(disable_feedback.status, CommandStatus::Accepted);
         Self {
             _dir: dir,
             storage,
@@ -380,6 +394,7 @@ fn target(permission: CollabPermissionPolicy, goal: &str) -> CollabRunSpawnTarge
         reasoning_effort: None,
         permission_policy: Some(permission),
         title: None,
+        auto_feedback: None,
         task_packet: CollabTaskPacket {
             goal: goal.to_owned(),
             ..Default::default()

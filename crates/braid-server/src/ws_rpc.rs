@@ -1535,6 +1535,7 @@ pub(crate) fn host_descriptor(state: &ServerState) -> HostDescriptor {
             supports_review_notes: true,
             supports_worktree_resources: true,
             supports_cli_control: true,
+            supports_plugins: true,
             supports_browser: browser.supports_browser,
             supports_native_browser_window: browser.supports_native_browser_window,
             supports_browser_screencast: browser.supports_browser_screencast,

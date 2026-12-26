@@ -1,0 +1,39 @@
+{
+  "schema": "braid-plugin",
+  "id": "workspace-notes",
+  "publisher": "braid",
+  "name": "Workspace Notes",
+  "version": "1.0.0",
+  "description": "Sandboxed component-tree workspace notes panel with declarative settings.",
+  "execution": "sandboxed-ui",
+  "engines": {
+    "braid": ">=0.1.0"
+  },
+  "capabilities": ["settings:own", "storage:own"],
+  "contributes": {
+    "panels": [
+      {
+        "id": "workspace-notes",
+        "title": "Workspace Notes",
+        "ui": "components",
+        "entry": "ui/panel.json"
+      }
+    ],
+    "settings": [
+      {
+        "key": "note_title",
+        "title": "Default note title",
+        "description": "Heading shown at the top of the workspace notes panel.",
+        "type": "string",
+        "default": "Workspace Notes"
+      },
+      {
+        "key": "show_timestamps",
+        "title": "Show timestamps",
+        "description": "Display the last updated timestamp next to each note.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+}

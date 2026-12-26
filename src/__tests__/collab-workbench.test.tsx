@@ -81,6 +81,9 @@ function collabRun(
     created_at: 1_700_000_100_000,
     started_at: 1_700_000_110_000,
     finished_at: 1_700_000_200_000,
+    parent_run_id: null,
+    depth: 0,
+    auto_feedback: false,
     ...overrides,
   };
 }
@@ -202,6 +205,8 @@ const scoutRole: CollabRoleProfile = {
   prompt_source: "builtin",
   inherited_from: "builtin",
   updated_at: 1,
+  can_delegate: false,
+  max_child_depth: 0,
 };
 
 describe("collaborative workbench UI", () => {

@@ -154,6 +154,10 @@ async fn cancel_half<A: ProviderAdapter>(adapter: &A, provider: &str, model: &st
         resolved_attachments: vec![],
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
     };
     let (tx, mut rx) = mpsc::channel::<NormalizedAgentEvent>(64);
     let handle = adapter
@@ -309,6 +313,10 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         resolved_attachments: vec![],
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
     };
     assert_eq!(
         ctx.permission_mode,
@@ -458,6 +466,10 @@ async fn claude_live_plan_and_supervised_flags_are_accepted() {
         resolved_attachments: vec![],
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
     };
     assert_eq!(ctx.permission_mode, PermissionMode::Supervised);
     assert_eq!(ctx.interaction_mode, InteractionMode::Plan);

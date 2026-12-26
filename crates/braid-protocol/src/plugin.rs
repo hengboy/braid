@@ -1,0 +1,509 @@
+//! Plugin marketplace wire schema: manifests, catalog, install state, settings and sandboxed UI.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+wire_enum! {
+    /// How a plugin executes its contributions inside a host.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginExecutionProfile {
+        Data => "data",
+        Declarative => "declarative",
+        /// The wire spelling is the single token `sandboxed-ui`, not `sandboxed_ui`.
+        #[serde(rename = "sandboxed-ui")]
+        SandboxedUi => "sandboxed-ui",
+        Sidecar => "sidecar",
+    }
+}
+
+wire_enum! {
+    /// One host capability a plugin may request consent for.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginCapability {
+        #[serde(rename = "thread:read")]
+        ThreadRead => "thread:read",
+        #[serde(rename = "thread:wakeup")]
+        ThreadWakeup => "thread:wakeup",
+        #[serde(rename = "agent:spawn")]
+        AgentSpawn => "agent:spawn",
+        #[serde(rename = "role:orchestrate")]
+        RoleOrchestrate => "role:orchestrate",
+        #[serde(rename = "worktree:manage")]
+        WorktreeManage => "worktree:manage",
+        #[serde(rename = "approval:request")]
+        ApprovalRequest => "approval:request",
+        #[serde(rename = "workspace:read")]
+        WorkspaceRead => "workspace:read",
+        #[serde(rename = "storage:own")]
+        StorageOwn => "storage:own",
+        #[serde(rename = "settings:own")]
+        SettingsOwn => "settings:own",
+        #[serde(rename = "mcp:register")]
+        McpRegister => "mcp:register",
+        #[serde(rename = "notifications:show")]
+        NotificationsShow => "notifications:show",
+    }
+}
+
+wire_enum! {
+    /// How a plugin panel contribution renders its UI tree.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginPanelUiKind {
+        Components => "components",
+        Html => "html",
+    }
+}
+
+wire_enum! {
+    /// Declared type of one plugin setting.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginSettingType {
+        String => "string",
+        Number => "number",
+        Integer => "integer",
+        Boolean => "boolean",
+    }
+}
+
+wire_enum! {
+    /// Lifecycle state of a plugin on a host.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginStatus {
+        Available => "available",
+        Installed => "installed",
+        Active => "active",
+        Disabled => "disabled",
+        Error => "error",
+    }
+}
+
+wire_enum! {
+    /// Where an installable plugin comes from.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginInstallSourceKind {
+        Catalog => "catalog",
+        /// The wire spelling is the single token `local-path`, not `local_path`.
+        #[serde(rename = "local-path")]
+        LocalPath => "local-path",
+        Archive => "archive",
+    }
+}
+
+/// Host engine ranges a plugin manifest declares compatibility with.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginEngines {
+    pub braid: String,
+}
+
+/// One panel a plugin contributes to the host UI.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginPanelContribution {
+    pub id: String,
+    pub title: String,
+    pub ui: PluginPanelUiKind,
+    pub entry: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub icon: Option<String>,
+}
+
+/// One settings field a plugin contributes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSettingContribution {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(rename = "type")]
+    pub setting_type: PluginSettingType,
+    #[serde(rename = "default")]
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub default_value: Option<Value>,
+    #[serde(rename = "enum")]
+    pub enum_values: Vec<String>,
+}
+
+/// One command a plugin contributes to the command palette.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCommandContribution {
+    pub id: String,
+    pub title: String,
+}
+
+/// One MCP server a plugin registers with the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginMcpServerContribution {
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub command: Option<String>,
+    pub args: Vec<String>,
+}
+
+/// One collaborative role a plugin contributes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginRoleContribution {
+    pub role_id: String,
+    pub display_name: String,
+    pub can_delegate: bool,
+    pub max_child_depth: u32,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub system_prompt: Option<String>,
+}
+
+/// Every UI, command, MCP and role surface a plugin contributes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginContributions {
+    pub panels: Vec<PluginPanelContribution>,
+    pub settings: Vec<PluginSettingContribution>,
+    pub composer_mentions: Vec<String>,
+    pub commands: Vec<PluginCommandContribution>,
+    pub mcp_servers: Vec<PluginMcpServerContribution>,
+    pub roles: Vec<PluginRoleContribution>,
+}
+
+/// Authored plugin manifest read from a plugin directory or archive.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginManifest {
+    pub schema: String,
+    pub id: String,
+    pub publisher: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    pub execution: PluginExecutionProfile,
+    pub engines: PluginEngines,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub main: Option<String>,
+    pub capabilities: Vec<PluginCapability>,
+    pub contributes: PluginContributions,
+}
+
+/// Result of one manifest validation check.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginValidationCheck {
+    pub code: String,
+    pub passed: bool,
+    pub message: String,
+}
+
+/// Aggregate report produced by validating a plugin manifest on disk.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginValidationReport {
+    pub valid: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub qualified_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub version: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub execution: Option<PluginExecutionProfile>,
+    pub checks: Vec<PluginValidationCheck>,
+}
+
+/// Origin a plugin was or can be installed from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginInstallSource {
+    pub kind: PluginInstallSourceKind,
+    pub location: String,
+}
+
+/// One installed or catalog-available plugin projected for the marketplace UI.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSummary {
+    pub qualified_key: String,
+    pub id: String,
+    pub publisher: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub previous_version: Option<String>,
+    pub execution: PluginExecutionProfile,
+    pub status: PluginStatus,
+    pub installed: bool,
+    pub enabled: bool,
+    pub official: bool,
+    pub categories: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub consent_fingerprint: Option<String>,
+    pub access_growth: bool,
+    pub capabilities: Vec<PluginCapability>,
+    pub contributes: PluginContributions,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub source: Option<PluginInstallSource>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub changelog: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub manifest: Option<PluginManifest>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub installed_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub updated_at: Option<i64>,
+}
+
+/// One published version of a catalog plugin.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCatalogRelease {
+    pub version: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub content_hash: Option<String>,
+    pub execution: PluginExecutionProfile,
+    pub minimum_braid: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub changelog: Option<String>,
+    pub capabilities: Vec<PluginCapability>,
+}
+
+/// One plugin entry published in a marketplace catalog.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub categories: Vec<String>,
+    pub official: bool,
+    pub source: PluginInstallSource,
+    pub releases: Vec<PluginCatalogRelease>,
+}
+
+/// A signed marketplace catalog document listing plugin releases.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCatalog {
+    pub schema: String,
+    pub name: String,
+    pub owner: String,
+    pub plugins: Vec<PluginCatalogEntry>,
+}
+
+/// Response to `plugin_list`: installed plugins, catalog entries and configured catalog sources.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginListResponse {
+    pub revision: u64,
+    pub plugins: Vec<PluginSummary>,
+    pub catalog_sources: Vec<String>,
+}
+
+/// Request to validate a plugin manifest at a local path.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginValidateRequest {
+    pub path: String,
+}
+
+/// Request to install a plugin from a catalog, local path or archive.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginInstallRequest {
+    pub source: PluginInstallSource,
+    pub approve_access_growth: bool,
+}
+
+/// Request to update an installed plugin.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUpdateRequest {
+    pub approve_access_growth: bool,
+}
+
+/// Result of a plugin install, update, enable, disable or removal action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginActionResponse {
+    pub revision: u64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub plugin: Option<PluginSummary>,
+    pub message: String,
+}
+
+/// Current persisted values of one plugin's settings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSettingsResponse {
+    pub qualified_key: String,
+    #[ts(type = "unknown")]
+    pub values: Value,
+}
+
+/// Request to update one plugin's settings values.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSettingsUpdateRequest {
+    #[ts(type = "unknown")]
+    pub values: Value,
+}
+
+/// One node of the declarative UI tree a plugin panel renders.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiTreeNode {
+    pub kind: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub label: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub value: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub action_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub placeholder: Option<String>,
+    pub children: Vec<PluginUiTreeNode>,
+}
+
+/// Request to render one plugin panel for a thread or project context.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginPanelRenderRequest {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+}
+
+/// Rendered plugin panel: title plus declarative UI tree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginPanelRenderResponse {
+    pub title: String,
+    pub nodes: Vec<PluginUiTreeNode>,
+    pub updated_at: i64,
+}
+
+/// Request to invoke one action from a rendered plugin panel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginPanelActionRequest {
+    pub action_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+}
+
+/// Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginPanelActionResponse {
+    pub ok: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub nodes: Option<Vec<PluginUiTreeNode>>,
+}
+
+/// One recorded plugin lifecycle or consent audit event.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginAuditEntry {
+    pub ts: i64,
+    pub actor: String,
+    pub plugin_key: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Response listing recorded plugin audit entries.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginAuditResponse {
+    pub entries: Vec<PluginAuditEntry>,
+}

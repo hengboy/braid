@@ -148,6 +148,10 @@ impl Rig {
             restricted_browser_only: false,
             session_ids: Vec::new(),
             collab_leaf,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
         };
         let access = self
             .gateway
@@ -178,6 +182,10 @@ impl Rig {
                 session_ids: Vec::new(),
                 role: role.to_owned(),
                 collab_leaf: false,
+                collab_run_id: None,
+                collab_depth: 0,
+                collab_can_delegate: false,
+                collab_max_child_depth: 0,
                 ttl_ms: 600_000,
             })
             .0
@@ -441,6 +449,10 @@ async fn controller_token_without_turn_scope_does_not_list_or_call_notify() {
         session_ids: Vec::new(),
         role: "controller".to_owned(),
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
         ttl_ms: 600_000,
     });
     let names = tool_names(&rig, &threadless).await;

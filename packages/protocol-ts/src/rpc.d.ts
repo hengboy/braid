@@ -52,7 +52,7 @@ export type AgentSessionsScanResult = { candidates: Array<AgentSessionProjectCan
 /**
  * Parameters for updating per-thread collaboration policy fields.
  */
-export type CollabPolicyUpdateParams = { thread_id: string, max_concurrency?: number | null, auto_merge_if_clean?: boolean | null, review_rounds_limit?: number | null, };
+export type CollabPolicyUpdateParams = { thread_id: string, max_concurrency?: number | null, auto_merge_if_clean?: boolean | null, review_rounds_limit?: number | null, auto_feedback_to_lead?: boolean | null, };
 
 /**
  * Parameters for deleting one custom collaborative role profile at a scope.
@@ -142,7 +142,7 @@ export type CollabRunSpawnResult = { runs: Array<CollabRunSummary>, };
 /**
  * One target specification inside a collaborative run spawn request.
  */
-export type CollabRunSpawnTarget = { role_id?: string | null, provider?: string | null, model?: string | null, reasoning_effort?: string | null, permission_policy?: CollabPermissionPolicy | null, title?: string | null, task_packet: CollabTaskPacket, };
+export type CollabRunSpawnTarget = { role_id?: string | null, provider?: string | null, model?: string | null, reasoning_effort?: string | null, permission_policy?: CollabPermissionPolicy | null, title?: string | null, auto_feedback?: boolean | null, task_packet: CollabTaskPacket, };
 
 /**
  * Parameters for steering an active collaborative child run.

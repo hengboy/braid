@@ -1,0 +1,82 @@
+{
+  "schema": "braid-catalog",
+  "name": "Braid Official Plugins",
+  "owner": "braid",
+  "plugins": [
+    {
+      "id": "braid.collaboration",
+      "name": "Collaboration",
+      "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
+      "categories": ["collaboration", "agents"],
+      "official": true,
+      "source": {
+        "kind": "local-path",
+        "path": "plugins/collaboration"
+      },
+      "releases": [
+        {
+          "version": "1.0.0",
+          "contentHash": "a6591e0d6bc20ff753bda757cf3015656e75c5f87225a56b16d4fe9f4b191d72",
+          "execution": "sidecar",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial standalone Collaboration plugin with auto-feedback, orchestrator workflow and sidecar panel.",
+          "capabilities": [
+            "thread:read",
+            "thread:wakeup",
+            "agent:spawn",
+            "role:orchestrate",
+            "worktree:manage",
+            "approval:request",
+            "workspace:read",
+            "storage:own",
+            "settings:own",
+            "mcp:register",
+            "notifications:show"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "braid.quick-prompts",
+      "name": "Quick Prompts",
+      "description": "Declarative prompt presets, palette commands and tone settings for faster composer workflows.",
+      "categories": ["productivity", "prompts"],
+      "official": true,
+      "source": {
+        "kind": "local-path",
+        "path": "plugins/quick-prompts"
+      },
+      "releases": [
+        {
+          "version": "1.0.0",
+          "contentHash": "f9fee76470daab55544ceda02f71a10d4481b0a27ef66d304bacd25c24c1b005",
+          "execution": "declarative",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial declarative quick prompt commands and settings.",
+          "capabilities": ["settings:own"]
+        }
+      ]
+    },
+    {
+      "id": "braid.workspace-notes",
+      "name": "Workspace Notes",
+      "description": "Sandboxed component-tree workspace notes panel with declarative settings.",
+      "categories": ["notes", "ui"],
+      "official": true,
+      "source": {
+        "kind": "local-path",
+        "path": "plugins/workspace-notes"
+      },
+      "releases": [
+        {
+          "version": "1.0.0",
+          "contentHash": "3fd77a461862b6c4be6a9b0cad49d7d55dca284fba00f16346c24e338ac898c3",
+          "execution": "sandboxed-ui",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial sandboxed component-tree notes panel.",
+          "capabilities": ["settings:own", "storage:own"]
+        }
+      ]
+    }
+  ]
+}

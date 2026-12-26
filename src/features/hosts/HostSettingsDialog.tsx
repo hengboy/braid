@@ -12,6 +12,7 @@ import type {
   CollabPolicy,
   HostDescriptor,
   NetworkProxyStatus,
+  PluginSummary,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
@@ -22,6 +23,7 @@ import type {
 } from "@braid/protocol-ts";
 import {
   Bell,
+  Blocks,
   Check,
   Folder,
   Globe,
@@ -44,6 +46,7 @@ import {
   type ReactElement,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -58,6 +61,12 @@ import {
   CollaborationSettingsPanel,
   type CollabScope,
 } from "../collab";
+import {
+  COLLAB_PLUGIN_KEY,
+  getActiveDeclarativeSettingsPlugins,
+  type PluginSettingsClient,
+  PluginSettingsForm,
+} from "../plugins";
 import { AboutSettingsPanel } from "./AboutSettings";
 import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
@@ -83,7 +92,8 @@ export type SettingsCategory =
   | "hosts"
   | "cli"
   | "devices"
-  | "about";
+  | "about"
+  | `plugin:${string}`;
 
 export type HostSettingsDialogProps = {
   open: boolean;
@@ -184,8 +194,14 @@ export type HostSettingsDialogProps = {
   collabThreadId?: string | null;
   /** Effective collaboration policy of the current thread. */
   collabPolicy?: CollabPolicy | null;
+  /** Whether the Collaboration plugin is active; false hides its category. */
+  collabPluginActive?: boolean;
   /** Persists the effective collaboration policy after a successful update. */
   onCollabPolicyUpdated?: (threadId: string, policy: CollabPolicy) => void;
+  /** Active plugin summaries used to mount declarative plugin settings. */
+  plugins?: readonly PluginSummary[];
+  /** Client for declarative plugin settings; omitted disables plugin forms. */
+  pluginSettingsClient?: PluginSettingsClient | null;
   /** Active host descriptor used by Hosts and About panes. */
   descriptor?: HostDescriptor | null;
   composerDefaults?: ComposerDefaultPreferences;
@@ -209,9 +225,14 @@ type SettingsCategoryDefinition = {
   label: string;
   description: string;
   icon: LucideIcon;
+  plugin?: PluginSummary;
 };
 
-const SETTINGS_CATEGORIES: readonly SettingsCategoryDefinition[] = [
+type BuiltinSettingsCategoryDefinition = SettingsCategoryDefinition & {
+  id: Exclude<SettingsCategory, `plugin:${string}`>;
+};
+
+const SETTINGS_CATEGORIES: readonly BuiltinSettingsCategoryDefinition[] = [
   {
     id: "appearance",
     label: "Appearance",
@@ -416,7 +437,10 @@ export function HostSettingsDialog({
   collabProjectId,
   collabThreadId,
   collabPolicy,
+  collabPluginActive = true,
   onCollabPolicyUpdated,
+  plugins = [],
+  pluginSettingsClient = null,
   descriptor,
   composerDefaults,
   onComposerDefaultsChange,
@@ -441,6 +465,36 @@ export function HostSettingsDialog({
       setCategory(initialCategory);
     }
   }, [initialCategory]);
+  const pluginSettingsPlugins = useMemo(
+    () =>
+      getActiveDeclarativeSettingsPlugins(plugins).filter(
+        (plugin) => plugin.qualified_key !== COLLAB_PLUGIN_KEY,
+      ),
+    [plugins],
+  );
+  const settingsCategories = useMemo<SettingsCategoryDefinition[]>(() => {
+    const builtin = SETTINGS_CATEGORIES.filter(
+      (entry) => entry.id !== "collaboration" || collabPluginActive,
+    );
+    const pluginEntries: SettingsCategoryDefinition[] =
+      pluginSettingsPlugins.map((plugin) => ({
+        id: `plugin:${plugin.qualified_key}` as SettingsCategory,
+        label: plugin.name,
+        description: plugin.description || "Declarative plugin settings.",
+        icon: Blocks,
+        plugin,
+      }));
+    return [...builtin, ...pluginEntries];
+  }, [collabPluginActive, pluginSettingsPlugins]);
+  useEffect(() => {
+    if (category === "collaboration" && !collabPluginActive) {
+      setCategory("appearance");
+      return;
+    }
+    if (!settingsCategories.some((entry) => entry.id === category)) {
+      setCategory("appearance");
+    }
+  }, [category, collabPluginActive, settingsCategories]);
   const [loaded, setLoaded] = useState<AuthTokenInfo[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -574,7 +628,8 @@ export function HostSettingsDialog({
   const activeDevices = devices.filter((token) => token.revoked_at === null);
   const revokedDevices = devices.filter((token) => token.revoked_at !== null);
   const activeCategory =
-    SETTINGS_CATEGORIES.find((entry) => entry.id === category) ??
+    settingsCategories.find((entry) => entry.id === category) ??
+    settingsCategories[0] ??
     SETTINGS_CATEGORIES[0];
   const categoryCounts: Partial<Record<SettingsCategory, number>> = {
     projects: projects.length,
@@ -650,6 +705,24 @@ export function HostSettingsDialog({
   };
 
   const renderCategory = () => {
+    const pluginCategory = category.startsWith("plugin:")
+      ? pluginSettingsPlugins.find(
+          (plugin) => `plugin:${plugin.qualified_key}` === category,
+        )
+      : undefined;
+    if (pluginCategory) {
+      return pluginSettingsClient ? (
+        <PluginSettingsForm
+          client={pluginSettingsClient}
+          pluginKey={pluginCategory.qualified_key}
+          settings={pluginCategory.contributes.settings}
+        />
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {t("Plugin settings are unavailable on this host.")}
+        </p>
+      );
+    }
     switch (category) {
       case "appearance":
         return (
@@ -862,6 +935,9 @@ export function HostSettingsDialog({
           </p>
         );
       case "collaboration":
+        if (!collabPluginActive) {
+          return null;
+        }
         return (
           <CollaborationSettingsPanel
             rpc={collabRpc}
@@ -1009,7 +1085,7 @@ export function HostSettingsDialog({
           aria-label={t("Settings categories")}
           className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto"
         >
-          {SETTINGS_CATEGORIES.map((entry) => {
+          {settingsCategories.map((entry) => {
             const Icon = entry.icon;
             const count = categoryCounts[entry.id] ?? 0;
             return (

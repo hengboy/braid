@@ -262,6 +262,29 @@ export function CollabRunRow({
           <span className="shrink-0 text-xs font-medium text-muted-foreground">
             {run.role_id || t("Agent")}
           </span>
+          {run.depth > 0 ? (
+            <Badge
+              tone="warning"
+              data-collab-child-delegation={run.depth}
+              title={
+                run.parent_run_id
+                  ? t("Parent run: {id}", { id: run.parent_run_id })
+                  : undefined
+              }
+              className="shrink-0 px-1.5 py-0 text-[10px]"
+            >
+              {`${t("Child delegation")} · L${run.depth}`}
+            </Badge>
+          ) : null}
+          {run.summarized_to_lead && run.auto_feedback ? (
+            <Badge
+              tone="success"
+              data-collab-auto-feedback="true"
+              className="shrink-0 px-1.5 py-0 text-[10px]"
+            >
+              {t("Auto-returned to lead")}
+            </Badge>
+          ) : null}
           <span className="min-w-0 flex-1 truncate text-[13px] text-foreground/90">
             {title}
           </span>

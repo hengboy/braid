@@ -15,9 +15,12 @@ import {
   collabKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
   diffKeys,
+  EMPTY_PLUGIN_STATE,
+  type HttpClient,
   HttpError,
   NO_PROJECT_ID,
   type PendingHostApproval,
+  pluginKeys,
   projectBranchesKeys,
   projectKeys,
   resolveUpdateChecksPreferences,
@@ -74,6 +77,7 @@ import type {
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
+  PluginListResponse,
   PrereviewResponse,
   Project,
   ProjectBranchesResponse,
@@ -105,7 +109,14 @@ import type {
   WorktreeResourcesResponse,
 } from "@braid/protocol-ts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, PanelLeft, Plus, Search, Settings } from "lucide-react";
+import {
+  FolderPlus,
+  PanelLeft,
+  Plus,
+  Puzzle,
+  Search,
+  Settings,
+} from "lucide-react";
 import {
   type ComponentType,
   lazy,
@@ -149,6 +160,16 @@ import {
 import { HostSwitcher } from "../features/hosts/HostSwitcher";
 import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
 import { PairDialog } from "../features/pairing/PairDialog";
+import {
+  COLLAB_PLUGIN_KEY,
+  countAvailablePluginUpdates,
+  countInstalledPlugins,
+  isPluginActive,
+  type PluginMarketplaceClient,
+  PluginMarketplacePage,
+  type PluginPanelClient,
+  type PluginSettingsClient,
+} from "../features/plugins";
 import { ArchiveNoticeStack } from "../features/projects/ArchiveNoticeStack";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
 import { ProjectPickerDialog } from "../features/projects/ProjectPickerDialog";
@@ -210,6 +231,7 @@ import {
 import { useMediaQuery } from "../lib/media";
 import { useTheme } from "../lib/theme";
 import { isHttpUrl } from "../lib/url";
+import { cn } from "../lib/utils";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
 import {
@@ -411,6 +433,19 @@ export type AppHttp = {
     threadId: string,
     runId: string,
   ) => Promise<PaginatedDiffResponse>;
+  /** Plugin marketplace and plugin-panel HTTP surface. */
+  listPlugins?: HttpClient["listPlugins"];
+  validatePlugin?: HttpClient["validatePlugin"];
+  installPlugin?: HttpClient["installPlugin"];
+  enablePlugin?: HttpClient["enablePlugin"];
+  disablePlugin?: HttpClient["disablePlugin"];
+  updatePlugin?: HttpClient["updatePlugin"];
+  rollbackPlugin?: HttpClient["rollbackPlugin"];
+  uninstallPlugin?: HttpClient["uninstallPlugin"];
+  getPluginSettings?: HttpClient["getPluginSettings"];
+  updatePluginSettings?: HttpClient["updatePluginSettings"];
+  renderPluginPanel?: HttpClient["renderPluginPanel"];
+  invokePluginPanelAction?: HttpClient["invokePluginPanelAction"];
 };
 
 /** Structural client contract the workbench drives. */
@@ -835,6 +870,9 @@ function preloadLazyPanels(): void {
 preloadLazyPanels();
 
 /** Stable empty references so missing slices never jitter memoized children. */
+/** Host-wide tool pages the workspace pane can replace itself with. */
+type AppToolPage = SidebarTool | "plugins";
+
 const EMPTY_PROJECTS: Project[] = [];
 const EMPTY_THREADS: Thread[] = [];
 const EMPTY_ARCHIVED_THREADS: Record<string, Thread> = {};
@@ -1172,6 +1210,89 @@ function AppContent({
     store,
     (state) => state.hosts[hostId]?.descriptor,
   );
+  const pluginsState = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.plugins ?? EMPTY_PLUGIN_STATE,
+  );
+  const supportsPlugins = descriptor?.capabilities.supports_plugins === true;
+  const collabPluginActive =
+    supportsPlugins && pluginsState.loaded
+      ? isPluginActive(pluginsState.items, COLLAB_PLUGIN_KEY)
+      : true;
+  const pluginsQuery = useQuery({
+    queryKey: [
+      ...pluginKeys.list(client.hostId).queryKey,
+      pluginsState.revision,
+    ],
+    queryFn: async () => {
+      const listPlugins = client.http.listPlugins;
+      if (!listPlugins) {
+        return {
+          revision: pluginsState.revision,
+          plugins: [],
+          catalog_sources: [],
+        } satisfies PluginListResponse;
+      }
+      const response = await client.http.listPlugins!();
+      client.store.setPlugins(client.hostId, response);
+      return response;
+    },
+    enabled: supportsPlugins && Boolean(client.http.listPlugins),
+  });
+  const installedPluginCount = countInstalledPlugins(pluginsState.items);
+  const pluginUpdateCount = countAvailablePluginUpdates(pluginsState.items);
+  const pluginMarketplaceClient = useMemo<PluginMarketplaceClient>(() => {
+    const http = client.http;
+    const missing = () =>
+      Promise.reject(new Error("Plugin actions are unavailable on this host."));
+    return {
+      listPlugins: () => http.listPlugins?.() ?? missing(),
+      validatePlugin: (request) => http.validatePlugin?.(request) ?? missing(),
+      installPlugin: (request) => http.installPlugin?.(request) ?? missing(),
+      enablePlugin: (key) => http.enablePlugin?.(key) ?? missing(),
+      disablePlugin: (key) => http.disablePlugin?.(key) ?? missing(),
+      updatePlugin: (key, request) =>
+        http.updatePlugin?.(key, request) ?? missing(),
+      rollbackPlugin: (key) => http.rollbackPlugin?.(key) ?? missing(),
+      uninstallPlugin: (key, options) =>
+        http.uninstallPlugin?.(key, options) ?? missing(),
+      getPluginSettings: (key) => http.getPluginSettings?.(key) ?? missing(),
+      updatePluginSettings: (key, request) =>
+        http.updatePluginSettings?.(key, request) ?? missing(),
+    };
+  }, [client.http]);
+  const pluginSettingsClient = useMemo<PluginSettingsClient | null>(() => {
+    const http = client.http;
+    if (!http.getPluginSettings || !http.updatePluginSettings) {
+      return null;
+    }
+    return {
+      getPluginSettings: (key) => http.getPluginSettings!(key),
+      updatePluginSettings: (key, request) =>
+        http.updatePluginSettings!(key, request),
+    };
+  }, [client.http]);
+  const pluginPanelClient = useMemo<PluginPanelClient | null>(() => {
+    const http = client.http;
+    if (!http.renderPluginPanel || !http.invokePluginPanelAction) {
+      return null;
+    }
+    return {
+      renderPluginPanel: (key, panelId, request) =>
+        http.renderPluginPanel!(key, panelId, request),
+      invokePluginPanelAction: (key, panelId, request) =>
+        http.invokePluginPanelAction!(key, panelId, request),
+    };
+  }, [client.http]);
+  const handlePluginsChanged = useCallback(
+    (response: PluginListResponse) => {
+      client.store.setPlugins(client.hostId, response);
+      void queryClient.invalidateQueries({
+        queryKey: pluginKeys.all(client.hostId),
+      });
+    },
+    [client, queryClient],
+  );
   const projects = useBraidSlice(
     store,
     (state) => state.hosts[hostId]?.projects ?? EMPTY_PROJECTS,
@@ -1492,7 +1613,8 @@ function AppContent({
     return map;
   }, [preferences.sidebar?.collapsedProjects]);
   /** Tool page currently replacing the thread workspace, if any. */
-  const [toolPage, setToolPage] = useState<SidebarTool | null>(null);
+  const [toolPage, setToolPage] = useState<AppToolPage | null>(null);
+  const pluginsViewOpen = toolPage === "plugins";
   const [toolNavTarget, setToolNavTarget] = useState<ToolNavTarget | null>(
     null,
   );
@@ -1881,9 +2003,11 @@ function AppContent({
       }
       return await listRoles(collabRoleParams);
     },
-    enabled: Boolean(client.http.listCollabRoles),
+    enabled: collabPluginActive && Boolean(client.http.listCollabRoles),
   });
-  const collabRoles = collabRolesQuery.data ?? EMPTY_COLLAB_ROLES;
+  const collabRoles = collabPluginActive
+    ? (collabRolesQuery.data ?? EMPTY_COLLAB_ROLES)
+    : EMPTY_COLLAB_ROLES;
   const collabRpc = useMemo<Partial<CollaborationRpc>>(() => {
     const submitCollab = (command: Record<string, unknown>) =>
       client.submit({ ...command, command_id: nextCommandId() });
@@ -1978,6 +2102,7 @@ function AppContent({
           max_concurrency: params.max_concurrency ?? null,
           auto_merge_if_clean: params.auto_merge_if_clean ?? null,
           review_rounds_limit: params.review_rounds_limit ?? null,
+          auto_feedback_to_lead: params.auto_feedback_to_lead ?? null,
         });
         const record = asRecord(result);
         const policy = asRecord(record?.policy);
@@ -2456,6 +2581,7 @@ function AppContent({
     openSubagent,
     openCollab,
     openCollabDiff,
+    openPluginPanel,
     openBackgroundTask,
     openToolCall,
     openBlob,
@@ -2474,6 +2600,7 @@ function AppContent({
     selectedProjectId,
     workspace,
     knownProjects,
+    collabPluginActive,
     drawerSizeForRegion,
     drawerPanelRef,
   });
@@ -4107,6 +4234,11 @@ function AppContent({
     setToolPage(tool);
   }, []);
 
+  const openPluginsPage = useCallback(() => {
+    setToolNavTarget(null);
+    setToolPage("plugins");
+  }, []);
+
   const startWorkflowSession = async (
     input: StartWorkflowSessionInput,
   ): Promise<StartWorkflowSessionResult> => {
@@ -4658,6 +4790,44 @@ function AppContent({
             </>
           ) : null}
         </div>
+        <button
+          type="button"
+          aria-label={t("Plugins")}
+          title={t("Plugins")}
+          aria-pressed={toolPage === "plugins" || pluginsViewOpen}
+          onClick={openPluginsPage}
+          className={cn(
+            "mt-0.5 flex h-[33px] min-w-0 w-full items-center gap-2 rounded-lg border px-2.5 text-left text-[12.5px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            toolPage === "plugins" || pluginsViewOpen
+              ? "border-border bg-surface-raised font-medium text-foreground shadow-sm"
+              : "border-transparent font-medium text-foreground/85 hover:bg-foreground/5 hover:text-foreground",
+          )}
+        >
+          <Puzzle
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="min-w-0 flex-1 truncate">{t("Plugins")}</span>
+          <span
+            data-testid="plugins-installed-count"
+            className="shrink-0 rounded-full border border-border bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
+          >
+            {installedPluginCount}
+          </span>
+          {pluginUpdateCount > 0 ? (
+            <span
+              data-testid="plugins-update-dot"
+              role="status"
+              aria-label={t("{count} plugin updates available", {
+                count: pluginUpdateCount,
+              })}
+              title={t("{count} plugin updates available", {
+                count: pluginUpdateCount,
+              })}
+              className="size-1.5 shrink-0 rounded-full bg-blue-500"
+            />
+          ) : null}
+        </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <ThreadErrorHintsProvider hints={threadErrorHints}>
@@ -4736,9 +4906,13 @@ function AppContent({
             providers={descriptor?.available_providers}
             workspacesById={sidebarWorkspacesById}
             activitiesByThread={activitiesByThread}
-            collabRunsByThread={collabRunsByThread}
+            collabRunsByThread={
+              collabPluginActive
+                ? collabRunsByThread
+                : EMPTY_COLLAB_RUNS_BY_THREAD
+            }
             onOpenCollabRun={(threadId, runId, title, targetHostId) => {
-              if (!hostActionAllowed(targetHostId)) {
+              if (!hostActionAllowed(targetHostId) || !collabPluginActive) {
                 return;
               }
               const target = knownThreadRows.find(
@@ -4831,7 +5005,7 @@ function AppContent({
       ) : null}
       <SidebarFooter
         capabilities={descriptor?.capabilities}
-        activeTool={toolPage}
+        activeTool={toolPage === "plugins" ? null : toolPage}
         onOpenTool={openToolFromSidebar}
         undoNotice={undoNotice ? { summary: undoNotice.summary } : null}
         onUndo={undoArrangement}
@@ -4903,6 +5077,38 @@ function AppContent({
         http={client.http}
         onCommand={runCommand}
         onBack={toolBack}
+      />
+    ) : toolPage === "plugins" ? (
+      <PluginMarketplacePage
+        key={`${client.hostId}:plugins`}
+        client={pluginMarketplaceClient}
+        plugins={pluginsState.items}
+        loading={
+          supportsPlugins &&
+          Boolean(client.http.listPlugins) &&
+          !pluginsState.loaded &&
+          pluginsQuery.isPending
+        }
+        error={
+          pluginsQuery.isError
+            ? describeError(pluginsQuery.error, t("Could not load plugins."))
+            : null
+        }
+        revision={pluginsState.revision}
+        catalogSources={pluginsState.catalogSources}
+        readOnly={!supportsPlugins || !client.http.listPlugins}
+        onReload={() => void pluginsQuery.refetch()}
+        onPluginsChanged={handlePluginsChanged}
+        onBack={toolBack}
+        onOpenPanel={(plugin, panel) => {
+          setToolNavTarget(null);
+          setToolPage(null);
+          openPluginPanel(
+            plugin.qualified_key,
+            panel.id,
+            panel.title || plugin.name,
+          );
+        }}
       />
     ) : null;
 
@@ -5018,16 +5224,23 @@ function AppContent({
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
-        collabRuns={collabRuns}
-        collabItemsByRun={collabItemsByRun}
-        collabPolicy={collabPolicy}
-        collabRoles={collabRoles}
-        onLoadCollabHistory={loadCollabHistory}
-        onOpenCollabRun={openCollab}
-        onOpenCollabDiff={(threadId, runId, title) =>
-          openCollabDiff(runId, title, threadId)
+        collabPluginActive={collabPluginActive}
+        collabRuns={collabPluginActive ? collabRuns : EMPTY_COLLAB_RUNS}
+        collabItemsByRun={
+          collabPluginActive ? collabItemsByRun : EMPTY_COLLAB_ITEMS
         }
-        onOpenCollaborationRoles={openCollaborationRoles}
+        collabPolicy={collabPluginActive ? collabPolicy : null}
+        collabRoles={collabPluginActive ? collabRoles : EMPTY_COLLAB_ROLES}
+        onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
+        onOpenCollabRun={collabPluginActive ? openCollab : undefined}
+        onOpenCollabDiff={
+          collabPluginActive
+            ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
+            : undefined
+        }
+        onOpenCollaborationRoles={
+          collabPluginActive ? openCollaborationRoles : undefined
+        }
         backgroundTasks={backgroundTasks}
         onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
@@ -5242,14 +5455,20 @@ function AppContent({
         resolveAttachment={resolveOpenAttachment}
         resolveSubagentMeta={resolveSubagentMeta}
         resolveCollabMeta={resolveCollabMeta}
-        collabRuns={collabRuns}
-        collabItemsByRun={collabItemsByRun}
+        collabRuns={collabPluginActive ? collabRuns : EMPTY_COLLAB_RUNS}
+        collabItemsByRun={
+          collabPluginActive ? collabItemsByRun : EMPTY_COLLAB_ITEMS
+        }
         collabApprovals={approvals}
-        collabRoles={collabRoles}
-        collabPolicy={collabPolicy}
-        onLoadCollabHistory={loadCollabHistory}
-        onOpenCollabDiff={(threadId, runId, title) =>
-          openCollabDiff(runId, title, threadId)
+        collabRoles={collabPluginActive ? collabRoles : EMPTY_COLLAB_ROLES}
+        collabPolicy={collabPluginActive ? collabPolicy : null}
+        collabPluginActive={collabPluginActive}
+        pluginPanelClient={pluginPanelClient}
+        onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
+        onOpenCollabDiff={
+          collabPluginActive
+            ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
+            : undefined
         }
         resolveBackgroundTask={resolveBackgroundTask}
         renderSubagent={(tab) => {
@@ -5642,6 +5861,9 @@ function AppContent({
             }
             collabThreadId={selectedThread?.thread_id ?? null}
             collabPolicy={collabPolicy}
+            collabPluginActive={collabPluginActive}
+            plugins={pluginsState.items}
+            pluginSettingsClient={pluginSettingsClient}
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}
             onComposerDefaultsChange={updateComposerDefaults}

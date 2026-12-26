@@ -1,0 +1,406 @@
+//! Installation filesystem layout, lockfile, provenance and atomic staging primitives.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use braid_protocol::plugin::{
+    PluginCapability, PluginExecutionProfile, PluginInstallSource, PluginManifest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{PluginError, PluginResult};
+use crate::hash::hash_plugin_tree;
+
+/// Lockfile filename under `<data_dir>/plugins/`.
+pub const LOCKFILE_NAME: &str = "plugins.lock.json";
+/// Active version pointer filename inside one plugin directory.
+pub const CURRENT_POINTER_NAME: &str = "current";
+/// Immutable provenance directory inside one plugin directory.
+pub const PROVENANCE_DIR: &str = ".install-provenance";
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a unique staging nonce without relying on external randomness.
+pub fn nonce() -> String {
+    let counter = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, counter)
+}
+
+/// Root directory holding installed plugin trees and the lockfile.
+pub fn plugins_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugins")
+}
+
+/// Root directory holding isolated plugin settings, storage and audit log.
+pub fn plugins_data_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugins-data")
+}
+
+/// Directory for one qualified plugin key under `<data_dir>/plugins/`.
+pub fn plugin_store_dir(data_dir: &Path, qualified_key: &str) -> PathBuf {
+    plugins_root(data_dir).join(qualified_key)
+}
+
+/// Isolated data directory for one qualified plugin key.
+pub fn plugin_data_dir(data_dir: &Path, qualified_key: &str) -> PathBuf {
+    plugins_data_root(data_dir).join(qualified_key)
+}
+
+/// Path of `plugins.lock.json`.
+pub fn lockfile_path(data_dir: &Path) -> PathBuf {
+    plugins_root(data_dir).join(LOCKFILE_NAME)
+}
+
+/// Path of one immutable version directory.
+pub fn version_dir(data_dir: &Path, qualified_key: &str, content_hash: &str) -> PathBuf {
+    plugin_store_dir(data_dir, qualified_key).join(content_hash)
+}
+
+/// Path of one immutable provenance document.
+pub fn provenance_path(data_dir: &Path, qualified_key: &str, content_hash: &str) -> PathBuf {
+    plugin_store_dir(data_dir, qualified_key)
+        .join(PROVENANCE_DIR)
+        .join(format!("{content_hash}.json"))
+}
+
+/// Authoritative lockfile persisted at `<data_dir>/plugins/plugins.lock.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginLockfile {
+    pub revision: u64,
+    pub plugins: BTreeMap<String, LockedPlugin>,
+}
+
+/// One lockfile record for an installed or previously uninstalled plugin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockedPlugin {
+    pub qualified_key: String,
+    pub id: String,
+    pub publisher: String,
+    pub version: String,
+    pub content_hash: String,
+    pub previous_content_hash: Option<String>,
+    pub previous_version: Option<String>,
+    pub consent_fingerprint: String,
+    pub enabled: bool,
+    pub installed: bool,
+    /// Set when the operator uninstalled the plugin so bootstrap never reinstalls it.
+    pub uninstalled: bool,
+    /// Explicit dismissal marker retained across restarts.
+    pub dismissed: bool,
+    pub official: bool,
+    pub categories: Vec<String>,
+    pub source: PluginInstallSource,
+    pub changelog: Option<String>,
+    pub installed_at: i64,
+    pub updated_at: i64,
+}
+
+impl LockedPlugin {
+    /// Whether the plugin is currently installed on disk.
+    pub fn is_installed(&self) -> bool {
+        self.installed && !self.uninstalled
+    }
+}
+
+/// Immutable provenance and consent snapshot for one installed content hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstallProvenance {
+    pub qualified_key: String,
+    pub content_hash: String,
+    pub consent_fingerprint: String,
+    pub version: String,
+    pub execution: PluginExecutionProfile,
+    pub capabilities: Vec<PluginCapability>,
+    pub main_present: bool,
+    pub manifest: PluginManifest,
+    pub source: PluginInstallSource,
+    pub official: bool,
+    pub categories: Vec<String>,
+    pub changelog: Option<String>,
+    pub installed_at: i64,
+}
+
+impl Default for InstallProvenance {
+    fn default() -> Self {
+        Self {
+            qualified_key: String::new(),
+            content_hash: String::new(),
+            consent_fingerprint: String::new(),
+            version: String::new(),
+            execution: PluginExecutionProfile::Data,
+            capabilities: Vec::new(),
+            main_present: false,
+            manifest: PluginManifest::default(),
+            source: PluginInstallSource::default(),
+            official: false,
+            categories: Vec::new(),
+            changelog: None,
+            installed_at: 0,
+        }
+    }
+}
+
+/// Load the lockfile, reporting whether it existed before this read.
+pub fn load_lockfile(data_dir: &Path) -> PluginResult<(PluginLockfile, bool)> {
+    let path = lockfile_path(data_dir);
+    if !path.exists() {
+        return Ok((PluginLockfile::default(), false));
+    }
+    let raw = fs::read_to_string(&path)?;
+    let lockfile = serde_json::from_str(&raw)?;
+    Ok((lockfile, true))
+}
+
+/// Persist the lockfile atomically.
+pub fn save_lockfile(data_dir: &Path, lockfile: &PluginLockfile) -> PluginResult<()> {
+    write_json_atomic(&lockfile_path(data_dir), lockfile)
+}
+
+/// Write bytes to a sibling temporary path and rename into place.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> PluginResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PluginError::InvalidState("path has no file name".into()))?;
+    let temp = path.with_file_name(format!(".{file_name}.tmp-{}", nonce()));
+    fs::write(&temp, bytes)?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Atomically write one JSON document.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> PluginResult<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
+}
+
+/// Atomically write the active `current` content hash pointer.
+pub fn write_current_pointer(
+    data_dir: &Path,
+    qualified_key: &str,
+    content_hash: &str,
+) -> PluginResult<()> {
+    let path = plugin_store_dir(data_dir, qualified_key).join(CURRENT_POINTER_NAME);
+    atomic_write(&path, content_hash.as_bytes())
+}
+
+/// Read the active `current` content hash pointer, when present.
+pub fn read_current_pointer(data_dir: &Path, qualified_key: &str) -> Option<String> {
+    let path = plugin_store_dir(data_dir, qualified_key).join(CURRENT_POINTER_NAME);
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Write immutable provenance once per content hash.
+pub fn write_provenance(data_dir: &Path, provenance: &InstallProvenance) -> PluginResult<()> {
+    let path = provenance_path(
+        data_dir,
+        &provenance.qualified_key,
+        &provenance.content_hash,
+    );
+    if path.exists() {
+        return Ok(());
+    }
+    write_json_atomic(&path, provenance)
+}
+
+/// Read one provenance document.
+pub fn read_provenance(
+    data_dir: &Path,
+    qualified_key: &str,
+    content_hash: &str,
+) -> PluginResult<InstallProvenance> {
+    let path = provenance_path(data_dir, qualified_key, content_hash);
+    if !path.exists() {
+        return Err(PluginError::NotFound(format!(
+            "provenance for {qualified_key}@{content_hash} is missing"
+        )));
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Recursively copy a validated plugin tree, preserving permissions and skipping `.git`.
+pub fn copy_tree(source: &Path, dest: &Path) -> PluginResult<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let source_path = entry.path();
+        let metadata = fs::symlink_metadata(&source_path)?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(PluginError::Validation(format!(
+                "symlinks are not allowed in plugin packages: {}",
+                source_path.display()
+            )));
+        }
+        let dest_path = dest.join(&name);
+        if file_type.is_dir() {
+            copy_tree(&source_path, &dest_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &dest_path)?;
+            fs::set_permissions(&dest_path, metadata.permissions())?;
+        } else {
+            return Err(PluginError::Validation(format!(
+                "unsupported file type in plugin package: {}",
+                source_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Stage a package into `.staging-<nonce>`, verify its deterministic hash and rename it into
+/// the immutable `<contentHash>` directory.
+pub fn stage_version_tree(
+    data_dir: &Path,
+    qualified_key: &str,
+    source_root: &Path,
+    expected_hash: &str,
+) -> PluginResult<PathBuf> {
+    let store_dir = plugin_store_dir(data_dir, qualified_key);
+    fs::create_dir_all(&store_dir)?;
+    let target = store_dir.join(expected_hash);
+    if target.exists() {
+        let existing_hash = hash_plugin_tree(&target)?;
+        if existing_hash == expected_hash {
+            return Ok(target);
+        }
+        return Err(PluginError::Hash(format!(
+            "existing immutable directory {expected_hash} has mismatched content"
+        )));
+    }
+    let staging = store_dir.join(format!(".staging-{}", nonce()));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    let result = (|| -> PluginResult<()> {
+        copy_tree(source_root, &staging)?;
+        let staged_hash = hash_plugin_tree(&staging)?;
+        if staged_hash != expected_hash {
+            return Err(PluginError::Hash(format!(
+                "staged content hash {staged_hash} does not match validated hash {expected_hash}"
+            )));
+        }
+        fs::rename(&staging, &target)?;
+        Ok(())
+    })();
+    if result.is_err() && staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result?;
+    Ok(target)
+}
+
+/// Keep only the listed content-hash directories inside one plugin store and remove staging
+/// leftovers.
+pub fn retain_versions(data_dir: &Path, qualified_key: &str, keep: &[String]) -> PluginResult<()> {
+    let store_dir = plugin_store_dir(data_dir, qualified_key);
+    if !store_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&store_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == CURRENT_POINTER_NAME || name == PROVENANCE_DIR {
+            continue;
+        }
+        let keep_dir = keep.iter().any(|hash| hash == name);
+        let is_staging = name.starts_with(".staging-");
+        if is_staging || (!keep_dir && entry.file_type()?.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Read persisted settings overrides for one plugin.
+pub fn read_settings_overrides(
+    data_dir: &Path,
+    qualified_key: &str,
+) -> PluginResult<BTreeMap<String, Value>> {
+    let path = plugin_data_dir(data_dir, qualified_key).join("settings.json");
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    let value: Value = serde_json::from_str(&raw)?;
+    let object = value.as_object().ok_or_else(|| {
+        PluginError::InvalidState("settings.json must contain a JSON object".into())
+    })?;
+    Ok(object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect())
+}
+
+/// Persist settings overrides atomically.
+pub fn write_settings_overrides(
+    data_dir: &Path,
+    qualified_key: &str,
+    overrides: &BTreeMap<String, Value>,
+) -> PluginResult<()> {
+    let dir = plugin_data_dir(data_dir, qualified_key);
+    fs::create_dir_all(&dir)?;
+    write_json_atomic(&dir.join("settings.json"), overrides)
+}
+
+/// Ensure `<data_dir>/plugins-data/<key>/settings.json` and `storage.json` exist.
+pub fn ensure_plugin_data_dir(data_dir: &Path, qualified_key: &str) -> PluginResult<PathBuf> {
+    let dir = plugin_data_dir(data_dir, qualified_key);
+    fs::create_dir_all(&dir)?;
+    let settings = dir.join("settings.json");
+    if !settings.exists() {
+        atomic_write(&settings, b"{}\n")?;
+    }
+    let storage = dir.join("storage.json");
+    if !storage.exists() {
+        atomic_write(&storage, b"{}\n")?;
+    }
+    Ok(dir)
+}
+
+/// Remove a plugin's store directory if it exists.
+pub fn remove_plugin_store(data_dir: &Path, qualified_key: &str) -> PluginResult<()> {
+    let dir = plugin_store_dir(data_dir, qualified_key);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Remove a plugin's isolated data directory if it exists.
+pub fn remove_plugin_data(data_dir: &Path, qualified_key: &str) -> PluginResult<()> {
+    let dir = plugin_data_dir(data_dir, qualified_key);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}

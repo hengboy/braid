@@ -72,6 +72,7 @@ pub mod domain;
 pub mod error;
 pub mod host;
 pub mod http;
+pub mod plugin;
 pub mod rpc;
 
 pub use browser::*;
@@ -80,6 +81,7 @@ pub use domain::*;
 pub use error::*;
 pub use host::*;
 pub use http::*;
+pub use plugin::*;
 pub use rpc::*;
 
 /// Agent-facing instructions installed by `braid skills install` and the desktop CLI settings.

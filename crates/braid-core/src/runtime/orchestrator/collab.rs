@@ -21,8 +21,8 @@ use braid_protocol::rpc::{
 
 use super::*;
 use crate::runtime::collab_roles::{
-    self, BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_REVIEWER, BUILTIN_ROLE_SCOUT, LAYER_GLOBAL,
-    LAYER_PROJECT, LAYER_THREAD,
+    self, BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER,
+    BUILTIN_ROLE_SCOUT, LAYER_GLOBAL, LAYER_PROJECT, LAYER_THREAD,
 };
 use crate::runtime::supervisor::CollabWorkerLaunch;
 use crate::runtime::tool_activity;
@@ -31,6 +31,10 @@ use crate::storage::collab::{
     COLLAB_ROLE_PROFILE_COLUMNS, COLLAB_RUN_COLUMNS, collab_role_profile_from_row,
     collab_run_from_row, parse_collab_policy_json,
 };
+
+/// Explicit rejection message returned when the Collaboration plugin is inactive.
+pub(super) const PLUGIN_DISABLED_MESSAGE: &str =
+    "plugin_disabled: Collaboration plugin is disabled or not installed";
 
 const MIN_COLLAB_MAX_CONCURRENCY: u32 = 1;
 const MAX_COLLAB_MAX_CONCURRENCY: u32 = 16;
@@ -422,13 +426,14 @@ impl Actor {
                 CollabRoleScopeKind::Global => {
                     sqlx::query(
                         "DELETE FROM collab_role_profiles \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id IN (?, ?, ?)",
+                         WHERE scope_kind = ? AND scope_id = ? AND role_id IN (?, ?, ?, ?)",
                     )
                     .bind(scope.scope_kind.as_str())
                     .bind(&scope.normalized_scope_id)
                     .bind(BUILTIN_ROLE_SCOUT)
                     .bind(BUILTIN_ROLE_IMPLEMENTER)
                     .bind(BUILTIN_ROLE_REVIEWER)
+                    .bind(BUILTIN_ROLE_ORCHESTRATOR)
                     .execute(&mut **transaction)
                     .await?;
                 }
@@ -562,6 +567,9 @@ impl Actor {
         if let Some(review_rounds_limit) = params.review_rounds_limit {
             policy.review_rounds_limit = review_rounds_limit;
         }
+        if let Some(auto_feedback_to_lead) = params.auto_feedback_to_lead {
+            policy.auto_feedback_to_lead = auto_feedback_to_lead;
+        }
 
         let policy_json = serde_json::to_string(&policy)?;
         sqlx::query(
@@ -672,8 +680,8 @@ async fn insert_collab_run_in_tx(
           workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
           task_packet_json, status, verdict, result_summary, error_code, error_message, \
           usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-          last_sequence, created_at, started_at, finished_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&run.run_id)
     .bind(&run.parent_thread_id)
@@ -706,6 +714,9 @@ async fn insert_collab_run_in_tx(
     .bind(run.created_at)
     .bind(run.started_at)
     .bind(run.finished_at)
+    .bind(run.parent_run_id.as_deref())
+    .bind(i64::from(run.depth))
+    .bind(i64::from(run.auto_feedback))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -852,6 +863,41 @@ struct ResolvedCollabTarget {
     permission_policy: CollabPermissionPolicy,
     task_packet: CollabTaskPacket,
     is_review: bool,
+    auto_feedback: Option<bool>,
+}
+
+/// Clamp a child run's permission policy to what its delegating parent may grant.
+///
+/// A read-only parent can never dispatch a writing child, and an isolated-write parent keeps write
+/// children inside their own worktree. Only an auto-write parent may grant the requested policy.
+fn clamp_child_permission(
+    parent: CollabPermissionPolicy,
+    child: CollabPermissionPolicy,
+) -> CollabPermissionPolicy {
+    let child = match child {
+        CollabPermissionPolicy::Unknown => CollabPermissionPolicy::ReadOnly,
+        other => other,
+    };
+    match parent {
+        CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
+            CollabPermissionPolicy::ReadOnly
+        }
+        CollabPermissionPolicy::IsolatedWrite => match child {
+            CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite => {
+                CollabPermissionPolicy::IsolatedWrite
+            }
+            _ => CollabPermissionPolicy::ReadOnly,
+        },
+        CollabPermissionPolicy::AutoWrite => child,
+    }
+}
+
+/// Whether a run targeted by a caller is inside that caller's direct child subtree.
+fn collab_run_in_caller_scope(run: &CollabRunSummary, caller_run_id: Option<&str>) -> bool {
+    match caller_run_id {
+        Some(parent_run_id) => run.parent_run_id.as_deref() == Some(parent_run_id),
+        None => true,
+    }
 }
 
 fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
@@ -909,6 +955,8 @@ fn synthetic_collab_profile(run: &CollabRunSummary) -> CollabRoleProfile {
         prompt_source: collab_roles::LAYER_BUILTIN.to_owned(),
         inherited_from: collab_roles::LAYER_BUILTIN.to_owned(),
         updated_at: run.created_at,
+        can_delegate: false,
+        max_child_depth: 0,
     }
 }
 
@@ -1353,6 +1401,61 @@ fn collab_guardrail_violation(
     Some(("read_only_guardrail".to_owned(), detail))
 }
 
+/// Wake turn planned for the lead session when a root collaborative run finishes.
+struct CollabFeedbackDispatch {
+    thread: Thread,
+    turn: Turn,
+    cwd: PathBuf,
+}
+
+/// Outcome of planning the automatic lead feedback of one finished collaborative run.
+#[derive(Default)]
+struct PlannedCollabFeedback {
+    /// Whether the run row was marked as summarized to the lead.
+    marked_summarized: bool,
+    /// Turn lifecycle events to append to the completion transaction.
+    events: Vec<(&'static str, ServerEvent)>,
+    /// Dispatch to run after the transaction commits when the lead thread was idle.
+    dispatch: Option<CollabFeedbackDispatch>,
+}
+
+/// Build the structured lead feedback message for one finished collaborative run.
+fn collab_feedback_message(run: &CollabRunSummary) -> String {
+    let mut message = format!(
+        "[Collab feedback: {} ({})]\nRole: {}\nProvider: {} / {}\nStatus: {}\n",
+        run.title,
+        run.run_id,
+        run.role_id.as_deref().unwrap_or("direct"),
+        run.provider,
+        run.model,
+        run.status.as_str(),
+    );
+    if let Some(verdict) = run.verdict {
+        message.push_str(&format!("Verdict: {}\n", verdict.as_str()));
+    }
+    if let Some(goal) = non_empty_trimmed(Some(run.task_packet.goal.as_str())) {
+        message.push_str(&format!("Goal: {goal}\n"));
+    }
+    if let Some(error_code) = non_empty_trimmed(run.error_code.as_deref()) {
+        message.push_str(&format!("Error code: {error_code}\n"));
+    }
+    if let Some(error_message) = non_empty_trimmed(run.error_message.as_deref()) {
+        message.push_str(&format!("Error message: {error_message}\n"));
+    }
+    if let Some(summary) = non_empty_trimmed(run.result_summary.as_deref()) {
+        message.push_str("\nResult:\n");
+        for line in summary.lines() {
+            message.push_str("> ");
+            message.push_str(line);
+            message.push('\n');
+        }
+    }
+    message.push_str(
+        "\nReview this collaborative result and continue processing the parent thread.\n",
+    );
+    message
+}
+
 impl Actor {
     async fn release_collab_approval_waiters(&self, thread_id: &str, approvals: &[Approval]) {
         for approval in approvals {
@@ -1376,9 +1479,15 @@ impl Actor {
         &self,
         command_id: String,
         params: CollabRunHistoryParams,
+        caller_run_id: Option<&str>,
     ) -> Result<CommandResponse, CoreError> {
         let run = match self.storage.get_collab_run(&params.run_id).await? {
-            Some(run) if run.parent_thread_id == params.thread_id => run,
+            Some(run)
+                if run.parent_thread_id == params.thread_id
+                    && collab_run_in_caller_scope(&run, caller_run_id) =>
+            {
+                run
+            }
             _ => {
                 return Ok(rejected_response(
                     command_id,
@@ -1415,6 +1524,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunSpawnParams,
         now: i64,
+        caller_run_id: Option<String>,
     ) -> Result<Outcome, CoreError> {
         let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
             return Ok(thread_not_found(&params.thread_id));
@@ -1435,6 +1545,75 @@ impl Actor {
         }
         let summaries = self.providers.summaries();
         let records = list_role_records_in_tx(transaction).await?;
+        let caller_parent = match caller_run_id.as_deref() {
+            Some(parent_run_id) => {
+                let Some(parent) = load_collab_run_in_tx(transaction, parent_run_id).await? else {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::NotFound,
+                        format!("parent collab run `{parent_run_id}` not found"),
+                    ));
+                };
+                if parent.parent_thread_id != params.thread_id {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        format!("parent collab run `{parent_run_id}` belongs to another thread"),
+                    ));
+                }
+                if !matches!(
+                    parent.status,
+                    CollabRunStatus::Preparing
+                        | CollabRunStatus::Running
+                        | CollabRunStatus::WaitingApproval
+                ) {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        format!("parent collab run `{parent_run_id}` is not active for delegation"),
+                    ));
+                }
+                let Some(parent_profile) = parent.role_id.as_deref().and_then(|role_id| {
+                    collab_roles::resolve_effective_role(
+                        role_id,
+                        &records,
+                        Some(&thread.project_id),
+                        Some(&thread.thread_id),
+                        &summaries,
+                    )
+                }) else {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        format!(
+                            "parent collab run `{parent_run_id}` has no delegating role profile"
+                        ),
+                    ));
+                };
+                if !parent_profile.can_delegate {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        format!(
+                            "parent collab run `{parent_run_id}` with role `{}` cannot delegate child runs",
+                            parent_profile.role_id
+                        ),
+                    ));
+                }
+                if parent.depth >= parent_profile.max_child_depth {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::InvalidState,
+                        format!(
+                            "parent collab run `{parent_run_id}` reached max child depth {}",
+                            parent_profile.max_child_depth
+                        ),
+                    ));
+                }
+                Some(parent)
+            }
+            None => None,
+        };
         let mut resolved = Vec::with_capacity(params.targets.len());
         for target in &params.targets {
             let CollabRunSpawnTarget {
@@ -1444,6 +1623,7 @@ impl Actor {
                 reasoning_effort,
                 permission_policy,
                 title,
+                auto_feedback,
                 task_packet,
             } = target.clone();
             let explicit_permission = permission_policy;
@@ -1568,6 +1748,10 @@ impl Actor {
                 };
             let is_review = resolved_role_id.as_deref() == Some(BUILTIN_ROLE_REVIEWER)
                 || params.trigger_source == CollabTriggerSource::CrossReview;
+            let policy = match &caller_parent {
+                Some(parent) => clamp_child_permission(parent.permission_policy, policy),
+                None => policy,
+            };
             resolved.push(ResolvedCollabTarget {
                 role_id: resolved_role_id,
                 role_display_name: display_name,
@@ -1578,6 +1762,7 @@ impl Actor {
                 permission_policy: policy,
                 task_packet,
                 is_review,
+                auto_feedback,
             });
         }
 
@@ -1682,6 +1867,10 @@ impl Actor {
                     &target.task_packet,
                 )
             });
+            let (parent_run_id, depth, auto_feedback) = match &caller_parent {
+                Some(parent) => (Some(parent.run_id.clone()), parent.depth + 1, false),
+                None => (None, 0, target.auto_feedback.unwrap_or(true)),
+            };
             let run = CollabRunSummary {
                 run_id: run_id.clone(),
                 parent_thread_id: thread.thread_id.clone(),
@@ -1714,6 +1903,9 @@ impl Actor {
                 created_at: now,
                 started_at: None,
                 finished_at: None,
+                parent_run_id,
+                depth,
+                auto_feedback,
             };
             insert_collab_run_in_tx(transaction, &run).await?;
             events.push((
@@ -1761,6 +1953,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunSteerParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
         let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
@@ -1769,7 +1962,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -1832,6 +2027,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunFollowupParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
         if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
@@ -1853,7 +2049,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -1941,6 +2139,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunCancelParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
         let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
@@ -1949,7 +2148,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -2021,6 +2222,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunRetryParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
         if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
@@ -2042,7 +2244,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -2147,6 +2351,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: CollabRunHandoffParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
         let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
@@ -2155,7 +2360,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -2287,8 +2494,12 @@ impl Actor {
                 )
             })
             .unwrap_or_else(|| synthetic_collab_profile(&run));
-        let effective_prompt =
-            collab_roles::compose_effective_prompt(&profile, &run.task_packet, run.isolation_mode);
+        let effective_prompt = collab_roles::compose_effective_prompt_at_depth(
+            &profile,
+            &run.task_packet,
+            run.isolation_mode,
+            run.depth,
+        );
         let mut user_text = effective_prompt.clone();
         if run.last_sequence > 0 {
             let (items, _) = self
@@ -2309,6 +2520,8 @@ impl Actor {
             cwd: PathBuf::from(workspace.worktree_path),
             workspace_id: workspace.workspace_id,
             project_id: thread.project_id,
+            collab_can_delegate: profile.can_delegate,
+            collab_max_child_depth: profile.max_child_depth,
         };
         self.supervisor.dispatch_collab(launch).await
     }
@@ -2504,8 +2717,17 @@ impl Actor {
         &self,
         command_id: String,
         params: CollabWorktreeMergeParams,
+        caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
+        if !self.collab_plugin_active() {
+            let _ = reply.send(Ok(rejected_response(
+                command_id,
+                ErrorCode::InvalidRequest,
+                PLUGIN_DISABLED_MESSAGE,
+            )));
+            return;
+        }
         let now = crate::now_ms();
         let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
@@ -2514,7 +2736,12 @@ impl Actor {
             return;
         };
         let preflight = match self
-            .preflight_collab_worktree_merge(&mut transaction, &params, now)
+            .preflight_collab_worktree_merge(
+                &mut transaction,
+                &params,
+                now,
+                caller_run_id.as_deref(),
+            )
             .await
         {
             Ok(preflight) => preflight,
@@ -2576,6 +2803,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: &CollabWorktreeMergeParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Preflight<CollabWorktreeMergePlan>, CoreError> {
         if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
             return Ok(Preflight::complete(Outcome::rejected_with(
@@ -2591,7 +2819,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             )));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -2813,8 +3043,17 @@ impl Actor {
         &self,
         command_id: String,
         params: CollabWorktreeDiscardParams,
+        caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
+        if !self.collab_plugin_active() {
+            let _ = reply.send(Ok(rejected_response(
+                command_id,
+                ErrorCode::InvalidRequest,
+                PLUGIN_DISABLED_MESSAGE,
+            )));
+            return;
+        }
         let now = crate::now_ms();
         let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
@@ -2823,7 +3062,12 @@ impl Actor {
             return;
         };
         let preflight = match self
-            .preflight_collab_worktree_discard(&mut transaction, &params, now)
+            .preflight_collab_worktree_discard(
+                &mut transaction,
+                &params,
+                now,
+                caller_run_id.as_deref(),
+            )
             .await
         {
             Ok(preflight) => preflight,
@@ -2889,6 +3133,7 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: &CollabWorktreeDiscardParams,
         now: i64,
+        caller_run_id: Option<&str>,
     ) -> Result<Preflight<CollabWorktreeDiscardPlan>, CoreError> {
         if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
@@ -2902,7 +3147,9 @@ impl Actor {
                 format!("collab run `{}` not found", params.run_id),
             )));
         };
-        if run.parent_thread_id != params.thread_id {
+        if run.parent_thread_id != params.thread_id
+            || !collab_run_in_caller_scope(&run, caller_run_id)
+        {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
@@ -3351,6 +3598,170 @@ impl Actor {
         Ok(())
     }
 
+    /// Plan the automatic lead feedback turn for a finished root collaborative run.
+    ///
+    /// The wake key is deterministic per run and the summarized flag is set in the same
+    /// transaction, so repeated terminal projections and retries never create a duplicate wake
+    /// turn. When the lead thread is busy or its queue is held the wake queues at the tail and
+    /// never preempts the active turn.
+    async fn plan_collab_auto_feedback_in_tx(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        run: &CollabRunSummary,
+        now: i64,
+    ) -> Result<PlannedCollabFeedback, CoreError> {
+        if run.parent_run_id.is_some() || !run.auto_feedback || run.summarized_to_lead {
+            return Ok(PlannedCollabFeedback::default());
+        }
+        let policy = load_collab_policy_in_tx(transaction, &run.parent_thread_id).await?;
+        if !policy.auto_feedback_to_lead {
+            return Ok(PlannedCollabFeedback::default());
+        }
+        let Some(thread) = load_thread(transaction, &run.parent_thread_id).await? else {
+            return Ok(PlannedCollabFeedback::default());
+        };
+        if thread.archived_at.is_some() {
+            return Ok(PlannedCollabFeedback::default());
+        }
+        let workspace = load_workspace(transaction, &thread.workspace_id).await?;
+        if !workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
+        {
+            return Ok(PlannedCollabFeedback::default());
+        }
+        let wake_key = format!("collab-feedback:{}", run.run_id);
+        let duplicate: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
+                .bind(&wake_key)
+                .fetch_one(&mut **transaction)
+                .await?;
+        if duplicate > 0 {
+            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+                .bind(&run.run_id)
+                .execute(&mut **transaction)
+                .await?;
+            return Ok(PlannedCollabFeedback {
+                marked_summarized: true,
+                events: Vec::new(),
+                dispatch: None,
+            });
+        }
+        let message = UserMessage {
+            text: collab_feedback_message(run),
+            attachments: Vec::new(),
+        };
+        let turns = list_turns(transaction, &run.parent_thread_id).await?;
+        let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
+        let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+        let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
+        let dispatch;
+        if active.is_some() || thread.queue_held {
+            let queue_position = next_queue_position(transaction, &run.parent_thread_id).await?;
+            let mut turn = build_turn(
+                &run.parent_thread_id,
+                ordinal,
+                TurnStatus::Queued,
+                Some(queue_position),
+                None,
+                thread.provider.clone(),
+                thread.model.clone(),
+                thread.reasoning_effort.clone(),
+                message,
+                now,
+            );
+            turn.origin = Some(TurnOrigin::DirectedWake);
+            turn.wake_of_turn_id = run.parent_turn_id.clone();
+            insert_turn(transaction, &turn).await?;
+            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+                .bind(&wake_key)
+                .bind(&turn.turn_id)
+                .execute(&mut **transaction)
+                .await?;
+            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+                .bind(&run.run_id)
+                .execute(&mut **transaction)
+                .await?;
+            let thread_after = load_thread(transaction, &run.parent_thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            let queued_turn_ids = queued_ids(transaction, &run.parent_thread_id).await?;
+            events.push(("turn_queued", ServerEvent::TurnQueued { turn }));
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ));
+            events.push((
+                "queue_changed",
+                ServerEvent::QueueChanged {
+                    thread_id: run.parent_thread_id.clone(),
+                    queue_held: thread_after.queue_held,
+                    queued_turn_ids,
+                },
+            ));
+            dispatch = None;
+        } else {
+            let mut turn = build_turn(
+                &run.parent_thread_id,
+                ordinal,
+                TurnStatus::Preparing,
+                None,
+                None,
+                thread.provider.clone(),
+                thread.model.clone(),
+                thread.reasoning_effort.clone(),
+                message,
+                now,
+            );
+            turn.origin = Some(TurnOrigin::DirectedWake);
+            turn.wake_of_turn_id = run.parent_turn_id.clone();
+            insert_turn(transaction, &turn).await?;
+            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
+                .bind(&wake_key)
+                .bind(&turn.turn_id)
+                .execute(&mut **transaction)
+                .await?;
+            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+                .bind(&run.run_id)
+                .execute(&mut **transaction)
+                .await?;
+            sqlx::query(
+                "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+                 WHERE thread_id = ?",
+            )
+            .bind(now)
+            .bind(&run.parent_thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            let thread_after = load_thread(transaction, &run.parent_thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            let cwd = thread_cwd(transaction, &thread_after).await?;
+            events.push((
+                "turn_started",
+                ServerEvent::TurnStarted { turn: turn.clone() },
+            ));
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after.clone(),
+                },
+            ));
+            dispatch = Some(CollabFeedbackDispatch {
+                thread: thread_after,
+                turn,
+                cwd,
+            });
+        }
+        Ok(PlannedCollabFeedback {
+            marked_summarized: true,
+            events,
+            dispatch,
+        })
+    }
+
     async fn collab_turn_completed(
         &self,
         run: CollabRunSummary,
@@ -3400,6 +3811,16 @@ impl Actor {
         let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        let planned = self
+            .plan_collab_auto_feedback_in_tx(&mut transaction, &updated, now)
+            .await?;
+        let updated = if planned.marked_summarized {
+            load_collab_run_in_tx(&mut transaction, &run.run_id)
+                .await?
+                .ok_or(CoreError::NotFound)?
+        } else {
+            updated
+        };
         let mut events: Vec<(&'static str, ServerEvent)> = vec![(
             "collab_run_updated",
             ServerEvent::CollabRunUpdated {
@@ -3414,10 +3835,22 @@ impl Actor {
                 },
             ));
         }
+        events.extend(planned.events);
         self.finalize(transaction, &run.parent_thread_id, &events, None, now)
             .await?;
         self.release_collab_approval_waiters(&run.parent_thread_id, &approvals)
             .await;
+        if let Some(dispatch) = planned.dispatch {
+            self.dispatch_action(
+                dispatch.thread,
+                dispatch.turn,
+                dispatch.cwd,
+                None,
+                false,
+                None,
+            )
+            .await;
+        }
         self.schedule_collab_queue(&run.parent_thread_id).await?;
         Ok(())
     }
@@ -3449,6 +3882,16 @@ impl Actor {
         let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        let planned = self
+            .plan_collab_auto_feedback_in_tx(&mut transaction, &updated, now)
+            .await?;
+        let updated = if planned.marked_summarized {
+            load_collab_run_in_tx(&mut transaction, &run.run_id)
+                .await?
+                .ok_or(CoreError::NotFound)?
+        } else {
+            updated
+        };
         let mut events: Vec<(&'static str, ServerEvent)> = vec![(
             "collab_run_updated",
             ServerEvent::CollabRunUpdated {
@@ -3463,10 +3906,22 @@ impl Actor {
                 },
             ));
         }
+        events.extend(planned.events);
         self.finalize(transaction, &run.parent_thread_id, &events, None, now)
             .await?;
         self.release_collab_approval_waiters(&run.parent_thread_id, &approvals)
             .await;
+        if let Some(dispatch) = planned.dispatch {
+            self.dispatch_action(
+                dispatch.thread,
+                dispatch.turn,
+                dispatch.cwd,
+                None,
+                false,
+                None,
+            )
+            .await;
+        }
         self.schedule_collab_queue(&run.parent_thread_id).await?;
         Ok(())
     }

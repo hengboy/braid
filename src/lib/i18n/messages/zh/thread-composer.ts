@@ -248,4 +248,6 @@ export const zhThreadComposer: Record<string, string> = {
   "Editing annotations is unavailable": "当前无法编辑标注",
   "Remove context": "移除引用",
   "No comment": "无评论",
+  "Workflow orchestrator": "工作流编排总控",
+  "The Collaboration plugin is disabled.": "Collaboration 插件已停用。",
 };

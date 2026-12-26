@@ -433,6 +433,42 @@ function RoleCard({
         </span>
       </div>
 
+      {role.can_delegate || role.max_child_depth > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {role.can_delegate ? (
+            <span
+              data-testid={`collab-role-delegate-${role.role_id}`}
+              className="rounded-full border border-accent/30 bg-accent/15 px-1.5 py-0.5 text-[0.6rem] font-medium text-accent"
+              title={t("This role may delegate work to child runs.")}
+            >
+              {t("Can delegate")}
+            </span>
+          ) : null}
+          {role.max_child_depth > 0 ? (
+            <span
+              data-testid={`collab-role-depth-${role.role_id}`}
+              className="rounded-full border border-border bg-surface-muted px-1.5 py-0.5 text-[0.6rem] text-muted-foreground"
+              title={t(
+                "Maximum delegation depth before child delegation stops.",
+              )}
+            >
+              {t("Max depth {depth}", { depth: role.max_child_depth })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {role.role_id === "orchestrator" ? (
+        <p
+          data-testid="collab-role-orchestrator-note"
+          className="rounded-md border border-border bg-surface-raised px-2 py-1.5 text-[0.65rem] leading-relaxed text-muted-foreground"
+        >
+          {t(
+            "Workflow orchestrator that decomposes goals and delegates across specialized child roles within the same thread.",
+          )}
+        </p>
+      ) : null}
+
       {!role.builtin ? (
         <div className="flex min-w-0 flex-col gap-1">
           <label
@@ -740,6 +776,9 @@ function PolicySection({
   const [autoMergeIfClean, setAutoMergeIfClean] = useState(
     base.auto_merge_if_clean,
   );
+  const [autoFeedbackToLead, setAutoFeedbackToLead] = useState(
+    base.auto_feedback_to_lead ?? true,
+  );
   const [reviewRoundsLimit, setReviewRoundsLimit] = useState(
     base.review_rounds_limit,
   );
@@ -750,10 +789,12 @@ function PolicySection({
   useEffect(() => {
     setMaxConcurrency(base.max_concurrency);
     setAutoMergeIfClean(base.auto_merge_if_clean);
+    setAutoFeedbackToLead(base.auto_feedback_to_lead ?? true);
     setReviewRoundsLimit(base.review_rounds_limit);
   }, [
     base.max_concurrency,
     base.auto_merge_if_clean,
+    base.auto_feedback_to_lead,
     base.review_rounds_limit,
   ]);
 
@@ -774,15 +815,18 @@ function PolicySection({
         max_concurrency: maxConcurrencyValue,
         auto_merge_if_clean: autoMergeIfClean,
         review_rounds_limit: reviewRoundsLimitValue,
+        auto_feedback_to_lead: autoFeedbackToLead,
       });
       const next: CollabPolicy = result?.policy ?? {
         ...base,
         max_concurrency: maxConcurrencyValue,
         auto_merge_if_clean: autoMergeIfClean,
         review_rounds_limit: reviewRoundsLimitValue,
+        auto_feedback_to_lead: autoFeedbackToLead,
       };
       setMaxConcurrency(next.max_concurrency);
       setAutoMergeIfClean(next.auto_merge_if_clean);
+      setAutoFeedbackToLead(next.auto_feedback_to_lead ?? true);
       setReviewRoundsLimit(next.review_rounds_limit);
       onPolicyUpdated?.(threadId, next);
       setFeedback(t("Collaboration policy saved."));
@@ -891,6 +935,44 @@ function PolicySection({
             className={cn(
               "inline-block size-3.5 rounded-full shadow-sm transition-transform",
               autoMergeIfClean
+                ? "translate-x-4 bg-accent-foreground"
+                : "translate-x-0.5 bg-surface-raised",
+            )}
+          />
+        </button>
+      </div>
+      <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-surface-raised px-2 py-1.5">
+        <div className="flex min-w-0 flex-col">
+          <span className="text-xs font-medium text-foreground">
+            {t("Auto-feedback results to lead session")}
+          </span>
+          <span className="text-[0.65rem] text-muted-foreground">
+            {t(
+              "Automatically return completed child run results to the main session and continue processing.",
+            )}
+          </span>
+        </div>
+        <button
+          id="collab-policy-auto-feedback"
+          type="button"
+          role="switch"
+          aria-checked={autoFeedbackToLead}
+          aria-label="auto_feedback_to_lead"
+          disabled={busy}
+          onClick={() => setAutoFeedbackToLead((value) => !value)}
+          className={cn(
+            "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors",
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+            autoFeedbackToLead
+              ? "border-accent bg-accent"
+              : "border-border bg-surface-muted",
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              "inline-block size-3.5 rounded-full shadow-sm transition-transform",
+              autoFeedbackToLead
                 ? "translate-x-4 bg-accent-foreground"
                 : "translate-x-0.5 bg-surface-raised",
             )}

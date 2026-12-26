@@ -15,6 +15,7 @@ use braid_protocol::domain::*;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::*;
 use braid_protocol::http::*;
+use braid_protocol::plugin::*;
 use braid_protocol::rpc::*;
 
 /// Header written at the top of every generated file.
@@ -37,6 +38,7 @@ fn main() {
         ("domain.d.ts", domain_module(&cfg)),
         ("rpc.d.ts", rpc_module(&cfg)),
         ("http.d.ts", http_module(&cfg)),
+        ("plugin.d.ts", plugin_module(&cfg)),
         ("error.d.ts", error_module(&cfg)),
         ("index.ts", index_module()),
     ];
@@ -507,6 +509,46 @@ fn http_module(cfg: &Config) -> String {
     ])
 }
 
+fn plugin_module(cfg: &Config) -> String {
+    render_module(&[
+        chunk::<PluginActionResponse>(cfg),
+        chunk::<PluginAuditEntry>(cfg),
+        chunk::<PluginAuditResponse>(cfg),
+        chunk::<PluginCapability>(cfg),
+        chunk::<PluginCatalog>(cfg),
+        chunk::<PluginCatalogEntry>(cfg),
+        chunk::<PluginCatalogRelease>(cfg),
+        chunk::<PluginCommandContribution>(cfg),
+        chunk::<PluginContributions>(cfg),
+        chunk::<PluginEngines>(cfg),
+        chunk::<PluginExecutionProfile>(cfg),
+        chunk::<PluginInstallRequest>(cfg),
+        chunk::<PluginInstallSource>(cfg),
+        chunk::<PluginInstallSourceKind>(cfg),
+        chunk::<PluginListResponse>(cfg),
+        chunk::<PluginManifest>(cfg),
+        chunk::<PluginMcpServerContribution>(cfg),
+        chunk::<PluginPanelActionRequest>(cfg),
+        chunk::<PluginPanelActionResponse>(cfg),
+        chunk::<PluginPanelContribution>(cfg),
+        chunk::<PluginPanelRenderRequest>(cfg),
+        chunk::<PluginPanelRenderResponse>(cfg),
+        chunk::<PluginPanelUiKind>(cfg),
+        chunk::<PluginRoleContribution>(cfg),
+        chunk::<PluginSettingContribution>(cfg),
+        chunk::<PluginSettingType>(cfg),
+        chunk::<PluginSettingsResponse>(cfg),
+        chunk::<PluginSettingsUpdateRequest>(cfg),
+        chunk::<PluginStatus>(cfg),
+        chunk::<PluginSummary>(cfg),
+        chunk::<PluginUiTreeNode>(cfg),
+        chunk::<PluginUpdateRequest>(cfg),
+        chunk::<PluginValidateRequest>(cfg),
+        chunk::<PluginValidationCheck>(cfg),
+        chunk::<PluginValidationReport>(cfg),
+    ])
+}
+
 fn error_module(cfg: &Config) -> String {
     render_module(&[chunk::<ErrorCode>(cfg)])
 }
@@ -520,6 +562,7 @@ fn index_module() -> String {
     out.push_str("export * from \"./error\";\n");
     out.push_str("export * from \"./host\";\n");
     out.push_str("export * from \"./http\";\n");
+    out.push_str("export * from \"./plugin\";\n");
     out.push_str("export * from \"./rpc\";\n");
     out
 }

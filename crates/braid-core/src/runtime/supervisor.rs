@@ -129,6 +129,10 @@ pub struct CollabWorkerLaunch {
     pub workspace_id: String,
     /// Project the parent thread belongs to.
     pub project_id: String,
+    /// Whether the resolved role of this run may delegate child runs.
+    pub collab_can_delegate: bool,
+    /// Host-enforced maximum delegation depth of the resolved role.
+    pub collab_max_child_depth: u32,
 }
 
 /// Owned state of one collaborative child worker task.
@@ -145,6 +149,8 @@ struct CollabWorkerContext {
     cwd: PathBuf,
     workspace_id: String,
     project_id: String,
+    collab_can_delegate: bool,
+    collab_max_child_depth: u32,
     adapter: Arc<dyn ProviderAdapter>,
 }
 
@@ -506,6 +512,8 @@ impl ActiveRunSupervisor {
             cwd,
             workspace_id,
             project_id,
+            collab_can_delegate,
+            collab_max_child_depth,
         } = launch;
         let run_id = run.run_id.clone();
         let parent_thread_id = run.parent_thread_id.clone();
@@ -567,6 +575,8 @@ impl ActiveRunSupervisor {
             cwd,
             workspace_id,
             project_id,
+            collab_can_delegate,
+            collab_max_child_depth,
             adapter,
         };
         tokio::spawn(async move {
@@ -653,6 +663,8 @@ impl ActiveRunSupervisor {
                 PermissionMode::Auto
             }
         };
+        let collab_leaf =
+            !context.collab_can_delegate || context.run.depth >= context.collab_max_child_depth;
         let turn_context = TurnContext {
             thread_id: context.parent_thread_id.clone(),
             turn_id: run_id.clone(),
@@ -671,10 +683,15 @@ impl ActiveRunSupervisor {
                 &context.workspace_id,
                 &context.project_id,
                 &proxy_env,
+                collab_leaf,
             ),
             resolved_attachments: Vec::new(),
             session_instructions: Some(context.effective_prompt.clone()),
-            collab_leaf: true,
+            collab_leaf,
+            collab_run_id: Some(run_id.clone()),
+            collab_depth: context.run.depth,
+            collab_can_delegate: context.collab_can_delegate,
+            collab_max_child_depth: context.collab_max_child_depth,
         };
         let synthetic_handle = TurnHandle {
             thread_id: context.parent_thread_id.clone(),
@@ -1309,6 +1326,10 @@ impl ActiveRunSupervisor {
             resolved_attachments,
             session_instructions,
             collab_leaf: false,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
         };
         // Only a provider background wake attaches the provider's already-started execution at
         // position zero through `attach_wake`. Host-directed wakes (`DirectedWake`) are ordinary
@@ -2812,6 +2833,7 @@ fn build_collab_turn_env(
     workspace_id: &str,
     project_id: &str,
     proxy_env: &crate::proxy::ProxyEnv,
+    collab_leaf: bool,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -2821,8 +2843,10 @@ fn build_collab_turn_env(
         ("BRAID_THREAD_ID".to_owned(), thread_id.to_owned()),
         ("BRAID_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
         ("BRAID_PROJECT_ID".to_owned(), project_id.to_owned()),
-        ("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned()),
     ];
+    if collab_leaf {
+        env.push(("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned()));
+    }
     proxy_env.extend_into(&mut env);
     env
 }

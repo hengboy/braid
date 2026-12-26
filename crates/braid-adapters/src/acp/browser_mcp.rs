@@ -50,6 +50,10 @@ pub struct BrowserMcpBinding {
     pub restricted_browser_only: bool,
     pub session_ids: Vec<String>,
     pub collab_leaf: bool,
+    pub collab_run_id: Option<String>,
+    pub collab_depth: u32,
+    pub collab_can_delegate: bool,
+    pub collab_max_child_depth: u32,
 }
 
 /// Scoped browser access resolved for one running agent session.
@@ -175,6 +179,9 @@ pub fn apply_env_restrictions(binding: &mut BrowserMcpBinding, env: &[(String, S
     }
     if lookup(ENV_COLLAB_LEAF).is_some_and(|value| value == "1") {
         binding.collab_leaf = true;
+    }
+    if binding.collab_leaf {
+        binding.collab_can_delegate = false;
     }
     if let Some(id) = lookup(ENV_BROWSER_SUBAGENT_ID)
         .map(|value| value.trim().to_owned())
@@ -645,6 +652,10 @@ mod tests {
             restricted_browser_only: false,
             session_ids: Vec::new(),
             collab_leaf: false,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
         };
         apply_env_restrictions(
             &mut binding,
@@ -659,6 +670,7 @@ mod tests {
             ],
         );
         assert!(binding.collab_leaf);
+        assert!(!binding.collab_can_delegate);
         assert!(binding.restricted_browser_only);
         assert_eq!(binding.subagent_id.as_deref(), Some("run-1"));
         assert_eq!(binding.session_ids, vec!["session-1", "session-2"]);
@@ -674,6 +686,66 @@ mod tests {
             ],
         );
         assert_eq!(explicit.actor, "claude");
+    }
+
+    #[test]
+    fn apply_env_restrictions_only_tightens_collab_delegation() {
+        let mut binding = BrowserMcpBinding {
+            provider: "codex".to_owned(),
+            actor: "codex".to_owned(),
+            collab_run_id: Some("run-parent".to_owned()),
+            collab_depth: 0,
+            collab_can_delegate: true,
+            collab_max_child_depth: 1,
+            ..Default::default()
+        };
+        apply_env_restrictions(
+            &mut binding,
+            &[
+                (ENV_COLLAB_LEAF.to_owned(), "1".to_owned()),
+                ("BRAID_COLLAB_CAN_DELEGATE".to_owned(), "1".to_owned()),
+                ("BRAID_COLLAB_DEPTH".to_owned(), "0".to_owned()),
+                ("BRAID_COLLAB_MAX_CHILD_DEPTH".to_owned(), "9".to_owned()),
+            ],
+        );
+        assert!(binding.collab_leaf);
+        assert!(!binding.collab_can_delegate);
+        assert_eq!(binding.collab_depth, 0);
+        assert_eq!(binding.collab_max_child_depth, 1);
+        assert_eq!(binding.collab_run_id.as_deref(), Some("run-parent"));
+
+        let mut leaf = BrowserMcpBinding {
+            collab_can_delegate: false,
+            collab_depth: 2,
+            collab_max_child_depth: 3,
+            ..Default::default()
+        };
+        apply_env_restrictions(
+            &mut leaf,
+            &[
+                ("BRAID_COLLAB_CAN_DELEGATE".to_owned(), "true".to_owned()),
+                ("BRAID_COLLAB_DEPTH".to_owned(), "0".to_owned()),
+                ("BRAID_COLLAB_MAX_CHILD_DEPTH".to_owned(), "9".to_owned()),
+            ],
+        );
+        assert!(!leaf.collab_can_delegate);
+        assert_eq!(leaf.collab_depth, 2);
+        assert_eq!(leaf.collab_max_child_depth, 3);
+        assert!(!leaf.collab_leaf);
+
+        // A binding that is already a leaf clears delegation even without the env marker.
+        let mut existing_leaf = BrowserMcpBinding {
+            collab_leaf: true,
+            collab_can_delegate: true,
+            collab_depth: 1,
+            collab_max_child_depth: 2,
+            ..Default::default()
+        };
+        apply_env_restrictions(&mut existing_leaf, &[]);
+        assert!(existing_leaf.collab_leaf);
+        assert!(!existing_leaf.collab_can_delegate);
+        assert_eq!(existing_leaf.collab_depth, 1);
+        assert_eq!(existing_leaf.collab_max_child_depth, 2);
     }
 
     #[test]

@@ -253,4 +253,18 @@ export const zhThreadTimeline: Record<string, string> = {
   Cancelled: "已取消",
   "Completed · exit {code}": "已完成 · 退出码 {code}",
   "Failed · exit {code}": "失败 · 退出码 {code}",
+  "Can delegate": "可委派",
+  "Max depth {depth}": "最大深度 {depth}",
+  "This role may delegate work to child runs.":
+    "此角色可以将工作委派给子运行。",
+  "Maximum delegation depth before child delegation stops.":
+    "子委派停止前的最大委派深度。",
+  "Workflow orchestrator that decomposes goals and delegates across specialized child roles within the same thread.":
+    "工作流编排总控，负责拆解目标并在同一会话内委派给专门子角色。",
+  "Auto-feedback results to lead session": "子任务完成后自动回传主会话",
+  "Automatically return completed child run results to the main session and continue processing.":
+    "子运行完成后自动将结果回传主会话并继续处理。",
+  "Parent run: {id}": "父运行：{id}",
+  "Child delegation": "子委派",
+  "Auto-returned to lead": "已自动回传主会话",
 };

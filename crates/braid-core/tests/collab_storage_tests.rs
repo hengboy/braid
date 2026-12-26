@@ -101,6 +101,9 @@ fn sample_run(
         created_at,
         started_at: None,
         finished_at: None,
+        parent_run_id: None,
+        depth: 0,
+        auto_feedback: false,
     }
 }
 
@@ -129,7 +132,8 @@ async fn migration_creates_collab_tables_indexes_and_columns() {
     let indexes = storage
         .read_string_column(
             "SELECT name FROM sqlite_master WHERE type = 'index' \
-             AND name IN ('idx_proj_collab_runs_parent', 'idx_proj_collab_runs_status') \
+             AND name IN ('idx_proj_collab_runs_parent', 'idx_proj_collab_runs_parent_run', \
+             'idx_proj_collab_runs_status') \
              ORDER BY name",
         )
         .await
@@ -138,9 +142,21 @@ async fn migration_creates_collab_tables_indexes_and_columns() {
         indexes,
         vec![
             "idx_proj_collab_runs_parent".to_owned(),
+            "idx_proj_collab_runs_parent_run".to_owned(),
             "idx_proj_collab_runs_status".to_owned(),
         ]
     );
+
+    let run_cols = storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_collab_runs')")
+        .await
+        .expect("proj_collab_runs columns should load");
+    for column in ["parent_run_id", "depth", "auto_feedback"] {
+        assert!(
+            run_cols.contains(&column.to_owned()),
+            "missing proj_collab_runs column {column}"
+        );
+    }
 
     let approval_cols = storage
         .read_string_column("SELECT name FROM pragma_table_info('proj_approvals')")
@@ -672,6 +688,7 @@ async fn approval_collab_run_id_and_subscription_snapshot_round_trip() {
         auto_merge_if_clean: true,
         review_rounds_used: 1,
         review_rounds_limit: 3,
+        auto_feedback_to_lead: true,
     };
     storage
         .set_thread_collab_policy("t-snap", &custom_policy)

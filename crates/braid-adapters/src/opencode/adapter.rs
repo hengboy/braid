@@ -1516,6 +1516,10 @@ impl OpenCodeAdapter {
             restricted_browser_only: false,
             session_ids: Vec::new(),
             collab_leaf: ctx.is_some_and(|ctx| ctx.collab_leaf),
+            collab_run_id: ctx.and_then(|ctx| ctx.collab_run_id.clone()),
+            collab_depth: ctx.map_or(0, |ctx| ctx.collab_depth),
+            collab_can_delegate: ctx.is_some_and(|ctx| ctx.collab_can_delegate),
+            collab_max_child_depth: ctx.map_or(0, |ctx| ctx.collab_max_child_depth),
         };
         if let Some(ctx) = ctx {
             browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);

@@ -52,7 +52,11 @@ supports_cft_download: boolean,
 /**
  * Managed browser engine name advertised by this host.
  */
-browser_engine: string, };
+browser_engine: string, 
+/**
+ * Whether this host serves the plugin marketplace and plugin runtime surface.
+ */
+supports_plugins: boolean, };
 
 /**
  * Host identity and capabilities exchanged during `session.hello`.

@@ -136,6 +136,12 @@ pub struct CollabRoleProfile {
     pub prompt_source: String,
     pub inherited_from: String,
     pub updated_at: i64,
+    /// Whether this role may delegate work to child runs.
+    #[serde(default)]
+    pub can_delegate: bool,
+    /// Maximum nesting depth of runs this role may delegate before delegation stops.
+    #[serde(default)]
+    pub max_child_depth: u32,
 }
 
 /// Sparse override payload used to create or update one collaborative role profile at a scope.
@@ -186,6 +192,19 @@ pub struct CollabPolicy {
     pub auto_merge_if_clean: bool,
     pub review_rounds_used: u32,
     pub review_rounds_limit: u32,
+    /// Whether finished child runs automatically report a summary back to the lead thread.
+    ///
+    /// A peer that predates this field omits it, which decodes as `true`: an older host had no
+    /// auto-feedback toggle and always summarized child results back to the lead.
+    #[serde(default = "collab_auto_feedback_default")]
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub auto_feedback_to_lead: bool,
+}
+
+/// Default of [`CollabPolicy::auto_feedback_to_lead`] for a peer that omits the field.
+fn collab_auto_feedback_default() -> bool {
+    true
 }
 
 impl Default for CollabPolicy {
@@ -195,6 +214,7 @@ impl Default for CollabPolicy {
             auto_merge_if_clean: false,
             review_rounds_used: 0,
             review_rounds_limit: DEFAULT_COLLAB_REVIEW_ROUNDS_LIMIT,
+            auto_feedback_to_lead: true,
         }
     }
 }
@@ -262,6 +282,16 @@ pub struct CollabRunSummary {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub finished_at: Option<i64>,
+    /// Parent child run when this run was spawned by another collaborative child run.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_run_id: Option<String>,
+    /// Nesting depth of this run; lead-spawned runs sit at depth 1.
+    #[serde(default)]
+    pub depth: u32,
+    /// Whether this run auto-feedback its result to its parent when it finishes.
+    #[serde(default)]
+    pub auto_feedback: bool,
 }
 
 /// One ordered trace item recorded for a collaborative child run.

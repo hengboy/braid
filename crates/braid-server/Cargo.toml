@@ -10,6 +10,7 @@ description = "Axum host server exposing the Braid HTTP data plane and the JSON-
 braid-adapters.workspace = true
 braid-core.workspace = true
 braid-git.workspace = true
+braid-plugins.workspace = true
 braid-protocol.workspace = true
 braid-pty.workspace = true
 braid-browser.workspace = true

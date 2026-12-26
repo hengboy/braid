@@ -40,6 +40,8 @@ export {
   MAX_BROWSER_TAB_FAVICON_URL_LENGTH,
   normalizeBrowserTabFaviconUrl,
   normalizeTabFilePath,
+  type PluginPanelTab,
+  pluginPanelTabId,
   removeTab,
   removeTabsToRight,
   resolveBareFilePath,

@@ -153,6 +153,10 @@ impl Rig {
             session_ids: Vec::new(),
             role: role.to_owned(),
             collab_leaf,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
             ttl_ms: 600_000,
         })
     }
@@ -174,6 +178,10 @@ impl Rig {
             session_ids: session_ids.into_iter().map(str::to_owned).collect(),
             role: role.to_owned(),
             collab_leaf: false,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
             ttl_ms: 600_000,
         })
     }

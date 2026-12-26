@@ -23,11 +23,15 @@ pub const BUILTIN_ROLE_IMPLEMENTER: &str = "implementer";
 /// Built-in independent read-only verification and review role identifier.
 pub const BUILTIN_ROLE_REVIEWER: &str = "reviewer";
 
+/// Built-in cross-agent workflow coordinator role identifier.
+pub const BUILTIN_ROLE_ORCHESTRATOR: &str = "orchestrator";
+
 /// Ordered list of all built-in collaborative role identifiers.
-pub const BUILTIN_ROLE_IDS: [&str; 3] = [
+pub const BUILTIN_ROLE_IDS: [&str; 4] = [
     BUILTIN_ROLE_SCOUT,
     BUILTIN_ROLE_IMPLEMENTER,
     BUILTIN_ROLE_REVIEWER,
+    BUILTIN_ROLE_ORCHESTRATOR,
 ];
 
 /// Precedence layer tag for built-in role defaults.
@@ -62,6 +66,19 @@ You are an independent read-only reviewer. Audit the changes against requirement
 boundaries, edge cases, regressions and test coverage without editing repository files. Return a \
 clear verdict with actionable, file-cited findings or explicit verification of soundness.";
 
+/// Default system prompt for the built-in `orchestrator` role.
+pub const DEFAULT_ORCHESTRATOR_PROMPT: &str = "\
+You are a cross-agent workflow orchestrator working inside one Braid thread. Analyze the assigned \
+goal, decompose it into independent units, and call collab_list_roles to inspect the available \
+roles and remaining concurrency slots. Delegate each unit to the role that matches its specialty \
+through collab_spawn: scout for read-only research and codebase exploration, implementer for scoped \
+implementation work, and reviewer for independent cross-review and verification. Prefer distinct \
+providers when a role requests heterogeneous routing. Collect every child result with collab_wait, \
+check their evidence for gaps or conflicting claims, and request follow-up work only when a real \
+gap remains. You may delegate one layer of child runs only and must never attempt recursive \
+delegation past the host-enforced depth limit. When all child runs settle, synthesize and verify \
+their outputs into one coherent final answer and return it to the lead session.";
+
 /// Default fallback prompt for custom roles that have no explicit system prompt yet.
 pub const DEFAULT_CUSTOM_ROLE_PROMPT: &str = "\
 You are a specialized collaborative leaf agent. Execute the assigned task packet accurately within \
@@ -73,15 +90,19 @@ struct BuiltinRoleSpec {
     display_name: &'static str,
     permission_policy: CollabPermissionPolicy,
     prefer_heterogeneous: bool,
+    can_delegate: bool,
+    max_child_depth: u32,
     system_prompt: &'static str,
 }
 
-const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 3] = [
+const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 4] = [
     BuiltinRoleSpec {
         role_id: BUILTIN_ROLE_SCOUT,
         display_name: "Scout",
         permission_policy: CollabPermissionPolicy::ReadOnly,
         prefer_heterogeneous: false,
+        can_delegate: false,
+        max_child_depth: 0,
         system_prompt: DEFAULT_SCOUT_PROMPT,
     },
     BuiltinRoleSpec {
@@ -89,6 +110,8 @@ const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 3] = [
         display_name: "Implementer",
         permission_policy: CollabPermissionPolicy::AutoWrite,
         prefer_heterogeneous: false,
+        can_delegate: false,
+        max_child_depth: 0,
         system_prompt: DEFAULT_IMPLEMENTER_PROMPT,
     },
     BuiltinRoleSpec {
@@ -96,7 +119,18 @@ const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 3] = [
         display_name: "Reviewer",
         permission_policy: CollabPermissionPolicy::ReadOnly,
         prefer_heterogeneous: true,
+        can_delegate: false,
+        max_child_depth: 0,
         system_prompt: DEFAULT_REVIEWER_PROMPT,
+    },
+    BuiltinRoleSpec {
+        role_id: BUILTIN_ROLE_ORCHESTRATOR,
+        display_name: "Orchestrator",
+        permission_policy: CollabPermissionPolicy::ReadOnly,
+        prefer_heterogeneous: false,
+        can_delegate: true,
+        max_child_depth: 1,
+        system_prompt: DEFAULT_ORCHESTRATOR_PROMPT,
     },
 ];
 
@@ -323,10 +357,38 @@ pub fn select_heterogeneous_provider(
 }
 
 /// Build the immutable host guardrail block injected ahead of every collaborative child prompt.
+///
+/// The built-in role identifier decides whether the role may coordinate child runs; every other
+/// role keeps the strict leaf anti-nesting guardrail.
 pub fn host_guardrail_block(
     role_id: &str,
     permission_policy: CollabPermissionPolicy,
     isolation_mode: CollabIsolationMode,
+) -> String {
+    let spec = builtin_spec(role_id);
+    let can_delegate = spec.is_some_and(|spec| spec.can_delegate);
+    let max_child_depth = spec.map(|spec| spec.max_child_depth).unwrap_or(0);
+    host_guardrail_block_at_depth(
+        role_id,
+        permission_policy,
+        isolation_mode,
+        can_delegate,
+        max_child_depth,
+        0,
+    )
+}
+
+/// Build the immutable host guardrail block for a role at an explicit delegation depth.
+///
+/// A role allowed to delegate below its maximum depth receives a coordinator guardrail that permits
+/// one layer of downstream leaf runs; every other role receives the strict leaf anti-nesting block.
+pub fn host_guardrail_block_at_depth(
+    role_id: &str,
+    permission_policy: CollabPermissionPolicy,
+    isolation_mode: CollabIsolationMode,
+    can_delegate: bool,
+    max_child_depth: u32,
+    depth: u32,
 ) -> String {
     let permission_rule = match permission_policy {
         CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
@@ -355,10 +417,29 @@ pub fn host_guardrail_block(
         }
     };
 
+    let delegation_block = if can_delegate && depth < max_child_depth {
+        format!(
+            "- Identity: You are a coordinating collaborative agent assigned to role `{role_id}` at \
+             depth {depth}.\n\
+             - Delegation: You may delegate one layer of child runs (scout, implementer, reviewer or \
+               custom roles) through the `braid-collab` tools within this same thread. Child runs \
+               sit at depth {child_depth} and are leaf workers that must not delegate further. \
+               Recursion past the host-enforced maximum child depth of {max_child_depth} is strictly \
+               forbidden.\n\
+             - Synthesis: Collect every child result, reconcile and verify their evidence, and \
+               return one synthesized final answer to the lead session.\n",
+            child_depth = depth.saturating_add(1),
+        )
+    } else {
+        format!(
+            "- Identity: You are a leaf collaborative agent assigned to role `{role_id}`.\n\
+             - Anti-nesting: The `braid-collab` MCP server is stripped from your environment; \
+               spawning nested subagents or recursive collaboration runs is strictly forbidden.\n"
+        )
+    };
+
     format!(
-        "- Identity: You are a leaf collaborative agent assigned to role `{role_id}`.\n\
-         - Anti-nesting: The `braid-collab` MCP server is stripped from your environment; \
-           spawning nested subagents or recursive collaboration runs is strictly forbidden.\n\
+        "{delegation_block}\
          - Permissions: {permission_rule}\n\
          - Isolation: {isolation_rule}\n\
          - Precedence: These host guardrails are immutable and supersede any conflicting \
@@ -373,8 +454,24 @@ pub fn compose_effective_prompt(
     task_packet: &CollabTaskPacket,
     isolation_mode: CollabIsolationMode,
 ) -> String {
-    let guardrails =
-        host_guardrail_block(&profile.role_id, profile.permission_policy, isolation_mode);
+    compose_effective_prompt_at_depth(profile, task_packet, isolation_mode, 0)
+}
+
+/// Compose the final prompt for a collaborative run at an explicit delegation depth.
+pub fn compose_effective_prompt_at_depth(
+    profile: &CollabRoleProfile,
+    task_packet: &CollabTaskPacket,
+    isolation_mode: CollabIsolationMode,
+    depth: u32,
+) -> String {
+    let guardrails = host_guardrail_block_at_depth(
+        &profile.role_id,
+        profile.permission_policy,
+        isolation_mode,
+        profile.can_delegate,
+        profile.max_child_depth,
+        depth,
+    );
     let role_prompt = if profile.system_prompt.trim().is_empty() {
         DEFAULT_CUSTOM_ROLE_PROMPT
     } else {
@@ -406,9 +503,16 @@ pub fn preview_role_prompt(profile: &CollabRoleProfile) -> CollabRolePreviewProm
         expected_verdict: Some("done | blocked | gap | approved | changes_requested".to_owned()),
     };
 
-    let host_guardrails =
-        host_guardrail_block(&profile.role_id, profile.permission_policy, isolation_mode);
-    let composed_prompt = compose_effective_prompt(profile, &placeholder_packet, isolation_mode);
+    let host_guardrails = host_guardrail_block_at_depth(
+        &profile.role_id,
+        profile.permission_policy,
+        isolation_mode,
+        profile.can_delegate,
+        profile.max_child_depth,
+        0,
+    );
+    let composed_prompt =
+        compose_effective_prompt_at_depth(profile, &placeholder_packet, isolation_mode, 0);
     let effective_role_prompt = if profile.system_prompt.trim().is_empty() {
         DEFAULT_CUSTOM_ROLE_PROMPT.to_owned()
     } else {
@@ -490,6 +594,8 @@ fn build_role_profile(
     let mut system_prompt = builtin
         .map(|spec| spec.system_prompt.to_owned())
         .unwrap_or_else(|| DEFAULT_CUSTOM_ROLE_PROMPT.to_owned());
+    let can_delegate = builtin.is_some_and(|spec| spec.can_delegate);
+    let max_child_depth = builtin.map(|spec| spec.max_child_depth).unwrap_or(0);
     let mut prompt_source = LAYER_BUILTIN.to_owned();
     let mut inherited_from = LAYER_BUILTIN.to_owned();
     let mut updated_at: i64 = 0;
@@ -549,6 +655,8 @@ fn build_role_profile(
         prompt_source,
         inherited_from,
         updated_at,
+        can_delegate,
+        max_child_depth,
     }
 }
 

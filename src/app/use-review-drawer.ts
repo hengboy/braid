@@ -31,6 +31,7 @@ import {
   keepOnlyTab,
   normalizeBrowserTabFaviconUrl,
   normalizeTabFilePath,
+  pluginPanelTabId,
   removeTab,
   removeTabsToRight,
   resolveBareFilePath,
@@ -176,6 +177,14 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
         return null;
       }
       return { id, kind: "collab_diff", threadId, runId, title };
+    }
+    case "plugin_panel": {
+      const pluginKey = nonEmptyString(value.pluginKey);
+      const panelId = nonEmptyString(value.panelId);
+      if (!pluginKey || !panelId) {
+        return null;
+      }
+      return { id, kind: "plugin_panel", pluginKey, panelId, title };
     }
     case "background_task": {
       const threadId = nonEmptyString(value.threadId);
@@ -481,6 +490,8 @@ export type ReviewDrawer = {
   openCollab: (runId: string, title?: string, threadId?: string) => void;
   /** Opens or focuses a collaborative child run worktree diff tab. */
   openCollabDiff: (runId: string, title?: string, threadId?: string) => void;
+  /** Opens or focuses a generic plugin-contributed panel tab. */
+  openPluginPanel: (pluginKey: string, panelId: string, title?: string) => void;
   openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
   openToolCall: (tool: ToolCallProgress, title?: string) => void;
   openBlob: (sha256: string, title: string) => void;
@@ -524,6 +535,8 @@ export function useReviewDrawer(input: {
   selectedProjectId: string | null;
   workspace: Workspace | null | undefined;
   knownProjects: Project[];
+  /** Whether the Collaboration plugin is active; false closes collab tabs. */
+  collabPluginActive?: boolean;
   /** Converts a percentage of the region right of the sidebar to a group size. */
   drawerSizeForRegion: (regionPercent: number) => string | null;
   drawerPanelRef: {
@@ -532,6 +545,7 @@ export function useReviewDrawer(input: {
 }): ReviewDrawer {
   const {
     client,
+    collabPluginActive = true,
     drawerPanelRef,
     drawerSizeForRegion,
     knownProjects,
@@ -551,6 +565,36 @@ export function useReviewDrawer(input: {
   useEffect(() => {
     persistScopedTabs(tabsByScope);
   }, [tabsByScope]);
+
+  // Disabling or uninstalling the Collaboration plugin closes its open
+  // trace/diff tabs immediately, so no stale collaboration surface survives.
+  useEffect(() => {
+    if (collabPluginActive) {
+      return;
+    }
+    setTabsByScope((previous) => {
+      let changed = false;
+      const next: Record<string, ScopedTabState> = {};
+      for (const [key, state] of Object.entries(previous)) {
+        const tabs = state.tabs.filter(
+          (tab) => tab.kind !== "collab" && tab.kind !== "collab_diff",
+        );
+        if (tabs.length === state.tabs.length) {
+          next[key] = state;
+          continue;
+        }
+        changed = true;
+        if (tabs.length === 0) {
+          continue;
+        }
+        const activeTabId = tabs.some((tab) => tab.id === state.activeTabId)
+          ? state.activeTabId
+          : (tabs[tabs.length - 1]?.id ?? null);
+        next[key] = { tabs, activeTabId };
+      }
+      return changed ? next : previous;
+    });
+  }, [collabPluginActive]);
 
   const hostKey = client.hostId ?? "local";
   const drawerProjectId =
@@ -913,6 +957,9 @@ export function useReviewDrawer(input: {
 
   const openCollab = useCallback(
     (runId: string, title?: string, threadId?: string) => {
+      if (!collabPluginActive) {
+        return;
+      }
       const targetThreadId = threadId ?? selectedThread?.thread_id;
       if (!targetThreadId || !runId) {
         return;
@@ -927,11 +974,14 @@ export function useReviewDrawer(input: {
         }),
       );
     },
-    [selectedThread, updateThreadScope],
+    [collabPluginActive, selectedThread, updateThreadScope],
   );
 
   const openCollabDiff = useCallback(
     (runId: string, title?: string, threadId?: string) => {
+      if (!collabPluginActive) {
+        return;
+      }
       const targetThreadId = threadId ?? selectedThread?.thread_id;
       if (!targetThreadId || !runId) {
         return;
@@ -946,7 +996,25 @@ export function useReviewDrawer(input: {
         }),
       );
     },
-    [selectedThread, updateThreadScope],
+    [collabPluginActive, selectedThread, updateThreadScope],
+  );
+
+  const openPluginPanel = useCallback(
+    (pluginKey: string, panelId: string, title?: string) => {
+      if (!pluginKey || !panelId) {
+        return;
+      }
+      updateCurrentScope((current) =>
+        upsertTab(current, {
+          id: pluginPanelTabId(pluginKey, panelId),
+          kind: "plugin_panel",
+          pluginKey,
+          panelId,
+          title: title?.trim() || panelId,
+        }),
+      );
+    },
+    [updateCurrentScope],
   );
 
   const openBackgroundTask = useCallback(
@@ -1267,6 +1335,7 @@ export function useReviewDrawer(input: {
     openSubagent,
     openCollab,
     openCollabDiff,
+    openPluginPanel,
     openBackgroundTask,
     openToolCall,
     openBlob,

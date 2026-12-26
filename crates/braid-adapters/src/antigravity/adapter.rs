@@ -354,6 +354,10 @@ impl ProviderAdapter for AntigravityAdapter {
             restricted_browser_only: false,
             session_ids: Vec::new(),
             collab_leaf: false,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
         };
         let browser_access = crate::acp::browser_mcp::resolve_access(&binding).await;
         self.engine

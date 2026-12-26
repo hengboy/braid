@@ -27,6 +27,8 @@ import type {
   HostDescriptor,
   HostToClient,
   PermissionMode,
+  PluginListResponse,
+  PluginSummary,
   Project,
   PullRequestRecord,
   QueueReorderResult,
@@ -318,6 +320,26 @@ function emptyBrowserState(): BrowserState {
 /** Shared immutable empty browser slice for unconnected hosts and UI fallbacks. */
 export const EMPTY_BROWSER_STATE: BrowserState = emptyBrowserState();
 
+/** Plugin marketplace snapshot of one host, refreshed whenever `plugins_changed` bumps its revision. */
+export type PluginState = {
+  revision: number;
+  loaded: boolean;
+  items: PluginSummary[];
+  catalogSources: string[];
+};
+
+function emptyPluginState(): PluginState {
+  return {
+    revision: 0,
+    loaded: false,
+    items: [],
+    catalogSources: [],
+  };
+}
+
+/** Shared immutable empty plugin slice for unconnected hosts and UI fallbacks. */
+export const EMPTY_PLUGIN_STATE: PluginState = emptyPluginState();
+
 /**
  * All persisted and streamed state of one host. Slices are keyed by their
  * domain identifier so a host with many threads never mixes with another host.
@@ -326,6 +348,8 @@ export type HostState = {
   descriptor?: HostDescriptor;
   projects: Project[];
   browser: BrowserState;
+  /** Latest plugin list snapshot plus the host revision that produced it. */
+  plugins: PluginState;
   /** Visible threads; an archived row lives only in `archivedThreads`. */
   threads: Thread[];
   /** Archived threads keyed by id, kept out of the visible project lists. */
@@ -433,6 +457,8 @@ export type ResyncHandler = (hostId: HostId, threadId: string) => void;
 export type BraidStoreApi = StoreApi<BraidState> & {
   setHostDescriptor(hostId: HostId, descriptor: HostDescriptor): void;
   setProjects(hostId: HostId, projects: Project[]): void;
+  /** Replaces the plugin marketplace snapshot and marks it loaded. */
+  setPlugins(hostId: HostId, response: PluginListResponse): void;
   /**
    * Merges an HTTP thread list without regressing newer live state: shared ids
    * keep the row with the higher `last_event_seq` (then `updated_at`), and
@@ -1509,6 +1535,7 @@ function emptyHostState(): HostState {
   return {
     projects: [],
     browser: emptyBrowserState(),
+    plugins: emptyPluginState(),
     threads: [],
     archivedThreads: {},
     turnsByThread: {},
@@ -3375,6 +3402,17 @@ function reduceEvent(
     };
   }
 
+  // A plugin lifecycle change only bumps the host revision; React views watch
+  // `plugins.revision` to re-fetch `/api/plugins` without a restart.
+  if (event.type === "plugins_changed") {
+    const current = host.plugins;
+    const revision = Math.max(current.revision, event.revision);
+    if (revision === current.revision) {
+      return null;
+    }
+    return { ...host, plugins: { ...current, revision } };
+  }
+
   if (event.type === "text_delta") {
     return applyHotDelta(
       host,
@@ -4224,6 +4262,17 @@ export function createBraidStore(): BraidStoreApi {
     },
     setProjects(hostId, projects) {
       updateHost(hostId, (host) => ({ ...host, projects }));
+    },
+    setPlugins(hostId, response) {
+      updateHost(hostId, (host) => ({
+        ...host,
+        plugins: {
+          revision: Math.max(host.plugins.revision, response.revision),
+          loaded: true,
+          items: response.plugins,
+          catalogSources: response.catalog_sources,
+        },
+      }));
     },
     setThreads(hostId, projectId, threads) {
       const created = liveCreatedThreads.get(hostId);

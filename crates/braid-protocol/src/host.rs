@@ -184,6 +184,9 @@ pub struct HostCapabilities {
     /// Managed browser engine name advertised by this host.
     #[serde(default)]
     pub browser_engine: String,
+    /// Whether this host serves the plugin marketplace and plugin runtime surface.
+    #[serde(default)]
+    pub supports_plugins: bool,
 }
 
 /// A model offered by a provider, with its supported reasoning levels.

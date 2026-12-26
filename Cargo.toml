@@ -16,6 +16,7 @@ braid-adapters = { path = "crates/braid-adapters" }
 braid-browser = { path = "crates/braid-browser" }
 braid-core = { path = "crates/braid-core" }
 braid-git = { path = "crates/braid-git" }
+braid-plugins = { path = "crates/braid-plugins" }
 braid-protocol = { path = "crates/braid-protocol" }
 braid-pty = { path = "crates/braid-pty" }
 braid-server = { path = "crates/braid-server" }

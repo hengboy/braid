@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use braid_adapters::acp::AcpAdapter;
@@ -23,7 +23,9 @@ use braid_core::blob_store::BlobStore;
 use braid_core::config::HostConfig;
 use braid_core::error::CoreError;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::{ProviderAdapter, ProviderMaintenance, ProviderRegistry};
+use braid_core::ports::{
+    PluginRuntimeGate, ProviderAdapter, ProviderMaintenance, ProviderRegistry,
+};
 use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::hooks::{HookSpec, hooks_path};
 use braid_core::runtime::{RuntimeConfig, RuntimeHandle, RuntimePorts};
@@ -32,12 +34,135 @@ use braid_git::{
     GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
     WorkspaceWatcherConfig, checkout_progress,
 };
+use braid_plugins::{PluginService, PluginServiceConfig};
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::host::ProviderHealthStatus;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
 use crate::mcp::BrowserGateway;
 use crate::state::ServerState;
+
+/// Live plugin gate backed by the host's single authoritative [`PluginService`].
+#[derive(Clone)]
+pub struct PluginServiceGate(pub Arc<PluginService>);
+
+impl PluginServiceGate {
+    /// Wrap the shared plugin service as a runtime gate.
+    pub fn new(service: Arc<PluginService>) -> Self {
+        Self(service)
+    }
+}
+
+impl PluginRuntimeGate for PluginServiceGate {
+    fn is_plugin_active(&self, plugin_key: &str) -> bool {
+        self.0.is_plugin_active(plugin_key)
+    }
+}
+
+/// Whether a plugins root carries the official marketplace catalog.
+fn has_official_catalog(root: &Path) -> bool {
+    root.join("catalog").join("braid-catalog.json").is_file()
+}
+
+/// Resolve the official plugins root in priority order: explicit override, environment variable,
+/// the working directory, the executable directory and the macOS bundled resources directory.
+///
+/// Auto-discovered roots are accepted only when they carry the official catalog, so an unrelated
+/// `plugins/` directory in the working tree never shadows a bundled marketplace root.
+fn resolve_plugins_root(workspace_plugins_dir_opt: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(explicit) = workspace_plugins_dir_opt {
+        return Some(explicit);
+    }
+    if let Some(raw) = std::env::var_os("BRAID_PLUGINS_DIR") {
+        let path = PathBuf::from(raw);
+        if !path.as_os_str().is_empty() && path.is_dir() && has_official_catalog(&path) {
+            return Some(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join("plugins");
+        if has_official_catalog(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(parent) = executable.parent()
+    {
+        let candidate = parent.join("plugins");
+        if has_official_catalog(&candidate) {
+            return Some(candidate);
+        }
+        let resources = parent.join("..").join("Resources").join("plugins");
+        if has_official_catalog(&resources) {
+            return Some(resources);
+        }
+    }
+    None
+}
+
+/// Build the plugin service configuration for one data directory and optional plugins root.
+fn plugin_service_config(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+) -> PluginServiceConfig {
+    match resolve_plugins_root(workspace_plugins_dir_opt) {
+        None => PluginServiceConfig::new(data_dir),
+        Some(root) => {
+            let catalog = root.join("catalog").join("braid-catalog.json");
+            if catalog.is_file() {
+                PluginServiceConfig::new(data_dir).with_catalog_paths(vec![catalog])
+            } else {
+                PluginServiceConfig::new(data_dir)
+                    .with_catalog_paths(Vec::new())
+                    .with_bootstrap_official(false)
+            }
+        }
+    }
+}
+
+/// Build the host's single authoritative plugin service.
+pub async fn build_plugin_service(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+) -> braid_plugins::PluginResult<Arc<PluginService>> {
+    let config = plugin_service_config(data_dir, workspace_plugins_dir_opt);
+    PluginService::new(config).await
+}
+
+/// Process-wide multi-thread runtime kept alive for plugin sidecar IO.
+fn plugin_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("braid-plugins")
+            .build()
+            .expect("build the plugin runtime")
+    })
+}
+
+/// Synchronously build the host's plugin service, safe inside a current-thread test runtime.
+pub fn build_plugin_service_sync(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+) -> Arc<PluginService> {
+    let config = plugin_service_config(data_dir, workspace_plugins_dir_opt);
+    let runtime = plugin_runtime();
+    let outcome = std::thread::scope(|scope| {
+        scope
+            .spawn(move || runtime.handle().block_on(PluginService::new(config)))
+            .join()
+    });
+    match outcome {
+        Ok(Ok(service)) => service,
+        Ok(Err(error)) => panic!(
+            "cannot build the plugin service for {}: {error}",
+            data_dir.display()
+        ),
+        Err(_) => panic!("the plugin service builder thread panicked"),
+    }
+}
 
 /// Assemble the shared browser control plane and MCP gateway for one listener.
 ///

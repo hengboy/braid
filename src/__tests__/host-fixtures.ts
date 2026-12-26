@@ -24,6 +24,7 @@ export const defaultHostCapabilities = {
   supports_browser_downloads: false,
   supports_browser_devtools: false,
   supports_cft_download: false,
+  supports_plugins: false,
   browser_engine: "",
 } satisfies HostCapabilities;
 

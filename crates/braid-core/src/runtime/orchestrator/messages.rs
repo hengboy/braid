@@ -717,10 +717,13 @@ impl Actor {
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let result = self
-            .handle_command(CommandEnvelope {
-                command_id,
-                command: Command::MessageSubmit(params),
-            })
+            .handle_command(
+                CommandEnvelope {
+                    command_id,
+                    command: Command::MessageSubmit(params),
+                },
+                None,
+            )
             .await;
         let _ = reply.send(result);
     }

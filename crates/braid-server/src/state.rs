@@ -17,6 +17,7 @@ use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
+use braid_plugins::PluginService;
 use braid_protocol::browser::BrowserCapabilities;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
@@ -85,6 +86,10 @@ pub struct ServerCollaborators {
     pub provider_quotas: Option<Arc<ProviderQuotaService>>,
     /// Host-wide outbound proxy runtime, absent on fixtures that never configure one.
     pub proxy: Option<Arc<ProxyRuntime>>,
+    /// Shared plugin service, or `None` to build the default bootstrapped service.
+    pub plugin_service: Option<Arc<PluginService>>,
+    /// Explicit official plugins root, or `None` to resolve it automatically.
+    pub plugins_dir: Option<PathBuf>,
 }
 
 impl Default for ServerCollaborators {
@@ -111,6 +116,8 @@ impl Default for ServerCollaborators {
             home_dir: None,
             provider_quotas: None,
             proxy: None,
+            plugin_service: None,
+            plugins_dir: None,
         }
     }
 }
@@ -169,6 +176,8 @@ pub struct ServerState {
     pub provider_quotas: Arc<ProviderQuotaService>,
     /// Host-wide outbound proxy runtime, absent on minimal fixtures.
     pub proxy: Option<Arc<ProxyRuntime>>,
+    /// Single authoritative plugin service shared with the runtime gate and MCP gateway.
+    pub plugin_service: Arc<PluginService>,
     /// Monotonic counter used to label WebSocket sessions.
     sessions: AtomicU64,
     /// Digests of pairing codes this listener already burned, newest last.
@@ -235,6 +244,22 @@ impl ServerState {
                 Some(proxy) => ProviderQuotaService::local_with_proxy(proxy),
                 None => ProviderQuotaService::local(),
             });
+        let plugin_dir = if collaborators.data_dir != default_data_dir() {
+            collaborators.data_dir.clone()
+        } else {
+            storage.data_dir().to_path_buf()
+        };
+        let plugin_service = match collaborators.plugin_service {
+            Some(service) => service,
+            None => crate::assembly::build_plugin_service_sync(
+                &plugin_dir,
+                collaborators.plugins_dir.clone(),
+            ),
+        };
+        let listener_runtime = runtime.clone();
+        plugin_service.set_change_listener(move |revision, reason| {
+            listener_runtime.publish_plugins_changed(revision, reason);
+        });
         Arc::new(Self {
             storage,
             tokens,
@@ -264,6 +289,7 @@ impl ServerState {
             }),
             provider_quotas,
             proxy: collaborators.proxy,
+            plugin_service,
             sessions: AtomicU64::new(0),
             recently_redeemed: Mutex::new(VecDeque::new()),
             pty_attach_throttle: crate::ws_pty::AttachThrottle::default(),
@@ -272,6 +298,12 @@ impl ServerState {
             preview: tokio::sync::OnceCell::new(),
             archived_session_cleanup_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Whether the Collaboration plugin is installed and active on this host.
+    pub fn collab_plugin_active(&self) -> bool {
+        self.plugin_service
+            .is_plugin_active(braid_core::ports::COLLAB_PLUGIN_KEY)
     }
 
     /// Return the lazily started loopback preview listener, binding it on first use.

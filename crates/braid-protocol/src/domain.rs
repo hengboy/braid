@@ -1721,6 +1721,13 @@ pub enum ServerEvent {
         thread_id: String,
         policy: CollabPolicy,
     },
+    /// The host's installed plugin set, settings or catalog state changed.
+    PluginsChanged {
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        reason: String,
+    },
     /// Forward-compatibility fallback for event types introduced by a newer peer.
     #[default]
     Unknown,
@@ -1778,6 +1785,7 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "collab_run_item_appended",
     "collab_guardrail_blocked",
     "collab_policy_updated",
+    "plugins_changed",
 ];
 
 /// Decodable mirror of the known [`ServerEvent`] variants.
@@ -1985,6 +1993,12 @@ enum KnownServerEvent {
     CollabPolicyUpdated {
         thread_id: String,
         policy: CollabPolicy,
+    },
+    PluginsChanged {
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        reason: String,
     },
 }
 
@@ -2212,6 +2226,9 @@ impl From<KnownServerEvent> for ServerEvent {
             },
             KnownServerEvent::CollabPolicyUpdated { thread_id, policy } => {
                 Self::CollabPolicyUpdated { thread_id, policy }
+            }
+            KnownServerEvent::PluginsChanged { revision, reason } => {
+                Self::PluginsChanged { revision, reason }
             }
         }
     }

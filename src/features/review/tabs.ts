@@ -75,6 +75,15 @@ export type BackgroundTaskTab = {
   title: string;
 };
 
+/** Generic plugin-contributed panel hosted in the right-hand workbench. */
+export type PluginPanelTab = {
+  id: string;
+  kind: "plugin_panel";
+  pluginKey: string;
+  panelId: string;
+  title: string;
+};
+
 /** Expanded tool-call inspector tab, unique per thread + tool call id. */
 export type ToolTab = {
   id: string;
@@ -207,6 +216,7 @@ export type WorkbenchTab =
   | SubagentTab
   | CollabTab
   | CollabDiffTab
+  | PluginPanelTab
   | BackgroundTaskTab
   | ToolTab
   | BlobTab
@@ -290,6 +300,10 @@ export function collabTabId(threadId: string, runId: string): string {
 
 export function collabDiffTabId(threadId: string, runId: string): string {
   return `collab_diff:${threadId}:${runId}`;
+}
+
+export function pluginPanelTabId(pluginKey: string, panelId: string): string {
+  return `plugin_panel:${pluginKey}:${panelId}`;
 }
 
 export function backgroundTaskTabId(threadId: string, taskId: string): string {

@@ -435,6 +435,9 @@ async fn start_host(
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
+    let plugin_service = assembly::build_plugin_service(&data_dir, None)
+        .await
+        .context("start the plugin service")?;
     let mut runtime_config = assembly::runtime_config(
         &config,
         limits,
@@ -444,6 +447,9 @@ async fn start_host(
         &proxy,
     );
     runtime_config.cli_env = Some(Arc::clone(&cli_env));
+    runtime_config.plugin_gate = Arc::new(assembly::PluginServiceGate::new(Arc::clone(
+        &plugin_service,
+    )));
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -514,6 +520,7 @@ async fn start_host(
             lightweight_generation_timeout,
             provider_maintenance: Some(provider_maintenance),
             proxy: Some(Arc::clone(&proxy)),
+            plugin_service: Some(Arc::clone(&plugin_service)),
             ..ServerCollaborators::default()
         },
     );
@@ -615,6 +622,7 @@ fn host_descriptor(
             supports_browser_devtools: browser.supports_browser_devtools,
             supports_cft_download: browser.supports_cft_download,
             browser_engine: browser.browser_engine,
+            supports_plugins: true,
         },
     }
 }

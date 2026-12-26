@@ -323,6 +323,10 @@ impl Rig {
             restricted_browser_only: false,
             session_ids: Vec::new(),
             collab_leaf,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
         };
         let access = self
             .gateway
@@ -676,6 +680,7 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
                 thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: Some(true),
+                auto_feedback_to_lead: None,
                 review_rounds_limit: None,
             }),
         ))

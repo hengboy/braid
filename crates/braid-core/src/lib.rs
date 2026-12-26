@@ -29,6 +29,7 @@ pub mod trust;
 pub mod worktree_naming;
 
 pub use config::HostConfig;
+pub use ports::{AllowAllPluginsGate, COLLAB_PLUGIN_KEY, PluginRuntimeGate};
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
 ///

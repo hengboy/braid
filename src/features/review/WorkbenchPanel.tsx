@@ -16,6 +16,7 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import {
+  Blocks,
   Bot,
   FileDiff,
   FileText,
@@ -48,6 +49,7 @@ import {
   BrowserPanel,
   SiteFavicon,
 } from "../browser";
+import { type PluginPanelClient, PluginPanelView } from "../plugins";
 import { CollabDiffPanel, CollabRunPanel } from "../thread";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
@@ -150,10 +152,14 @@ export type WorkbenchPanelProps = {
   collabItemsByRun?: Record<string, CollabRunItem[]>;
   /** Thread approvals, including collaborative child approvals. */
   collabApprovals?: Approval[];
-  /** Effective collaborative role profiles for switch-agent controls. */
+  /** Effective collaboration role profiles for switch-agent controls. */
   collabRoles?: CollabRoleProfile[];
   /** Collaboration policy of the thread whose run is open. */
   collabPolicy?: CollabPolicy | null;
+  /** Whether the Collaboration plugin is active; false degrades collab tabs. */
+  collabPluginActive?: boolean;
+  /** Client used to render generic plugin-contributed panels. */
+  pluginPanelClient?: PluginPanelClient | null;
   /** Reads a collaborative run's paginated trace history. */
   onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
   /** Opens one collaborative worktree diff tab. */
@@ -267,6 +273,13 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
+    case "plugin_panel":
+      return (
+        <Blocks
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      );
     case "background_task":
       return (
         <BackgroundTaskStatusIcon
@@ -363,6 +376,8 @@ export function WorkbenchPanel({
   collabApprovals = [],
   collabRoles = [],
   collabPolicy = null,
+  collabPluginActive = true,
+  pluginPanelClient = null,
   onLoadCollabHistory,
   onOpenCollabDiff,
   resolveBackgroundTask,
@@ -1093,36 +1108,66 @@ export function WorkbenchPanel({
         ) : null}
 
         {activeTab.kind === "collab" ? (
-          <CollabRunPanel
-            key={activeTab.id}
-            embedded
-            threadId={activeTab.threadId}
-            runId={activeTab.runId}
-            run={collabRuns.find((run) => run.run_id === activeTab.runId)}
-            items={collabItemsByRun[activeTab.runId] ?? []}
-            approvals={collabApprovals}
-            roles={collabRoles}
-            policy={collabPolicy}
-            onCommand={onCommand ?? (() => undefined)}
-            onLoadHistory={onLoadCollabHistory}
-            onOpenDiff={
-              onOpenCollabDiff
-                ? (runId, title) =>
-                    onOpenCollabDiff(activeTab.threadId, runId, title)
-                : undefined
-            }
-          />
+          collabPluginActive ? (
+            <CollabRunPanel
+              key={activeTab.id}
+              embedded
+              threadId={activeTab.threadId}
+              runId={activeTab.runId}
+              run={collabRuns.find((run) => run.run_id === activeTab.runId)}
+              items={collabItemsByRun[activeTab.runId] ?? []}
+              approvals={collabApprovals}
+              roles={collabRoles}
+              policy={collabPolicy}
+              onCommand={onCommand ?? (() => undefined)}
+              onLoadHistory={onLoadCollabHistory}
+              onOpenDiff={
+                onOpenCollabDiff
+                  ? (runId, title) =>
+                      onOpenCollabDiff(activeTab.threadId, runId, title)
+                  : undefined
+              }
+            />
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("The Collaboration plugin is disabled.")}
+            </p>
+          )
         ) : null}
 
         {activeTab.kind === "collab_diff" ? (
-          <CollabDiffPanel
-            key={activeTab.id}
-            threadId={activeTab.threadId}
-            runId={activeTab.runId}
-            title={activeTab.title}
-            client={client}
-            onCommand={onCommand ?? (() => undefined)}
-          />
+          collabPluginActive ? (
+            <CollabDiffPanel
+              key={activeTab.id}
+              threadId={activeTab.threadId}
+              runId={activeTab.runId}
+              title={activeTab.title}
+              client={client}
+              onCommand={onCommand ?? (() => undefined)}
+            />
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("The Collaboration plugin is disabled.")}
+            </p>
+          )
+        ) : null}
+
+        {activeTab.kind === "plugin_panel" ? (
+          pluginPanelClient ? (
+            <PluginPanelView
+              key={activeTab.id}
+              client={pluginPanelClient}
+              pluginKey={activeTab.pluginKey}
+              panelId={activeTab.panelId}
+              title={activeTab.title}
+              threadId={threadId ?? null}
+              projectId={projectId ?? null}
+            />
+          ) : (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {t("Plugin panels are unavailable on this host.")}
+            </p>
+          )
         ) : null}
 
         {activeTab.kind === "background_task" ? (

@@ -245,6 +245,38 @@ export function CollabRunPanel({
             {run.role_id}
           </Badge>
         ) : null}
+        {run && run.depth > 0 ? (
+          <Badge
+            tone="warning"
+            data-collab-child-delegation={run.depth}
+            title={
+              run.parent_run_id
+                ? t("Parent run: {id}", { id: run.parent_run_id })
+                : undefined
+            }
+            className="shrink-0"
+          >
+            {`${t("Child delegation")} · L${run.depth}`}
+          </Badge>
+        ) : null}
+        {run?.parent_run_id ? (
+          <span
+            data-collab-parent-run={run.parent_run_id}
+            title={t("Parent run: {id}", { id: run.parent_run_id })}
+            className="max-w-48 shrink-0 truncate font-mono text-[10px] text-muted-foreground"
+          >
+            {`parent: ${run.parent_run_id}`}
+          </span>
+        ) : null}
+        {run?.summarized_to_lead && run.auto_feedback ? (
+          <Badge
+            tone="success"
+            data-collab-auto-feedback="true"
+            className="shrink-0"
+          >
+            {t("Auto-returned to lead")}
+          </Badge>
+        ) : null}
         {modelLabel ? (
           <span
             data-collab-model

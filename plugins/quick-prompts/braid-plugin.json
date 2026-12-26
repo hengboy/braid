@@ -1,0 +1,47 @@
+{
+  "schema": "braid-plugin",
+  "id": "quick-prompts",
+  "publisher": "braid",
+  "name": "Quick Prompts",
+  "version": "1.0.0",
+  "description": "Declarative prompt presets, palette commands and tone settings for faster composer workflows.",
+  "execution": "declarative",
+  "engines": {
+    "braid": ">=0.1.0"
+  },
+  "capabilities": ["settings:own"],
+  "contributes": {
+    "settings": [
+      {
+        "key": "default_tone",
+        "title": "Default prompt tone",
+        "description": "Tone applied to generated prompt presets.",
+        "type": "string",
+        "default": "concise",
+        "enum": ["concise", "detailed", "explanatory"]
+      },
+      {
+        "key": "include_verification",
+        "title": "Include verification step",
+        "description": "Append a reproducible verification instruction to each preset.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "composerMentions": ["@prompt:explain", "@prompt:review", "@prompt:verify"],
+    "commands": [
+      {
+        "id": "quick-prompts.explain",
+        "title": "Quick Prompt: Explain"
+      },
+      {
+        "id": "quick-prompts.review",
+        "title": "Quick Prompt: Review"
+      },
+      {
+        "id": "quick-prompts.verify",
+        "title": "Quick Prompt: Verify"
+      }
+    ]
+  }
+}

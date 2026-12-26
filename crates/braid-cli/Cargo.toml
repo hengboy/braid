@@ -14,6 +14,7 @@ path = "src/main.rs"
 braid-adapters.workspace = true
 braid-core.workspace = true
 braid-git.workspace = true
+braid-plugins.workspace = true
 braid-protocol.workspace = true
 braid-pty.workspace = true
 braid-server.workspace = true

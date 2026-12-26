@@ -1,0 +1,733 @@
+import type {
+  CollabRoleProfile,
+  CollabRunSummary,
+  PluginListResponse,
+  PluginSummary,
+  PluginUiTreeNode,
+} from "@braid/protocol-ts";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { HostSettingsDialog } from "../features/hosts/HostSettingsDialog";
+import { CollabRunPanel } from "../features/thread/CollabRunPanel";
+import { CollabRunRow } from "../features/thread/CollabRunRow";
+import { I18nProvider } from "../lib/i18n";
+import { makeHostDescriptor } from "./host-fixtures";
+import {
+  createFakeClient,
+  dispatched,
+  HOST_ID,
+  thread as harnessThread,
+  hostDescriptor,
+  openThread,
+  project,
+  providerSummary,
+  renderApp,
+  seedThread,
+  workspaceFixture,
+} from "./support/app-flow-harness";
+
+function contributions(
+  overrides: Partial<PluginSummary["contributes"]> = {},
+): PluginSummary["contributes"] {
+  return {
+    panels: [],
+    settings: [],
+    composer_mentions: [],
+    commands: [],
+    mcp_servers: [],
+    roles: [],
+    ...overrides,
+  };
+}
+
+function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
+  return {
+    qualified_key: "braid.collaboration",
+    id: "collaboration",
+    publisher: "braid",
+    name: "Collaboration",
+    description: "Multi-agent thread collaboration.",
+    version: "1.0.0",
+    latest_version: null,
+    previous_version: null,
+    execution: "sidecar",
+    status: "active",
+    installed: true,
+    enabled: true,
+    official: true,
+    categories: ["collaboration"],
+    content_hash: "collab-hash",
+    consent_fingerprint: "collab-fingerprint",
+    access_growth: false,
+    capabilities: ["thread:read", "agent:spawn"],
+    contributes: contributions({
+      panels: [
+        {
+          id: "collab-overview",
+          title: "Collaboration overview",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
+      ],
+      settings: [
+        {
+          key: "auto_feedback_to_lead",
+          title: "Auto-feedback results to lead session",
+          type: "boolean",
+          enum: [],
+          default: null,
+        },
+      ],
+      roles: [
+        {
+          role_id: "orchestrator",
+          display_name: "Orchestrator",
+          can_delegate: true,
+          max_child_depth: 1,
+        },
+      ],
+    }),
+    source: { kind: "catalog", location: "braid.collaboration" },
+    ...overrides,
+  };
+}
+
+function workspaceNotesPlugin(
+  overrides: Partial<PluginSummary> = {},
+): PluginSummary {
+  return pluginSummary({
+    qualified_key: "braid.workspace-notes",
+    id: "workspace-notes",
+    name: "Workspace Notes",
+    description: "Per-workspace notes panel.",
+    version: "1.0.0",
+    latest_version: "1.1.0",
+    execution: "sandboxed-ui",
+    content_hash: "notes-hash",
+    capabilities: ["workspace:read", "settings:own"],
+    categories: ["notes"],
+    contributes: contributions({
+      panels: [
+        {
+          id: "notes",
+          title: "Workspace Notes",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
+      ],
+      settings: [
+        {
+          key: "note_style",
+          title: "Note style",
+          type: "string",
+          enum: [],
+          default: null,
+        },
+      ],
+    }),
+    source: { kind: "catalog", location: "braid.workspace-notes" },
+    ...overrides,
+  });
+}
+
+function roleProfile(
+  overrides: Partial<CollabRoleProfile> = {},
+): CollabRoleProfile {
+  return {
+    role_id: "scout",
+    display_name: "Scout",
+    builtin: true,
+    provider: "claude",
+    model: "claude-model-1",
+    reasoning_effort: "high",
+    permission_policy: "read_only",
+    prefer_heterogeneous: false,
+    system_prompt: "Inspect the codebase.",
+    prompt_source: "builtin",
+    inherited_from: "builtin",
+    updated_at: 1,
+    can_delegate: false,
+    max_child_depth: 0,
+    ...overrides,
+  };
+}
+
+function orchestrationRoles(): CollabRoleProfile[] {
+  return [
+    roleProfile({
+      role_id: "scout",
+      display_name: "Scout",
+      system_prompt: "Scout.",
+    }),
+    roleProfile({
+      role_id: "orchestrator",
+      display_name: "Orchestrator",
+      system_prompt: "Coordinate delegated child roles.",
+      can_delegate: true,
+      max_child_depth: 1,
+    }),
+    roleProfile({
+      role_id: "implementer",
+      display_name: "Implementer",
+      permission_policy: "auto_write",
+      system_prompt: "Implement.",
+    }),
+    roleProfile({
+      role_id: "reviewer",
+      display_name: "Reviewer",
+      prefer_heterogeneous: true,
+      system_prompt: "Review.",
+    }),
+  ];
+}
+
+function collabRun(
+  overrides: Partial<CollabRunSummary> = {},
+): CollabRunSummary {
+  return {
+    run_id: "run-1",
+    parent_thread_id: "thread-1",
+    parent_turn_id: null,
+    trigger_source: "user_mention",
+    role_id: "reviewer",
+    title: "Review auth flow",
+    provider: "claude",
+    provider_session_id: null,
+    model: "claude-model-1",
+    reasoning_effort: "high",
+    permission_policy: "isolated_write",
+    isolation_mode: "isolated_worktree",
+    workspace_id: "ws-child",
+    worktree_branch: "braid/collab-run-1",
+    worktree_merge_state: "pending",
+    merge_conflict: null,
+    task_packet: {
+      goal: "Review the auth flow",
+      read_scope: ["src/auth"],
+      write_scope: [],
+      anchor_refs: [],
+      verify_commands: [],
+      expected_verdict: "approved",
+    },
+    status: "completed",
+    verdict: "approved",
+    result_summary: "Found no blocking issues.",
+    error_code: null,
+    error_message: null,
+    usage: null,
+    changed_files: [],
+    review_round: 0,
+    summarized_to_lead: false,
+    item_count: 0,
+    last_sequence: 0,
+    created_at: 1_700_000_100_000,
+    started_at: 1_700_000_110_000,
+    finished_at: 1_700_000_200_000,
+    parent_run_id: null,
+    depth: 0,
+    auto_feedback: false,
+    ...overrides,
+  };
+}
+
+function pluginDescriptor() {
+  const base = hostDescriptor();
+  return makeHostDescriptor({
+    host_id: HOST_ID,
+    available_providers: base.available_providers,
+    capabilities: { supports_plugins: true },
+  });
+}
+
+function installPluginHarness() {
+  const client = createFakeClient();
+  let revision = 1;
+  let plugins = [pluginSummary(), workspaceNotesPlugin()];
+  const listPlugins = vi.fn(
+    async (): Promise<PluginListResponse> => ({
+      revision,
+      plugins: plugins.map((plugin) => ({ ...plugin })),
+      catalog_sources: ["bundled"],
+    }),
+  );
+  const disablePlugin = vi.fn(async (key: string) => {
+    revision += 1;
+    let updated = plugins.find((plugin) => plugin.qualified_key === key);
+    plugins = plugins.map((plugin) => {
+      if (plugin.qualified_key !== key) {
+        return plugin;
+      }
+      updated = { ...plugin, enabled: false, status: "disabled" };
+      return updated;
+    });
+    return {
+      revision,
+      plugin: updated ?? null,
+      message: "Plugin disabled.",
+    };
+  });
+  const enablePlugin = vi.fn(async (key: string) => {
+    revision += 1;
+    let updated = plugins.find((plugin) => plugin.qualified_key === key);
+    plugins = plugins.map((plugin) => {
+      if (plugin.qualified_key !== key) {
+        return plugin;
+      }
+      updated = { ...plugin, enabled: true, status: "active" };
+      return updated;
+    });
+    return {
+      revision,
+      plugin: updated ?? null,
+      message: "Plugin enabled.",
+    };
+  });
+  const renderPluginPanel = vi.fn(
+    async (
+      _key: string,
+      _panelId: string,
+    ): Promise<{
+      title: string;
+      nodes: PluginUiTreeNode[];
+      updated_at: number;
+    }> => ({
+      title: "Workspace Notes",
+      nodes: [
+        {
+          kind: "card",
+          label: "Notes",
+          children: [
+            {
+              kind: "text",
+              text: "Rendered from plugin tree",
+              children: [],
+            },
+          ],
+        },
+      ],
+      updated_at: 1,
+    }),
+  );
+  const invokePluginPanelAction = vi.fn(async () => ({
+    ok: true,
+    message: "Notes updated.",
+    nodes: null,
+  }));
+  const getPluginSettings = vi.fn(async (key: string) => ({
+    qualified_key: key,
+    values: { note_style: "plain" },
+  }));
+  const updatePluginSettings = vi.fn(
+    async (key: string, request: { values: unknown }) => ({
+      qualified_key: key,
+      values: request.values,
+    }),
+  );
+  Object.assign(client.http, {
+    listPlugins,
+    disablePlugin,
+    enablePlugin,
+    renderPluginPanel,
+    invokePluginPanelAction,
+    getPluginSettings,
+    updatePluginSettings,
+    validatePlugin: vi.fn(),
+    installPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+    rollbackPlugin: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    listCollabRoles: vi.fn(async () => orchestrationRoles()),
+  });
+  const roles = orchestrationRoles();
+  Object.assign(client as unknown as Record<string, unknown>, {
+    collabRoleList: vi.fn(async () => ({ roles })),
+  });
+  return {
+    client,
+    listPlugins,
+    disablePlugin,
+    enablePlugin,
+    renderPluginPanel,
+    getPluginSettings,
+    updatePluginSettings,
+  };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+});
+
+describe("plugin hot-plug workbench wiring", () => {
+  it("hot-disables and hot-enables collaboration surfaces without reloading", async () => {
+    const user = userEvent.setup();
+    const harness = installPluginHarness();
+    const { client } = harness;
+    client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([harnessThread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client);
+    client.store.applyEvent(HOST_ID, {
+      seq: 40,
+      stream_id: HOST_ID,
+      event: { type: "collab_run_updated", run: collabRun() },
+    });
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("2"),
+    );
+    expect(within(sidebar).getByTestId("plugins-update-dot")).toBeVisible();
+    const newThreadButton = within(sidebar).getByRole("button", {
+      name: "New Thread",
+    });
+    const pluginsButton = within(sidebar).getByRole("button", {
+      name: "Plugins",
+    });
+    expect(
+      newThreadButton.compareDocumentPosition(pluginsButton) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await openThread("Auth refactor");
+    await waitFor(() =>
+      expect(sidebar.querySelector("[data-collab-agent-lines]")).not.toBeNull(),
+    );
+
+    const collabContextButton = document.querySelector(
+      '[data-session-context-collab-run="run-1"]',
+    ) as HTMLElement | null;
+    expect(collabContextButton).not.toBeNull();
+    await user.click(collabContextButton as HTMLElement);
+    const workbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      workbench.querySelector('[data-workbench-tab-kind="collab"]'),
+    ).not.toBeNull();
+
+    const workspace = await screen.findByRole("region", {
+      name: "Thread workspace",
+    });
+    await user.click(
+      within(workspace).getByRole("button", { name: "Thread actions" }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(pluginsButton);
+    const marketplace = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    expect(pluginsButton).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+
+    const toggle = await within(marketplace).findByRole("switch", {
+      name: "Toggle Collaboration",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveAttribute("aria-checked", "false"),
+    );
+    expect(harness.disablePlugin).toHaveBeenCalledWith("braid.collaboration");
+    await waitFor(() =>
+      expect(harness.listPlugins.mock.calls.length).toBeGreaterThan(1),
+    );
+
+    await user.click(
+      within(marketplace).getByRole("button", { name: "Back to workspace" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Plugin marketplace" }),
+      ).toBeNull(),
+    );
+    expect(pluginsButton).toHaveAttribute("aria-pressed", "false");
+    // The open collaboration tab closes immediately when the plugin turns off.
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+
+    await waitFor(() =>
+      expect(sidebar.querySelector("[data-collab-agent-lines]")).toBeNull(),
+    );
+    expect(
+      document.querySelector('[data-session-context-collab-run="run-1"]'),
+    ).toBeNull();
+    expect(screen.queryByTestId("session-context-roles")).toBeNull();
+    expect(screen.queryByTestId("session-context-collab-slots")).toBeNull();
+
+    const composer = await screen.findByLabelText("Message");
+    await user.click(composer);
+    await user.keyboard("agent:claude hello");
+    expect(
+      screen.queryByRole("listbox", { name: "Skills and commands" }),
+    ).toBeNull();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(dispatched(client, "message_submit").length).toBeGreaterThan(0),
+    );
+    expect(dispatched(client, "collab_run_spawn")).toHaveLength(0);
+
+    const workspaceAfterDisable = await screen.findByRole("region", {
+      name: "Thread workspace",
+    });
+    await user.click(
+      within(workspaceAfterDisable).getByRole("button", {
+        name: "Thread actions",
+      }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Rename" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: "Collaboration roles…" }),
+    ).toBeNull();
+    await user.keyboard("{Escape}");
+
+    await user.click(within(sidebar).getByRole("button", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    const settingsNav = within(settings).getByRole("navigation", {
+      name: "Settings categories",
+    });
+    expect(
+      within(settingsNav).queryByRole("button", { name: "Collaboration" }),
+    ).toBeNull();
+    await user.click(
+      within(settingsNav).getByRole("button", { name: "Workspace Notes" }),
+    );
+    expect(
+      await within(settings).findByLabelText("Note style"),
+    ).toBeInTheDocument();
+    expect(harness.getPluginSettings).toHaveBeenCalledWith(
+      "braid.workspace-notes",
+    );
+    await user.click(
+      within(settings).getByRole("button", { name: "Close settings" }),
+    );
+
+    await user.click(pluginsButton);
+    const marketplaceAgain = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const notesCard = await within(marketplaceAgain).findByRole("article", {
+      name: "Workspace Notes",
+    });
+    await user.click(notesCard);
+    await user.click(
+      await within(marketplaceAgain).findByRole("button", {
+        name: "Open panel",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Plugin marketplace" }),
+      ).toBeNull(),
+    );
+    const pluginWorkbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      pluginWorkbench.querySelector('[data-workbench-tab-kind="plugin_panel"]'),
+    ).not.toBeNull();
+    expect(
+      await within(pluginWorkbench).findByText("Rendered from plugin tree"),
+    ).toBeInTheDocument();
+    expect(harness.renderPluginPanel).toHaveBeenCalledWith(
+      "braid.workspace-notes",
+      "notes",
+      { thread_id: "thread-1", project_id: "proj-1" },
+    );
+
+    await user.click(pluginsButton);
+    const marketplaceFinal = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const toggleAgain = await within(marketplaceFinal).findByRole("switch", {
+      name: "Toggle Collaboration",
+    });
+    expect(toggleAgain).toHaveAttribute("aria-checked", "false");
+    await user.click(toggleAgain);
+    await waitFor(() =>
+      expect(toggleAgain).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(harness.enablePlugin).toHaveBeenCalledWith("braid.collaboration");
+    await user.click(
+      within(marketplaceFinal).getByRole("button", {
+        name: "Back to workspace",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(sidebar.querySelector("[data-collab-agent-lines]")).not.toBeNull(),
+    );
+    expect(screen.getByTestId("session-context-roles")).toBeInTheDocument();
+
+    const restoredComposer = await screen.findByLabelText("Message");
+    await user.click(restoredComposer);
+    await user.keyboard("@");
+    const mentionList = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    const options = within(mentionList).getAllByRole("option");
+    expect(options[0]).toHaveTextContent("@role:orchestrator");
+    expect(options[0]).toHaveTextContent("Workflow orchestrator");
+    expect(
+      within(mentionList).getByRole("option", { name: /@role:scout/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /@role:implementer/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /@role:reviewer/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /@agent:claude/ }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    const restoredWorkspace = await screen.findByRole("region", {
+      name: "Thread workspace",
+    });
+    await user.click(
+      within(restoredWorkspace).getByRole("button", {
+        name: "Thread actions",
+      }),
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    await user.click(within(sidebar).getByRole("button", { name: "Settings" }));
+    const restoredSettings = await screen.findByRole("dialog", {
+      name: "Settings",
+    });
+    const restoredNav = within(restoredSettings).getByRole("navigation", {
+      name: "Settings categories",
+    });
+    await user.click(
+      within(restoredNav).getByRole("button", { name: "Collaboration" }),
+    );
+    expect(
+      await within(restoredSettings).findByTestId("collab-role-orchestrator"),
+    ).toBeInTheDocument();
+    expect(
+      within(restoredSettings).getByTestId("collab-role-delegate-orchestrator"),
+    ).toHaveTextContent("Can delegate");
+    expect(
+      within(restoredSettings).getByTestId("collab-role-depth-orchestrator"),
+    ).toHaveTextContent("Max depth 1");
+    expect(
+      within(restoredSettings).getByTestId("collab-role-orchestrator-note"),
+    ).toHaveTextContent(/workflow orchestrator/i);
+
+    await user.click(
+      within(restoredSettings).getByRole("button", {
+        name: "Current Thread",
+      }),
+    );
+    const policySection = await within(restoredSettings).findByTestId(
+      "collab-policy-section",
+    );
+    const autoFeedbackSwitch = within(policySection).getByRole("switch", {
+      name: "auto_feedback_to_lead",
+    });
+    expect(autoFeedbackSwitch).toHaveAttribute("aria-checked", "true");
+    await user.click(autoFeedbackSwitch);
+    expect(autoFeedbackSwitch).toHaveAttribute("aria-checked", "false");
+    await user.click(
+      within(policySection).getByRole("button", { name: "Save policy" }),
+    );
+    await waitFor(() =>
+      expect(dispatched(client, "collab_policy_update")).toHaveLength(1),
+    );
+    expect(dispatched(client, "collab_policy_update")[0]).toMatchObject({
+      thread_id: "thread-1",
+      auto_feedback_to_lead: false,
+    });
+  });
+
+  it("switches away from the Collaboration settings category when the plugin deactivates", async () => {
+    const base = hostDescriptor();
+    const view = render(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          initialCategory="collaboration"
+          collabPluginActive
+          availableProviders={[providerSummary("claude")]}
+        />
+      </I18nProvider>,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+    ).toBeInTheDocument();
+    view.rerender(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          initialCategory="collaboration"
+          collabPluginActive={false}
+          descriptor={base}
+        />
+      </I18nProvider>,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Appearance" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Collaboration" })).toBeNull();
+  });
+
+  it("shows child delegation hierarchy and automatic lead-feedback badges", () => {
+    const childRun = collabRun({
+      run_id: "run-child",
+      title: "Nested review",
+      role_id: "reviewer",
+      parent_run_id: "run-orchestrator",
+      depth: 2,
+      summarized_to_lead: true,
+      auto_feedback: true,
+    });
+    const rowView = render(
+      <CollabRunRow run={childRun} onCommand={vi.fn()} onOpenTrace={vi.fn()} />,
+    );
+    expect(
+      rowView.container.querySelector('[data-collab-child-delegation="2"]'),
+    ).not.toBeNull();
+    expect(rowView.container).toHaveTextContent("Child delegation");
+    expect(
+      rowView.container.querySelector('[data-collab-auto-feedback="true"]'),
+    ).toHaveTextContent("Auto-returned to lead");
+
+    const panelView = render(
+      <CollabRunPanel
+        threadId="thread-1"
+        runId="run-child"
+        run={childRun}
+        items={[]}
+        approvals={[]}
+        onCommand={vi.fn()}
+      />,
+    );
+    expect(panelView.getByTestId("collab-run-panel")).toHaveTextContent(
+      "parent: run-orchestrator",
+    );
+    expect(panelView.getByTestId("collab-run-panel")).toHaveTextContent(
+      "Auto-returned to lead",
+    );
+  });
+});

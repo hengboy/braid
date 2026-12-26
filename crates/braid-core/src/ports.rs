@@ -233,6 +233,25 @@ pub enum NormalizedAgentEvent {
 /// policy input.
 pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server, including browser_delegate_task) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. Collaborative delegation: in the main session the braid-browser MCP server also exposes the braid-collab tools. Call collab_list_roles to inspect available roles and remaining concurrency slots, collab_spawn to start independent child runs with a task packet, and collab_wait to await their terminal results; use collab_status, collab_steer, collab_cancel and collab_merge_worktree to manage active or completed runs. These collab tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
 
+/// Host gate reporting whether a plugin is currently installed and enabled.
+pub trait PluginRuntimeGate: Send + Sync {
+    /// Whether the plugin with the qualified key is active on this host.
+    fn is_plugin_active(&self, plugin_key: &str) -> bool;
+}
+
+/// Default plugin gate that treats every plugin as active.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllowAllPluginsGate;
+
+impl PluginRuntimeGate for AllowAllPluginsGate {
+    fn is_plugin_active(&self, _plugin_key: &str) -> bool {
+        true
+    }
+}
+
+/// Qualified key of the standalone Collaboration plugin.
+pub const COLLAB_PLUGIN_KEY: &str = "braid.collaboration";
+
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug)]
 pub struct TurnContext {
@@ -272,6 +291,14 @@ pub struct TurnContext {
     /// A leaf child receives `BRAID_COLLAB_LEAF=1` and never the host CLI control credential, so it
     /// cannot dispatch another collaborative run.
     pub collab_leaf: bool,
+    /// Collaborative child run this turn belongs to, when it is a collaborative run.
+    pub collab_run_id: Option<String>,
+    /// Nesting depth of the collaborative run; lead-spawned runs sit at depth 0.
+    pub collab_depth: u32,
+    /// Whether the resolved role of this collaborative run may delegate child runs.
+    pub collab_can_delegate: bool,
+    /// Host-enforced maximum delegation depth of the resolved role.
+    pub collab_max_child_depth: u32,
 }
 
 impl TurnContext {

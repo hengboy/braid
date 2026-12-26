@@ -1,0 +1,83 @@
+{
+  "kind": "stack",
+  "id": "workspace-notes-root",
+  "label": "Workspace Notes",
+  "children": [
+    {
+      "kind": "callout",
+      "id": "workspace-notes-intro",
+      "tone": "info",
+      "text": "Capture thread-scoped notes in a sandboxed host-rendered component tree with no direct filesystem or network access.",
+      "children": []
+    },
+    {
+      "kind": "kv",
+      "id": "workspace-notes-storage",
+      "label": "Storage scope",
+      "value": "plugin-owned storage.json",
+      "children": []
+    },
+    {
+      "kind": "input",
+      "id": "workspace-notes-draft",
+      "label": "New note",
+      "placeholder": "Write a note for this workspace...",
+      "children": []
+    },
+    {
+      "kind": "row",
+      "id": "workspace-notes-actions",
+      "children": [
+        {
+          "kind": "button",
+          "id": "workspace-notes-add",
+          "label": "Add note",
+          "action_id": "workspace-notes.add",
+          "value": "add",
+          "tone": "info",
+          "children": []
+        },
+        {
+          "kind": "button",
+          "id": "workspace-notes-refresh",
+          "label": "Refresh",
+          "action_id": "workspace-notes.refresh",
+          "children": []
+        }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "workspace-notes-list",
+      "label": "Recent notes",
+      "children": [
+        {
+          "kind": "card",
+          "id": "workspace-notes-sample-one",
+          "label": "Implementation checklist",
+          "children": [
+            {
+              "kind": "text",
+              "text": "Verify manifest strictness, hot-plug lifecycle and sidecar protocol behavior.",
+              "children": []
+            },
+            {
+              "kind": "badge",
+              "label": "Note",
+              "tone": "neutral",
+              "value": "sample",
+              "children": []
+            }
+          ]
+        },
+        {
+          "kind": "code",
+          "id": "workspace-notes-sample-two",
+          "label": "Scoped storage shape",
+          "text": "{ \"notes\": [] }",
+          "children": []
+        }
+      ]
+    }
+  ]
+}

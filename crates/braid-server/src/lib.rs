@@ -24,6 +24,7 @@ mod api_health;
 mod api_hooks;
 mod api_hosts;
 mod api_network_proxy;
+mod api_plugins;
 mod api_preview;
 mod api_projects;
 mod api_provider_quota;
@@ -47,6 +48,7 @@ pub use api_archived_session_cleanup::{
     run_archived_session_cleanup_once, spawn_archived_session_cleanup_scheduler,
 };
 pub use api_worktree_resources::spawn_worktree_cleanup_scheduler;
+pub use assembly::PluginServiceGate;
 pub use config::ServerConfig;
 pub use router::{ServerHandle, build_router, serve};
 pub use state::{ServerCollaborators, ServerState, StaticAssets};

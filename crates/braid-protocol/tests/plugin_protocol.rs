@@ -1,0 +1,497 @@
+use serde_json::{Value, json};
+
+use braid_protocol::collab::{CollabPolicy, CollabRoleProfile, CollabRunSummary};
+use braid_protocol::domain::ServerEvent;
+use braid_protocol::host::HostCapabilities;
+use braid_protocol::plugin::{
+    PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease, PluginContributions,
+    PluginExecutionProfile, PluginInstallSource, PluginInstallSourceKind, PluginManifest,
+    PluginPanelRenderResponse, PluginPanelUiKind, PluginSettingContribution, PluginSettingType,
+    PluginStatus, PluginSummary, PluginUiTreeNode,
+};
+use braid_protocol::rpc::{CollabPolicyUpdateParams, CollabRunSpawnTarget};
+
+#[test]
+fn plugin_manifest_round_trips() {
+    let manifest = PluginManifest {
+        schema: "braid-plugin".into(),
+        id: "review-helper".into(),
+        publisher: "acme".into(),
+        name: "Review Helper".into(),
+        version: "1.2.3".into(),
+        description: Some("Helps review".into()),
+        execution: PluginExecutionProfile::SandboxedUi,
+        engines: braid_protocol::plugin::PluginEngines {
+            braid: ">=1.0.0".into(),
+        },
+        main: Some("dist/panel.js".into()),
+        capabilities: vec![
+            PluginCapability::ThreadRead,
+            PluginCapability::NotificationsShow,
+        ],
+        contributes: PluginContributions {
+            panels: vec![braid_protocol::plugin::PluginPanelContribution {
+                id: "main".into(),
+                title: "Review".into(),
+                ui: PluginPanelUiKind::Components,
+                entry: "main".into(),
+                icon: Some("sparkles".into()),
+            }],
+            settings: vec![PluginSettingContribution {
+                key: "depth".into(),
+                title: "Depth".into(),
+                description: None,
+                setting_type: PluginSettingType::Integer,
+                default_value: Some(json!({"min": 0})),
+                enum_values: vec!["a".into(), "b".into()],
+            }],
+            composer_mentions: vec!["@reviewer".into()],
+            commands: vec![braid_protocol::plugin::PluginCommandContribution {
+                id: "review.run".into(),
+                title: "Run review".into(),
+            }],
+            mcp_servers: vec![braid_protocol::plugin::PluginMcpServerContribution {
+                name: "review".into(),
+                transport: "stdio".into(),
+                command: Some("node".into()),
+                args: vec!["server.js".into()],
+            }],
+            roles: vec![braid_protocol::plugin::PluginRoleContribution {
+                role_id: "reviewer".into(),
+                display_name: "Reviewer".into(),
+                can_delegate: true,
+                max_child_depth: 2,
+                system_prompt: Some("Review carefully".into()),
+            }],
+        },
+    };
+
+    let value = serde_json::to_value(&manifest).expect("manifest must serialize");
+    let back: PluginManifest = serde_json::from_value(value.clone()).expect("manifest must decode");
+    assert_eq!(back, manifest);
+    assert_eq!(value["schema"], json!("braid-plugin"));
+    assert_eq!(value["execution"], json!("sandboxed-ui"));
+}
+
+#[test]
+fn plugin_summary_and_catalog_round_trip() {
+    let summary = PluginSummary {
+        qualified_key: "acme/review-helper".into(),
+        id: "review-helper".into(),
+        publisher: "acme".into(),
+        name: "Review Helper".into(),
+        description: "Helps review".into(),
+        version: "1.2.3".into(),
+        latest_version: Some("1.3.0".into()),
+        previous_version: Some("1.2.2".into()),
+        execution: PluginExecutionProfile::SandboxedUi,
+        status: PluginStatus::Installed,
+        installed: true,
+        enabled: true,
+        official: false,
+        categories: vec!["review".into()],
+        content_hash: Some("abc123".into()),
+        consent_fingerprint: Some("fp".into()),
+        access_growth: false,
+        capabilities: vec![PluginCapability::ThreadRead],
+        contributes: PluginContributions::default(),
+        source: Some(PluginInstallSource {
+            kind: PluginInstallSourceKind::Catalog,
+            location: "https://catalog.example/index.json".into(),
+        }),
+        changelog: Some("Fixes".into()),
+        error_message: None,
+        manifest: Some(PluginManifest::default()),
+        installed_at: Some(100),
+        updated_at: Some(200),
+    };
+    let value = serde_json::to_value(&summary).expect("summary must serialize");
+    let back: PluginSummary = serde_json::from_value(value.clone()).expect("summary must decode");
+    assert_eq!(back, summary);
+    assert_eq!(value["source"]["kind"], json!("catalog"));
+
+    let catalog = PluginCatalog {
+        schema: "braid-catalog".into(),
+        name: "Official".into(),
+        owner: "braid".into(),
+        plugins: vec![PluginCatalogEntry {
+            id: "review-helper".into(),
+            name: "Review Helper".into(),
+            description: "Helps review".into(),
+            categories: vec!["review".into()],
+            official: true,
+            source: PluginInstallSource {
+                kind: PluginInstallSourceKind::Archive,
+                location: "https://example/review.tar.gz".into(),
+            },
+            releases: vec![PluginCatalogRelease {
+                version: "1.2.3".into(),
+                content_hash: Some("abc123".into()),
+                execution: PluginExecutionProfile::Declarative,
+                minimum_braid: "1.0.0".into(),
+                changelog: None,
+                capabilities: vec![PluginCapability::McpRegister],
+            }],
+        }],
+    };
+    let value = serde_json::to_value(&catalog).expect("catalog must serialize");
+    let back: PluginCatalog = serde_json::from_value(value.clone()).expect("catalog must decode");
+    assert_eq!(back, catalog);
+    assert_eq!(value["schema"], json!("braid-catalog"));
+    assert_eq!(value["plugins"][0]["source"]["kind"], json!("archive"));
+}
+
+#[test]
+fn plugin_panel_tree_round_trips() {
+    let response = PluginPanelRenderResponse {
+        title: "Review".into(),
+        nodes: vec![PluginUiTreeNode {
+            kind: "stack".into(),
+            id: Some("root".into()),
+            label: None,
+            text: Some("Hello".into()),
+            tone: Some("info".into()),
+            value: None,
+            action_id: None,
+            placeholder: Some("Type here".into()),
+            children: vec![PluginUiTreeNode {
+                kind: "button".into(),
+                id: Some("go".into()),
+                label: Some("Go".into()),
+                text: None,
+                tone: None,
+                value: Some("go".into()),
+                action_id: Some("review.go".into()),
+                placeholder: None,
+                children: vec![],
+            }],
+        }],
+        updated_at: 1234,
+    };
+    let value = serde_json::to_value(&response).expect("panel response must serialize");
+    let back: PluginPanelRenderResponse =
+        serde_json::from_value(value).expect("panel response must decode");
+    assert_eq!(back, response);
+}
+
+#[test]
+fn plugins_changed_event_round_trips_and_is_known() {
+    let event = ServerEvent::PluginsChanged {
+        revision: 7,
+        reason: "install".into(),
+    };
+    let value = serde_json::to_value(&event).expect("plugins_changed must serialize");
+    assert_eq!(value["type"], json!("plugins_changed"));
+    assert_eq!(value["revision"], json!(7));
+    assert_eq!(value["reason"], json!("install"));
+
+    let back: ServerEvent = serde_json::from_value(value).expect("plugins_changed must decode");
+    assert_eq!(back, event);
+
+    let legacy: ServerEvent =
+        serde_json::from_value(json!({ "type": "plugins_changed" })).expect("defaults must apply");
+    assert_eq!(
+        legacy,
+        ServerEvent::PluginsChanged {
+            revision: 0,
+            reason: String::new(),
+        }
+    );
+}
+
+#[test]
+fn unknown_plugin_enum_values_degrade_to_unknown() {
+    let profile: PluginExecutionProfile = serde_json::from_value(json!("wasm")).unwrap();
+    assert_eq!(profile, PluginExecutionProfile::Unknown);
+    assert_eq!(serde_json::to_value(profile).unwrap(), json!("unknown"));
+
+    let capability: PluginCapability = serde_json::from_value(json!("clipboard:write")).unwrap();
+    assert_eq!(capability, PluginCapability::Unknown);
+    assert_eq!(serde_json::to_value(capability).unwrap(), json!("unknown"));
+
+    let panel_ui: PluginPanelUiKind = serde_json::from_value(json!("iframe")).unwrap();
+    assert_eq!(panel_ui, PluginPanelUiKind::Unknown);
+    assert_eq!(serde_json::to_value(panel_ui).unwrap(), json!("unknown"));
+
+    let setting_type: PluginSettingType = serde_json::from_value(json!("object")).unwrap();
+    assert_eq!(setting_type, PluginSettingType::Unknown);
+    assert_eq!(
+        serde_json::to_value(setting_type).unwrap(),
+        json!("unknown")
+    );
+
+    let status: PluginStatus = serde_json::from_value(json!("deprecated")).unwrap();
+    assert_eq!(status, PluginStatus::Unknown);
+    assert_eq!(serde_json::to_value(status).unwrap(), json!("unknown"));
+
+    let source_kind: PluginInstallSourceKind = serde_json::from_value(json!("git")).unwrap();
+    assert_eq!(source_kind, PluginInstallSourceKind::Unknown);
+    assert_eq!(serde_json::to_value(source_kind).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn plugin_enum_wire_values_round_trip() {
+    for (wire, value) in [
+        ("data", PluginExecutionProfile::Data),
+        ("declarative", PluginExecutionProfile::Declarative),
+        ("sandboxed-ui", PluginExecutionProfile::SandboxedUi),
+        ("sidecar", PluginExecutionProfile::Sidecar),
+    ] {
+        let decoded: PluginExecutionProfile = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("thread:read", PluginCapability::ThreadRead),
+        ("thread:wakeup", PluginCapability::ThreadWakeup),
+        ("agent:spawn", PluginCapability::AgentSpawn),
+        ("role:orchestrate", PluginCapability::RoleOrchestrate),
+        ("worktree:manage", PluginCapability::WorktreeManage),
+        ("approval:request", PluginCapability::ApprovalRequest),
+        ("workspace:read", PluginCapability::WorkspaceRead),
+        ("storage:own", PluginCapability::StorageOwn),
+        ("settings:own", PluginCapability::SettingsOwn),
+        ("mcp:register", PluginCapability::McpRegister),
+        ("notifications:show", PluginCapability::NotificationsShow),
+    ] {
+        let decoded: PluginCapability = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("components", PluginPanelUiKind::Components),
+        ("html", PluginPanelUiKind::Html),
+    ] {
+        let decoded: PluginPanelUiKind = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("string", PluginSettingType::String),
+        ("number", PluginSettingType::Number),
+        ("integer", PluginSettingType::Integer),
+        ("boolean", PluginSettingType::Boolean),
+    ] {
+        let decoded: PluginSettingType = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("available", PluginStatus::Available),
+        ("installed", PluginStatus::Installed),
+        ("active", PluginStatus::Active),
+        ("disabled", PluginStatus::Disabled),
+        ("error", PluginStatus::Error),
+    ] {
+        let decoded: PluginStatus = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        ("catalog", PluginInstallSourceKind::Catalog),
+        ("local-path", PluginInstallSourceKind::LocalPath),
+        ("archive", PluginInstallSourceKind::Archive),
+    ] {
+        let decoded: PluginInstallSourceKind = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+}
+
+#[test]
+fn plugin_manifest_missing_optional_and_collection_fields_default() {
+    let manifest: PluginManifest = serde_json::from_value(json!({
+        "schema": "braid-plugin",
+        "id": "review-helper",
+        "publisher": "acme",
+        "name": "Review Helper",
+        "version": "1.0.0"
+    }))
+    .expect("manifest with only required fields must decode");
+
+    assert_eq!(manifest.description, None);
+    assert_eq!(manifest.main, None);
+    assert_eq!(manifest.execution, PluginExecutionProfile::Unknown);
+    assert_eq!(manifest.engines.braid, "");
+    assert!(manifest.capabilities.is_empty());
+    assert_eq!(manifest.contributes, PluginContributions::default());
+}
+
+#[test]
+fn plugin_setting_contribution_uses_renamed_wire_keys() {
+    let value = json!({
+        "key": "depth",
+        "title": "Depth",
+        "type": "integer",
+        "default": 3,
+        "enum": ["1", "3"],
+        "future_field": true
+    });
+    let setting: PluginSettingContribution =
+        serde_json::from_value(value).expect("setting contribution must decode");
+    assert_eq!(setting.setting_type, PluginSettingType::Integer);
+    assert_eq!(setting.default_value, Some(json!(3)));
+    assert_eq!(setting.enum_values, vec!["1".to_string(), "3".to_string()]);
+
+    let back = serde_json::to_value(&setting).expect("setting contribution must serialize");
+    assert_eq!(back["type"], json!("integer"));
+    assert_eq!(back["default"], json!(3));
+    assert_eq!(back["enum"], json!(["1", "3"]));
+    assert!(back.get("setting_type").is_none());
+    assert!(back.get("default_value").is_none());
+    assert!(back.get("enum_values").is_none());
+    assert!(back.get("future_field").is_none());
+}
+
+#[test]
+fn legacy_collab_role_defaults_delegation_fields() {
+    let role: CollabRoleProfile = serde_json::from_value(json!({
+        "role_id": "reviewer",
+        "display_name": "Reviewer"
+    }))
+    .expect("legacy role must decode");
+    assert!(!role.can_delegate);
+    assert_eq!(role.max_child_depth, 0);
+
+    let role: CollabRoleProfile = serde_json::from_value(json!({
+        "role_id": "orchestrator",
+        "display_name": "Orchestrator",
+        "can_delegate": true,
+        "max_child_depth": 2
+    }))
+    .expect("role with delegation must decode");
+    assert!(role.can_delegate);
+    assert_eq!(role.max_child_depth, 2);
+    let back = serde_json::to_value(&role).unwrap();
+    assert_eq!(back["can_delegate"], json!(true));
+    assert_eq!(back["max_child_depth"], json!(2));
+}
+
+#[test]
+fn legacy_collab_run_defaults_orchestrator_fields() {
+    let run: CollabRunSummary = serde_json::from_value(json!({
+        "run_id": "run-1",
+        "parent_thread_id": "thread-1"
+    }))
+    .expect("legacy run must decode");
+    assert_eq!(run.parent_run_id, None);
+    assert_eq!(run.depth, 0);
+    assert!(!run.auto_feedback);
+
+    let run: CollabRunSummary = serde_json::from_value(json!({
+        "run_id": "run-2",
+        "parent_thread_id": "thread-1",
+        "parent_run_id": "run-1",
+        "depth": 2,
+        "auto_feedback": true
+    }))
+    .expect("run with orchestrator fields must decode");
+    assert_eq!(run.parent_run_id.as_deref(), Some("run-1"));
+    assert_eq!(run.depth, 2);
+    assert!(run.auto_feedback);
+    let back = serde_json::to_value(&run).unwrap();
+    assert_eq!(back["parent_run_id"], json!("run-1"));
+    assert_eq!(back["depth"], json!(2));
+    assert_eq!(back["auto_feedback"], json!(true));
+}
+
+#[test]
+fn legacy_collab_policy_defaults_auto_feedback_to_lead_true() {
+    let policy: CollabPolicy = serde_json::from_value(json!({
+        "max_concurrency": 2
+    }))
+    .expect("legacy policy must decode");
+    assert!(policy.auto_feedback_to_lead);
+    assert_eq!(policy.max_concurrency, 2);
+
+    let back = serde_json::to_value(&policy).expect("policy must serialize");
+    assert_eq!(back["auto_feedback_to_lead"], json!(true));
+
+    assert!(CollabPolicy::default().auto_feedback_to_lead);
+
+    let policy: CollabPolicy = serde_json::from_value(json!({
+        "max_concurrency": 2,
+        "auto_feedback_to_lead": false
+    }))
+    .expect("explicit false must decode");
+    assert!(!policy.auto_feedback_to_lead);
+    assert_eq!(
+        serde_json::to_value(&policy).unwrap()["auto_feedback_to_lead"],
+        json!(false)
+    );
+}
+
+#[test]
+fn collab_policy_update_and_spawn_target_default_new_options_to_none() {
+    let update: CollabPolicyUpdateParams =
+        serde_json::from_value(json!({ "thread_id": "thread-1" })).unwrap();
+    assert_eq!(update.auto_feedback_to_lead, None);
+    let update: CollabPolicyUpdateParams = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "auto_feedback_to_lead": false
+    }))
+    .unwrap();
+    assert_eq!(update.auto_feedback_to_lead, Some(false));
+
+    let target: CollabRunSpawnTarget = serde_json::from_value(json!({
+        "task_packet": {}
+    }))
+    .unwrap();
+    assert_eq!(target.auto_feedback, None);
+    let target: CollabRunSpawnTarget = serde_json::from_value(json!({
+        "auto_feedback": true,
+        "task_packet": {}
+    }))
+    .unwrap();
+    assert_eq!(target.auto_feedback, Some(true));
+    assert_eq!(
+        serde_json::to_value(CollabRunSpawnTarget::default()).unwrap()["auto_feedback"],
+        Value::Null
+    );
+}
+
+#[test]
+fn host_capabilities_supports_plugins_defaults_false_and_round_trips() {
+    let caps: HostCapabilities = serde_json::from_value(json!({})).unwrap();
+    assert!(!caps.supports_plugins);
+
+    let caps: HostCapabilities =
+        serde_json::from_value(json!({ "supports_plugins": true })).unwrap();
+    assert!(caps.supports_plugins);
+    let back = serde_json::to_value(&caps).unwrap();
+    assert_eq!(back["supports_plugins"], json!(true));
+}
+
+#[test]
+fn generated_plugin_bindings_match_wire_names() {
+    let bindings = include_str!("../../../packages/protocol-ts/src/plugin.d.ts");
+
+    assert!(
+        bindings.contains(
+            "export type PluginSettingContribution = { key: string, title: string, description?: string | null, type: PluginSettingType, default?: Record<string, unknown> | null, enum: Array<string>, };"
+        ),
+        "setting contribution TS type must use renamed wire keys `type`, `default` and `enum`"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginExecutionProfile = \"data\" | \"declarative\" | \"sandboxed-ui\" | \"sidecar\" | \"unknown\";"
+        ),
+        "execution profile TS union must contain the `sandboxed-ui` literal"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginCapability = \"thread:read\" | \"thread:wakeup\" | \"agent:spawn\" | \"role:orchestrate\" | \"worktree:manage\" | \"approval:request\" | \"workspace:read\" | \"storage:own\" | \"settings:own\" | \"mcp:register\" | \"notifications:show\" | \"unknown\";"
+        ),
+        "capability TS union must match wire strings and end with unknown"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginInstallSourceKind = \"catalog\" | \"local-path\" | \"archive\" | \"unknown\";"
+        ),
+        "install source kind TS union must contain the `local-path` literal"
+    );
+    assert!(
+        bindings.contains("export type PluginUiTreeNode = { kind: string,"),
+        "UI tree node TS type must be generated"
+    );
+}

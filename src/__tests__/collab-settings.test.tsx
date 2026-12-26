@@ -41,6 +41,8 @@ function makeRole(
     prompt_source: "builtin",
     inherited_from: "builtin",
     updated_at: 1,
+    can_delegate: false,
+    max_child_depth: 0,
     ...overrides,
   };
 }
@@ -130,6 +132,7 @@ function makeRpc() {
         max_concurrency,
         auto_merge_if_clean,
         review_rounds_limit,
+        auto_feedback_to_lead,
       }: CollabPolicyUpdateParams) => ({
         thread_id,
         policy: {
@@ -137,6 +140,7 @@ function makeRpc() {
           auto_merge_if_clean: auto_merge_if_clean ?? false,
           review_rounds_used: 1,
           review_rounds_limit: review_rounds_limit ?? 2,
+          auto_feedback_to_lead: auto_feedback_to_lead ?? true,
         } satisfies CollabPolicy,
       }),
     ),
@@ -150,6 +154,7 @@ function threadPolicy(): CollabPolicy {
     auto_merge_if_clean: false,
     review_rounds_used: 1,
     review_rounds_limit: 2,
+    auto_feedback_to_lead: true,
   };
 }
 
@@ -426,6 +431,7 @@ describe("Settings Collaboration panel", () => {
         max_concurrency: 8,
         auto_merge_if_clean: true,
         review_rounds_limit: 5,
+        auto_feedback_to_lead: true,
       }),
     );
     expect(

@@ -49,6 +49,7 @@ use crate::api_health;
 use crate::api_hooks;
 use crate::api_hosts;
 use crate::api_network_proxy;
+use crate::api_plugins;
 use crate::api_preview;
 use crate::api_projects;
 use crate::api_provider_quota;
@@ -546,6 +547,27 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         .route(
             "/threads/{thread_id}/collab-runs/{run_id}/diff",
             get(api_collab::collab_run_diff),
+        )
+        .route("/plugins", get(api_plugins::list))
+        .route("/plugins/validate", post(api_plugins::validate))
+        .route("/plugins/install", post(api_plugins::install))
+        .route("/plugins/audit", get(api_plugins::audit))
+        .route("/plugins/{key}", delete(api_plugins::uninstall))
+        .route("/plugins/{key}/enable", post(api_plugins::enable))
+        .route("/plugins/{key}/disable", post(api_plugins::disable))
+        .route("/plugins/{key}/update", post(api_plugins::update))
+        .route("/plugins/{key}/rollback", post(api_plugins::rollback))
+        .route(
+            "/plugins/{key}/settings",
+            get(api_plugins::get_settings).put(api_plugins::update_settings),
+        )
+        .route(
+            "/plugins/{key}/panels/{panel_id}/render",
+            post(api_plugins::render_panel),
+        )
+        .route(
+            "/plugins/{key}/panels/{panel_id}/action",
+            post(api_plugins::panel_action),
         )
         .route(
             "/projects",

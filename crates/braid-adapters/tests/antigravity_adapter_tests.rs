@@ -149,6 +149,10 @@ fn make_ctx(dir: &Path, log: &Path) -> TurnContext {
         resolved_attachments: Vec::new(),
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
     }
 }
 

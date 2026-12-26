@@ -3,8 +3,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use braid_adapters::acp::browser_mcp::{
     self, BrowserMcpAccess, BrowserMcpBinding, BrowserMcpProvider,
@@ -13,8 +12,11 @@ use braid_adapters::bridge::ClaudeSdkBridgeAdapter;
 use braid_core::ports::{NormalizedAgentEvent, ProviderAdapter, TurnContext};
 use braid_protocol::domain::{InteractionMode, PermissionMode, UserMessage};
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+static CAPTURED_BINDINGS: Mutex<Vec<BrowserMcpBinding>> = Mutex::new(Vec::new());
 
 struct StaticBrowserProvider;
 
@@ -24,6 +26,10 @@ impl BrowserMcpProvider for StaticBrowserProvider {
         binding: &'a BrowserMcpBinding,
     ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
         Box::pin(async move {
+            CAPTURED_BINDINGS
+                .lock()
+                .expect("binding capture lock")
+                .push(binding.clone());
             Some(BrowserMcpAccess {
                 base_url: "http://127.0.0.1:7420".to_owned(),
                 token: "scoped-bridge-token".to_owned(),
@@ -78,6 +84,10 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         resolved_attachments: vec![],
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: Some("run-bridge".to_owned()),
+        collab_depth: 1,
+        collab_can_delegate: true,
+        collab_max_child_depth: 2,
     };
     let (tx, mut rx) = mpsc::channel(32);
     let handle = adapter
@@ -125,6 +135,21 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         params.pointer("/params/env/BRAID_BROWSER_ACTOR"),
         Some(&json!("claude_sdk"))
     );
+    {
+        let captured = CAPTURED_BINDINGS
+            .lock()
+            .expect("binding capture lock")
+            .clone();
+        let bridge_binding = captured
+            .iter()
+            .find(|binding| binding.turn_id.as_deref() == Some("turn-browser-env"))
+            .expect("bridge binding captured");
+        assert_eq!(bridge_binding.collab_run_id.as_deref(), Some("run-bridge"));
+        assert_eq!(bridge_binding.collab_depth, 1);
+        assert!(bridge_binding.collab_can_delegate);
+        assert_eq!(bridge_binding.collab_max_child_depth, 2);
+        assert!(!bridge_binding.collab_leaf);
+    }
 
     let restricted_ctx = TurnContext {
         thread_id: "thread-bridge".to_owned(),
@@ -151,6 +176,10 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         resolved_attachments: vec![],
         session_instructions: None,
         collab_leaf: false,
+        collab_run_id: None,
+        collab_depth: 0,
+        collab_can_delegate: false,
+        collab_max_child_depth: 0,
     };
     let (restricted_tx, mut restricted_rx) = mpsc::channel(32);
     let restricted_handle = adapter

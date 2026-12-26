@@ -8,10 +8,12 @@ use std::time::Duration;
 use braid_core::blob_store::BlobStore;
 use braid_core::ports::{ProviderAdapter, ProviderRegistry};
 use braid_core::runtime::collab_roles::{
-    BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_REVIEWER, BUILTIN_ROLE_SCOUT, DEFAULT_REVIEWER_PROMPT,
-    LAYER_BUILTIN, LAYER_GLOBAL, LAYER_PROJECT, LAYER_THREAD, compose_effective_prompt,
-    host_guardrail_block, is_builtin_role, preview_role_prompt, resolve_effective_role,
-    resolve_effective_roles, select_heterogeneous_provider, validate_role_id,
+    BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER, BUILTIN_ROLE_SCOUT,
+    DEFAULT_ORCHESTRATOR_PROMPT, DEFAULT_REVIEWER_PROMPT, LAYER_BUILTIN, LAYER_GLOBAL,
+    LAYER_PROJECT, LAYER_THREAD, compose_effective_prompt, compose_effective_prompt_at_depth,
+    host_guardrail_block, host_guardrail_block_at_depth, is_builtin_role, preview_role_prompt,
+    resolve_effective_role, resolve_effective_roles, select_heterogeneous_provider,
+    validate_role_id,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{CollabRoleProfileRecord, Storage, StorageConfig};
@@ -154,6 +156,7 @@ fn validate_role_id_and_builtin_flags() {
     assert!(is_builtin_role(BUILTIN_ROLE_SCOUT));
     assert!(is_builtin_role(BUILTIN_ROLE_IMPLEMENTER));
     assert!(is_builtin_role(BUILTIN_ROLE_REVIEWER));
+    assert!(is_builtin_role(BUILTIN_ROLE_ORCHESTRATOR));
     assert!(!is_builtin_role("security_auditor"));
 
     for valid in ["ab", "qa_bot", "sec-auditor-01", &"a".repeat(32)] {
@@ -210,7 +213,7 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
 
     // No overrides: built-ins resolve cleanly and pick the first healthy provider + model.
     let defaults = resolve_effective_roles(&[], None, None, &summaries);
-    assert_eq!(defaults.len(), 3);
+    assert_eq!(defaults.len(), 4);
     let scout = defaults
         .iter()
         .find(|role| role.role_id == BUILTIN_ROLE_SCOUT)
@@ -240,10 +243,29 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
         .expect("reviewer");
     assert_eq!(reviewer.permission_policy, CollabPermissionPolicy::ReadOnly);
     assert!(reviewer.prefer_heterogeneous);
+    assert!(!reviewer.can_delegate);
+    assert_eq!(reviewer.max_child_depth, 0);
+
+    let orchestrator = defaults
+        .iter()
+        .find(|role| role.role_id == BUILTIN_ROLE_ORCHESTRATOR)
+        .expect("orchestrator");
+    assert!(orchestrator.builtin);
+    assert!(orchestrator.can_delegate);
+    assert_eq!(orchestrator.max_child_depth, 1);
+    assert_eq!(
+        orchestrator.permission_policy,
+        CollabPermissionPolicy::ReadOnly
+    );
+    assert!(!orchestrator.prefer_heterogeneous);
+    assert_eq!(orchestrator.display_name, "Orchestrator");
+    assert_eq!(orchestrator.system_prompt, DEFAULT_ORCHESTRATOR_PROMPT);
+    assert!(!scout.can_delegate);
+    assert!(!implementer.can_delegate);
 
     // No healthy providers at all: falls back without panicking.
     let empty_defaults = resolve_effective_roles(&[], None, None, &[]);
-    assert_eq!(empty_defaults.len(), 3);
+    assert_eq!(empty_defaults.len(), 4);
     assert!(!empty_defaults[0].provider.is_empty());
     assert!(!empty_defaults[0].model.is_empty());
 
@@ -513,7 +535,7 @@ async fn runtime_collab_role_crud_reset_delete_and_preview_end_to_end() {
     ];
     let (_storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
 
-    // 1. Initial list returns the 3 built-in roles.
+    // 1. Initial list returns the 4 built-in roles.
     let list_resp = handle
         .submit(envelope(
             "cmd-list-initial",
@@ -527,7 +549,7 @@ async fn runtime_collab_role_crud_reset_delete_and_preview_end_to_end() {
     assert_eq!(list_resp.status, CommandStatus::Accepted);
     let initial: CollabRoleListResult =
         serde_json::from_value(list_resp.data).expect("list result dto");
-    assert_eq!(initial.roles.len(), 3);
+    assert_eq!(initial.roles.len(), 4);
 
     // 2. Global override on built-in `reviewer`, plus project and thread sparse overrides.
     let upsert_global = handle
@@ -779,7 +801,7 @@ async fn runtime_collab_role_crud_reset_delete_and_preview_end_to_end() {
         .expect("list after delete");
     let final_roles: CollabRoleListResult =
         serde_json::from_value(list_after_delete.data).expect("list dto");
-    assert_eq!(final_roles.roles.len(), 3);
+    assert_eq!(final_roles.roles.len(), 4);
     assert!(
         final_roles
             .roles
@@ -808,24 +830,28 @@ async fn runtime_collab_policy_update_validation_persistence_and_event_broadcast
             max_concurrency: Some(0),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
+            auto_feedback_to_lead: None,
         },
         CollabPolicyUpdateParams {
             thread_id: thread_id.clone(),
             max_concurrency: Some(17),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
+            auto_feedback_to_lead: None,
         },
         CollabPolicyUpdateParams {
             thread_id: thread_id.clone(),
             max_concurrency: None,
             auto_merge_if_clean: None,
             review_rounds_limit: Some(0),
+            auto_feedback_to_lead: None,
         },
         CollabPolicyUpdateParams {
             thread_id: thread_id.clone(),
             max_concurrency: None,
             auto_merge_if_clean: None,
             review_rounds_limit: Some(11),
+            auto_feedback_to_lead: None,
         },
     ]
     .into_iter()
@@ -854,6 +880,7 @@ async fn runtime_collab_policy_update_validation_persistence_and_event_broadcast
                 max_concurrency: Some(6),
                 auto_merge_if_clean: Some(true),
                 review_rounds_limit: Some(4),
+                auto_feedback_to_lead: None,
             }),
         ))
         .await
@@ -865,6 +892,7 @@ async fn runtime_collab_policy_update_validation_persistence_and_event_broadcast
         auto_merge_if_clean: true,
         review_rounds_used: 0,
         review_rounds_limit: 4,
+        auto_feedback_to_lead: true,
     };
 
     let stored = storage
@@ -892,4 +920,110 @@ async fn runtime_collab_policy_update_validation_persistence_and_event_broadcast
     }
 
     handle.shutdown().await;
+}
+
+#[test]
+fn custom_roles_cannot_escalate_delegation_fields() {
+    let records = vec![
+        CollabRoleProfileRecord {
+            scope_kind: CollabRoleScopeKind::Global,
+            scope_id: String::new(),
+            role_id: "custom_bot".to_owned(),
+            display_name: Some("Custom Bot".to_owned()),
+            provider: Some("codex".to_owned()),
+            model: Some("gpt-5.4".to_owned()),
+            reasoning_effort: None,
+            permission_policy: Some(CollabPermissionPolicy::AutoWrite),
+            prefer_heterogeneous: None,
+            system_prompt: Some("Do custom work.".to_owned()),
+            updated_at: 50,
+        },
+        CollabRoleProfileRecord {
+            scope_kind: CollabRoleScopeKind::Global,
+            scope_id: String::new(),
+            role_id: BUILTIN_ROLE_ORCHESTRATOR.to_owned(),
+            display_name: Some("Custom Orchestrator Name".to_owned()),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            permission_policy: None,
+            prefer_heterogeneous: None,
+            system_prompt: Some("Custom orchestration instructions.".to_owned()),
+            updated_at: 60,
+        },
+    ];
+    let custom = resolve_effective_role("custom_bot", &records, None, None, &[])
+        .expect("custom role resolves");
+    assert!(!custom.builtin);
+    assert!(!custom.can_delegate);
+    assert_eq!(custom.max_child_depth, 0);
+    assert_eq!(custom.permission_policy, CollabPermissionPolicy::AutoWrite);
+    assert_eq!(custom.display_name, "Custom Bot");
+
+    // An override row for the built-in orchestrator keeps host-controlled delegation limits.
+    let orchestrator = resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &records, None, None, &[])
+        .expect("orchestrator resolves");
+    assert!(orchestrator.builtin);
+    assert!(orchestrator.can_delegate);
+    assert_eq!(orchestrator.max_child_depth, 1);
+    assert_eq!(orchestrator.display_name, "Custom Orchestrator Name");
+}
+
+#[test]
+fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
+    let coordinator = host_guardrail_block(
+        BUILTIN_ROLE_ORCHESTRATOR,
+        CollabPermissionPolicy::ReadOnly,
+        CollabIsolationMode::SharedRead,
+    );
+    assert!(coordinator.contains("Delegation"));
+    assert!(coordinator.contains("Synthesis"));
+    assert!(coordinator.contains("maximum child depth of 1"));
+    assert!(!coordinator.contains("Anti-nesting"));
+    assert!(coordinator.contains("read-only"));
+
+    let leaf = host_guardrail_block(
+        BUILTIN_ROLE_REVIEWER,
+        CollabPermissionPolicy::ReadOnly,
+        CollabIsolationMode::SharedRead,
+    );
+    assert!(leaf.contains("leaf"));
+    assert!(leaf.contains("Anti-nesting"));
+    assert!(leaf.contains("braid-collab"));
+    assert!(!leaf.contains("Delegation"));
+
+    let at_limit = host_guardrail_block_at_depth(
+        BUILTIN_ROLE_ORCHESTRATOR,
+        CollabPermissionPolicy::ReadOnly,
+        CollabIsolationMode::SharedRead,
+        true,
+        1,
+        1,
+    );
+    assert!(at_limit.contains("leaf"));
+    assert!(at_limit.contains("Anti-nesting"));
+    assert!(!at_limit.contains("Delegation"));
+
+    let profile =
+        resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &[], None, None, &[]).expect("profile");
+    let packet = CollabTaskPacket {
+        goal: "Coordinate the work".to_owned(),
+        ..Default::default()
+    };
+    let root_prompt =
+        compose_effective_prompt_at_depth(&profile, &packet, CollabIsolationMode::SharedRead, 0);
+    assert!(root_prompt.contains("Delegation"));
+    assert!(root_prompt.contains("Synthesis"));
+    let child_prompt =
+        compose_effective_prompt_at_depth(&profile, &packet, CollabIsolationMode::SharedRead, 1);
+    assert!(child_prompt.contains("Anti-nesting"));
+    assert!(!child_prompt.contains("Delegation"));
+
+    let legacy_prompt =
+        compose_effective_prompt(&profile, &packet, CollabIsolationMode::SharedRead);
+    assert_eq!(legacy_prompt, root_prompt);
+    let preview = preview_role_prompt(&profile);
+    assert!(preview.host_guardrails.contains("Delegation"));
+    assert!(preview.composed_prompt.contains("Delegation"));
+    assert!(preview.effective_role_prompt.contains("collab_list_roles"));
 }

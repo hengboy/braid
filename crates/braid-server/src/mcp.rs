@@ -97,6 +97,10 @@ pub struct ScopedTokenBinding {
     pub session_ids: Vec<String>,
     pub role: String,
     pub collab_leaf: bool,
+    pub collab_run_id: Option<String>,
+    pub collab_depth: u32,
+    pub collab_can_delegate: bool,
+    pub collab_max_child_depth: u32,
     pub ttl_ms: i64,
 }
 
@@ -112,6 +116,10 @@ impl Default for ScopedTokenBinding {
             session_ids: Vec::new(),
             role: "controller".to_owned(),
             collab_leaf: false,
+            collab_run_id: None,
+            collab_depth: 0,
+            collab_can_delegate: false,
+            collab_max_child_depth: 0,
             ttl_ms: AGENT_TOKEN_TTL_MS,
         }
     }
@@ -130,6 +138,10 @@ pub struct ScopedToken {
     pub session_ids: Vec<String>,
     pub role: String,
     pub collab_leaf: bool,
+    pub collab_run_id: Option<String>,
+    pub collab_depth: u32,
+    pub collab_can_delegate: bool,
+    pub collab_max_child_depth: u32,
     pub expires_at: i64,
 }
 
@@ -164,6 +176,10 @@ impl ScopedTokenStore {
             session_ids: binding.session_ids,
             role: binding.role,
             collab_leaf: binding.collab_leaf,
+            collab_run_id: binding.collab_run_id,
+            collab_depth: binding.collab_depth,
+            collab_can_delegate: binding.collab_can_delegate,
+            collab_max_child_depth: binding.collab_max_child_depth,
             expires_at: now.saturating_add(ttl_ms),
         };
         let mut records = self.records.lock_or_recover();
@@ -216,6 +232,7 @@ pub struct BrowserGateway {
     base_url: Arc<RwLock<String>>,
     storage: Storage,
     runtime: Option<RuntimeHandle>,
+    plugin_service: Option<Arc<braid_plugins::PluginService>>,
 }
 
 impl BrowserGateway {
@@ -295,6 +312,7 @@ impl BrowserGateway {
             base_url: Arc::new(RwLock::new(format!("http://{fallback_addr}"))),
             storage: state.storage.clone(),
             runtime: Some(state.runtime.clone()),
+            plugin_service: Some(state.plugin_service.clone()),
         });
         let provider: Arc<dyn BrowserMcpProvider> = gateway.clone();
         browser_mcp::install_provider(provider);
@@ -333,6 +351,7 @@ impl BrowserGateway {
             base_url: Arc::new(RwLock::new("http://127.0.0.1:7420".to_owned())),
             storage,
             runtime,
+            plugin_service: None,
         });
         let provider: Arc<dyn BrowserMcpProvider> = gateway.clone();
         browser_mcp::install_provider(provider);
@@ -362,6 +381,17 @@ impl BrowserGateway {
     /// Mint one scoped browser token.
     pub fn mint_token(&self, binding: ScopedTokenBinding) -> (String, ScopedToken) {
         self.tokens.mint(binding)
+    }
+
+    /// Whether the Collaboration plugin is active on this host.
+    ///
+    /// A gateway assembled without a host plugin service (embedder and test fallback) treats the
+    /// plugin as active so its scoped MCP surface keeps working.
+    fn collab_plugin_active(&self) -> bool {
+        match self.plugin_service.as_ref() {
+            Some(service) => service.is_plugin_active(braid_core::ports::COLLAB_PLUGIN_KEY),
+            None => true,
+        }
     }
 
     /// Verify one scoped browser token.
@@ -471,6 +501,10 @@ impl BrowserMcpProvider for BrowserGateway {
             };
             let session_ids = binding.session_ids.clone();
             let collab_leaf = binding.collab_leaf;
+            let collab_run_id = binding.collab_run_id.clone();
+            let collab_depth = binding.collab_depth;
+            let collab_can_delegate = binding.collab_can_delegate;
+            let collab_max_child_depth = binding.collab_max_child_depth;
             let role = if collab_leaf {
                 "collab_leaf".to_owned()
             } else if restricted {
@@ -488,6 +522,10 @@ impl BrowserMcpProvider for BrowserGateway {
                 session_ids,
                 role,
                 collab_leaf,
+                collab_run_id,
+                collab_depth,
+                collab_can_delegate,
+                collab_max_child_depth,
                 ttl_ms: AGENT_TOKEN_TTL_MS,
             });
             Some(BrowserMcpAccess {
@@ -634,7 +672,9 @@ async fn dispatch_rpc(
         }
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions_for_token(token) })),
+        "tools/list" => Ok(json!({
+            "tools": tool_definitions_for_token(token, gateway.collab_plugin_active()),
+        })),
         "tools/call" => {
             let name = params
                 .get("name")
@@ -782,7 +822,7 @@ async fn call_tool(
     arguments: Value,
 ) -> Result<Value, ToolFailure> {
     if name == "background_task_notify" {
-        if token.collab_leaf || token.role != "controller" {
+        if token.collab_leaf || token.role != "controller" || token.collab_run_id.is_some() {
             return Err(forbidden(
                 "background_task_notify is available only to a main-session controller token",
             ));
@@ -805,6 +845,20 @@ async fn call_tool(
             return Err(forbidden(
                 "collab tools are available only to a main-session controller token; nested \
                  delegation is forbidden",
+            ));
+        }
+        let orchestrator = is_orchestrator_token(token);
+        if token.collab_run_id.is_some() && !orchestrator {
+            return Err(forbidden(
+                "collab tools are available only to the lead or an orchestrator token",
+            ));
+        }
+        if !gateway.collab_plugin_active() {
+            return Err(plugin_disabled());
+        }
+        if orchestrator && name == "collab_merge_worktree" {
+            return Err(forbidden(
+                "collab_merge_worktree is available only to the lead controller token",
             ));
         }
         return call_collab_tool(gateway, token, name, arguments).await;
@@ -1828,10 +1882,10 @@ async fn call_collab_tool(
     match name {
         "collab_list_roles" => collab_list_roles(gateway, &thread_id).await,
         "collab_spawn" => collab_spawn(gateway, token, &thread_id, &arguments).await,
-        "collab_wait" => collab_wait(gateway, &thread_id, &arguments).await,
-        "collab_status" => collab_status(gateway, &thread_id, &arguments).await,
-        "collab_steer" => collab_steer(gateway, &thread_id, &arguments).await,
-        "collab_cancel" => collab_cancel(gateway, &thread_id, &arguments).await,
+        "collab_wait" => collab_wait(gateway, token, &thread_id, &arguments).await,
+        "collab_status" => collab_status(gateway, token, &thread_id, &arguments).await,
+        "collab_steer" => collab_steer(gateway, token, &thread_id, &arguments).await,
+        "collab_cancel" => collab_cancel(gateway, token, &thread_id, &arguments).await,
         "collab_merge_worktree" => collab_merge_worktree(gateway, &thread_id, &arguments).await,
         other => Err(invalid(format!("unknown MCP tool `{other}`"))),
     }
@@ -1862,15 +1916,9 @@ fn gateway_runtime(gateway: &BrowserGateway) -> Result<&RuntimeHandle, ToolFailu
     })
 }
 
-async fn submit_command(gateway: &BrowserGateway, command: Command) -> Result<Value, ToolFailure> {
-    let runtime = gateway_runtime(gateway)?;
-    let response = runtime
-        .submit(CommandEnvelope {
-            command_id: Uuid::now_v7().to_string(),
-            command,
-        })
-        .await
-        .map_err(ToolFailure::from)?;
+fn accept_command_response(
+    response: braid_protocol::rpc::CommandResponse,
+) -> Result<Value, ToolFailure> {
     match response.status {
         CommandStatus::Accepted | CommandStatus::AlreadyAccepted => Ok(response.data),
         _ => Err(match response.error {
@@ -1884,6 +1932,37 @@ async fn submit_command(gateway: &BrowserGateway, command: Command) -> Result<Va
             },
         }),
     }
+}
+
+async fn submit_command(gateway: &BrowserGateway, command: Command) -> Result<Value, ToolFailure> {
+    let runtime = gateway_runtime(gateway)?;
+    let response = runtime
+        .submit(CommandEnvelope {
+            command_id: Uuid::now_v7().to_string(),
+            command,
+        })
+        .await
+        .map_err(ToolFailure::from)?;
+    accept_command_response(response)
+}
+
+async fn submit_command_with_caller(
+    gateway: &BrowserGateway,
+    command: Command,
+    caller_run_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let runtime = gateway_runtime(gateway)?;
+    let response = runtime
+        .submit_with_caller(
+            CommandEnvelope {
+                command_id: Uuid::now_v7().to_string(),
+                command,
+            },
+            caller_run_id,
+        )
+        .await
+        .map_err(ToolFailure::from)?;
+    accept_command_response(response)
 }
 
 fn string_array_field(value: &Value, key: &str) -> Vec<String> {
@@ -1982,6 +2061,7 @@ async fn collab_spawn(
             reasoning_effort: optional_string(raw, "reasoning_effort"),
             permission_policy,
             title: optional_string(raw, "title"),
+            auto_feedback: raw.get("auto_feedback").and_then(Value::as_bool),
             task_packet: CollabTaskPacket {
                 goal: optional_string(packet, "goal").unwrap_or_default(),
                 read_scope: string_array_field(packet, "read_scope"),
@@ -1992,20 +2072,25 @@ async fn collab_spawn(
             },
         });
     }
-    submit_command(
-        gateway,
-        Command::CollabRunSpawn(CollabRunSpawnParams {
-            thread_id: thread_id.to_owned(),
-            parent_turn_id: token.turn_id.clone(),
-            trigger_source: CollabTriggerSource::LeadMcp,
-            targets,
-        }),
-    )
-    .await
+    let runtime = gateway_runtime(gateway)?;
+    let response = runtime
+        .spawn_collab_runs_for_caller(
+            CollabRunSpawnParams {
+                thread_id: thread_id.to_owned(),
+                parent_turn_id: token.turn_id.clone(),
+                trigger_source: CollabTriggerSource::LeadMcp,
+                targets,
+            },
+            token.collab_run_id.clone(),
+        )
+        .await
+        .map_err(ToolFailure::from)?;
+    accept_command_response(response)
 }
 
 async fn collab_wait(
     gateway: &BrowserGateway,
+    token: &ScopedToken,
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
@@ -2019,9 +2104,10 @@ async fn collab_wait(
         .min(1_800_000);
     let runtime = gateway_runtime(gateway)?;
     let runs = runtime
-        .wait_collab_runs(
+        .wait_collab_runs_scoped(
             thread_id,
             &run_ids,
+            token.collab_run_id.as_deref(),
             std::time::Duration::from_millis(timeout_ms),
         )
         .await
@@ -2037,6 +2123,7 @@ async fn collab_wait(
 
 async fn collab_status(
     gateway: &BrowserGateway,
+    token: &ScopedToken,
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
@@ -2046,15 +2133,15 @@ async fn collab_status(
     {
         requested = Some(vec![run_id]);
     }
+    let runtime = gateway_runtime(gateway)?;
+    let caller_run_id = token.collab_run_id.as_deref();
     let runs = if let Some(run_ids) = requested {
         let mut runs = Vec::with_capacity(run_ids.len());
         for run_id in run_ids {
-            let run = gateway
-                .storage
-                .get_collab_run(&run_id)
+            let run = runtime
+                .get_collab_run_scoped(thread_id, &run_id, caller_run_id)
                 .await
                 .map_err(ToolFailure::from)?
-                .filter(|run| run.parent_thread_id == thread_id)
                 .ok_or_else(|| ToolFailure {
                     code: "not_found".to_owned(),
                     message: format!("collab run `{run_id}` not found"),
@@ -2063,9 +2150,8 @@ async fn collab_status(
         }
         runs
     } else {
-        gateway
-            .storage
-            .list_collab_runs(thread_id)
+        runtime
+            .list_collab_runs_scoped(thread_id, caller_run_id)
             .await
             .map_err(ToolFailure::from)?
     };
@@ -2074,18 +2160,20 @@ async fn collab_status(
 
 async fn collab_steer(
     gateway: &BrowserGateway,
+    token: &ScopedToken,
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
     let run_id = require_string(arguments, "run_id")?;
     let text = require_string(arguments, "text")?;
-    let run = submit_command(
+    let run = submit_command_with_caller(
         gateway,
         Command::CollabRunSteer(CollabRunSteerParams {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
             text: text.to_owned(),
         }),
+        token.collab_run_id.clone(),
     )
     .await?;
     Ok(json!({ "run": run }))
@@ -2093,16 +2181,18 @@ async fn collab_steer(
 
 async fn collab_cancel(
     gateway: &BrowserGateway,
+    token: &ScopedToken,
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
     let run_id = require_string(arguments, "run_id")?;
-    let run = submit_command(
+    let run = submit_command_with_caller(
         gateway,
         Command::CollabRunCancel(CollabRunCancelParams {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
         }),
+        token.collab_run_id.clone(),
     )
     .await?;
     Ok(json!({ "run": run }))
@@ -2255,13 +2345,25 @@ fn subagent_summary_json(run: &BrowserSubagentRun) -> Value {
     })
 }
 
-fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
+fn tool_definitions_for_token(token: &ScopedToken, collab_active: bool) -> Vec<Value> {
     let mut tools = tool_definitions();
-    if token.role == "controller" && !token.collab_leaf && token.thread_id.is_some() {
-        tools.extend(collab_tool_definitions());
+    let orchestrator = is_orchestrator_token(token);
+    if collab_active
+        && token.role == "controller"
+        && !token.collab_leaf
+        && token.thread_id.is_some()
+    {
+        if orchestrator {
+            tools.extend(collab_tool_definitions().into_iter().filter(|definition| {
+                definition.get("name").and_then(Value::as_str) != Some("collab_merge_worktree")
+            }));
+        } else if token.collab_run_id.is_none() {
+            tools.extend(collab_tool_definitions());
+        }
     }
     if token.role == "controller"
         && !token.collab_leaf
+        && token.collab_run_id.is_none()
         && token_has_scope(token.thread_id.as_deref())
         && token_has_scope(token.turn_id.as_deref())
     {
@@ -2271,6 +2373,23 @@ fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
         tools.extend(hooks_event_tool_definitions());
     }
     tools
+}
+
+/// Whether a controller token belongs to a delegating collaborative child run.
+fn is_orchestrator_token(token: &ScopedToken) -> bool {
+    token.role == "controller"
+        && !token.collab_leaf
+        && token.collab_can_delegate
+        && token.collab_run_id.is_some()
+        && token.collab_depth < token.collab_max_child_depth
+}
+
+/// Failure returned when a collaborative tool is called while its plugin is inactive.
+fn plugin_disabled() -> ToolFailure {
+    ToolFailure {
+        code: "plugin_disabled".to_owned(),
+        message: "plugin_disabled: Collaboration plugin is disabled or not installed".to_owned(),
+    }
 }
 
 fn token_has_scope(value: Option<&str>) -> bool {

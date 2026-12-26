@@ -164,6 +164,23 @@ impl EventBus {
         }
     }
 
+    /// Broadcast the plugin runtime revision change to every subscriber.
+    ///
+    /// The frame carries `seq = 0` because plugin state is host-scoped and never persisted as a
+    /// thread event; a subscriber that resynchronises from its committed watermark never mistakes
+    /// it for a durable gap.
+    pub fn publish_plugins_changed(&self, revision: u64, reason: impl Into<String>) {
+        self.broadcast(EventEnvelope {
+            seq: 0,
+            stream_id: "host:plugins".to_owned(),
+            event: ServerEvent::PluginsChanged {
+                revision,
+                reason: reason.into(),
+            },
+            hook_event_id: None,
+        });
+    }
+
     /// Publish a workspace-scoped event to the streams of the threads that live there.
     ///
     /// A workspace without threads still publishes once on a synthetic workspace stream so a host
@@ -659,6 +676,7 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::BackgroundTaskUpdated { .. }
             | ServerEvent::CollabGuardrailBlocked { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
+            | ServerEvent::PluginsChanged { .. }
             | ServerEvent::ProvidersUpdated { .. }
             | ServerEvent::BrowserSpaceUpdated { .. }
             | ServerEvent::BrowserSessionUpdated { .. }

@@ -15,6 +15,7 @@
     "src/features/hosts": ["S13"],
     "src/features/notifications": ["S06", "S13"],
     "src/features/pairing": ["S01"],
+    "src/features/plugins": ["S15"],
     "src/features/projects": ["S02"],
     "src/features/provider-quota": ["S12"],
     "src/features/review": ["S08"],
