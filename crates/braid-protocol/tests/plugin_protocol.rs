@@ -101,6 +101,10 @@ fn plugin_manifest_round_trips() {
                 max_child_depth: 2,
                 system_prompt: Some("Review carefully".into()),
             }],
+            skills: vec![braid_protocol::plugin::PluginSkillContribution {
+                name: "/review-changes".into(),
+                description: "Review the current changes before completion.".into(),
+            }],
         },
     };
 
@@ -143,6 +147,13 @@ fn plugin_summary_and_catalog_round_trip() {
         manifest: Some(PluginManifest::default()),
         installed_at: Some(100),
         updated_at: Some(200),
+        readme: Some("# Review Helper".into()),
+        release_notes: vec![braid_protocol::plugin::PluginReleaseNote {
+            version: "1.3.0".into(),
+            changelog: "Fixes".into(),
+        }],
+        latest_execution: Some(PluginExecutionProfile::Declarative),
+        latest_capabilities: vec![PluginCapability::SettingsOwn],
     };
     let value = serde_json::to_value(&summary).expect("summary must serialize");
     let back: PluginSummary = serde_json::from_value(value.clone()).expect("summary must decode");
@@ -533,6 +544,54 @@ fn plugin_manifest_missing_optional_and_collection_fields_default() {
     assert_eq!(manifest.engines.braid, "");
     assert!(manifest.capabilities.is_empty());
     assert_eq!(manifest.contributes, PluginContributions::default());
+    assert!(manifest.contributes.skills.is_empty());
+}
+
+#[test]
+fn plugin_summary_new_fields_default_when_missing_and_skills_round_trip() {
+    let summary: PluginSummary = serde_json::from_value(json!({
+        "qualified_key": "acme.review-helper",
+        "id": "review-helper",
+        "publisher": "acme",
+        "name": "Review Helper",
+        "description": "Helps review",
+        "version": "1.0.0",
+        "status": "installed",
+        "installed": true,
+        "enabled": true,
+        "official": false,
+        "access_growth": false
+    }))
+    .expect("minimal summary must decode with default additive fields");
+    assert_eq!(summary.readme, None);
+    assert!(summary.release_notes.is_empty());
+    assert_eq!(summary.latest_execution, None);
+    assert!(summary.latest_capabilities.is_empty());
+    assert!(summary.contributes.skills.is_empty());
+
+    let contributes: PluginContributions = serde_json::from_value(json!({
+        "skills": [
+            { "name": "/orchestrate-task", "description": "Delegate work." }
+        ]
+    }))
+    .expect("skills contribution must decode");
+    assert_eq!(
+        contributes.skills,
+        vec![braid_protocol::plugin::PluginSkillContribution {
+            name: "/orchestrate-task".into(),
+            description: "Delegate work.".into(),
+        }]
+    );
+    let back = serde_json::to_value(&contributes).expect("skills must serialize");
+    assert_eq!(back["skills"][0]["name"], json!("/orchestrate-task"));
+
+    let notes = vec![braid_protocol::plugin::PluginReleaseNote {
+        version: "1.1.0".into(),
+        changelog: "Latest".into(),
+    }];
+    let back: Vec<braid_protocol::plugin::PluginReleaseNote> =
+        serde_json::from_value(serde_json::to_value(&notes).unwrap()).unwrap();
+    assert_eq!(back, notes);
 }
 
 #[test]
@@ -825,5 +884,26 @@ fn generated_plugin_bindings_match_wire_names() {
     assert!(
         bindings.contains("on_change_action_id?: string | null,"),
         "UI tree node TS type must include on_change_action_id"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginSkillContribution = { name: string, description: string, };"
+        ),
+        "skill contribution TS type must be generated"
+    );
+    assert!(
+        bindings
+            .contains("export type PluginReleaseNote = { version: string, changelog: string, };"),
+        "release note TS type must be generated"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, skills: Array<PluginSkillContribution>, };"
+        ),
+        "contributions TS type must include skills"
+    );
+    assert!(
+        bindings.contains("readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, };"),
+        "summary TS type must include readme, release_notes, latest_execution and latest_capabilities"
     );
 }

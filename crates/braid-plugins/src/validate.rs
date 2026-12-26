@@ -124,6 +124,48 @@ fn identity_segment_valid(raw: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
+fn skill_name_valid(raw: &str) -> bool {
+    raw.strip_prefix('/').is_some_and(identity_segment_valid)
+}
+
+/// Maximum declared skill contributions per plugin.
+const MAX_PLUGIN_SKILLS: usize = 32;
+/// Maximum characters of one skill contribution description.
+const MAX_PLUGIN_SKILL_DESCRIPTION_CHARS: usize = 240;
+/// Maximum bytes read from a package `README.md`.
+pub const MAX_PACKAGE_README_BYTES: usize = 64 * 1024;
+
+/// Read a bounded package-root `README.md` when it is a regular non-symlink UTF-8 file.
+///
+/// Returns `None` when the file is missing, a symlink or non-regular file, larger than 64 KiB,
+/// not valid UTF-8 or empty after trimming. CRLF newlines are normalized to LF and the result is
+/// trimmed.
+pub(crate) fn read_package_readme(root: &Path) -> Option<String> {
+    let path = root.join("README.md");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_PACKAGE_README_BYTES as u64 {
+        return None;
+    }
+    let file = File::open(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PACKAGE_README_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_PACKAGE_README_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.replace("\r\n", "\n");
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Validate a plugin directory and return an itemized report.
 pub fn validate_plugin_directory(root: &Path) -> PluginValidationReport {
     let mut checks = Vec::new();
@@ -834,11 +876,41 @@ fn validate_strict(
     {
         contribution_failures.push("composer mentions must not be empty".to_string());
     }
+    if strict.contributes.skills.len() > MAX_PLUGIN_SKILLS {
+        contribution_failures.push(format!(
+            "at most {MAX_PLUGIN_SKILLS} skills may be declared, found {}",
+            strict.contributes.skills.len()
+        ));
+    }
+    let mut seen_skill_names = HashSet::new();
+    for skill in &strict.contributes.skills {
+        let label = if skill.name.trim().is_empty() {
+            "<empty>"
+        } else {
+            skill.name.as_str()
+        };
+        if !skill_name_valid(&skill.name) {
+            contribution_failures.push(format!(
+                "skill `{}` name must match ^/[a-z0-9][a-z0-9-]{{1,47}}$",
+                skill.name
+            ));
+        } else if !seen_skill_names.insert(skill.name.clone()) {
+            contribution_failures.push(format!("duplicate skill name `{}`", skill.name));
+        }
+        let description_len = skill.description.chars().count();
+        if skill.description.trim().is_empty() {
+            contribution_failures.push(format!("skill `{label}` description must not be empty"));
+        } else if description_len > MAX_PLUGIN_SKILL_DESCRIPTION_CHARS {
+            contribution_failures.push(format!(
+                "skill `{label}` description must be at most {MAX_PLUGIN_SKILL_DESCRIPTION_CHARS} characters"
+            ));
+        }
+    }
     checks.push(PluginValidationCheck {
         code: "contributions".into(),
         passed: contribution_failures.is_empty(),
         message: if contribution_failures.is_empty() {
-            "commands, MCP servers, roles and composer mentions are well-formed".into()
+            "commands, MCP servers, roles, composer mentions and skills are well-formed".into()
         } else {
             contribution_failures.join("; ")
         },
@@ -1222,4 +1294,58 @@ fn sanitize_archive_path(path: &Path) -> PluginResult<PathBuf> {
 pub fn load_validated_manifest(root: &Path) -> PluginResult<PluginManifest> {
     let strict = parse_strict_manifest_file(root)?;
     strict_manifest_to_protocol(&strict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_package_readme_reads_regular_utf8_and_normalizes_newlines() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(read_package_readme(temp.path()), None);
+
+        fs::write(temp.path().join("README.md"), "  # Title\r\n\r\nBody  \n").unwrap();
+        assert_eq!(
+            read_package_readme(temp.path()).as_deref(),
+            Some("# Title\n\nBody")
+        );
+
+        fs::write(temp.path().join("README.md"), "   \n\t").unwrap();
+        assert_eq!(read_package_readme(temp.path()), None);
+
+        fs::write(temp.path().join("README.md"), [0xffu8, 0xfe]).unwrap();
+        assert_eq!(read_package_readme(temp.path()), None);
+    }
+
+    #[test]
+    fn read_package_readme_enforces_size_bound_and_regular_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let exact = vec![b'a'; MAX_PACKAGE_README_BYTES];
+        fs::write(temp.path().join("README.md"), &exact).unwrap();
+        assert_eq!(
+            read_package_readme(temp.path()).map(|text| text.len()),
+            Some(MAX_PACKAGE_README_BYTES)
+        );
+
+        let oversized = vec![b'a'; MAX_PACKAGE_README_BYTES + 1];
+        fs::write(temp.path().join("README.md"), &oversized).unwrap();
+        assert_eq!(read_package_readme(temp.path()), None);
+
+        fs::remove_file(temp.path().join("README.md")).unwrap();
+        fs::create_dir(temp.path().join("README.md")).unwrap();
+        assert_eq!(read_package_readme(temp.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_package_readme_ignores_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pkg");
+        fs::create_dir(&root).unwrap();
+        let target = temp.path().join("outside.md");
+        fs::write(&target, "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("README.md")).unwrap();
+        assert_eq!(read_package_readme(&root), None);
+    }
 }

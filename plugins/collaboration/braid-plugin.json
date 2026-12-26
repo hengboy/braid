@@ -124,6 +124,20 @@
         "maxChildDepth": 0,
         "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
       }
+    ],
+    "skills": [
+      {
+        "name": "/orchestrate-task",
+        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+      },
+      {
+        "name": "/review-gate",
+        "description": "Require an independent Reviewer pass over the current changes before completion."
+      },
+      {
+        "name": "/summarize-runs",
+        "description": "Merge child-agent results into one lead-session summary."
+      }
     ]
   }
 }

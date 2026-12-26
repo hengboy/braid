@@ -33,6 +33,7 @@ function contributions(
     commands: [],
     mcp_servers: [],
     roles: [],
+    skills: [],
     ...overrides,
   };
 }
@@ -89,6 +90,8 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     access_growth: false,
     capabilities: [],
     contributes: contributions(),
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }

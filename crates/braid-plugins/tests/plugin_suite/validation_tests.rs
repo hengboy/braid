@@ -9,7 +9,8 @@ use braid_plugins::{
 };
 use braid_protocol::plugin::{
     PluginCommandSurface, PluginExecutionProfile, PluginSettingControl, PluginSettingsScope,
-    PluginSettingsSectionMode, PluginUiNavigationKind, PluginValidationReport,
+    PluginSettingsSectionMode, PluginSkillContribution, PluginUiNavigationKind,
+    PluginValidationReport,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -56,12 +57,23 @@ fn official_packages_validate_and_catalog_hashes_match() {
             .find(|entry| entry.id == format!("braid.{name}"))
             .unwrap_or_else(|| panic!("catalog entry for {name}"));
         assert!(entry.official);
-        assert_eq!(entry.releases.len(), 1);
-        assert_eq!(entry.releases[0].version, "1.1.0");
+        let release = entry
+            .releases
+            .iter()
+            .find(|release| release.version == "1.1.0")
+            .unwrap_or_else(|| panic!("catalog entry for {name} must retain the 1.1.0 release"));
+        assert!(
+            entry.releases.len() >= 2,
+            "catalog entry for {name} must carry release history"
+        );
         assert_eq!(
-            entry.releases[0].content_hash.as_deref(),
+            release.content_hash.as_deref(),
             Some(hash.as_str()),
             "catalog contentHash for {name} must match the deterministic tree hash"
+        );
+        assert_eq!(
+            release.execution, execution,
+            "catalog 1.1.0 release execution for {name} must match the package"
         );
         assert_eq!(
             entry.source.kind,
@@ -80,7 +92,21 @@ fn official_packages_validate_and_catalog_hashes_match() {
         collaboration.checks.len() >= 12,
         "validation must report itemized checks"
     );
-    assert_eq!(catalog_entry.releases[0].minimum_braid, host_version());
+    let latest_release = catalog_entry
+        .releases
+        .iter()
+        .find(|release| release.version == "1.1.0")
+        .unwrap();
+    assert_eq!(latest_release.minimum_braid, host_version());
+    let notes: Vec<&str> = catalog_entry
+        .releases
+        .iter()
+        .filter_map(|release| release.changelog.as_deref())
+        .collect();
+    assert!(
+        notes.len() >= 2 && notes.iter().all(|note| !note.trim().is_empty()),
+        "official catalog must carry release note changelogs"
+    );
 }
 
 #[test]
@@ -1325,4 +1351,164 @@ fn rejects_invalid_command_contributions() {
         "{:?}",
         report.checks
     );
+}
+
+#[test]
+fn skills_default_empty_and_round_trip_in_every_profile() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Manifests written before skills existed still parse and default to an empty list.
+    let legacy_dir = temp.path().join("legacy-no-skills");
+    write_declarative_plugin(&legacy_dir, "legacy", "1.0.0");
+    let report = validate_plugin_directory(&legacy_dir);
+    assert!(report.valid, "{:?}", report.checks);
+    let legacy = load_validated_manifest(&legacy_dir).expect("legacy manifest converts");
+    assert!(legacy.contributes.skills.is_empty());
+
+    for (name, execution, files) in [
+        ("skills-data", "data", Vec::new()),
+        ("skills-declarative", "declarative", Vec::new()),
+        ("skills-sandboxed", "sandboxed-ui", Vec::new()),
+        (
+            "skills-sidecar",
+            "sidecar",
+            vec![("bin/run.mjs", "// noop\n")],
+        ),
+    ] {
+        let mut manifest = base_manifest(name, "acme", "Skills", "1.0.0", execution);
+        manifest["contributes"]["skills"] = json!([
+            {
+                "name": "/orchestrate-task",
+                "description": "Break a complex request into parallel subtasks."
+            },
+            {
+                "name": "/review-gate",
+                "description": "Require an independent Reviewer pass."
+            }
+        ]);
+        if execution == "sidecar" {
+            manifest["main"] = json!("bin/run.mjs");
+        }
+        let dir = temp.path().join(name);
+        write_plugin(&dir, &manifest, &files);
+        let report = validate_plugin_directory(&dir);
+        assert!(
+            report.valid,
+            "{name} skills must validate: {:?}",
+            report.checks
+        );
+        let converted = load_validated_manifest(&dir).expect("skills manifest converts");
+        assert_eq!(
+            converted.contributes.skills,
+            vec![
+                PluginSkillContribution {
+                    name: "/orchestrate-task".into(),
+                    description: "Break a complex request into parallel subtasks.".into(),
+                },
+                PluginSkillContribution {
+                    name: "/review-gate".into(),
+                    description: "Require an independent Reviewer pass.".into(),
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_skill_contributions() {
+    let temp = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "skill-no-slash",
+            json!([{ "name": "review-gate", "description": "Missing slash." }]),
+        ),
+        (
+            "skill-uppercase",
+            json!([{ "name": "/Review-Gate", "description": "Uppercase." }]),
+        ),
+        (
+            "skill-too-short",
+            json!([{ "name": "/x", "description": "Single character slug." }]),
+        ),
+        (
+            "skill-underscore",
+            json!([{ "name": "/review_gate", "description": "Underscore." }]),
+        ),
+        (
+            "skill-space",
+            json!([{ "name": "/review gate", "description": "Space." }]),
+        ),
+        (
+            "skill-duplicate",
+            json!([
+                { "name": "/review-gate", "description": "First." },
+                { "name": "/review-gate", "description": "Second." }
+            ]),
+        ),
+        (
+            "skill-empty-description",
+            json!([{ "name": "/review-gate", "description": "   " }]),
+        ),
+        (
+            "skill-long-description",
+            json!([{ "name": "/review-gate", "description": "x".repeat(241) }]),
+        ),
+        (
+            "skill-too-many",
+            json!(
+                (0..33)
+                    .map(|index| json!({
+                        "name": format!("/skill-{index}"),
+                        "description": "One skill."
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+    ];
+    for (name, skills) in cases {
+        let mut manifest = declarative_manifest(name, "1.0.0");
+        manifest["contributes"]["skills"] = skills;
+        let dir = temp.path().join(name);
+        write_plugin(&dir, &manifest, &[]);
+        let report = validate_plugin_directory(&dir);
+        assert!(!report.valid, "case {name} must be rejected");
+        let codes = failed_codes(&report);
+        assert!(
+            codes.contains(&"contributions".to_string()),
+            "case {name} must fail contributions, got {codes:?}: {:?}",
+            report.checks
+        );
+    }
+
+    let valid_dir = temp.path().join("skill-valid-count");
+    let mut valid = declarative_manifest("skill-valid-count", "1.0.0");
+    valid["contributes"]["skills"] = json!(
+        (0..32)
+            .map(|index| json!({
+                "name": format!("/skill-{index}"),
+                "description": "One skill."
+            }))
+            .collect::<Vec<_>>()
+    );
+    write_plugin(&valid_dir, &valid, &[]);
+    let report = validate_plugin_directory(&valid_dir);
+    assert!(report.valid, "{:?}", report.checks);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.code == "contributions")
+        .expect("contributions check");
+    assert!(check.message.contains("skills"), "{}", check.message);
+
+    let mut unknown = declarative_manifest("skill-unknown-field", "1.0.0");
+    unknown["contributes"]["skills"] = json!([{
+        "name": "/review-gate",
+        "description": "Unknown field.",
+        "icon": "shield"
+    }]);
+    let dir = temp.path().join("skill-unknown-field");
+    write_plugin(&dir, &unknown, &[]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    assert!(failed_codes(&report).contains(&"manifest_strict".to_string()));
 }

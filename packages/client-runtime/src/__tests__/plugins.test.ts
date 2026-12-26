@@ -41,7 +41,10 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
       commands: [],
       mcp_servers: [],
       roles: [],
+      skills: [],
     },
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }

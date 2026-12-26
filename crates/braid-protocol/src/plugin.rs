@@ -372,6 +372,24 @@ pub struct PluginRoleContribution {
     pub system_prompt: Option<String>,
 }
 
+/// One invocation skill a plugin declares as a declarative asset.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginSkillContribution {
+    pub name: String,
+    pub description: String,
+}
+
+/// One projected release note shown on the plugin detail page.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginReleaseNote {
+    pub version: String,
+    pub changelog: String,
+}
+
 /// Every UI, command, MCP and role surface a plugin contributes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -384,6 +402,7 @@ pub struct PluginContributions {
     pub commands: Vec<PluginCommandContribution>,
     pub mcp_servers: Vec<PluginMcpServerContribution>,
     pub roles: Vec<PluginRoleContribution>,
+    pub skills: Vec<PluginSkillContribution>,
 }
 
 /// Authored plugin manifest read from a plugin directory or archive.
@@ -501,6 +520,14 @@ pub struct PluginSummary {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub updated_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub readme: Option<String>,
+    pub release_notes: Vec<PluginReleaseNote>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub latest_execution: Option<PluginExecutionProfile>,
+    pub latest_capabilities: Vec<PluginCapability>,
 }
 
 /// One published version of a catalog plugin.

@@ -2637,8 +2637,11 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
       commands: [],
       mcp_servers: [],
       roles: [],
+      skills: [],
     },
     source: { kind: "catalog", location: "braid.workspace-notes" },
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }
