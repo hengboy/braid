@@ -3415,6 +3415,36 @@ export function BrowserPanel({
                       ? () => void takeControl(effectiveSessionId)
                       : undefined
                   }
+                  interactMode={interactMode}
+                  grabHoverStore={grabHoverStore}
+                  onGrabHover={(x, y) => handleGrabHover(x, y)}
+                  onGrabHoverLeave={handleGrabHoverLeave}
+                  onGrabPick={(x, y) => void handleGrabPick(x, y)}
+                  annotations={annotations}
+                  annotationSelection={annotationSelection}
+                  annotationEditTarget={
+                    annotationEditTarget?.annotation ?? null
+                  }
+                  onPageAnnotationComment={handlePageAnnotationComment}
+                  onPageAnnotationCancelComment={
+                    handlePageAnnotationCancelComment
+                  }
+                  onPageAnnotationSaveComment={handlePageAnnotationSaveComment}
+                  onPageAnnotationAddToChat={() =>
+                    void handlePageAnnotationAddToChat()
+                  }
+                  onPageAnnotationDismiss={handlePageAnnotationDismiss}
+                  onDeleteAnnotation={handleDeleteAnnotation}
+                  onSaveAnnotationEditComment={handleSaveAnnotationEditComment}
+                  onDismissAnnotationEdit={handleDismissAnnotationEdit}
+                  canAddPageAnnotationToChat={Boolean(targetThreadId)}
+                  pageAnnotationBusy={Boolean(annotationSelection?.busy)}
+                  onExitInteractMode={() => activateInteractMode(null)}
+                  onViewportSizeChange={(width, height) => {
+                    canvasViewportRef.current = { width, height };
+                  }}
+                  emulatedViewport={emulatedViewport}
+                  zoomPercent={activeHistory.zoomPercent}
                 />
               ) : (
                 <BrowserCanvas

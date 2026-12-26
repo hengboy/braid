@@ -1,5 +1,15 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { BrowserGrabPayload } from "@braid/protocol-ts";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BrowserPageAnnotationSelection } from "../features/browser/annotate/annotations/BrowserPageAnnotationOverlay";
+import { createBrowserGrabHoverStore } from "../features/browser/annotate/grab/grab-hover-store";
 import { DesktopBrowserSurface } from "../features/browser/DesktopBrowserSurface";
 
 function installBridge() {
@@ -51,6 +61,28 @@ function mockWebviewCreate() {
     return element;
   }) as typeof document.createElement);
   return { webviews, spy };
+}
+
+function grabPayloadFixture(): BrowserGrabPayload {
+  return {
+    url: "https://example.com",
+    title: "Example",
+    tag_name: "button",
+    selector: "#save",
+    element_path: "body > form > button",
+    role: "button",
+    accessible_name: "Save",
+    text_snippet: "Save",
+    html_snippet: '<button id="save">Save</button>',
+    css_classes: ["btn"],
+    react_components: ["App"],
+    source_file: "src/SaveButton.tsx",
+    computed_styles: {},
+    nearby_text: "Save changes",
+    rect: { x: 40, y: 30, width: 200, height: 48 },
+    screenshot_blob_sha256: null,
+    captured_at: 1,
+  };
 }
 
 describe("DesktopBrowserSurface", () => {
@@ -135,5 +167,153 @@ describe("DesktopBrowserSurface", () => {
     );
     fireEvent.click(shield);
     expect(onTakeControl).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps annotate pointer events to page CSS coordinates and renders hover and selection overlays", async () => {
+    installBridge();
+    mockWebviewCreate();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 50,
+      width: 800,
+      height: 600,
+      right: 900,
+      bottom: 650,
+      x: 100,
+      y: 50,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const store = createBrowserGrabHoverStore();
+    const onGrabHover = vi.fn();
+    const onGrabPick = vi.fn();
+    const selection: BrowserPageAnnotationSelection = {
+      payload: grabPayloadFixture(),
+      phase: "actions",
+      comment: "",
+      busy: false,
+      screenshotReady: false,
+    };
+    render(
+      <DesktopBrowserSurface
+        sessionId="session-1"
+        spaceId="space-1"
+        initialUrl="about:blank"
+        interactMode="annotate"
+        grabHoverStore={store}
+        zoomPercent={200}
+        onGrabHover={onGrabHover}
+        onGrabPick={onGrabPick}
+        annotationSelection={selection}
+        canAddPageAnnotationToChat
+      />,
+    );
+    const capture = screen.getByTestId(
+      "browser-desktop-surface-annotation-capture",
+    );
+    expect(capture).toHaveClass("cursor-crosshair");
+
+    fireEvent.pointerMove(capture, { clientX: 300, clientY: 250 });
+    expect(onGrabHover).toHaveBeenCalledTimes(1);
+    expect(onGrabHover).toHaveBeenCalledWith(100, 100);
+
+    act(() => {
+      store.set({
+        found: true,
+        rect: { x: 100, y: 50, width: 200, height: 100 },
+        tag_name: "button",
+        role: "button",
+        label: "Save",
+        component_name: "SaveButton",
+        source_file: "src/SaveButton.tsx",
+      });
+    });
+    const highlight = await screen.findByTestId("browser-grab-hover-highlight");
+    expect(highlight.style.left).toBe("25%");
+    expect(highlight.style.width).toBe("50%");
+
+    fireEvent.pointerDown(capture, {
+      clientX: 300,
+      clientY: 250,
+      button: 0,
+    });
+    expect(onGrabPick).toHaveBeenCalledTimes(1);
+    expect(onGrabPick).toHaveBeenCalledWith(100, 100);
+    fireEvent.click(capture, { clientX: 300, clientY: 250 });
+    expect(onGrabPick).toHaveBeenCalledTimes(1);
+
+    const overlay = await screen.findByTestId(
+      "browser-page-annotation-overlay",
+    );
+    expect(
+      overlay.querySelector(
+        '[data-testid="browser-page-annotation-box"][data-selection="true"]',
+      ),
+    ).not.toBeNull();
+    const actions = await screen.findByTestId(
+      "browser-page-annotation-actions",
+    );
+    expect(within(actions).getByTestId("annotate-comment")).toHaveTextContent(
+      "Comment",
+    );
+    expect(within(actions).getByTestId("annotate-add-chat")).toHaveTextContent(
+      "Add to Chat",
+    );
+  });
+
+  it("keeps emulated viewport mapping invertible and reports the display viewport", async () => {
+    installBridge();
+    mockWebviewCreate();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+      right: 800,
+      bottom: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const store = createBrowserGrabHoverStore();
+    const onGrabHover = vi.fn();
+    const onViewportSizeChange = vi.fn();
+    render(
+      <DesktopBrowserSurface
+        sessionId="session-1"
+        spaceId="space-1"
+        initialUrl="about:blank"
+        interactMode="annotate"
+        grabHoverStore={store}
+        zoomPercent={125}
+        emulatedViewport={{ width: 375, height: 667 }}
+        onGrabHover={onGrabHover}
+        onViewportSizeChange={onViewportSizeChange}
+      />,
+    );
+    await waitFor(() =>
+      expect(onViewportSizeChange).toHaveBeenCalledWith(640, 480),
+    );
+    const capture = screen.getByTestId(
+      "browser-desktop-surface-annotation-capture",
+    );
+    fireEvent.pointerMove(capture, { clientX: 250, clientY: 125 });
+    expect(onGrabHover).toHaveBeenCalledWith(200, 100);
+
+    act(() => {
+      store.set({
+        found: true,
+        rect: { x: 200, y: 100, width: 100, height: 40 },
+        tag_name: "button",
+        role: "button",
+        label: "Save",
+        component_name: "SaveButton",
+        source_file: "src/SaveButton.tsx",
+      });
+    });
+    const highlight = await screen.findByTestId("browser-grab-hover-highlight");
+    expect(parseFloat(highlight.style.left)).toBeCloseTo(31.25, 4);
+    expect(parseFloat(highlight.style.top)).toBeCloseTo(20.8333, 3);
+    expect(parseFloat(highlight.style.width)).toBeCloseTo(15.625, 4);
+    expect(parseFloat(highlight.style.height)).toBeCloseTo(8.3333, 3);
   });
 });

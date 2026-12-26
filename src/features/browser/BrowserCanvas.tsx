@@ -97,7 +97,7 @@ export type BrowserCanvasProps = {
   canAttachDrawToThread?: boolean;
 };
 
-const GRAB_HOVER_THROTTLE_MS = 33;
+export const GRAB_HOVER_THROTTLE_MS = 33;
 const EMPTY_ANNOTATIONS: readonly BrowserAnnotation[] = [];
 const noop = () => {};
 
@@ -334,7 +334,7 @@ function nowMs(): number {
   return Date.now();
 }
 
-function percentBoxStyle(box: {
+export function percentBoxStyle(box: {
   left: number;
   top: number;
   width: number;
@@ -348,7 +348,7 @@ function percentBoxStyle(box: {
   };
 }
 
-function BrowserGrabHoverHighlight({
+export function BrowserGrabHoverHighlight({
   store,
   getGeometry,
 }: {

@@ -1346,6 +1346,7 @@ function renderPanel(
   host: HostFixture,
   options: {
     store?: BraidStoreApi;
+    nativeBrowserSurface?: boolean;
     resolveMainWindowBounds?: () => Promise<{
       x: number;
       y: number;
@@ -1404,6 +1405,7 @@ function renderPanel(
         token: "session-token",
       }}
       browserClient={client}
+      nativeBrowserSurface={options.nativeBrowserSurface}
       projectId="project-1"
       projectName="Braid"
       threadId="thread-1"
@@ -6647,6 +6649,163 @@ describe("BrowserPanel", () => {
     expect(
       view.store.getState().hosts[HOST_ID]?.browser.sessions[0]?.discarded,
     ).toBe(false);
+  });
+
+  it("annotates elements through the desktop webview capture layer", async () => {
+    const originalBridge = window.braidDesktop;
+    const originalCreateElement = document.createElement.bind(document);
+    const originalGetBoundingClientRect =
+      HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.closest?.("[data-browser-desktop-surface]")) {
+          return {
+            left: 0,
+            top: 0,
+            width: 800,
+            height: 600,
+            right: 800,
+            bottom: 600,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return originalGetBoundingClientRect.call(this);
+      },
+    );
+    vi.spyOn(document, "createElement").mockImplementation(((
+      tagName: string,
+      options?: ElementCreationOptions,
+    ) => {
+      const element = originalCreateElement(tagName, options);
+      if (tagName.toLowerCase() === "webview") {
+        Object.defineProperty(element, "getWebContentsId", {
+          configurable: true,
+          value: () => 42,
+        });
+      }
+      return element;
+    }) as typeof document.createElement);
+    const desktopCall = vi.fn(async (action: string) => {
+      if (action === "prepareSurface") {
+        return {
+          session: {},
+          partition: "persist:braid-local-space-1",
+          markerUrl: "data:text/html,braid-browser-attach-token",
+        };
+      }
+      if (action === "registerGuest") {
+        return { session: {} };
+      }
+      return undefined;
+    });
+    window.braidDesktop = {
+      ...(window.braidDesktop ?? {}),
+      browser: {
+        call: desktopCall,
+        onEvent: vi.fn(() => () => {}),
+      },
+    } as typeof window.braidDesktop;
+    const listener = vi.fn();
+    const unsubscribe = subscribeComposerInsert(listener);
+    try {
+      const host = createHostFixture({
+        grabHover: {
+          found: true,
+          rect: { x: 40, y: 30, width: 200, height: 48 },
+          tag_name: "button",
+          role: "button",
+          label: "Save",
+          component_name: "SaveButton",
+          source_file: "src/SaveButton.tsx",
+        },
+        grabPayload: grabPayloadFixture({
+          rect: { x: 400, y: 300, width: 400, height: 300 },
+        }),
+      });
+      const view = renderPanel(host, { nativeBrowserSurface: true });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      expect(
+        view.container.querySelector("[data-browser-desktop-surface]"),
+      ).not.toBeNull();
+      await waitFor(() =>
+        expect(desktopCall).toHaveBeenCalledWith(
+          "prepareSurface",
+          expect.objectContaining({ sessionId: "session-1" }),
+        ),
+      );
+
+      fireEvent.click(screen.getByTestId("browser-page-annotation"));
+      const capture = await screen.findByTestId(
+        "browser-desktop-surface-annotation-capture",
+      );
+      fireEvent.pointerMove(capture, { clientX: 120, clientY: 90 });
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/grab/hover" &&
+              JSON.stringify(call.body) === JSON.stringify({ x: 120, y: 90 }),
+          ),
+        ).toBe(true),
+      );
+      expect(
+        await screen.findByTestId("browser-grab-hover-highlight"),
+      ).toBeInTheDocument();
+
+      fireEvent.click(capture, { clientX: 120, clientY: 90 });
+      const grabCall = await waitFor(() => {
+        const found = view.calls.find(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/grab",
+        );
+        expect(found).toBeDefined();
+        return found;
+      });
+      expect(grabCall?.body).toEqual({
+        x: 120,
+        y: 90,
+        include_screenshot: true,
+      });
+
+      expect(
+        await screen.findByTestId("browser-page-annotation-overlay"),
+      ).toBeInTheDocument();
+      const actions = await screen.findByTestId(
+        "browser-page-annotation-actions",
+      );
+      expect(within(actions).getByTestId("annotate-comment")).toHaveTextContent(
+        "Comment",
+      );
+      expect(
+        within(actions).getByTestId("annotate-add-chat"),
+      ).toHaveTextContent("Add to Chat");
+
+      fireEvent.click(within(actions).getByTestId("annotate-comment"));
+      const commentBox = await screen.findByRole("textbox", {
+        name: "Comment on element",
+      });
+      fireEvent.change(commentBox, { target: { value: "Desktop note" } });
+      fireEvent.click(screen.getByTestId("annotate-save-comment"));
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      const detail = listener.mock.calls[0]?.[0] as {
+        annotations?: ComposerAnnotation[];
+      };
+      expect(detail.annotations?.[0]).toMatchObject({
+        comment: "Desktop note",
+        rect: { x: 50, y: 50, width: 50, height: 50 },
+      });
+    } finally {
+      unsubscribe();
+      window.braidDesktop = originalBridge;
+    }
   });
 });
 
