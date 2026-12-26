@@ -1,6 +1,6 @@
 //! Serialized hot-pluggable plugin service: lifecycle, storage, sidecars, panels and settings.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -256,11 +256,14 @@ pub struct PluginService {
     host_bridge: Arc<dyn HostBridge>,
     self_weak: OnceLock<Weak<PluginService>>,
     next_runtime_id: AtomicU64,
+    lockfile_existed: bool,
 }
 
 impl PluginService {
-    /// Create the service, seed official plugins on first run and start enabled sidecars.
-    pub async fn new(config: PluginServiceConfig) -> PluginResult<Arc<Self>> {
+    /// Prepare the service directories, lockfile, audit log, host bridge and catalogs without
+    /// seeding first-run plugins or starting sidecars. Call [`PluginService::start`] once the
+    /// host bridge slots are ready so sidecar `activate` callbacks can reach the host.
+    pub async fn prepare(config: PluginServiceConfig) -> PluginResult<Arc<Self>> {
         let data_dir = config.data_dir.clone();
         fs::create_dir_all(crate::store::plugins_root(&data_dir))?;
         fs::create_dir_all(crate::store::plugins_data_root(&data_dir))?;
@@ -288,18 +291,31 @@ impl PluginService {
             host_bridge,
             self_weak: OnceLock::new(),
             next_runtime_id: AtomicU64::new(1),
+            lockfile_existed: existed,
         });
         let _ = service.self_weak.set(Arc::downgrade(&service));
         service.load_catalogs()?;
-        if !existed {
-            if service.config.bootstrap_official {
-                service.bootstrap_official_seed().await?;
+        Ok(service)
+    }
+
+    /// Create the service, seed official plugins on first run and start enabled sidecars.
+    pub async fn new(config: PluginServiceConfig) -> PluginResult<Arc<Self>> {
+        let service = Self::prepare(config).await?;
+        service.start().await?;
+        Ok(service)
+    }
+
+    /// Seed official plugins on first run or reconcile and start enabled sidecars on later runs.
+    pub async fn start(&self) -> PluginResult<()> {
+        if !self.lockfile_existed {
+            if self.config.bootstrap_official {
+                self.bootstrap_official_seed().await?;
             }
         } else {
-            let _lifecycle = service.lifecycle.lock().await;
-            service.reconcile_core("startup", "host").await?;
+            let _lifecycle = self.lifecycle.lock().await;
+            self.reconcile_core("startup", "host").await?;
         }
-        Ok(service)
+        Ok(())
     }
 
     /// Current monotonic plugin revision.
@@ -827,7 +843,7 @@ impl PluginService {
             (entry, manifest)
         };
         let _ = &entry;
-        let overrides = read_settings_overrides(&self.config.data_dir, key)?;
+        let overrides = read_settings_overrides(&self.config.data_dir, key, &manifest)?;
         Ok(PluginSettingsResponse {
             qualified_key: key.to_owned(),
             values: effective_settings(&manifest, &overrides),
@@ -857,11 +873,11 @@ impl PluginService {
             ));
         };
         validate_settings_update(&manifest, &updates)?;
-        let mut overrides = read_settings_overrides(&self.config.data_dir, key)?;
+        let mut overrides = read_settings_overrides(&self.config.data_dir, key, &manifest)?;
         for (name, value) in &updates {
             overrides.insert(name.clone(), value.clone());
         }
-        write_settings_overrides(&self.config.data_dir, key, &overrides)?;
+        write_settings_overrides(&self.config.data_dir, key, &manifest, &overrides)?;
         let revision = self.reconcile_core("settings", "operator").await?;
         let detail = masked_settings_update_detail(&manifest, &updates);
         self.audit(make_audit_entry(
@@ -1601,33 +1617,80 @@ impl PluginService {
         let Some(entry) = &prepared.catalog_entry else {
             return Ok(());
         };
-        if let Some(release) = entry
+        let Some(release) = entry
             .releases
             .iter()
             .find(|release| release.version == manifest.version)
+        else {
+            let detail = format!(
+                "catalog entry {} has no release for manifest version {}",
+                entry.id, manifest.version
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                &entry.id,
+                "install",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
+        };
+        if let Some(expected) = &release.content_hash
+            && expected != content_hash
         {
-            if let Some(expected) = &release.content_hash
-                && expected != content_hash
-            {
-                let detail = format!(
-                    "catalog contentHash for {}@{} is {expected}, but package hash is {content_hash}",
-                    entry.id, manifest.version
-                );
-                self.audit(make_audit_entry(
-                    "operator",
-                    &entry.id,
-                    "install",
-                    "blocked",
-                    detail.clone(),
-                ));
-                return Err(PluginError::Validation(detail));
-            }
-            if release.execution != manifest.execution {
-                return Err(PluginError::Validation(format!(
-                    "catalog execution profile for {}@{} does not match manifest",
-                    entry.id, manifest.version
-                )));
-            }
+            let detail = format!(
+                "catalog contentHash for {}@{} is {expected}, but package hash is {content_hash}",
+                entry.id, manifest.version
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                &entry.id,
+                "install",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
+        }
+        if release.execution != manifest.execution {
+            return Err(PluginError::Validation(format!(
+                "catalog execution profile for {}@{} does not match manifest",
+                entry.id, manifest.version
+            )));
+        }
+        let catalog_capabilities: BTreeSet<&str> = release
+            .capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect();
+        let manifest_capabilities: BTreeSet<&str> = manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect();
+        if catalog_capabilities != manifest_capabilities {
+            let catalog_only: Vec<&str> = catalog_capabilities
+                .difference(&manifest_capabilities)
+                .copied()
+                .collect();
+            let manifest_only: Vec<&str> = manifest_capabilities
+                .difference(&catalog_capabilities)
+                .copied()
+                .collect();
+            let detail = format!(
+                "catalog capabilities for {}@{} do not match manifest (catalog-only: [{}], manifest-only: [{}])",
+                entry.id,
+                manifest.version,
+                catalog_only.join(", "),
+                manifest_only.join(", ")
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                &entry.id,
+                "install",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
         }
         Ok(())
     }
@@ -1659,13 +1722,14 @@ impl PluginService {
                     continue;
                 };
                 if manifest.execution == PluginExecutionProfile::Sidecar {
-                    let overrides = match read_settings_overrides(&self.config.data_dir, &key) {
-                        Ok(overrides) => overrides,
-                        Err(error) => {
-                            state.errors.insert(key.clone(), error.to_string());
-                            continue;
-                        }
-                    };
+                    let overrides =
+                        match read_settings_overrides(&self.config.data_dir, &key, &manifest) {
+                            Ok(overrides) => overrides,
+                            Err(error) => {
+                                state.errors.insert(key.clone(), error.to_string());
+                                continue;
+                            }
+                        };
                     let settings = effective_settings(&manifest, &overrides);
                     desired.insert(key, (entry, manifest, settings));
                 } else {
@@ -1722,6 +1786,17 @@ impl PluginService {
             }
         }
 
+        // Declarative plugins are visible to active-plugin gates before sidecar activation starts;
+        // each sidecar's own key becomes visible right before its activate callback.
+        {
+            let mut active = self
+                .active_keys
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            for key in &static_active {
+                active.insert(key.clone());
+            }
+        }
         for runtime in to_stop {
             runtime.client.deactivate().await;
         }
@@ -1767,6 +1842,12 @@ impl PluginService {
         settings: Value,
         actor: &str,
     ) {
+        // The plugin key is active while its sidecar activates so `activate` callbacks can call
+        // host methods gated by the active plugin set; error paths clear it again.
+        self.active_keys
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.to_owned());
         let Some(main) = manifest.main.as_deref() else {
             let mut state = self.state.lock().await;
             self.set_runtime_error(
@@ -1785,7 +1866,10 @@ impl PluginService {
             }
         };
         let root = version_dir(&self.config.data_dir, key, &entry.content_hash);
-        let granted: Arc<RwLock<HashSet<PluginCapability>>> = Arc::new(RwLock::new(HashSet::new()));
+        // During `activate` the sidecar may call host methods declared by its manifest before the
+        // acknowledged capability set is known; the ack replaces this provisional grant.
+        let granted: Arc<RwLock<HashSet<PluginCapability>>> =
+            Arc::new(RwLock::new(manifest.capabilities.iter().copied().collect()));
         let handler: Arc<dyn SidecarHostHandler> = Arc::new(ServiceHostHandler {
             service: self.self_weak.get().cloned().unwrap_or_else(Weak::new),
             plugin_key: key.to_owned(),
@@ -2104,7 +2188,12 @@ impl PluginService {
                 PluginStatus::Error
             } else if !entry.enabled {
                 PluginStatus::Disabled
-            } else if active.contains(key) {
+            } else if active.contains(key)
+                && (manifest
+                    .as_ref()
+                    .is_none_or(|manifest| manifest.execution != PluginExecutionProfile::Sidecar)
+                    || state.runtimes.contains_key(key))
+            {
                 PluginStatus::Active
             } else {
                 PluginStatus::Installed
@@ -2113,9 +2202,16 @@ impl PluginService {
             let latest_release = catalog_match
                 .as_ref()
                 .and_then(|(_, catalog_entry)| latest_catalog_release(catalog_entry));
+            let has_update = latest_release.is_some_and(|release| {
+                release.version != entry.version
+                    || release
+                        .content_hash
+                        .as_deref()
+                        .is_some_and(|hash| hash != entry.content_hash.as_str())
+            });
             let latest_version = latest_release
-                .map(|release| release.version.clone())
-                .filter(|version| *version != entry.version);
+                .filter(|_| has_update)
+                .map(|release| release.version.clone());
             let access_growth = match (manifest.as_ref(), latest_release) {
                 (Some(current), Some(latest)) => access_growth_between(current, latest),
                 _ => false,
@@ -2147,6 +2243,8 @@ impl PluginService {
                 description: manifest.description.clone().unwrap_or_default(),
                 version: entry.version.clone(),
                 latest_version,
+                latest_content_hash: latest_release
+                    .and_then(|release| release.content_hash.clone()),
                 previous_version: entry.previous_version.clone(),
                 execution: manifest.execution,
                 status,
@@ -2203,6 +2301,7 @@ impl PluginService {
                     description: catalog_entry.description.clone(),
                     version: version.clone(),
                     latest_version: Some(version),
+                    latest_content_hash: content_hash.clone(),
                     previous_version: None,
                     execution,
                     status: PluginStatus::Available,
@@ -2308,10 +2407,11 @@ impl PluginService {
     ) -> BridgeOutcome {
         match method {
             "host.settings.get" => {
-                let overrides = match read_settings_overrides(&self.config.data_dir, plugin_key) {
-                    Ok(overrides) => overrides,
-                    Err(error) => return bridge_plugin_error(method, error),
-                };
+                let overrides =
+                    match read_settings_overrides(&self.config.data_dir, plugin_key, manifest) {
+                        Ok(overrides) => overrides,
+                        Err(error) => return bridge_plugin_error(method, error),
+                    };
                 let values = effective_settings(manifest, &overrides);
                 BridgeOutcome::ok(
                     json!({ "plugin_key": plugin_key, "values": values }),
@@ -2325,17 +2425,20 @@ impl PluginService {
                 if let Err(error) = validate_settings_update(manifest, updates) {
                     return bridge_plugin_error(method, error);
                 }
-                let mut overrides = match read_settings_overrides(&self.config.data_dir, plugin_key)
-                {
-                    Ok(overrides) => overrides,
-                    Err(error) => return bridge_plugin_error(method, error),
-                };
+                let mut overrides =
+                    match read_settings_overrides(&self.config.data_dir, plugin_key, manifest) {
+                        Ok(overrides) => overrides,
+                        Err(error) => return bridge_plugin_error(method, error),
+                    };
                 for (name, value) in updates {
                     overrides.insert(name.clone(), value.clone());
                 }
-                if let Err(error) =
-                    write_settings_overrides(&self.config.data_dir, plugin_key, &overrides)
-                {
+                if let Err(error) = write_settings_overrides(
+                    &self.config.data_dir,
+                    plugin_key,
+                    manifest,
+                    &overrides,
+                ) {
                     return bridge_plugin_error(method, error);
                 }
                 let effective = effective_settings(manifest, &overrides);
@@ -2578,7 +2681,16 @@ impl PluginService {
                     .await
             }
             "host.ui.invalidate" => {
-                let revision = self.revision.load(Ordering::SeqCst);
+                let revision = {
+                    let mut state = self.state.lock().await;
+                    state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+                    let revision = state.lockfile.revision;
+                    self.revision.store(revision, Ordering::SeqCst);
+                    if let Err(error) = save_lockfile(&self.config.data_dir, &state.lockfile) {
+                        tracing::warn!(target: "braid_plugins", "cannot save plugin lockfile: {error}");
+                    }
+                    revision
+                };
                 BridgeOutcome {
                     result: Ok(json!({ "invalidated": true })),
                     outcome: "ok",

@@ -6,7 +6,7 @@
 
 use braid_protocol::plugin::{
     PluginCommandInvokeResponse, PluginManifest, PluginPanelActionResponse, PluginPanelUiKind,
-    PluginUiDialog, PluginUiNavigation, PluginUiNavigationKind, PluginUiTreeNode,
+    PluginUiDialog, PluginUiNavigation, PluginUiNavigationKind, PluginUiToast, PluginUiTreeNode,
 };
 
 use crate::error::{PluginError, PluginResult};
@@ -20,6 +20,12 @@ pub const MAX_UI_NODES: usize = 500;
 pub const MAX_UI_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum number of options accepted on one selector node.
 pub const MAX_UI_OPTIONS: usize = 200;
+/// Maximum number of columns accepted on one table node.
+pub const MAX_UI_TABLE_COLUMNS: usize = 32;
+/// Maximum number of rows accepted on one table node.
+pub const MAX_UI_TABLE_ROWS: usize = 200;
+/// Maximum number of suggestions accepted on one input or autocomplete node.
+pub const MAX_UI_SUGGESTIONS: usize = 100;
 
 /// Validate one UI tree against host limits and the owning plugin manifest.
 pub fn sanitize_ui_tree(manifest: &PluginManifest, nodes: &[PluginUiTreeNode]) -> PluginResult<()> {
@@ -37,6 +43,8 @@ pub fn sanitize_ui_tree(manifest: &PluginManifest, nodes: &[PluginUiTreeNode]) -
 
 /// Validate a dialog shell and every node inside its UI tree.
 pub fn sanitize_ui_dialog(manifest: &PluginManifest, dialog: &PluginUiDialog) -> PluginResult<()> {
+    validate_text_field("dialog `title`", Some(&dialog.title))?;
+    validate_text_field("dialog `description`", dialog.description.as_deref())?;
     sanitize_ui_tree(manifest, &dialog.nodes)
 }
 
@@ -116,13 +124,16 @@ pub fn sanitize_panel_action_response(
     if let Some(dialog) = &response.dialog {
         sanitize_ui_dialog(manifest, dialog)?;
     }
+    if let Some(toast) = &response.toast {
+        sanitize_ui_toast(toast)?;
+    }
     if let Some(navigation) = &response.navigation {
         sanitize_ui_navigation(manifest, navigation)?;
     }
     Ok(())
 }
 
-/// Validate the dialog and navigation of one command response.
+/// Validate the dialog, toast and navigation of one command response.
 pub fn sanitize_command_response(
     manifest: &PluginManifest,
     response: &PluginCommandInvokeResponse,
@@ -130,9 +141,18 @@ pub fn sanitize_command_response(
     if let Some(dialog) = &response.dialog {
         sanitize_ui_dialog(manifest, dialog)?;
     }
+    if let Some(toast) = &response.toast {
+        sanitize_ui_toast(toast)?;
+    }
     if let Some(navigation) = &response.navigation {
         sanitize_ui_navigation(manifest, navigation)?;
     }
+    Ok(())
+}
+
+fn sanitize_ui_toast(toast: &PluginUiToast) -> PluginResult<()> {
+    validate_text_field("toast `message`", Some(&toast.message))?;
+    validate_text_field("toast `tone`", Some(&toast.tone))?;
     Ok(())
 }
 
@@ -148,26 +168,56 @@ fn sanitize_node(node: &PluginUiTreeNode, depth: usize, total: &mut usize) -> Pl
             "plugin ui tree exceeds the maximum of {MAX_UI_NODES} nodes"
         )));
     }
-    if let Some(text) = &node.text
-        && text.len() > MAX_UI_TEXT_BYTES
-    {
-        return Err(PluginError::Validation(format!(
-            "plugin ui node `text` exceeds the maximum of {MAX_UI_TEXT_BYTES} bytes"
-        )));
+    validate_text_field("node `text`", node.text.as_deref())?;
+    validate_text_field("node `value`", node.value.as_deref())?;
+    validate_text_field("node `label`", node.label.as_deref())?;
+    validate_text_field("node `description`", node.description.as_deref())?;
+    validate_text_field("node `error`", node.error.as_deref())?;
+    validate_text_field("node `placeholder`", node.placeholder.as_deref())?;
+    validate_text_field(
+        "node `custom_placeholder`",
+        node.custom_placeholder.as_deref(),
+    )?;
+    validate_text_field("node `icon`", node.icon.as_deref())?;
+    validate_text_field("node `tone`", node.tone.as_deref())?;
+    if let Some(options) = &node.options {
+        if options.len() > MAX_UI_OPTIONS {
+            return Err(PluginError::Validation(format!(
+                "plugin ui selector exceeds the maximum of {MAX_UI_OPTIONS} options"
+            )));
+        }
+        for option in options {
+            validate_text_field("option `value`", Some(&option.value))?;
+            validate_text_field("option `label`", Some(&option.label))?;
+            validate_text_field("option `description`", option.description.as_deref())?;
+        }
     }
-    if let Some(value) = &node.value
-        && value.len() > MAX_UI_TEXT_BYTES
-    {
-        return Err(PluginError::Validation(format!(
-            "plugin ui node `value` exceeds the maximum of {MAX_UI_TEXT_BYTES} bytes"
-        )));
+    if let Some(columns) = &node.table_columns {
+        if columns.len() > MAX_UI_TABLE_COLUMNS {
+            return Err(PluginError::Validation(format!(
+                "plugin ui table_columns exceeds the maximum of {MAX_UI_TABLE_COLUMNS} columns"
+            )));
+        }
+        for column in columns {
+            validate_text_field("table column `key`", Some(&column.key))?;
+            validate_text_field("table column `label`", Some(&column.label))?;
+        }
     }
-    if let Some(options) = &node.options
-        && options.len() > MAX_UI_OPTIONS
-    {
-        return Err(PluginError::Validation(format!(
-            "plugin ui selector exceeds the maximum of {MAX_UI_OPTIONS} options"
-        )));
+    if let Some(suggestions) = &node.suggestions {
+        if suggestions.len() > MAX_UI_SUGGESTIONS {
+            return Err(PluginError::Validation(format!(
+                "plugin ui suggestions exceeds the maximum of {MAX_UI_SUGGESTIONS} suggestions"
+            )));
+        }
+        for suggestion in suggestions {
+            validate_text_field("suggestion", Some(suggestion))?;
+        }
+    }
+    if let Some(confirm) = &node.confirm {
+        validate_text_field("confirm `title`", confirm.title.as_deref())?;
+        validate_text_field("confirm `message`", confirm.message.as_deref())?;
+        validate_text_field("confirm `confirm_label`", confirm.confirm_label.as_deref())?;
+        validate_text_field("confirm `cancel_label`", confirm.cancel_label.as_deref())?;
     }
     if let Some(action_id) = &node.action_id
         && !action_id_valid(action_id)
@@ -193,7 +243,15 @@ fn sanitize_node(node: &PluginUiTreeNode, depth: usize, total: &mut usize) -> Pl
         )));
     }
     if let Some(rows) = &node.table_rows {
+        if rows.len() > MAX_UI_TABLE_ROWS {
+            return Err(PluginError::Validation(format!(
+                "plugin ui table_rows exceeds the maximum of {MAX_UI_TABLE_ROWS} rows"
+            )));
+        }
         for row in rows {
+            for cell in &row.cells {
+                validate_text_field("table row cell", Some(cell))?;
+            }
             if let Some(action_id) = &row.action_id
                 && !action_id_valid(action_id)
             {
@@ -205,6 +263,17 @@ fn sanitize_node(node: &PluginUiTreeNode, depth: usize, total: &mut usize) -> Pl
     }
     for child in &node.children {
         sanitize_node(child, depth + 1, total)?;
+    }
+    Ok(())
+}
+
+fn validate_text_field(field: &str, value: Option<&str>) -> PluginResult<()> {
+    if let Some(value) = value
+        && value.len() > MAX_UI_TEXT_BYTES
+    {
+        return Err(PluginError::Validation(format!(
+            "plugin ui {field} exceeds the maximum of {MAX_UI_TEXT_BYTES} bytes"
+        )));
     }
     Ok(())
 }

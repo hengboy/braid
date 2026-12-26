@@ -83,7 +83,7 @@ The bundled `braid.collaboration` package is a complete `sidecar` example using 
   "id": "collaboration",
   "publisher": "braid",
   "name": "Collaboration",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
   "execution": "sidecar",
   "engines": {
@@ -296,12 +296,12 @@ Existing `contributes.settings` fields (`key`, `title`, `description`, `type`, `
 | --- | --- | --- |
 | `control` | `enum` | Optional render hint: `"text"`, `"textarea"`, `"password"`, `"number"`, `"select"`, `"switch"`, or `"checkbox"`. Defaults by inferring from `type` (and `enum`); `secret` always masks non-boolean values behind a password input. |
 | `placeholder` | `string` | Input placeholder, up to 120 characters. |
-| `min` / `max` / `step` | `number` | Finite numeric bounds with `min <= max` and `step > 0`. Manifest validation checks all three; settings updates enforce `min`/`max` server-side, and the frontend passes them to the number input (`step` defaults to `1` for integer settings). |
+| `min` / `max` / `step` | `number` | Finite numeric bounds with `min <= max` and `step > 0`. Manifest validation requires finite values with `step > 0`; server-side settings update validation enforces `min`/`max` and does not enforce step alignment; `step` is a frontend number-input stepping hint only (`step` defaults to `1` for integer settings). |
 | `group` | `string` | Logical grouping title within one settings page. |
 | `dependsOn` | `{ key, equals }` | Conditional visibility: `key` must reference another setting declared by the same plugin, and dependency cycles are rejected. The setting is shown only while the referenced value equals `equals`; a missing/unresolved dependency keeps the field visible. |
-| `secret` | `boolean` | When `true`, the input is masked and secret values are excluded from audit logs, including validation error messages. |
+| `secret` | `boolean` | When `true`, the input is masked, secret values are excluded from audit logs and validation error messages, and overrides are stored separately from ordinary settings in `<data_dir>/plugins-data/<key>/secrets.json` (Unix file mode `0600`, plugin-data directory mode `0700`). Ordinary settings stay in `settings.json`; secret values are never written to `settings.json`. Legacy secret values found in `settings.json` migrate automatically on read, and `purge_data=true` uninstall removes the whole plugin-data directory including `secrets.json`. |
 
-Enum validation rules: `enum` is only valid for `string` settings; `enum` entries must not be empty; and when a `default` is present it must be a string belonging to the declared `enum` values. Server-side settings updates enforce declared keys, types, `min`/`max`, and `enum` membership.
+Enum validation rules: `enum` is only valid for `string` settings; `enum` entries must not be empty; and when a `default` is present it must be a string belonging to the declared `enum` values. Server-side settings updates enforce declared keys, types, `min`/`max`, and `enum` membership, but do not enforce `step` alignment (`step` is a frontend number-input stepping hint only).
 
 Declaring settings sections or form enhancements adds no capability and does not raise `execution`; only new capabilities or a higher execution profile trigger `access_growth` and explicit operator confirmation (see 5.2).
 
@@ -355,7 +355,7 @@ Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may d
 { "field_id": "<control id>", "value": "<current value>", "form_values": { "<field_id>": "<value>" } }
 ```
 
-`field_id` is the control node's `id` (or the host-generated field key when `id` is absent), `value` is the current control value, and `form_values` maps every current field in the rendered form to its value. Text-entry controls (`input`, `textarea`) debounce change dispatch by 250 ms; discrete controls dispatch immediately. No plugin JavaScript is executed in the workbench—every form change, button click, and confirmation is a host-mediated HTTP call to the plugin.
+`field_id` is `node.id ?? node.label ?? path`, where `path` is the dot-separated 0-based index path of the control node in the rendered tree (for example `0.2`); `form_values` keys follow the same rule. `value` is the current control value, and `form_values` maps every current field in the rendered form to its value. Text-entry controls (`input`, `textarea`) debounce change dispatch by 250 ms; discrete controls dispatch immediately. No plugin JavaScript is executed in the workbench—every form change, button click, and confirmation is a host-mediated HTTP call to the plugin.
 
 `button` nodes fire `panel.action` with their `action_id` and the current `form_values` as payload after optional `confirm` approval. Table row actions fire `panel.action` with the row's `action_id`.
 
@@ -368,9 +368,9 @@ Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may d
 | `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }` where `size` is `sm`, `md`, or `lg` (default `md`). Its `nodes` reuse the same component renderer and sanitization limits as panels. |
 | `close_dialog` | `boolean` | When `true`, closes the currently open native plugin dialog (defaults to `false`). |
 | `toast` | `PluginUiToast` (optional) | Lightweight toast `{ tone, message }` with `tone` such as `info`, `success`, `warning`, or `error`. |
-| `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope? }` where `kind` is `open_settings_section` or `open_panel`. |
+| `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope? }` where `kind` is `open_settings_section` or `open_panel`. `section_id` is required for `open_settings_section` and must reference a declared settings section of the same plugin; `panel_id` is required for `open_panel`. |
 
-Dialog nodes join the shared host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` must name a declared settings section of the same plugin, `open_panel` must name a declared `components` panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
+Dialog nodes join the shared host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` requires an explicit `section_id` naming a declared settings section of the same plugin (without it the response is rejected by server validation), `open_panel` must name a declared `components` panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
 
 ### 3.7 Server-Side Sanitization Limits (`sanitize_ui_tree`)
 
@@ -380,7 +380,10 @@ Before any tree reaches the workbench, server-side `sanitize_ui_tree` enforces v
 | --- | --- | --- |
 | Maximum depth | `32` in server validation (`64` renderer hard fallback) | Node nesting in render, action, and dialog trees (root nodes count as depth 1). |
 | Maximum nodes | `500` | Per render response, per action response, and per dialog. |
-| Maximum text/value size | `64 KiB` per field | Each node `text` and `value` string. |
+| Rendered string field size | `64 KiB` per field | Every rendered string field: node `text`, `value`, `label`, `description`, `error`, `placeholder`, `custom_placeholder`, `icon`, `tone`, option `label`/`description`, table column `key`/`label`, table row cells, suggestions entries, dialog `title`/`description`, toast `message`/`tone`, and confirm `title`/`message`/`confirm_label`/`cancel_label`. |
+| Maximum table columns | `32` | `table_columns` per `table` node. |
+| Maximum table rows | `200` | `table_rows` per `table` node. |
+| Maximum suggestions | `100` | `suggestions` per `input` node. |
 | Maximum selector options | `200` | `options` per `select` or `tabs` node. |
 | Action identifier format | `^[a-z0-9][a-z0-9._:-]{1,63}$` | Every `action_id`, `on_change_action_id`, table row `action_id`, and button fallback `id` (2–64 characters, lowercase alphanumeric start). |
 | Navigation target | Same-plugin declared section or panel | `PluginUiNavigation` in action and command responses must target only declared `settingsSections` or `components` panels of the same plugin; values containing URLs, paths, or traversal are rejected. |
@@ -411,11 +414,11 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
       },
       "releases": [
         {
-          "version": "1.0.0",
+          "version": "1.1.0",
           "contentHash": "<sha256 of the package tree>",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial standalone Collaboration plugin with auto-feedback, orchestrator workflow and sidecar panel.",
+          "changelog": "Add Collaboration settings panel, provider catalog access and declarative roles command.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
@@ -469,7 +472,8 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 <data_dir>/plugins-data/
 ├── audit.log                        # Append-only structured plugin lifecycle & RPC audit trail
 └── <publisher>.<id>/
-    ├── settings.json                # Declarative plugin settings overrides
+    ├── settings.json                # Declarative plugin settings overrides (ordinary settings; plugin-data directory mode 0700 on Unix)
+    ├── secrets.json                 # Secret setting overrides, isolated from settings.json (Unix file mode 0600)
     └── kv/<key>.json                # Isolated key-value storage files (storage:own), see 6.2
 ```
 
@@ -497,7 +501,7 @@ Implemented in crate `crates/braid-plugins` and wired into `crates/braid-server`
 
 - Serialized `reconcile()` runs behind one lifecycle lock, updates active contributions, stops removed/disabled/changed sidecars, starts enabled sidecars, refreshes host runtime gates, writes `audit.log`, and broadcasts `ServerEvent::PluginsChanged { revision, reason }` through the change listener. Reasons include lifecycle transitions (`install`, `enable`, `disable`, `update`, `rollback`, `uninstall`, `settings`, `bootstrap`) and sidecar/bridge events (`sidecar_restart`, `sidecar_error`, `settings.updated`, `plugin_invalidate`).
 - Locking is fine-grained: the global service state lock is taken only briefly to snapshot/replace runtime handles; sidecar IO, callbacks and deactivation run outside the lock. Each sidecar owns a stdout reader task, a bounded stdin writer task, a pending-request map, and a termination monitor that drives automatic restart decisions (6.2).
-- `SidecarHostHandler` is the per-runtime callback handler: it enforces the sidecar's granted capability set and dispatches `host.*` calls through the configured `HostBridge` (`PluginServiceConfig::with_host_bridge`). The default `HostBridge` implementation fails closed (`unavailable`) for provider, workspace, collab and notification-delivery methods, with `notifications_show` degrading to `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`; `host.settings.*`, `host.storage.*` and `host.ui.invalidate` are served directly by `PluginService`. The real server/CLI/desktop entry points install `AssemblyHostBridge`, whose provider and runtime slots are late-bound immediately after spawn.
+- `SidecarHostHandler` is the per-runtime callback handler: it enforces the sidecar's granted capability set and dispatches `host.*` calls through the configured `HostBridge` (`PluginServiceConfig::with_host_bridge`). The default `HostBridge` implementation fails closed (`unavailable`) for provider, workspace, collab and notification-delivery methods, with `notifications_show` degrading to `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`; `host.settings.*`, `host.storage.*` and `host.ui.invalidate` are served directly by `PluginService`. The real server/CLI/desktop entry points create a late-bindable `PluginRuntimeGate`, fill the bridge provider slot before spawning the Runtime, then fill the runtime slot and bind the gate before starting PluginService sidecar activation/bootstrap (including official seed install). Therefore sidecars may call `host.providers.list`, `host.workspace.read_info`, `host.collab.*`, and the other bridge methods inside their `activate` callback, with the activating plugin already marked active for capability/runtime gate checks (still bounded by granted capabilities).
 - Every host HTTP API and RPC surface checks live plugin state (`installed && enabled`) without restarting the host process.
 
 ### 6.2 Sidecar RPC & Capability Gating
@@ -542,18 +546,20 @@ The `context` on `panel.render` and `panel.action` can include `surface` (for ex
 
 - `activate` returns `capabilities_ack`. Every ack entry must be a known token of the closed capability enum and must be declared in the manifest `capabilities`. An unknown or undeclared ack entry rejects activation: the plugin becomes `error` with `sidecar_error` audit and never runs.
 - `capabilities_ack` is the actual runtime grant (a subset of manifest capabilities, never larger). Every `host.*` method is checked against the granted set at call time. A missing capability returns JSON-RPC error **`-32003`** with message **`capability_denied`** and `data: { method, capability }`, and writes a `host_bridge` audit entry with outcome `denied` (detail names method and capability).
+- During the `activate` request itself, before `capabilities_ack` is received, the host provisionally grants only the plugin's manifest-declared capabilities so the `activate` callback can reach host bridge methods; the granted set is replaced by the acknowledged subset as soon as `activate` succeeds, and activation failure clears it.
 - Host methods not in the table below return JSON-RPC error `-32601` `method_not_found` and audit outcome `error`.
+- Startup activation ordering guarantees host bridge methods are available during `activate`: the bridge provider slot is filled before the Runtime is spawned and the runtime slot/gate are bound before sidecar activation/bootstrap begins, so a sidecar may call bridge methods from its `activate` callback.
 
 #### Anti-Reentrancy (`host.settings.set`)
 
-Calling `host.settings.set` from the current sidecar validates the declared keys/types/bounds/enums, persists `<data_dir>/plugins-data/<key>/settings.json`, masks secret keys/values in audit, updates the live runtime settings snapshot in place, sends an incremental `settings.updated` JSON-RPC notification to the sidecar, bumps the revision, and emits `PluginsChanged` reason `settings.updated`. It never kills, restarts, or reconciles its own sidecar synchronously, so the call completes without deadlock and the sidecar PID is preserved.
+Calling `host.settings.set` from the current sidecar validates the declared keys/types/bounds/enums, persists overrides split/merged transparently by the manifest `secret` declarations into `<data_dir>/plugins-data/<key>/settings.json` (ordinary settings) and `<data_dir>/plugins-data/<key>/secrets.json` (secret settings, Unix file mode `0600`; secret values are never written to `settings.json`), masks secret keys/values in audit, updates the live runtime settings snapshot in place, sends an incremental `settings.updated` JSON-RPC notification to the sidecar, bumps the revision, and emits `PluginsChanged` reason `settings.updated`. It never kills, restarts, or reconciles its own sidecar synchronously, so the call completes without deadlock and the sidecar PID is preserved.
 
 #### Host Bridge Method Table
 
 | Method | Required capability | Params (JSON) | Result (JSON) | Boundary |
 | --- | --- | --- | --- | --- |
-| `host.settings.get` | `settings:own` | `{}` | `{ plugin_key, values }` | Declared settings effective values (defaults + overrides) for the current plugin. |
-| `host.settings.set` | `settings:own` | `{ values: { <key>: <value> } }` | `{ plugin_key, values }` | Declared settings only, server-validated; persists overrides, masks secrets in audit, sends incremental `settings.updated`, no self-restart. |
+| `host.settings.get` | `settings:own` | `{}` | `{ plugin_key, values }` | Declared settings effective values (defaults + overrides) for the current plugin; overrides are merged transparently from `settings.json` and `secrets.json` (Unix `0600`). |
+| `host.settings.set` | `settings:own` | `{ values: { <key>: <value> } }` | `{ plugin_key, values }` | Declared settings only, server-validated; persists overrides split into `settings.json` and `secrets.json` (Unix `0600`) by manifest secret declarations, masks secrets in audit, sends incremental `settings.updated`, no self-restart. |
 | `host.storage.get` | `storage:own` | `{ key }` | `{ key, found, value }` | Isolated KV under `<data_dir>/plugins-data/<key>/kv`; key grammar `[A-Za-z0-9._-]{1,128}`, never `.`/`..`, no traversal or symlinks; missing key returns `found: false` and `value: null`. |
 | `host.storage.set` | `storage:own` | `{ key, value }` | `{ key, stored, bytes }` | Max **1 MiB** serialized value (`MAX_KV_VALUE_BYTES`), max **16 MiB** total per plugin (`MAX_KV_TOTAL_BYTES`); replacing an existing key does not double-count. |
 | `host.storage.delete` | `storage:own` | `{ key }` | `{ key, deleted }` | Missing key returns `deleted: false`. |
@@ -568,7 +574,7 @@ Calling `host.settings.set` from the current sidecar validates the declared keys
 | `host.collab.roles.preview_prompt` | `role:orchestrate` | `{ project_id?, thread_id?, role_id, system_prompt_override?, permission_policy_override? }` | `{ role_id, prompt_source, effective_role_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for the role. |
 | `host.collab.policy.get` | `role:orchestrate` | `{ thread_id }` | `{ thread_id, policy }` | Reads `proj_threads.collab_policy_json`, defaulting when unset. |
 | `host.collab.policy.update` | `role:orchestrate` | `{ thread_id, max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ thread_id, policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting through the runtime command path. |
-| `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; emits `PluginsChanged` reason `plugin_invalidate`; no restart. |
+| `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; bumps the plugin revision (persisting the lockfile) and emits `PluginsChanged` reason `plugin_invalidate` (no restart), so open plugin panels re-render on the new revision. |
 
 #### Audit Trail
 
@@ -616,9 +622,10 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 | `session.context` | `contributes.commands` entries with `session_context` in `surfaces` | Session context panel sections; invocation sends `project_id` and `thread_id`. |
 | `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@agent`, `@role:*`, …), deduplicated in contribution order. |
 | `sidebar.plugins` | live plugin store | Left sidebar `Plugins` entry and `PluginMarketplacePage`. |
-| `timeline.items` | active plugin contributions | Thread timeline extension items (for example Collaboration run cards). |
 
-`App` dispatches command responses and controlled navigation: `toast` (or `message`) shows transient feedback, `dialog` opens the native component renderer in a modal dialog, and `close_dialog` dismisses it. `open_settings_section` opens Settings at category `plugin:<qualified_key>:<section_id>` (or `plugin:<qualified_key>` when no section id is supplied), forwarding `scope`, `projectId`, and `threadId` into the settings dialog context; `open_panel` opens a right-hand workbench `plugin_panel` tab. Navigation is whitelist-only and cannot target external URLs or another plugin's pages; server-side validation rejects foreign or undeclared targets before the response reaches the frontend. Dialog nodes join the shared Escape stack, and actions rendered inside a plugin dialog are routed back through the owning plugin's panel/command surface rather than executing plugin code in the workbench.
+There is no generic `timeline.items` plugin-contribution slot in the protocol. Thread timeline Collaboration run cards are host-built-in Collaboration runtime rendering gated by the Collaboration plugin, not a community-declarable plugin contribution slot.
+
+`App` dispatches command responses and controlled navigation: `toast` (or `message`) shows transient feedback, `dialog` opens the native component renderer in a modal dialog, and `close_dialog` dismisses it. `open_settings_section` requires an explicit `section_id` referencing a declared settings section of the same plugin (category `plugin:<qualified_key>:<section_id>`; without it the response is rejected by server validation), forwarding `scope`, `projectId`, and `threadId` into the settings dialog context; `open_panel` opens a right-hand workbench `plugin_panel` tab. Navigation is whitelist-only and cannot target external URLs or another plugin's pages; server-side validation rejects foreign or undeclared targets before the response reaches the frontend. Dialog nodes join the shared Escape stack, and actions rendered inside a plugin dialog are routed back through the owning plugin's panel/command surface rather than executing plugin code in the workbench.
 
 ---
 
@@ -652,7 +659,7 @@ The standard supports three progressive authoring levels. Start at the lowest le
 Write only `braid-plugin.json` with `execution: "declarative"`, `engines.braid: ">=0.1.0"`, and `contributes.settings`; optionally add `contributes.settingsSections` for custom titles, icons, ordering, submenus, or scopes.
 
 - If only `contributes.settings` is declared, the host automatically creates a Settings → Plugins entry at `plugin:<qualified_key>` titled with `plugin.name`, using the `blocks` icon and `mode: "form"`.
-- You get validation, type-checked persistence (`settings.json` overrides), the native settings form (with `control`, `min`/`max`/`step`, `group`, `dependsOn`, `secret`), and a Marketplace `Configure` entry automatically.
+- You get validation, type-checked persistence (`settings.json` / `secrets.json` overrides, with secret settings isolated), the native settings form (with `control`, `min`/`max`/`step`, `group`, `dependsOn`, `secret`), and a Marketplace `Configure` entry automatically.
 - No `main`, no panels, no privileged capabilities, and no runtime process. Commands may use declarative `action` navigation; commands without an action cannot be invoked on a non-sidecar profile.
 - Reference official package: `plugins/quick-prompts` (declarative; `settings`, `settingsSections`, `composerMentions`, and `settings:own`; its command entries are manifest-only declarations without `surfaces`/`action` and therefore are not offered on a host surface).
 
@@ -741,7 +748,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 - [ ] Settings sections use valid fields (unique `id`, title ≤ 48, description ≤ 200, `order` 0–1000, `parentId` at most 2 levels, valid mode/`panelId`/`settingKeys`, `scopes` subset, ≤ 16 keywords of 1–32 chars) and icons/commands use only the 24 controlled icon tokens.
 - [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256), `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest.
 - [ ] Consent expectations are clear: sorted capabilities + execution + `main` presence + contentHash form `consent_fingerprint`; adding any capability (including `providers:read`) or raising execution triggers `access_growth` (HTTP 409 unless `approve_access_growth: true`), while adding settings sections/form fields does not.
-- [ ] Every returned UI tree respects `sanitize_ui_tree`: depth ≤ 32 (renderer fallback 64), ≤ 500 nodes, ≤ 64 KiB per `text`/`value`, ≤ 200 selector options, action ids matching `^[a-z0-9][a-z0-9._:-]{1,63}$`, and navigation targets only same-plugin declared sections/panels.
+- [ ] Every returned UI tree respects `sanitize_ui_tree`: depth ≤ 32 (renderer fallback 64), ≤ 500 nodes, ≤ 64 KiB per rendered string field (node `text`/`value`/`label`/`description`/`error`/`placeholder`/`custom_placeholder`/`icon`/`tone`, option `label`/`description`, table column `key`/`label`, table row cells, suggestions entries, dialog `title`/`description`, toast `message`/`tone`, confirm `title`/`message`/`confirm_label`/`cancel_label`), ≤ 32 table columns, ≤ 200 table rows, ≤ 100 suggestions, ≤ 200 selector options, action ids matching `^[a-z0-9][a-z0-9._:-]{1,63}$`, and navigation targets only same-plugin declared sections/panels.
 - [ ] No plugin HTML/JS is injected anywhere (strict CSP `script-src 'self'`); dialogs use native `PluginUiDialog` nodes; static panels use only the component DSL.
 - [ ] Sidecar protocol smoke passes for your package: `activate` returns a valid `capabilities_ack`, `panel.render`/`panel.action`/`command.invoke` return bounded trees and responses, `deactivate` exits cleanly within the grace window, and capability-denied `host.*` calls return `-32003` `capability_denied`.
 - [ ] Repository gates pass: `pnpm verify:fast`, `cargo test -p braid-plugins`, plus your own manifest validation and sidecar protocol smoke run.

@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, ProviderAdapter, ProviderRegistry,
-    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+    CheckpointSnapshot, GitWorkspacePort, PluginRuntimeGate, PortError, ProviderAdapter,
+    ProviderRegistry, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
@@ -715,5 +716,260 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
         .uninstall(PLUGIN_KEY, true)
         .await
         .expect("bridge plugin uninstalls");
+    runtime.shutdown().await;
+}
+
+/// Sidecar whose `activate` handler reaches back into the host bridge: it lists providers and
+/// collaboration roles and only acknowledges activation when both callbacks succeed.
+const ACTIVATE_BRIDGE_SCRIPT: &str = r#"
+const ACKS = ["providers:read", "role:orchestrate"];
+let buffer = "";
+const pending = new Map();
+let nextCallbackId = 1;
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function callHost(method, params) {
+  return new Promise((resolve) => {
+    const id = "s-" + (nextCallbackId++);
+    pending.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params: params === undefined ? {} : params });
+  });
+}
+
+async function handleActivate(message) {
+  const providersReply = await callHost("host.providers.list", {});
+  if (!providersReply || providersReply.error) {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        ok: false,
+        message: "providers.list failed during activate: " + JSON.stringify(providersReply && providersReply.error),
+      },
+    });
+    return;
+  }
+  const providers =
+    providersReply.result && Array.isArray(providersReply.result.providers)
+      ? providersReply.result.providers
+      : [];
+  if (providers.length === 0) {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: { ok: false, message: "providers.list returned no providers during activate" },
+    });
+    return;
+  }
+  const rolesReply = await callHost("host.collab.roles.list", {});
+  if (!rolesReply || rolesReply.error) {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        ok: false,
+        message: "collab.roles.list failed during activate: " + JSON.stringify(rolesReply && rolesReply.error),
+      },
+    });
+    return;
+  }
+  const roles =
+    rolesReply.result && Array.isArray(rolesReply.result.roles) ? rolesReply.result.roles : [];
+  if (roles.length === 0) {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: { ok: false, message: "collab.roles.list returned no roles during activate" },
+    });
+    return;
+  }
+  send({
+    jsonrpc: "2.0",
+    id: message.id,
+    result: { ok: true, capabilities_ack: ACKS },
+  });
+}
+
+function handleLine(line) {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (message.method && message.id !== undefined && message.id !== null) {
+    if (message.method === "activate") {
+      handleActivate(message);
+    } else if (message.method === "deactivate") {
+      send({ jsonrpc: "2.0", id: message.id, result: { ok: true } });
+      setTimeout(() => process.exit(0), 10);
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32601, message: "method_not_found" },
+      });
+    }
+    return;
+  }
+  if (message.id !== undefined && message.id !== null) {
+    const resolver = pending.get(message.id);
+    if (resolver) {
+      pending.delete(message.id);
+      resolver({ result: message.result, error: message.error });
+    }
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (line) handleLine(line);
+  }
+});
+"#;
+
+#[tokio::test]
+async fn startup_activate_reaches_ready_host_bridge_through_deferred_startup() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let storage = Storage::open(StorageConfig {
+        data_dir: data_dir.clone(),
+        read_timeout: Duration::from_secs(5),
+        receipt_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+    })
+    .await
+    .expect("storage opens");
+    let blobs = BlobStore::new(data_dir.join("blobs"));
+    let providers: Arc<dyn ProviderRegistry> = Arc::new(BridgeRegistry);
+
+    // Deferred startup ordering: fill providers, prepare the plugin service without starting
+    // sidecars, spawn the runtime, fill the runtime slot, bind the gate and only then start.
+    let slots = assembly::plugin_host_bridge(storage.clone(), None);
+    let bridge: Arc<dyn HostBridge> = slots.bridge.clone();
+    let _ = slots.providers.set(providers.clone());
+    let plugin_service = PluginService::prepare(
+        PluginServiceConfig::new(&data_dir)
+            .with_catalog_paths(Vec::new())
+            .with_bootstrap_official(false)
+            .with_host_bridge(bridge),
+    )
+    .await
+    .expect("plugin service prepares");
+    let gate = Arc::new(PluginServiceGate::deferred());
+    assert!(
+        !gate.is_plugin_active(PLUGIN_KEY),
+        "deferred gate must answer false before binding"
+    );
+    let ports = RuntimePorts {
+        git: Arc::new(FakeGit),
+        ..RuntimePorts::default()
+    };
+    let runtime = Runtime::spawn_with_ports(
+        storage.clone(),
+        providers.clone(),
+        blobs.clone(),
+        RuntimeConfig {
+            data_dir: data_dir.clone(),
+            trust_store_path: data_dir.join("trusted_actions.json"),
+            outbox_poll_interval: Duration::from_millis(10),
+            plugin_gate: gate.clone(),
+            ..RuntimeConfig::default()
+        },
+        ports,
+    )
+    .await
+    .expect("runtime spawns");
+    let _ = slots.runtime.set(runtime.clone());
+    gate.bind(plugin_service.clone());
+    plugin_service.start().await.expect("plugin service starts");
+    assert!(!plugin_service.is_plugin_active(PLUGIN_KEY));
+
+    let source = dir.path().join("activate-plugin-source");
+    fs::create_dir_all(source.join("bin")).expect("sidecar bin dir");
+    let manifest = json!({
+        "schema": "braid-plugin",
+        "id": "collaboration",
+        "publisher": "braid",
+        "name": "Activate Probe",
+        "version": "1.0.0",
+        "description": "Activation-time host bridge fixture",
+        "execution": "sidecar",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "main": "bin/activate-sidecar.mjs",
+        "capabilities": ["providers:read", "role:orchestrate"],
+        "contributes": {
+            "panels": [],
+            "settings": [],
+            "composerMentions": [],
+            "commands": [],
+            "mcpServers": [],
+            "roles": []
+        }
+    });
+    fs::write(
+        source.join("braid-plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .expect("manifest written");
+    fs::write(
+        source.join("bin/activate-sidecar.mjs"),
+        ACTIVATE_BRIDGE_SCRIPT,
+    )
+    .expect("sidecar script written");
+
+    let installed = tokio::time::timeout(
+        Duration::from_secs(15),
+        plugin_service.install(PluginInstallRequest {
+            source: PluginInstallSource {
+                kind: PluginInstallSourceKind::LocalPath,
+                location: source.to_string_lossy().to_string(),
+            },
+            approve_access_growth: true,
+        }),
+    )
+    .await
+    .expect("activation must not hang")
+    .expect("activation probe installs");
+    let summary = installed.plugin.expect("summary");
+    assert_eq!(
+        summary.status,
+        PluginStatus::Active,
+        "activate-time host callbacks must succeed: {summary:?}"
+    );
+    assert_eq!(summary.error_message, None);
+    assert!(plugin_service.is_plugin_active(PLUGIN_KEY));
+
+    let audit = plugin_service.list_audit(200);
+    for method in [
+        "method host.providers.list",
+        "method host.collab.roles.list",
+    ] {
+        assert!(
+            audit.entries.iter().any(|entry| {
+                entry.plugin_key == PLUGIN_KEY
+                    && entry.actor == "sidecar"
+                    && entry.action == "host_bridge"
+                    && entry.outcome == "ok"
+                    && entry.detail.contains(method)
+            }),
+            "activate-time bridge call `{method}` must be audited: {:?}",
+            audit.entries
+        );
+    }
+
+    plugin_service
+        .uninstall(PLUGIN_KEY, true)
+        .await
+        .expect("activation probe uninstalls");
     runtime.shutdown().await;
 }

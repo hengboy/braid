@@ -320,13 +320,26 @@ export function isPluginActive(
   return summary.installed && summary.enabled;
 }
 
-/** Whether an installed plugin advertises a newer catalog version. */
+function nonEmptyPluginString(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
+ * Whether an installed plugin advertises an update: a newer catalog version, or
+ * an unchanged version whose published content hash drifted from the install.
+ */
 export function isPluginUpdateAvailable(summary: PluginSummary): boolean {
+  if (!summary.installed) {
+    return false;
+  }
+  const latestVersion = nonEmptyPluginString(summary.latest_version);
+  if (latestVersion !== null && latestVersion !== summary.version) {
+    return true;
+  }
+  const currentHash = nonEmptyPluginString(summary.content_hash);
+  const latestHash = nonEmptyPluginString(summary.latest_content_hash);
   return (
-    summary.installed &&
-    typeof summary.latest_version === "string" &&
-    summary.latest_version.length > 0 &&
-    summary.latest_version !== summary.version
+    currentHash !== null && latestHash !== null && currentHash !== latestHash
   );
 }
 

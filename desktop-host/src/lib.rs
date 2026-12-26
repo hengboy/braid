@@ -477,9 +477,13 @@ async fn start_host(
     ));
     let bridge_slots = assembly::plugin_host_bridge(storage.clone(), notification_sink);
     let bridge: Arc<dyn braid_plugins::HostBridge> = bridge_slots.bridge.clone();
-    let plugin_service = assembly::build_plugin_service_with_bridge(&data_dir, None, bridge)
+    // Providers are ready before the plugin service is prepared, so a sidecar activate callback
+    // can always reach `host.providers.list`.
+    let _ = bridge_slots.providers.set(Arc::clone(&providers.providers));
+    let plugin_service = assembly::prepare_plugin_service_with_bridge(&data_dir, None, bridge)
         .await
-        .context("start the plugin service")?;
+        .context("prepare the plugin service")?;
+    let plugin_gate = Arc::new(assembly::PluginServiceGate::deferred());
     let mut runtime_config = assembly::runtime_config(
         &config,
         limits,
@@ -489,9 +493,7 @@ async fn start_host(
         &proxy,
     );
     runtime_config.cli_env = Some(Arc::clone(&cli_env));
-    runtime_config.plugin_gate = Arc::new(assembly::PluginServiceGate::new(Arc::clone(
-        &plugin_service,
-    )));
+    runtime_config.plugin_gate = plugin_gate.clone();
     let runtime_handle = Runtime::spawn_with_ports(
         storage.clone(),
         Arc::clone(&providers.providers),
@@ -501,9 +503,14 @@ async fn start_host(
     )
     .await
     .context("start the turn runtime")?;
-    // Fill the late-bound bridge slots before reconciliation or the listener can reach them.
+    // Fill the runtime slot and bind the gate before starting sidecar activation, so activate
+    // callbacks observe a ready bridge.
     let _ = bridge_slots.runtime.set(runtime_handle.clone());
-    let _ = bridge_slots.providers.set(Arc::clone(&providers.providers));
+    plugin_gate.bind(Arc::clone(&plugin_service));
+    plugin_service
+        .start()
+        .await
+        .context("start the plugin service")?;
 
     // A client must never observe a turn that no process is running any more; the combined pass
     // also restarts the newest turn of every thread that reconciliation marked interrupted.

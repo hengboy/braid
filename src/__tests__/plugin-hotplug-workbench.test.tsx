@@ -2,6 +2,8 @@ import type {
   CollabRoleProfile,
   CollabRunSummary,
   PluginListResponse,
+  PluginPanelActionRequest,
+  PluginPanelActionResponse,
   PluginPanelRenderRequest,
   PluginSummary,
   PluginUiTreeNode,
@@ -729,6 +731,78 @@ describe("plugin hot-plug workbench wiring", () => {
     );
   });
 
+  it("forwards pluginRevision bumps to an embedded settings plugin panel", async () => {
+    let renderCount = 0;
+    const renderPluginPanel = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request?: PluginPanelRenderRequest,
+      ) => {
+        renderCount += 1;
+        return {
+          title: "Collaboration settings",
+          nodes: [
+            {
+              kind: "text",
+              text: `Collaboration settings panel ${renderCount}`,
+              children: [],
+            },
+          ],
+          updated_at: renderCount,
+        };
+      },
+    );
+    const invokePluginPanelAction = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request: PluginPanelActionRequest,
+      ): Promise<PluginPanelActionResponse> => ({
+        ok: true,
+        message: null,
+        nodes: null,
+        close_dialog: false,
+      }),
+    );
+    const pluginPanelClient = { renderPluginPanel, invokePluginPanelAction };
+    const renderDialog = (pluginRevision: number) => (
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[pluginSummary()]}
+          availableProviders={[providerSummary("claude")]}
+          pluginPanelClient={pluginPanelClient}
+          pluginRevision={pluginRevision}
+        />
+      </I18nProvider>
+    );
+
+    const view = render(renderDialog(1));
+    expect(
+      await screen.findByText("Collaboration settings panel 1"),
+    ).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+    expect(renderPluginPanel).toHaveBeenCalledWith(
+      "braid.collaboration",
+      "collab-settings",
+      {
+        thread_id: null,
+        project_id: null,
+        surface: "settings_section",
+        scope: "global",
+      },
+    );
+
+    view.rerender(renderDialog(2));
+    await waitFor(() => expect(renderPluginPanel).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByText("Collaboration settings panel 2"),
+    ).toBeInTheDocument();
+  });
+
   it("switches away from the Collaboration settings section when the plugin deactivates", async () => {
     const view = render(
       <I18nProvider language="en">
@@ -956,5 +1030,80 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(
       await within(dialog).findByText("Collaboration settings panel"),
     ).toBeInTheDocument();
+  });
+
+  it("closes an open generic plugin_panel tab when its plugin is disabled", async () => {
+    const user = userEvent.setup();
+    const harness = installPluginHarness();
+    const { client } = harness;
+    client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    client.http.listThreads.mockResolvedValue([harnessThread()]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client);
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("2"),
+    );
+    await openThread("Auth refactor");
+
+    const pluginsButton = within(sidebar).getByRole("button", {
+      name: "Plugins",
+    });
+    await user.click(pluginsButton);
+    const marketplace = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const notesCard = await within(marketplace).findByRole("article", {
+      name: "Workspace Notes",
+    });
+    await user.click(notesCard);
+    await user.click(
+      await within(marketplace).findByRole("button", { name: "Open panel" }),
+    );
+    const pluginWorkbench = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      pluginWorkbench.querySelector('[data-workbench-tab-kind="plugin_panel"]'),
+    ).not.toBeNull();
+    expect(
+      await within(pluginWorkbench).findByText("Rendered from plugin tree"),
+    ).toBeInTheDocument();
+
+    await user.click(pluginsButton);
+    const marketplaceAgain = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const toggle = await within(marketplaceAgain).findByRole("switch", {
+      name: "Toggle Workspace Notes",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveAttribute("aria-checked", "false"),
+    );
+    await user.click(
+      within(marketplaceAgain).getByRole("button", {
+        name: "Back to workspace",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Plugin marketplace" }),
+      ).toBeNull(),
+    );
+    // The disabled plugin's generic panel tab is gone, hiding the workbench.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull(),
+    );
   });
 });

@@ -55,19 +55,40 @@ use crate::mcp::BrowserGateway;
 use crate::state::ServerState;
 
 /// Live plugin gate backed by the host's single authoritative [`PluginService`].
+///
+/// The gate is late-bindable so the runtime can be spawned with a `plugin_gate` before the plugin
+/// service exists; it answers `false` until [`PluginServiceGate::bind`] installs the service.
 #[derive(Clone)]
-pub struct PluginServiceGate(pub Arc<PluginService>);
+pub struct PluginServiceGate {
+    service: Arc<OnceLock<Arc<PluginService>>>,
+}
 
 impl PluginServiceGate {
     /// Wrap the shared plugin service as a runtime gate.
     pub fn new(service: Arc<PluginService>) -> Self {
-        Self(service)
+        let gate = Self::deferred();
+        gate.bind(service);
+        gate
+    }
+
+    /// Create a gate that answers inactive until a plugin service is bound.
+    pub fn deferred() -> Self {
+        Self {
+            service: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Bind the authoritative plugin service once it has been prepared.
+    pub fn bind(&self, service: Arc<PluginService>) {
+        let _ = self.service.set(service);
     }
 }
 
 impl PluginRuntimeGate for PluginServiceGate {
     fn is_plugin_active(&self, plugin_key: &str) -> bool {
-        self.0.is_plugin_active(plugin_key)
+        self.service
+            .get()
+            .is_some_and(|service| service.is_plugin_active(plugin_key))
     }
 }
 
@@ -172,12 +193,15 @@ fn plugin_service_config(
 
 /// Late-bound provider registry slot shared with the host bridge.
 ///
-/// The entry point constructs the plugin service before the runtime spawns, while the bridge
-/// answers plugin sidecar calls once the host is serving. The slot is filled immediately after
-/// startup and before the listener or a sidecar can reach `host.*`.
+/// Entry points build the provider registry before preparing the plugin service and fill this slot
+/// before spawning the runtime or starting sidecars, so a sidecar `activate` callback can always
+/// reach `host.providers.list`.
 pub type ProviderRegistrySlot = Arc<std::sync::OnceLock<Arc<dyn ProviderRegistry>>>;
 
 /// Late-bound runtime handle slot shared with the host bridge.
+///
+/// Entry points spawn the runtime, fill this slot, bind the plugin gate and only then call
+/// [`PluginService::start`], so a sidecar `activate` callback can always reach the runtime.
 pub type RuntimeHandleSlot = Arc<std::sync::OnceLock<RuntimeHandle>>;
 
 /// Result future of one [`HostBridge`] call, matching its `async_trait` desugaring.
@@ -571,18 +595,25 @@ fn deserialize_params<T: DeserializeOwned>(params: Value) -> Result<T, HostBridg
         .map_err(|error| HostBridgeError::invalid_params(format!("invalid parameters: {error}")))
 }
 
-/// The bridge and its unfilled late-bound slots, handed to an entry point that spawns the runtime
-/// after the plugin service exists.
+/// The bridge and its unfilled late-bound slots, handed to an entry point that prepares the plugin
+/// service, spawns the runtime and only then starts sidecars.
+///
+/// Ordering contract: the entry point fills `providers` before preparing the plugin service,
+/// spawns the runtime, fills `runtime`, binds the late-bound [`PluginServiceGate`] and finally
+/// calls [`PluginService::start`]. Activate callbacks therefore observe a ready bridge.
 pub struct PluginHostBridgeSlots {
     /// Controlled host bridge passed into the plugin service configuration.
     pub bridge: Arc<AssemblyHostBridge>,
-    /// Provider registry slot the entry point fills once providers are built.
+    /// Provider registry slot the entry point fills before preparing the plugin service.
     pub providers: ProviderRegistrySlot,
-    /// Runtime handle slot the entry point fills once the runtime has spawned.
+    /// Runtime handle slot the entry point fills before starting sidecars.
     pub runtime: RuntimeHandleSlot,
 }
 
 /// Create the controlled host bridge with empty provider and runtime slots.
+///
+/// Fill `providers` immediately after building the registry, fill `runtime` after spawning the
+/// runtime, then bind the plugin gate and start the prepared plugin service.
 pub fn plugin_host_bridge(
     storage: Storage,
     notifications: Option<Arc<dyn HostNotificationSink>>,
@@ -602,7 +633,27 @@ pub fn plugin_host_bridge(
     }
 }
 
-/// Build the host's single authoritative plugin service backed by a controlled host bridge.
+/// Prepare the host's single authoritative plugin service backed by a controlled host bridge
+/// without starting sidecars or first-run seeding.
+///
+/// The caller spawns the runtime, fills the bridge slots, binds the gate and then calls
+/// [`PluginService::start`].
+pub async fn prepare_plugin_service_with_bridge(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+    bridge: Arc<dyn HostBridge>,
+) -> braid_plugins::PluginResult<Arc<PluginService>> {
+    let config =
+        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    PluginService::prepare(config).await
+}
+
+/// Build and start the host's single authoritative plugin service backed by a controlled host
+/// bridge.
+///
+/// Entry points that spawn the runtime separately should prefer
+/// [`prepare_plugin_service_with_bridge`] plus [`PluginService::start`] after filling the bridge
+/// slots.
 pub async fn build_plugin_service_with_bridge(
     data_dir: &Path,
     workspace_plugins_dir_opt: Option<PathBuf>,

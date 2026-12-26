@@ -464,6 +464,9 @@ pub struct PluginSummary {
     pub latest_version: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
+    pub latest_content_hash: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub previous_version: Option<String>,
     pub execution: PluginExecutionProfile,
     pub status: PluginStatus,

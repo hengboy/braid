@@ -6,6 +6,7 @@ import type {
   FsListResponse,
   OpenPreviewRequest,
   OpenPreviewResponse,
+  PluginSummary,
   Project,
   Thread,
   ToolCallProgress,
@@ -13,6 +14,7 @@ import type {
 } from "@braid/protocol-ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { browserStorage } from "@/lib/storage";
+import { getActivePluginPanels } from "../features/plugins";
 import {
   attachmentTabId,
   type BrowserTab,
@@ -537,6 +539,11 @@ export function useReviewDrawer(input: {
   knownProjects: Project[];
   /** Whether the Collaboration plugin is active; false closes collab tabs. */
   collabPluginActive?: boolean;
+  /**
+   * Loaded plugin summaries. Once provided, open `plugin_panel` tabs whose
+   * plugin/panel is no longer active close immediately; omitted keeps them.
+   */
+  plugins?: readonly PluginSummary[];
   /** Converts a percentage of the region right of the sidebar to a group size. */
   drawerSizeForRegion: (regionPercent: number) => string | null;
   drawerPanelRef: {
@@ -549,6 +556,7 @@ export function useReviewDrawer(input: {
     drawerPanelRef,
     drawerSizeForRegion,
     knownProjects,
+    plugins,
     selectedProjectId,
     selectedThread,
     toolPage,
@@ -595,6 +603,43 @@ export function useReviewDrawer(input: {
       return changed ? next : previous;
     });
   }, [collabPluginActive]);
+
+  // Disabling, uninstalling or removing a plugin closes its open generic
+  // plugin_panel tabs immediately, mirroring the collaboration cleanup above.
+  useEffect(() => {
+    if (!plugins) {
+      return;
+    }
+    const activePanels = getActivePluginPanels(plugins);
+    setTabsByScope((previous) => {
+      let changed = false;
+      const next: Record<string, ScopedTabState> = {};
+      for (const [key, state] of Object.entries(previous)) {
+        const tabs = state.tabs.filter(
+          (tab) =>
+            tab.kind !== "plugin_panel" ||
+            activePanels.some(
+              ({ plugin, panel }) =>
+                plugin.qualified_key === tab.pluginKey &&
+                panel.id === tab.panelId,
+            ),
+        );
+        if (tabs.length === state.tabs.length) {
+          next[key] = state;
+          continue;
+        }
+        changed = true;
+        if (tabs.length === 0) {
+          continue;
+        }
+        const activeTabId = tabs.some((tab) => tab.id === state.activeTabId)
+          ? state.activeTabId
+          : (tabs[tabs.length - 1]?.id ?? null);
+        next[key] = { tabs, activeTabId };
+      }
+      return changed ? next : previous;
+    });
+  }, [plugins]);
 
   const hostKey = client.hostId ?? "local";
   const drawerProjectId =

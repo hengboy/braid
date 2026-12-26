@@ -7,7 +7,7 @@ import type {
   PluginUiNavigation,
 } from "@braid/protocol-ts";
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
@@ -42,6 +42,8 @@ export type PluginPanelViewProps = {
   scope?: string | null;
   /** Handles a controlled navigation intent returned by a plugin action. */
   onNavigation?: (navigation: PluginUiNavigation) => void;
+  /** Host plugin revision; a change refetches the panel without remounting it. */
+  revision?: number;
   className?: string;
 };
 
@@ -108,6 +110,7 @@ export function PluginPanelView({
   surface,
   scope,
   onNavigation,
+  revision,
   className,
 }: PluginPanelViewProps) {
   const [panel, setPanel] = useState<PluginPanelRenderResponse | null>(null);
@@ -116,11 +119,22 @@ export function PluginPanelView({
   const [retryTick, setRetryTick] = useState(0);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [dialog, setDialog] = useState<PluginUiDialog | null>(null);
+  const lastRevisionRef = useRef(revision);
 
   // The shared Dialog primitive owns Escape for the modal itself; registering
   // the open dialog with the escape layer too keeps the topmost-only rule
   // when this panel sits above another non-modal layer that handles Escape.
   useEscapeDismiss(dialog !== null, () => setDialog(null));
+
+  // A host plugin revision bump (e.g. `host.ui.invalidate`) refetches the panel
+  // while keeping the current panel and any open dialog state intact.
+  useEffect(() => {
+    if (lastRevisionRef.current === revision) {
+      return;
+    }
+    lastRevisionRef.current = revision;
+    setRetryTick((tick) => tick + 1);
+  }, [revision]);
 
   useEffect(() => {
     let cancelled = false;

@@ -121,6 +121,7 @@ fn plugin_summary_and_catalog_round_trip() {
         description: "Helps review".into(),
         version: "1.2.3".into(),
         latest_version: Some("1.3.0".into()),
+        latest_content_hash: Some("def456".into()),
         previous_version: Some("1.2.2".into()),
         execution: PluginExecutionProfile::SandboxedUi,
         status: PluginStatus::Installed,

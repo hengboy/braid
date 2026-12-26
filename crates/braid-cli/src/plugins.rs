@@ -239,7 +239,7 @@ mod tests {
         assert!(output.contains("ok: manifest_strict: "));
         assert!(output.contains("ok: tree_safety_hash: "));
         assert!(output.contains("qualified_key: braid.workspace-notes"));
-        assert!(output.contains("version: 1.0.0"));
+        assert!(output.contains("version: 1.1.0"));
         assert!(output.contains("content_hash: "));
         assert!(output.contains("valid: true"));
     }

@@ -402,7 +402,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .iter()
         .find(|plugin| plugin.qualified_key == key)
         .expect("collaboration listed");
-    assert_eq!(collaboration.version, "1.0.0");
+    assert_eq!(collaboration.version, "1.1.0");
     assert_eq!(collaboration.status, PluginStatus::Active);
     assert!(collaboration.installed && collaboration.enabled);
     assert_eq!(collaboration.error_message, None);

@@ -594,15 +594,43 @@ async fn settings_set_from_sidecar_is_non_reentrant_and_notifies_incrementally()
     assert_eq!(get_values["api_token"], json!("super-secret"));
     let first_pid = summary["pid"].as_u64().expect("sidecar pid");
 
-    // Settings are persisted in the plugin's isolated settings.json.
-    let settings_path = data_dir
-        .join("plugins-data")
-        .join(key)
-        .join("settings.json");
+    // Ordinary settings persist in settings.json; secret settings persist separately in
+    // secrets.json with private permissions on Unix.
+    let plugin_dir = data_dir.join("plugins-data").join(key);
     let persisted: Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("settings.json")).unwrap())
+            .unwrap();
     assert_eq!(persisted["auto_feedback_to_lead"], json!(false));
-    assert_eq!(persisted["api_token"], json!("super-secret"));
+    assert!(
+        persisted.get("api_token").is_none(),
+        "secret key must not persist in settings.json: {persisted}"
+    );
+    assert!(
+        !persisted.to_string().contains("super-secret"),
+        "secret value must not persist in settings.json: {persisted}"
+    );
+    let secrets: Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("secrets.json")).unwrap())
+            .unwrap();
+    assert_eq!(secrets["api_token"], json!("super-secret"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(plugin_dir.join("secrets.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "secrets.json must be owner read/write only"
+        );
+        assert_eq!(
+            std::fs::metadata(&plugin_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "plugin data directory must be owner-only"
+        );
+    }
 
     // The change listener receives settings.updated and the revision bumped.
     let revision_after = service.revision();
@@ -1096,10 +1124,10 @@ async fn host_bridge_ui_invalidate_and_notifications() {
     let data_dir = temp.path().join("data");
     let bridge: Arc<dyn HostBridge> = Arc::new(MockBridge::new());
     let service = service_with_bridge(&data_dir, bridge).await;
-    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = events.clone();
-    service.set_change_listener(move |_revision, reason| {
-        recorded.lock().unwrap().push(reason.to_owned());
+    service.set_change_listener(move |revision, reason| {
+        recorded.lock().unwrap().push((revision, reason.to_owned()));
     });
 
     let source = temp.path().join("notify");
@@ -1112,6 +1140,7 @@ async fn host_bridge_ui_invalidate_and_notifications() {
         .unwrap();
     assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
 
+    let revision_before = service.revision();
     let invalidated = call_bridge(
         &service,
         key,
@@ -1128,14 +1157,24 @@ async fn host_bridge_ui_invalidate_and_notifications() {
         json!(true)
     );
     let pid = invalidated["pid"].as_u64().expect("pid");
+    let revision_after = service.revision();
+    assert!(
+        revision_after > revision_before,
+        "host.ui.invalidate must bump the revision: {revision_before} -> {revision_after}"
+    );
     assert!(
         events
             .lock()
             .unwrap()
             .iter()
-            .any(|reason| reason == "plugin_invalidate"),
-        "change listener must observe plugin_invalidate: {:?}",
+            .any(|(revision, reason)| *revision == revision_after && reason == "plugin_invalidate"),
+        "change listener must observe plugin_invalidate with the new revision: {:?}",
         events.lock().unwrap()
+    );
+    let (lockfile, _) = braid_plugins::store::load_lockfile(&data_dir).unwrap();
+    assert_eq!(
+        lockfile.revision, revision_after,
+        "persisted lockfile revision must match the invalidated revision"
     );
     let after_invalidate = call_bridge(&service, key, json!({ "calls": [] })).await;
     assert_eq!(after_invalidate["pid"].as_u64(), Some(pid), "no restart");
@@ -1208,7 +1247,7 @@ async fn host_bridge_ui_invalidate_and_notifications() {
             .lock()
             .unwrap()
             .iter()
-            .any(|reason| reason == "sidecar_error" || reason == "sidecar_restart")
+            .any(|(_, reason)| reason == "sidecar_error" || reason == "sidecar_restart")
     );
     assert!(service.is_plugin_active(key));
 }

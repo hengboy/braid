@@ -341,41 +341,66 @@ pub fn retain_versions(data_dir: &Path, qualified_key: &str, keep: &[String]) ->
     Ok(())
 }
 
-/// Read persisted settings overrides for one plugin.
+/// Read persisted settings overrides for one plugin, splitting secret settings out of the
+/// ordinary `settings.json` document. Legacy secret values stored in `settings.json` are
+/// migrated into `secrets.json` on read.
 pub fn read_settings_overrides(
     data_dir: &Path,
     qualified_key: &str,
+    manifest: &PluginManifest,
 ) -> PluginResult<BTreeMap<String, Value>> {
-    let path = plugin_data_dir(data_dir, qualified_key).join("settings.json");
-    if !path.exists() {
-        return Ok(BTreeMap::new());
+    let dir = plugin_data_dir(data_dir, qualified_key);
+    let secrets = read_settings_map(&dir.join("secrets.json"), "secrets.json")?;
+    let stored = read_settings_map(&dir.join("settings.json"), "settings.json")?;
+    let mut ordinary = BTreeMap::new();
+    let mut migrated = BTreeMap::new();
+    for (key, value) in stored {
+        if setting_is_secret(manifest, &key) {
+            migrated.insert(key, value);
+        } else {
+            ordinary.insert(key, value);
+        }
     }
-    let raw = fs::read_to_string(path)?;
-    let value: Value = serde_json::from_str(&raw)?;
-    let object = value.as_object().ok_or_else(|| {
-        PluginError::InvalidState("settings.json must contain a JSON object".into())
-    })?;
-    Ok(object
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect())
+    let mut secrets = secrets;
+    if !migrated.is_empty() {
+        ensure_private_plugin_data_dir(&dir)?;
+        for (key, value) in migrated {
+            secrets.entry(key).or_insert(value);
+        }
+        write_secret_settings(&dir, &secrets)?;
+        write_json_atomic(&dir.join("settings.json"), &ordinary)?;
+    }
+    let mut merged = ordinary;
+    for (key, value) in secrets {
+        merged.insert(key, value);
+    }
+    Ok(merged)
 }
 
-/// Persist settings overrides atomically.
+/// Persist settings overrides atomically, separating secret settings into `secrets.json`.
 pub fn write_settings_overrides(
     data_dir: &Path,
     qualified_key: &str,
+    manifest: &PluginManifest,
     overrides: &BTreeMap<String, Value>,
 ) -> PluginResult<()> {
-    let dir = plugin_data_dir(data_dir, qualified_key);
-    fs::create_dir_all(&dir)?;
-    write_json_atomic(&dir.join("settings.json"), overrides)
+    let dir = ensure_private_plugin_data_dir(&plugin_data_dir(data_dir, qualified_key))?;
+    let mut ordinary = BTreeMap::new();
+    let mut secrets = BTreeMap::new();
+    for (key, value) in overrides {
+        if setting_is_secret(manifest, key) {
+            secrets.insert(key.clone(), value.clone());
+        } else {
+            ordinary.insert(key.clone(), value.clone());
+        }
+    }
+    write_json_atomic(&dir.join("settings.json"), &ordinary)?;
+    write_secret_settings(&dir, &secrets)
 }
 
 /// Ensure `<data_dir>/plugins-data/<key>/settings.json` and `storage.json` exist.
 pub fn ensure_plugin_data_dir(data_dir: &Path, qualified_key: &str) -> PluginResult<PathBuf> {
-    let dir = plugin_data_dir(data_dir, qualified_key);
-    fs::create_dir_all(&dir)?;
+    let dir = ensure_private_plugin_data_dir(&plugin_data_dir(data_dir, qualified_key))?;
     let settings = dir.join("settings.json");
     if !settings.exists() {
         atomic_write(&settings, b"{}\n")?;
@@ -385,6 +410,95 @@ pub fn ensure_plugin_data_dir(data_dir: &Path, qualified_key: &str) -> PluginRes
         atomic_write(&storage, b"{}\n")?;
     }
     Ok(dir)
+}
+
+fn setting_is_secret(manifest: &PluginManifest, key: &str) -> bool {
+    manifest
+        .contributes
+        .settings
+        .iter()
+        .any(|setting| setting.key == key && setting.secret)
+}
+
+fn read_settings_map(path: &Path, label: &str) -> PluginResult<BTreeMap<String, Value>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    let value: Value = serde_json::from_str(&raw)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| PluginError::InvalidState(format!("{label} must contain a JSON object")))?;
+    Ok(object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect())
+}
+
+fn ensure_private_plugin_data_dir(dir: &Path) -> PluginResult<PathBuf> {
+    fs::create_dir_all(dir)?;
+    set_directory_mode_private(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+#[cfg(unix)]
+fn set_directory_mode_private(dir: &Path) -> PluginResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(dir)?.permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(dir, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_directory_mode_private(_dir: &Path) -> PluginResult<()> {
+    Ok(())
+}
+
+fn write_secret_settings(dir: &Path, secrets: &BTreeMap<String, Value>) -> PluginResult<()> {
+    set_directory_mode_private(dir)?;
+    write_json_atomic_private(&dir.join("secrets.json"), secrets)
+}
+
+fn write_json_atomic_private<T: Serialize>(path: &Path, value: &T) -> PluginResult<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write_private(path, &bytes)
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> PluginResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PluginError::InvalidState("path has no file name".into()))?;
+    let temp = path.with_file_name(format!(".{file_name}.tmp-{}", nonce()));
+    fs::write(&temp, bytes)?;
+    let result = (|| -> PluginResult<()> {
+        set_secret_file_mode(&temp)?;
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn set_secret_file_mode(path: &Path) -> PluginResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_secret_file_mode(_path: &Path) -> PluginResult<()> {
+    Ok(())
 }
 
 /// Remove a plugin's store directory if it exists.
@@ -603,4 +717,141 @@ fn kv_used_bytes_in(root: &Path) -> PluginResult<u64> {
         total = total.saturating_add(entry.metadata()?.len());
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn manifest_with_secret() -> PluginManifest {
+        serde_json::from_value(json!({
+            "schema": "braid-plugin",
+            "id": "guarded",
+            "publisher": "acme",
+            "name": "Guarded",
+            "version": "1.0.0",
+            "execution": "declarative",
+            "capabilities": ["settings:own"],
+            "contributes": {
+                "settings": [
+                    { "key": "prefix", "title": "Prefix", "type": "string", "default": "hi" },
+                    { "key": "api_token", "title": "API token", "type": "string", "default": "", "secret": true },
+                    { "key": "backup_token", "title": "Backup token", "type": "string", "default": "", "secret": true }
+                ]
+            }
+        }))
+        .expect("manifest fixture")
+    }
+
+    #[test]
+    fn settings_split_secret_values_and_enforce_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let manifest = manifest_with_secret();
+        let key = "acme.guarded";
+        let mut overrides = BTreeMap::new();
+        overrides.insert("prefix".to_string(), json!("yo"));
+        overrides.insert("api_token".to_string(), json!("super-secret"));
+        write_settings_overrides(&data_dir, key, &manifest, &overrides).unwrap();
+
+        let dir = plugin_data_dir(&data_dir, key);
+        let ordinary: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(ordinary["prefix"], json!("yo"));
+        assert!(ordinary.get("api_token").is_none());
+        assert!(!ordinary.to_string().contains("super-secret"));
+        let secrets: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("secrets.json")).unwrap()).unwrap();
+        assert_eq!(secrets["api_token"], json!("super-secret"));
+        assert!(secrets.get("prefix").is_none());
+
+        let merged = read_settings_overrides(&data_dir, key, &manifest).unwrap();
+        assert_eq!(merged["prefix"], json!("yo"));
+        assert_eq!(merged["api_token"], json!("super-secret"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join("secrets.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_secret_in_settings_migrates_on_read_preferring_existing_secrets() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let manifest = manifest_with_secret();
+        let key = "acme.guarded";
+        let dir = plugin_data_dir(&data_dir, key);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "prefix": "legacy",
+                "api_token": "legacy-secret",
+                "backup_token": "legacy-dup"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("secrets.json"),
+            serde_json::to_string(&json!({ "backup_token": "authoritative" })).unwrap(),
+        )
+        .unwrap();
+
+        let merged = read_settings_overrides(&data_dir, key, &manifest).unwrap();
+        assert_eq!(merged["prefix"], json!("legacy"));
+        assert_eq!(merged["api_token"], json!("legacy-secret"));
+        assert_eq!(merged["backup_token"], json!("authoritative"));
+
+        let ordinary: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(ordinary, json!({ "prefix": "legacy" }));
+        assert!(!ordinary.to_string().contains("secret"));
+        let secrets: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("secrets.json")).unwrap()).unwrap();
+        assert_eq!(secrets["api_token"], json!("legacy-secret"));
+        assert_eq!(secrets["backup_token"], json!("authoritative"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join("secrets.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn remove_plugin_data_removes_secrets_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let manifest = manifest_with_secret();
+        let key = "acme.guarded";
+        let mut overrides = BTreeMap::new();
+        overrides.insert("api_token".to_string(), json!("secret"));
+        write_settings_overrides(&data_dir, key, &manifest, &overrides).unwrap();
+        let dir = plugin_data_dir(&data_dir, key);
+        assert!(dir.join("secrets.json").is_file());
+        remove_plugin_data(&data_dir, key).unwrap();
+        assert!(!dir.exists());
+    }
 }

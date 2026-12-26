@@ -3,7 +3,7 @@
   "id": "workspace-notes",
   "publisher": "braid",
   "name": "Workspace Notes",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Sandboxed component-tree workspace notes panel with declarative settings.",
   "execution": "sandboxed-ui",
   "engines": {

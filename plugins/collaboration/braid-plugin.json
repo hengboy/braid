@@ -3,7 +3,7 @@
   "id": "collaboration",
   "publisher": "braid",
   "name": "Collaboration",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
   "execution": "sidecar",
   "engines": {

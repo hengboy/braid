@@ -2,11 +2,18 @@ use crate::common;
 
 use std::path::Path;
 
-use braid_plugins::{sanitize_ui_dialog, sanitize_ui_navigation, sanitize_ui_tree};
+use braid_plugins::sanitize::{
+    MAX_UI_SUGGESTIONS, MAX_UI_TABLE_COLUMNS, MAX_UI_TABLE_ROWS, MAX_UI_TEXT_BYTES,
+};
+use braid_plugins::{
+    sanitize_command_response, sanitize_panel_action_response, sanitize_ui_dialog,
+    sanitize_ui_navigation, sanitize_ui_tree,
+};
 use braid_protocol::plugin::{
-    PluginCommandInvokeRequest, PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind,
-    PluginManifest, PluginUiDialog, PluginUiNavigation, PluginUiNavigationKind,
-    PluginUiSelectOption, PluginUiTableRow, PluginUiTreeNode,
+    PluginCommandInvokeRequest, PluginCommandInvokeResponse, PluginInstallRequest,
+    PluginInstallSource, PluginInstallSourceKind, PluginManifest, PluginPanelActionResponse,
+    PluginUiConfirmSpec, PluginUiDialog, PluginUiNavigation, PluginUiNavigationKind,
+    PluginUiSelectOption, PluginUiTableColumn, PluginUiTableRow, PluginUiToast, PluginUiTreeNode,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -172,6 +179,265 @@ fn sanitize_rejects_text_and_value_over_64_kib() {
     let error = sanitize_ui_tree(&manifest, &[long_value]).unwrap_err();
     assert_eq!(error.category(), "validation");
     assert!(error.to_string().contains("value"), "{error}");
+}
+
+#[test]
+fn sanitize_bounds_all_rendered_node_strings_by_64_kib() {
+    let manifest = manifest_with_targets();
+    let exact = "x".repeat(MAX_UI_TEXT_BYTES);
+    let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
+    let cases: Vec<(&str, fn(&mut PluginUiTreeNode, String))> = vec![
+        ("label", |node, value| node.label = Some(value)),
+        ("description", |node, value| node.description = Some(value)),
+        ("error", |node, value| node.error = Some(value)),
+        ("placeholder", |node, value| node.placeholder = Some(value)),
+        ("custom_placeholder", |node, value| {
+            node.custom_placeholder = Some(value)
+        }),
+        ("icon", |node, value| node.icon = Some(value)),
+        ("tone", |node, value| node.tone = Some(value)),
+        ("option `value`", |node, value| {
+            node.options = Some(vec![PluginUiSelectOption {
+                value,
+                label: "Label".into(),
+                description: None,
+            }])
+        }),
+        ("option `label`", |node, value| {
+            node.options = Some(vec![PluginUiSelectOption {
+                value: "v".into(),
+                label: value,
+                description: None,
+            }])
+        }),
+        ("option `description`", |node, value| {
+            node.options = Some(vec![PluginUiSelectOption {
+                value: "v".into(),
+                label: "Label".into(),
+                description: Some(value),
+            }])
+        }),
+        ("table column `key`", |node, value| {
+            node.table_columns = Some(vec![PluginUiTableColumn {
+                key: value,
+                label: "Label".into(),
+            }])
+        }),
+        ("table column `label`", |node, value| {
+            node.table_columns = Some(vec![PluginUiTableColumn {
+                key: "key".into(),
+                label: value,
+            }])
+        }),
+        ("table row cell", |node, value| {
+            node.table_rows = Some(vec![PluginUiTableRow {
+                cells: vec![value],
+                action_id: None,
+            }])
+        }),
+        ("suggestion", |node, value| {
+            node.suggestions = Some(vec![value]);
+        }),
+        ("confirm `title`", |node, value| {
+            node.confirm = Some(PluginUiConfirmSpec {
+                title: Some(value),
+                ..Default::default()
+            })
+        }),
+        ("confirm `message`", |node, value| {
+            node.confirm = Some(PluginUiConfirmSpec {
+                message: Some(value),
+                ..Default::default()
+            })
+        }),
+        ("confirm `confirm_label`", |node, value| {
+            node.confirm = Some(PluginUiConfirmSpec {
+                confirm_label: Some(value),
+                ..Default::default()
+            })
+        }),
+        ("confirm `cancel_label`", |node, value| {
+            node.confirm = Some(PluginUiConfirmSpec {
+                cancel_label: Some(value),
+                ..Default::default()
+            })
+        }),
+    ];
+
+    for (field, apply) in cases {
+        let mut accepted = node("text");
+        apply(&mut accepted, exact.clone());
+        sanitize_ui_tree(&manifest, &[accepted])
+            .unwrap_or_else(|error| panic!("{field} at 64 KiB must pass: {error}"));
+
+        let mut rejected = node("text");
+        apply(&mut rejected, over.clone());
+        let error = sanitize_ui_tree(&manifest, &[rejected]).unwrap_err();
+        assert_eq!(error.category(), "validation", "{field}");
+        assert!(error.to_string().contains(field), "{field}: {error}");
+        assert!(
+            error.to_string().contains(&MAX_UI_TEXT_BYTES.to_string()),
+            "{field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_bounds_dialog_strings_by_64_kib() {
+    let manifest = manifest_with_targets();
+    let exact = "x".repeat(MAX_UI_TEXT_BYTES);
+    let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
+    let cases: Vec<(&str, fn(&mut PluginUiDialog, String))> = vec![
+        ("dialog `title`", |dialog, value| dialog.title = value),
+        ("dialog `description`", |dialog, value| {
+            dialog.description = Some(value)
+        }),
+    ];
+
+    for (field, apply) in cases {
+        let mut accepted = PluginUiDialog {
+            id: "dialog".into(),
+            title: "Dialog".into(),
+            nodes: vec![node("text")],
+            ..Default::default()
+        };
+        apply(&mut accepted, exact.clone());
+        sanitize_ui_dialog(&manifest, &accepted)
+            .unwrap_or_else(|error| panic!("{field} at 64 KiB must pass: {error}"));
+
+        let mut rejected = PluginUiDialog {
+            id: "dialog".into(),
+            title: "Dialog".into(),
+            nodes: vec![node("text")],
+            ..Default::default()
+        };
+        apply(&mut rejected, over.clone());
+        let error = sanitize_ui_dialog(&manifest, &rejected).unwrap_err();
+        assert_eq!(error.category(), "validation", "{field}");
+        assert!(error.to_string().contains(field), "{field}: {error}");
+        assert!(
+            error.to_string().contains(&MAX_UI_TEXT_BYTES.to_string()),
+            "{field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_bounds_toast_strings_in_panel_and_command_responses() {
+    let manifest = manifest_with_targets();
+    let exact = "x".repeat(MAX_UI_TEXT_BYTES);
+    let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
+    let cases: Vec<(&str, fn(String) -> PluginUiToast)> = vec![
+        ("toast `message`", |value| PluginUiToast {
+            tone: "info".into(),
+            message: value,
+        }),
+        ("toast `tone`", |value| PluginUiToast {
+            tone: value,
+            message: "saved".into(),
+        }),
+    ];
+
+    for (field, make_toast) in cases {
+        let panel_accepted = PluginPanelActionResponse {
+            ok: true,
+            toast: Some(make_toast(exact.clone())),
+            ..Default::default()
+        };
+        sanitize_panel_action_response(&manifest, &panel_accepted)
+            .unwrap_or_else(|error| panic!("panel {field} at 64 KiB must pass: {error}"));
+        let panel_rejected = PluginPanelActionResponse {
+            ok: true,
+            toast: Some(make_toast(over.clone())),
+            ..Default::default()
+        };
+        let error = sanitize_panel_action_response(&manifest, &panel_rejected).unwrap_err();
+        assert_eq!(error.category(), "validation", "panel {field}");
+        assert!(error.to_string().contains(field), "panel {field}: {error}");
+        assert!(
+            error.to_string().contains(&MAX_UI_TEXT_BYTES.to_string()),
+            "panel {field}: {error}"
+        );
+
+        let command_accepted = PluginCommandInvokeResponse {
+            ok: true,
+            toast: Some(make_toast(exact.clone())),
+            ..Default::default()
+        };
+        sanitize_command_response(&manifest, &command_accepted)
+            .unwrap_or_else(|error| panic!("command {field} at 64 KiB must pass: {error}"));
+        let command_rejected = PluginCommandInvokeResponse {
+            ok: true,
+            toast: Some(make_toast(over.clone())),
+            ..Default::default()
+        };
+        let error = sanitize_command_response(&manifest, &command_rejected).unwrap_err();
+        assert_eq!(error.category(), "validation", "command {field}");
+        assert!(
+            error.to_string().contains(field),
+            "command {field}: {error}"
+        );
+        assert!(
+            error.to_string().contains(&MAX_UI_TEXT_BYTES.to_string()),
+            "command {field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_bounds_table_columns_rows_and_suggestions() {
+    let manifest = manifest_with_targets();
+    assert_eq!(MAX_UI_TABLE_COLUMNS, 32);
+    assert_eq!(MAX_UI_TABLE_ROWS, 200);
+    assert_eq!(MAX_UI_SUGGESTIONS, 100);
+
+    let columns = |count: usize| -> Vec<PluginUiTableColumn> {
+        (0..count)
+            .map(|index| PluginUiTableColumn {
+                key: format!("k{index}"),
+                label: format!("Label {index}"),
+            })
+            .collect()
+    };
+    let mut accepted = node("table");
+    accepted.table_columns = Some(columns(MAX_UI_TABLE_COLUMNS));
+    sanitize_ui_tree(&manifest, &[accepted]).expect("32 table columns must pass");
+    let mut rejected = node("table");
+    rejected.table_columns = Some(columns(MAX_UI_TABLE_COLUMNS + 1));
+    let error = sanitize_ui_tree(&manifest, &[rejected]).unwrap_err();
+    assert_eq!(error.category(), "validation");
+    assert!(error.to_string().contains("table_columns"), "{error}");
+    assert!(error.to_string().contains("32"), "{error}");
+
+    let rows = |count: usize| -> Vec<PluginUiTableRow> {
+        (0..count)
+            .map(|index| PluginUiTableRow {
+                cells: vec![format!("cell {index}")],
+                action_id: None,
+            })
+            .collect()
+    };
+    let mut accepted = node("table");
+    accepted.table_rows = Some(rows(MAX_UI_TABLE_ROWS));
+    sanitize_ui_tree(&manifest, &[accepted]).expect("200 table rows must pass");
+    let mut rejected = node("table");
+    rejected.table_rows = Some(rows(MAX_UI_TABLE_ROWS + 1));
+    let error = sanitize_ui_tree(&manifest, &[rejected]).unwrap_err();
+    assert_eq!(error.category(), "validation");
+    assert!(error.to_string().contains("table_rows"), "{error}");
+    assert!(error.to_string().contains("200"), "{error}");
+
+    let suggestions =
+        |count: usize| -> Vec<String> { (0..count).map(|index| format!("item {index}")).collect() };
+    let mut accepted = node("input");
+    accepted.suggestions = Some(suggestions(MAX_UI_SUGGESTIONS));
+    sanitize_ui_tree(&manifest, &[accepted]).expect("100 suggestions must pass");
+    let mut rejected = node("input");
+    rejected.suggestions = Some(suggestions(MAX_UI_SUGGESTIONS + 1));
+    let error = sanitize_ui_tree(&manifest, &[rejected]).unwrap_err();
+    assert_eq!(error.category(), "validation");
+    assert!(error.to_string().contains("suggestions"), "{error}");
+    assert!(error.to_string().contains("100"), "{error}");
 }
 
 #[test]

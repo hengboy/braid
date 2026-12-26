@@ -188,6 +188,8 @@ export type HostSettingsDialogProps = {
   pluginSettingsClient?: PluginSettingsClient | null;
   /** Client for embedded plugin panels; omitted shows an unavailable notice. */
   pluginPanelClient?: PluginPanelClient | null;
+  /** Host plugin revision; a change refreshes embedded plugin panels in place. */
+  pluginRevision?: number;
   /** Dispatches controlled navigation returned by embedded plugin panels. */
   onPluginNavigation?: (
     pluginKey: string,
@@ -449,6 +451,7 @@ export function HostSettingsDialog({
   plugins = [],
   pluginSettingsClient = null,
   pluginPanelClient = null,
+  pluginRevision,
   onPluginNavigation,
   initialSettingsContext,
   descriptor,
@@ -792,6 +795,7 @@ export function HostSettingsDialog({
           projectId={contextProjectId}
           surface="settings_section"
           scope={effectiveScope}
+          revision={pluginRevision}
           onNavigation={
             onPluginNavigation
               ? (navigation) =>

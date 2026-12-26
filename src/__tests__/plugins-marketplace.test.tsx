@@ -4,6 +4,7 @@ import type {
   PluginInstallRequest,
   PluginListResponse,
   PluginPanelActionRequest,
+  PluginPanelActionResponse,
   PluginPanelRenderRequest,
   PluginSettingContribution,
   PluginSettingsResponse,
@@ -76,6 +77,7 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     official: true,
     categories: ["collaboration"],
     content_hash: "hash-collaboration",
+    latest_content_hash: null,
     access_growth: false,
     capabilities: ["thread:read", "thread:wakeup"],
     contributes: contributions(),
@@ -319,6 +321,77 @@ describe("plugin registry helpers", () => {
     expect(isPluginUpdateAvailable(updatable)).toBe(true);
     expect(countAvailablePluginUpdates(plugins)).toBe(1);
     expect(countInstalledPlugins(plugins)).toBe(3);
+  });
+
+  it("detects same-version content hash drift as an available update", () => {
+    const drift = plugin({
+      qualified_key: "braid.drift",
+      id: "drift",
+      version: "1.0.0",
+      latest_version: "1.0.0",
+      content_hash: "hash-old",
+      latest_content_hash: "hash-new",
+    });
+    const sameHash = plugin({
+      qualified_key: "braid.same",
+      id: "same",
+      version: "1.0.0",
+      latest_version: "1.0.0",
+      content_hash: "hash-same",
+      latest_content_hash: "hash-same",
+    });
+    const sameHashNoLatest = plugin({
+      qualified_key: "braid.same-null",
+      id: "same-null",
+      version: "1.0.0",
+      latest_version: null,
+      content_hash: "hash-same",
+      latest_content_hash: "hash-same",
+    });
+    const sameHashNoHash = plugin({
+      qualified_key: "braid.same-empty",
+      id: "same-empty",
+      version: "1.0.0",
+      latest_version: null,
+      content_hash: "",
+      latest_content_hash: "hash-new",
+    });
+    const versionBump = plugin({
+      qualified_key: "braid.bump",
+      id: "bump",
+      version: "1.0.0",
+      latest_version: "1.1.0",
+      content_hash: "hash-old",
+      latest_content_hash: "hash-new",
+    });
+    const uninstalled = plugin({
+      qualified_key: "braid.available",
+      id: "available",
+      installed: false,
+      enabled: false,
+      status: "available",
+      version: "1.0.0",
+      latest_version: null,
+      content_hash: "hash-old",
+      latest_content_hash: "hash-new",
+    });
+
+    expect(isPluginUpdateAvailable(drift)).toBe(true);
+    expect(isPluginUpdateAvailable(sameHash)).toBe(false);
+    expect(isPluginUpdateAvailable(sameHashNoLatest)).toBe(false);
+    expect(isPluginUpdateAvailable(sameHashNoHash)).toBe(false);
+    expect(isPluginUpdateAvailable(versionBump)).toBe(true);
+    expect(isPluginUpdateAvailable(uninstalled)).toBe(false);
+    expect(
+      countAvailablePluginUpdates([
+        drift,
+        sameHash,
+        sameHashNoLatest,
+        sameHashNoHash,
+        versionBump,
+        uninstalled,
+      ]),
+    ).toBe(2);
   });
 });
 
@@ -1156,6 +1229,190 @@ describe("PluginPanelView", () => {
     );
     expect(await screen.findByText("Refreshed body")).toBeInTheDocument();
     expect(screen.getByText("Pong")).toBeInTheDocument();
+  });
+
+  it("refetches only when the plugin revision changes after mount", async () => {
+    let renderCount = 0;
+    const renderPluginPanel = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request?: PluginPanelRenderRequest,
+      ) => {
+        renderCount += 1;
+        return {
+          title: "Collaboration",
+          nodes: [
+            {
+              kind: "text",
+              text: `Panel body ${renderCount}`,
+              children: [],
+            },
+          ],
+          updated_at: renderCount,
+        };
+      },
+    );
+    const invokePluginPanelAction = vi.fn(
+      async (): Promise<PluginPanelActionResponse> => ({
+        ok: true,
+        message: null,
+        nodes: null,
+        close_dialog: false,
+      }),
+    );
+    const client = { renderPluginPanel, invokePluginPanelAction };
+    const view = render(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.workspace-notes"
+        panelId="notes"
+        revision={1}
+      />,
+    );
+    expect(await screen.findByText("Panel body 1")).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+
+    // Rerendering with the same revision must not refetch.
+    view.rerender(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.workspace-notes"
+        panelId="notes"
+        revision={1}
+      />,
+    );
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+
+    // A revision bump refetches in place and shows the updated panel.
+    view.rerender(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.workspace-notes"
+        panelId="notes"
+        revision={2}
+      />,
+    );
+    await waitFor(() => expect(renderPluginPanel).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Panel body 2")).toBeInTheDocument();
+  });
+
+  it("keeps an open dialog and its typed input across a revision-triggered refetch", async () => {
+    const user = userEvent.setup();
+    let renderCount = 0;
+    const renderPluginPanel = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request?: PluginPanelRenderRequest,
+      ) => {
+        renderCount += 1;
+        return {
+          title: "Collaboration",
+          nodes: [
+            {
+              kind: "text",
+              text: `Panel body ${renderCount}`,
+              children: [],
+            },
+            {
+              kind: "button",
+              action_id: "open-role",
+              label: "Add role",
+              children: [],
+            },
+          ],
+          updated_at: renderCount,
+        };
+      },
+    );
+    const invokePluginPanelAction = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request: PluginPanelActionRequest,
+      ): Promise<PluginPanelActionResponse> => ({
+        ok: true,
+        message: null,
+        nodes: null,
+        close_dialog: false,
+        dialog: {
+          id: "role-dialog",
+          title: "New role",
+          nodes: [
+            {
+              kind: "input",
+              id: "role_name",
+              label: "Role name",
+              value: "",
+              children: [],
+            },
+          ],
+        },
+      }),
+    );
+    const client = { renderPluginPanel, invokePluginPanelAction };
+    const view = render(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.collaboration"
+        panelId="collab-overview"
+        revision={1}
+      />,
+    );
+    expect(await screen.findByText("Panel body 1")).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+
+    await user.click(await screen.findByRole("button", { name: "Add role" }));
+    const dialog = await screen.findByRole("dialog", { name: "New role" });
+    await user.type(within(dialog).getByLabelText("Role name"), "Reviewer");
+    expect(within(dialog).getByLabelText("Role name")).toHaveValue("Reviewer");
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+
+    // Rerendering with the same revision neither refetches nor resets the dialog.
+    view.rerender(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.collaboration"
+        panelId="collab-overview"
+        revision={1}
+      />,
+    );
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole("dialog", { name: "New role" }),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Role name")).toHaveValue("Reviewer");
+
+    // A revision bump refetches exactly once and keeps the dialog input intact.
+    view.rerender(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.collaboration"
+        panelId="collab-overview"
+        revision={2}
+      />,
+    );
+    await waitFor(() => expect(renderPluginPanel).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Panel body 2")).toBeInTheDocument();
+    const stillOpenDialog = screen.getByRole("dialog", {
+      name: "New role",
+    });
+    expect(within(stillOpenDialog).getByLabelText("Role name")).toHaveValue(
+      "Reviewer",
+    );
+    expect(renderPluginPanel).toHaveBeenCalledTimes(2);
+
+    // Rerendering again with the same bumped revision does not loop.
+    view.rerender(
+      <PluginPanelView
+        client={client}
+        pluginKey="braid.collaboration"
+        panelId="collab-overview"
+        revision={2}
+      />,
+    );
+    expect(renderPluginPanel).toHaveBeenCalledTimes(2);
   });
 });
 

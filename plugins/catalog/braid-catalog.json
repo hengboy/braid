@@ -15,8 +15,8 @@
       },
       "releases": [
         {
-          "version": "1.0.0",
-          "contentHash": "1230cf7940fe5e527c899e42ac46c1b0c410cb2350992eaf34134135c74e6771",
+          "version": "1.1.0",
+          "contentHash": "707a75fa08a7a68c55b1be71720277d5668daa6518b12e3f34df3376e06497ec",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
           "changelog": "Add Collaboration settings panel, provider catalog access and declarative roles command.",
@@ -49,11 +49,11 @@
       },
       "releases": [
         {
-          "version": "1.0.0",
-          "contentHash": "8db9e4426d9c4fd3ac5e55a9e1e17fb17c25bd7d07f6e59d1543ce0eda50d3f2",
+          "version": "1.1.0",
+          "contentHash": "8f743a2d2d67ccfc67cdcf19b58b39d16e81afdc8274a268fc3b583984523b06",
           "execution": "declarative",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial declarative quick prompt commands and settings.",
+          "changelog": "Add declarative settings section and prompt preset commands.",
           "capabilities": ["settings:own"]
         }
       ]
@@ -70,11 +70,11 @@
       },
       "releases": [
         {
-          "version": "1.0.0",
-          "contentHash": "0e22a96a6115e3801658547054e3a214200f1ece83fe7e9a35e68d34aac8951e",
+          "version": "1.1.0",
+          "contentHash": "8a1f706a92fc46204d19f9d281d532cdf9db698cb3ed74214bee9a248d8c90a9",
           "execution": "sandboxed-ui",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial sandboxed component-tree notes panel.",
+          "changelog": "Add sandboxed notes panel and declarative settings section.",
           "capabilities": ["settings:own", "storage:own"]
         }
       ]

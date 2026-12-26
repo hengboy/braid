@@ -2571,6 +2571,8 @@ function AppContent({
     workspace,
     knownProjects,
     collabPluginActive,
+    plugins:
+      supportsPlugins && pluginsState.loaded ? pluginsState.items : undefined,
     drawerSizeForRegion,
     drawerPanelRef,
   });
@@ -5584,6 +5586,7 @@ function AppContent({
         collabPolicy={collabPluginActive ? collabPolicy : null}
         collabPluginActive={collabPluginActive}
         pluginPanelClient={pluginPanelClient}
+        pluginRevision={pluginsState.revision}
         onPluginNavigation={handlePluginNavigation}
         onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
         onOpenCollabDiff={
@@ -6056,6 +6059,7 @@ function AppContent({
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}
             pluginPanelClient={pluginPanelClient}
+            pluginRevision={pluginsState.revision}
             onPluginNavigation={handlePluginNavigation}
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}

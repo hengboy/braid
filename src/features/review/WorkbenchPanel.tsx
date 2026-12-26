@@ -161,6 +161,8 @@ export type WorkbenchPanelProps = {
   collabPluginActive?: boolean;
   /** Client used to render generic plugin-contributed panels. */
   pluginPanelClient?: PluginPanelClient | null;
+  /** Host plugin revision; a change refreshes open plugin panels in place. */
+  pluginRevision?: number;
   /** Dispatches a controlled navigation intent returned by a plugin panel. */
   onPluginNavigation?: (
     pluginKey: string,
@@ -385,6 +387,7 @@ export function WorkbenchPanel({
   collabPolicy = null,
   collabPluginActive = true,
   pluginPanelClient = null,
+  pluginRevision,
   onPluginNavigation,
   onLoadCollabHistory,
   onOpenCollabDiff,
@@ -1170,6 +1173,7 @@ export function WorkbenchPanel({
               title={activeTab.title}
               threadId={threadId ?? null}
               projectId={projectId ?? null}
+              revision={pluginRevision}
               onNavigation={
                 onPluginNavigation
                   ? (navigation) =>

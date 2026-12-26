@@ -45,7 +45,7 @@ fn official_packages_validate_and_catalog_hashes_match() {
             report.qualified_key.as_deref(),
             Some(format!("braid.{name}").as_str())
         );
-        assert_eq!(report.version.as_deref(), Some("1.0.0"));
+        assert_eq!(report.version.as_deref(), Some("1.1.0"));
         assert_eq!(report.execution, Some(execution));
         let hash = hash_plugin_tree(&dir).unwrap();
         assert_eq!(report.content_hash.as_deref(), Some(hash.as_str()));
@@ -57,7 +57,7 @@ fn official_packages_validate_and_catalog_hashes_match() {
             .unwrap_or_else(|| panic!("catalog entry for {name}"));
         assert!(entry.official);
         assert_eq!(entry.releases.len(), 1);
-        assert_eq!(entry.releases[0].version, "1.0.0");
+        assert_eq!(entry.releases[0].version, "1.1.0");
         assert_eq!(
             entry.releases[0].content_hash.as_deref(),
             Some(hash.as_str()),

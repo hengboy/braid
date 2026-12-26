@@ -3,7 +3,7 @@
   "id": "quick-prompts",
   "publisher": "braid",
   "name": "Quick Prompts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Declarative prompt presets, palette commands and tone settings for faster composer workflows.",
   "execution": "declarative",
   "engines": {

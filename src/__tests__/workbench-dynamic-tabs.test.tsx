@@ -2,6 +2,10 @@ import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   AttachmentInfo,
   BrowserSession,
+  PluginPanelActionRequest,
+  PluginPanelActionResponse,
+  PluginPanelRenderRequest,
+  PluginSummary,
   ToolCallProgress,
 } from "@braid/protocol-ts";
 import {
@@ -2595,5 +2599,212 @@ describe("workbench tab localization", () => {
     fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
     expect(screen.getByRole("tab", { name: "输出" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Custom log" })).toBeInTheDocument();
+  });
+});
+
+function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
+  return {
+    qualified_key: "braid.workspace-notes",
+    id: "workspace-notes",
+    publisher: "braid",
+    name: "Workspace Notes",
+    description: "Per-workspace notes panel.",
+    version: "1.0.0",
+    latest_version: null,
+    latest_content_hash: null,
+    previous_version: null,
+    execution: "sandboxed-ui",
+    status: "active",
+    installed: true,
+    enabled: true,
+    official: true,
+    categories: ["notes"],
+    content_hash: "hash-notes",
+    access_growth: false,
+    capabilities: ["workspace:read"],
+    contributes: {
+      panels: [
+        {
+          id: "notes",
+          title: "Workspace Notes",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
+      ],
+      settings: [],
+      settings_sections: [],
+      composer_mentions: [],
+      commands: [],
+      mcp_servers: [],
+      roles: [],
+    },
+    source: { kind: "catalog", location: "braid.workspace-notes" },
+    ...overrides,
+  };
+}
+
+describe("workbench plugin panel revision forwarding", () => {
+  it("refetches an open plugin panel when pluginRevision changes", async () => {
+    const client = { http: {} } as ReviewClient;
+    const tab: WorkbenchTab = {
+      id: "plugin_panel:braid.workspace-notes:notes",
+      kind: "plugin_panel",
+      pluginKey: "braid.workspace-notes",
+      panelId: "notes",
+      title: "Workspace Notes",
+    };
+    let renderCount = 0;
+    const renderPluginPanel = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request?: PluginPanelRenderRequest,
+      ) => {
+        renderCount += 1;
+        return {
+          title: "Workspace Notes",
+          nodes: [
+            {
+              kind: "text",
+              text: `Plugin panel body ${renderCount}`,
+              children: [],
+            },
+          ],
+          updated_at: renderCount,
+        };
+      },
+    );
+    const invokePluginPanelAction = vi.fn(
+      async (
+        _key: string,
+        _panelId: string,
+        _request: PluginPanelActionRequest,
+      ): Promise<PluginPanelActionResponse> => ({
+        ok: true,
+        message: null,
+        nodes: null,
+        close_dialog: false,
+      }),
+    );
+    const pluginPanelClient = { renderPluginPanel, invokePluginPanelAction };
+    const renderPanel = (pluginRevision: number) => (
+      <I18nProvider language="en">
+        <WorkbenchPanel
+          open
+          tabs={[tab]}
+          activeTabId={tab.id}
+          client={client}
+          pluginPanelClient={pluginPanelClient}
+          pluginRevision={pluginRevision}
+        />
+      </I18nProvider>
+    );
+
+    const view = render(renderPanel(1));
+    expect(await screen.findByText("Plugin panel body 1")).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledTimes(1);
+    expect(renderPluginPanel).toHaveBeenCalledWith(
+      "braid.workspace-notes",
+      "notes",
+      { thread_id: null, project_id: null, surface: null, scope: null },
+    );
+
+    view.rerender(renderPanel(2));
+    await waitFor(() => expect(renderPluginPanel).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Plugin panel body 2")).toBeInTheDocument();
+    expect(renderPluginPanel).toHaveBeenCalledWith(
+      "braid.workspace-notes",
+      "notes",
+      { thread_id: null, project_id: null, surface: null, scope: null },
+    );
+  });
+});
+
+describe("generic plugin_panel tab hot-plug cleanup", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("closes plugin_panel tabs when the plugin is disabled or removed, keeping unrelated tabs", async () => {
+    const proj = project();
+    const currentThread = thread({
+      thread_id: "thread-1",
+      project_id: proj.project_id,
+      title: "Auth refactor",
+    });
+    const active = pluginSummary();
+    const disabled = pluginSummary({ enabled: false, status: "disabled" });
+    const scope = "thread:local:thread-1";
+    let latest: ReviewDrawer | null = null;
+
+    function Harness({ plugins }: { plugins?: readonly PluginSummary[] }) {
+      const drawer = useReviewDrawer({
+        client: { http: {} },
+        toolPage: null,
+        selectedThread: currentThread,
+        selectedProjectId: proj.project_id,
+        workspace: null,
+        knownProjects: [proj],
+        plugins,
+        drawerSizeForRegion: () => null,
+        drawerPanelRef: { current: null },
+      });
+      latest = drawer;
+      return null;
+    }
+    const hook = () => {
+      if (!latest) {
+        throw new Error("review drawer hook is not ready");
+      }
+      return latest;
+    };
+
+    const view = render(<Harness />);
+    act(() => {
+      hook().openPluginPanel(
+        "braid.workspace-notes",
+        "notes",
+        "Workspace Notes",
+      );
+      hook().openSubagent("sub-1", "Subagent");
+    });
+    const kinds = () => hook().tabs.map((tab) => tab.kind);
+    expect(kinds()).toEqual(["plugin_panel", "subagent"]);
+
+    // Without a loaded plugin list, plugin_panel tabs are preserved.
+    view.rerender(<Harness />);
+    expect(kinds()).toEqual(["plugin_panel", "subagent"]);
+
+    // An active plugin keeps its panel tab open.
+    view.rerender(<Harness plugins={[active]} />);
+    expect(kinds()).toEqual(["plugin_panel", "subagent"]);
+
+    // Disabling the plugin closes only its plugin_panel tab.
+    view.rerender(<Harness plugins={[disabled]} />);
+    await waitFor(() => expect(kinds()).toEqual(["subagent"]));
+    await waitFor(() => {
+      expect(storedScopes()[scope]?.tabs.map((tab) => tab.kind)).toEqual([
+        "subagent",
+      ]);
+    });
+    expect(hook().activeTab?.kind).toBe("subagent");
+
+    // Re-enabling lets the panel open again; removing the plugin closes it.
+    view.rerender(<Harness plugins={[active]} />);
+    act(() => {
+      hook().openPluginPanel(
+        "braid.workspace-notes",
+        "notes",
+        "Workspace Notes",
+      );
+    });
+    expect(kinds()).toEqual(["subagent", "plugin_panel"]);
+    view.rerender(<Harness plugins={[]} />);
+    await waitFor(() => expect(kinds()).toEqual(["subagent"]));
+    await waitFor(() => {
+      expect(storedScopes()[scope]?.tabs.map((tab) => tab.kind)).toEqual([
+        "subagent",
+      ]);
+    });
   });
 });

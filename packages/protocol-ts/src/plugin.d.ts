@@ -193,7 +193,7 @@ export type PluginStatus = "available" | "installed" | "active" | "disabled" | "
 /**
  * One installed or catalog-available plugin projected for the marketplace UI.
  */
-export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, };
+export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, latest_content_hash?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, };
 
 /**
  * Native confirmation dialog a button may require before firing its action.
