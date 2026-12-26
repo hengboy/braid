@@ -6,6 +6,7 @@
 //! `braid-protocol`.
 
 pub mod audit;
+pub mod bridge;
 pub mod error;
 pub mod hash;
 pub mod manifest;
@@ -16,6 +17,7 @@ pub mod store;
 pub mod validate;
 
 pub use audit::{PluginAuditLog, make_audit_entry, now_millis};
+pub use bridge::{HostBridge, HostBridgeError, HostNotificationSink};
 pub use error::{PluginError, PluginResult};
 pub use hash::{compute_consent_fingerprint, hash_plugin_tree};
 pub use manifest::{
@@ -28,7 +30,7 @@ pub use sanitize::{
     sanitize_panel_action_response, sanitize_ui_dialog, sanitize_ui_navigation, sanitize_ui_tree,
 };
 pub use service::{ChangeListener, PluginService, PluginServiceConfig, default_catalog_path};
-pub use sidecar::{SidecarClient, SidecarHealth};
+pub use sidecar::{RpcError, SidecarClient, SidecarHealth, SidecarHostHandler, SidecarTermination};
 pub use store::{
     InstallProvenance, LockedPlugin, PluginLockfile, lockfile_path, plugins_data_root, plugins_root,
 };

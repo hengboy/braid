@@ -18,7 +18,7 @@ export type PluginAuditResponse = { entries: Array<PluginAuditEntry>, };
 /**
  * One host capability a plugin may request consent for.
  */
-export type PluginCapability = "thread:read" | "thread:wakeup" | "agent:spawn" | "role:orchestrate" | "worktree:manage" | "approval:request" | "workspace:read" | "storage:own" | "settings:own" | "mcp:register" | "notifications:show" | "unknown";
+export type PluginCapability = "thread:read" | "thread:wakeup" | "agent:spawn" | "role:orchestrate" | "worktree:manage" | "approval:request" | "workspace:read" | "storage:own" | "settings:own" | "mcp:register" | "notifications:show" | "providers:read" | "unknown";
 
 /**
  * A signed marketplace catalog document listing plugin releases.

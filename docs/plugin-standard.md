@@ -126,8 +126,9 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
    - Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar` (or host-mediated `declarative` where explicitly allowed).
 5. **Filesystem Safety**: No symlinks, no `..` traversal, no absolute paths, maximum 2,000 files and 50 MiB total uncompressed size per package.
 6. **Closed Capability Enum**: Only host-declared capabilities are accepted:
-   - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`.
+   - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, `providers:read`.
 7. **Command Contributions**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the same 24-token controlled whitelist as settings sections, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]`, and an optional declarative `action` whose `sectionId`/`panelId` reference a settings section or panel declared by the same plugin. Unknown icons, unknown surfaces, and foreign references are rejected (see 2.3).
+8. **Consent Fingerprint & Access Growth**: `consent_fingerprint` hashes the sorted declared capabilities, `execution` profile, `main` presence, and `contentHash` (5.2). An upgrade or reinstall that adds any capability — including `providers:read` or any other capability that gates new `host.*` bridge access in 6.2 — or escalates `execution` is flagged as `access_growth` and rejected with HTTP `409` (`access_growth`) until the operator explicitly approves (`approve_access_growth: true`). Adding `settingsSections`, form fields/enhancements, or other non-capability manifest changes does not trigger `access_growth`.
 
 ### 2.3 Commands Manifest (`contributes.commands`)
 
@@ -387,7 +388,7 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 ├── audit.log                        # Append-only structured plugin lifecycle & RPC audit trail
 └── <publisher>.<id>/
     ├── settings.json                # Declarative plugin settings values
-    └── storage.json                 # Scoped key-value storage (storage:own)
+    └── kv/<key>.json                # Isolated key-value storage files (storage:own), see 6.2
 ```
 
 ### 5.1 Deterministic Content Hash
@@ -396,7 +397,7 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 
 ### 5.2 Consent Fingerprint & Permission Growth
 
-`consent_fingerprint` hashes the sorted `capabilities`, `execution` profile, `main` entrypoint presence, and `contentHash`. Updates that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and require explicit operator confirmation before activating.
+`consent_fingerprint` hashes the sorted `capabilities`, `execution` profile, `main` entrypoint presence, and `contentHash`. Updates or reinstalls that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and rejected with HTTP `409` (`PluginError::AccessGrowth`) until the operator explicitly confirms with `approve_access_growth: true`. Adding `providers:read` (or any capability that grants new `host.*` bridge access such as `settings:own`, `storage:own`, `workspace:read`, `role:orchestrate`, or `notifications:show`) is an access growth. Adding `settingsSections`, form fields/enhancements (`control`, `min`/`max`, `dependsOn`, `secret`, …), or other non-capability manifest changes is not an access growth and activates without extra confirmation.
 
 ### 5.3 Atomic Hot-Swap & Rollback
 
@@ -412,23 +413,88 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 
 Implemented in L3 crate `crates/braid-plugins` and wired into `crates/braid-server`, `crates/braid-cli`, and `desktop-host`:
 
-- Serialized `reconcile()` updates active contributions, stops removed/disabled/changed sidecars, starts enabled sidecars, refreshes host runtime gates, writes `audit.log`, and broadcasts `ServerEvent::PluginsChanged { revision, reason }` over `EventBus`.
+- Serialized `reconcile()` runs behind one lifecycle lock, updates active contributions, stops removed/disabled/changed sidecars, starts enabled sidecars, refreshes host runtime gates, writes `audit.log`, and broadcasts `ServerEvent::PluginsChanged { revision, reason }` through the change listener. Reasons include lifecycle transitions (`install`, `enable`, `disable`, `update`, `rollback`, `uninstall`, `settings`, `bootstrap`) and sidecar/bridge events (`sidecar_restart`, `sidecar_error`, `settings.updated`, `plugin_invalidate`).
+- Locking is fine-grained: the global service state lock is taken only briefly to snapshot/replace runtime handles; sidecar IO, callbacks and deactivation run outside the lock. Each sidecar owns a stdout reader task, a bounded stdin writer task, a pending-request map, and a termination monitor that drives automatic restart decisions (6.2).
+- `SidecarHostHandler` is the per-runtime callback handler: it enforces the sidecar's granted capability set and dispatches `host.*` calls through the configured `HostBridge` (`PluginServiceConfig::with_host_bridge`). The default `UnavailableHostBridge` fails closed for every host call; the real server/CLI/desktop entry points install `AssemblyHostBridge`, whose provider and runtime slots are late-bound immediately after spawn.
 - Every host HTTP API and RPC surface checks live plugin state (`installed && enabled`) without restarting the host process.
 
-### 6.2 Language-Agnostic Sidecar Protocol (NDJSON over `stdio`)
+### 6.2 Language-Agnostic Sidecar Protocol (Full-Duplex Multiplexed NDJSON over `stdio`)
 
-Sidecar executables receive an allowlisted environment (`BRAID_PLUGIN_KEY`, `BRAID_PLUGIN_DATA_DIR`, `BRAID_PLUGIN_ROOT`, `PATH`) and exchange single-line JSON-RPC envelopes over `stdin`/`stdout`:
+Sidecar executables receive an allowlisted environment (`BRAID_PLUGIN_KEY`, `BRAID_PLUGIN_DATA_DIR`, `BRAID_PLUGIN_ROOT`, `PATH`) and exchange single-line JSON-RPC 2.0 envelopes over `stdin`/`stdout`. The transport is full-duplex and multiplexed: host requests, sidecar callbacks, and notifications flow in both directions at once, while legacy one-way sidecars that only answer host requests remain compatible.
 
+**Transport and multiplexing**
+
+- One background task reads bounded NDJSON frames from stdout, one task drains a bounded stdin writer queue (64 frames), and one task observes process exit. A pending map matches requests to responses by canonical JSON id.
+- Host -> sidecar request ids use the `"h-<u64>"` namespace; sidecar -> host callback request ids use `"s-<u64>"`. Legacy numeric or arbitrary string ids are accepted and echoed exactly in the corresponding response, so older peers interoperate and out-of-order responses are matched correctly.
+- A sidecar may issue its own JSON-RPC requests (host callbacks) and notifications while host requests are in flight. Unknown methods return JSON-RPC error `-32601` `method_not_found`.
 - Host -> Sidecar requests:
   - `activate` `{ plugin_key, version, settings, data_dir }` -> `{ ok: true, capabilities_ack: [...] }`
   - `panel.render` `{ panel_id, context }` -> `{ title, nodes: PluginUiTreeNode[] }`
   - `panel.action` `{ panel_id, action_id, payload, context }` -> `{ ok, message?, nodes?, dialog?, close_dialog?, toast?, navigation? }`
   - `command.invoke` `{ command_id, payload, project_id?, thread_id?, scope? }` -> `{ ok, result?, message?, dialog?, close_dialog?, toast?, navigation? }`
   - `deactivate` `{}` -> `{ ok: true }` (2s graceful shutdown timeout before process-group termination)
+- Host -> Sidecar notifications: `settings.updated` `{ values }`, sent incrementally when `host.settings.set` succeeds from the current sidecar.
+- Sidecar -> Host requests are the `host.*` methods in the table below; sidecar -> host notifications are accepted and ignored unless a future standard defines them.
 
 The `context` on `panel.render` and `panel.action` can include `surface` (for example `"settings_section"` when rendered inside a settings section) and `scope` (`"global"`, `"project"`, or `"thread"`) alongside `thread_id` and `project_id`. Settings sections in `panel` or `hybrid` mode pass the currently selected scope in this context.
 
-`panel.action` payload carries `{ field_id, value, form_values }` when triggered by an `on_change_action_id` linkage (3.5). Both `panel.action` and `command.invoke` responses may include the native response extensions in 3.6 (`dialog`, `close_dialog`, `toast`, `navigation`), and all returned trees, dialog nodes, and navigation intents are subject to the server-side sanitization limits in 3.7. The sidecar protocol remains host-driven request/response; plugin-initiated calls into host capabilities are not part of this standard.
+`panel.action` payload carries `{ field_id, value, form_values }` when triggered by an `on_change_action_id` linkage (3.5). Both `panel.action` and `command.invoke` responses may include the native response extensions in 3.6 (`dialog`, `close_dialog`, `toast`, `navigation`), and all returned trees, dialog nodes, and navigation intents are subject to the server-side sanitization limits in 3.7.
+
+**Limits, timeouts and locking**
+
+- The maximum size of one NDJSON frame is **1 MiB (`1048576` bytes)** in either direction (`MAX_FRAME_BYTES`). The reader accumulates with bounded buffering (`read_frame`) and never buffers past the cap. An oversized inbound frame immediately terminates the process/connection, marks the runtime `error` with a message containing `frame exceeds the limit`, writes audit `sidecar_error`, emits `PluginsChanged` reason `sidecar_error`, and is **not** auto-restarted. An oversized outbound frame is rejected before writing (`response_too_large`).
+- At most **16 concurrent Host -> Sidecar requests** (`MAX_INFLIGHT_HOST_REQUESTS`) and **16 concurrent Sidecar -> Host callbacks** (`MAX_INFLIGHT_CALLBACKS`; excess callbacks receive JSON-RPC error `-32000` `too_many_callbacks`).
+- Default request timeout is **10 s** (`DEFAULT_SIDECAR_TIMEOUT`); `deactivate` gets a 2 s grace window (`DEACTIVATE_GRACE`); each sidecar-to-host callback times out after **5 s** (`CALLBACK_TIMEOUT`, error `callback_timeout`). Pending requests fail with a `sidecar` error when the transport closes.
+- Fine-grained locking: the global service state lock is held only briefly to clone/snapshot runtime handles or mutate the runtime map; all sidecar IO, callback dispatch and deactivation happen outside that lock. A sidecar callback into `host.settings.set` can therefore never deadlock against the host action that is awaiting it.
+
+**Automatic restart and backoff**
+
+- An unexpected exit (or transport read/write failure) of an active sidecar is restartable. The termination monitor owns recovery and restarts it after backoff **500 ms -> 2 s -> 5 s**, allowing at most **3 automatic restarts within a 60 s rolling window**.
+- Each successful restart writes audit `restart` (`ok`) and emits `PluginsChanged` reason `sidecar_restart`.
+- Exceeding the 3-in-60 s limit marks the plugin `status = error` with an error message containing `exited unexpectedly` and `automatic restart limit reached`, keeps `active = false`, writes audit `sidecar_error`, emits `PluginsChanged` reason `sidecar_error`, and stops restarting (no infinite restart storm).
+- Fatal protocol violations (oversized frame, activation/ack failure) are not restartable and go directly to `error` with `sidecar_error`.
+- Manual `enable`/`disable` (and successful `update`/`rollback`/`uninstall`) clears the stored error and restart history for that plugin.
+- If a request fails while the process is already gone, the termination monitor owns recovery; if the process is still running, the service deactivates that runtime and records the error.
+
+**Activation and capability runtime enforcement**
+
+- `activate` returns `capabilities_ack`. Every ack entry must be a known token of the closed capability enum and must be declared in the manifest `capabilities`. An unknown or undeclared ack entry rejects activation: the plugin becomes `error` with `sidecar_error` audit and never runs.
+- `capabilities_ack` is the actual runtime grant (a subset of manifest capabilities, never larger). Every `host.*` method is checked against the granted set at call time. A missing capability returns JSON-RPC error **`-32003`** with message **`capability_denied`** and `data: { method, capability }`, and writes a `host_bridge` audit entry with outcome `denied` (detail names method and capability).
+- Host methods not in the table below return JSON-RPC error `-32601` `method_not_found` and audit outcome `error`.
+
+**Anti-reentrancy (`host.settings.set`)**
+
+Calling `host.settings.set` from the current sidecar validates the declared keys/types/bounds/enums, persists `<data_dir>/plugins-data/<key>/settings.json`, masks secret keys/values in audit, updates the live runtime settings snapshot in place, sends an incremental `settings.updated` JSON-RPC notification to the sidecar, bumps the revision, and emits `PluginsChanged` reason `settings.updated`. It never kills, restarts, or reconciles its own sidecar synchronously, so the call completes without deadlock and the sidecar PID is preserved.
+
+**Host bridge method table**
+
+| Method | Required capability | Params (JSON) | Result (JSON) | Boundary |
+| --- | --- | --- | --- | --- |
+| `host.settings.get` | `settings:own` | `{}` | `{ plugin_key, values }` | Declared settings effective values (defaults + overrides) for the current plugin. |
+| `host.settings.set` | `settings:own` | `{ values: { <key>: <value> } }` | `{ plugin_key, values }` | Declared settings only, server-validated; persists overrides, masks secrets in audit, sends incremental `settings.updated`, no self-restart. |
+| `host.storage.get` | `storage:own` | `{ key }` | `{ key, found, value }` | Isolated KV under `<data_dir>/plugins-data/<key>/kv`; safe key grammar `[A-Za-z0-9._-]{1,128}`, never `.`/`..`, no traversal or symlinks. |
+| `host.storage.set` | `storage:own` | `{ key, value }` | `{ key, stored, bytes }` | Max **1 MiB** serialized value (`MAX_KV_VALUE_BYTES`), max **16 MiB** total per plugin (`MAX_KV_TOTAL_BYTES`); replacing an existing key does not double-count. |
+| `host.storage.delete` | `storage:own` | `{ key }` | `{ key, deleted }` | Missing key returns `deleted: false`. |
+| `host.storage.list` | `storage:own` | `{}` | `{ keys, used_bytes, quota_bytes }` | Sorted keys, current usage and the 16 MiB quota. |
+| `host.notifications.show` | `notifications:show` | `{ title, body }` | `{ delivered, degraded, reason? }` | Rolling limit **10 calls/min**; the 11th within 60 s returns JSON-RPC error `-32000` `rate_limited` and audit outcome `rate_limited`. No host sink -> `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`. |
+| `host.providers.list` | `providers:read` | `{}` | `{ providers: [{ provider_id, display_name, version, health, models: [{ model_id, display_name, reasoning_efforts, default_reasoning_effort }] }] }` | Provider summaries from the host registry. **Never** exposes API keys, tokens or credentials. |
+| `host.workspace.read_info` | `workspace:read` | `{ project_id?, thread_id? }` (at least one string) | `{ project_id, project_name, default_branch, thread_id, thread_title, workspace_id, branch, working_directory }` | Read-only project/thread/workspace context; no credentials. Mismatched project/thread -> `-32602`; missing target -> `-32004` not found. |
+| `host.collab.roles.list` | `role:orchestrate` | `{ project_id?, thread_id? }` | `{ roles: CollabRoleProfile[] }` | Effective builtin/custom roles resolved by the single authoritative host runtime. |
+| `host.collab.roles.upsert` | `role:orchestrate` | `{ input: CollabRoleUpsertInput }` | `{ role: CollabRoleProfile }` | Persists one scoped override through the host runtime. |
+| `host.collab.roles.reset` | `role:orchestrate` | `{ scope_kind, scope_id?, role_id? }` | `{ roles: CollabRoleProfile[] }` | Resets scoped override(s) back to builtin defaults. |
+| `host.collab.roles.delete` | `role:orchestrate` | `{ scope_kind, scope_id?, role_id }` | `{ role_id, deleted, deleted_count }` | Custom roles only; builtins are rejected. |
+| `host.collab.roles.preview_prompt` | `role:orchestrate` | `{ project_id?, thread_id?, role_id, system_prompt_override?, permission_policy_override? }` | `{ role_id, prompt_source, effective_role_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for the role. |
+| `host.collab.policy.get` | `role:orchestrate` | `{ thread_id }` | `{ thread_id, policy }` | Reads `proj_threads.collab_policy_json`, defaulting when unset. |
+| `host.collab.policy.update` | `role:orchestrate` | `{ thread_id, max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ thread_id, policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting through the runtime command path. |
+| `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; emits `PluginsChanged` reason `plugin_invalidate`; no restart. |
+
+**Audit trail**
+
+Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `host_bridge`, and outcome `ok`, `denied`, `error`, `degraded`, or `rate_limited`. Details record only safe metadata — method, storage key, byte counts, found/stored flags, delivery state and failure diagnostics. Secret setting keys/values and stored KV values are never written to audit details; settings writes use the masked form (`updated settings keys: <public>; updated N secret setting(s)`). Lifecycle and supervision events use their own actions (`activate`, `restart`, `sidecar_error`, `settings_update`, `panel_action`, …).
+
+**Naming rule**
+
+JSON-RPC methods, envelope fields, capability tokens, manifest keys, audit actions/outcomes and HTTP routes use clean semantic names without numeric version suffixes (`v1`/`v2`). Compatibility is governed exclusively by SemVer plugin `version`, `engines.braid`, additive wire fields, and exact JSON-RPC id echo — never version-suffixed names.
 
 ### 6.3 Host HTTP Surface (`/api/plugins/*`)
 

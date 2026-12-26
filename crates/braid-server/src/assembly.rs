@@ -9,7 +9,9 @@
 //! startup output and shutdown trigger.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -34,10 +36,20 @@ use braid_git::{
     GitForgeReadService, GitPullRequestService, GitWorkspace, GitWorkspaceConfig, WorkspaceWatcher,
     WorkspaceWatcherConfig, checkout_progress,
 };
-use braid_plugins::{PluginService, PluginServiceConfig};
+use braid_plugins::{
+    HostBridge, HostBridgeError, HostNotificationSink, PluginService, PluginServiceConfig,
+};
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
+use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderHealthStatus;
+use braid_protocol::rpc::{
+    CollabPolicyUpdateParams, CollabRoleDeleteParams, CollabRoleListParams,
+    CollabRolePreviewPromptParams, CollabRoleResetParams, CollabRoleUpsertParams, Command,
+    CommandEnvelope, CommandStatus,
+};
 use braid_pty::{PtyManager, PtyManagerConfig};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use crate::mcp::BrowserGateway;
 use crate::state::ServerState;
@@ -158,6 +170,476 @@ fn plugin_service_config(
     )
 }
 
+/// Late-bound provider registry slot shared with the host bridge.
+///
+/// The entry point constructs the plugin service before the runtime spawns, while the bridge
+/// answers plugin sidecar calls once the host is serving. The slot is filled immediately after
+/// startup and before the listener or a sidecar can reach `host.*`.
+pub type ProviderRegistrySlot = Arc<std::sync::OnceLock<Arc<dyn ProviderRegistry>>>;
+
+/// Late-bound runtime handle slot shared with the host bridge.
+pub type RuntimeHandleSlot = Arc<std::sync::OnceLock<RuntimeHandle>>;
+
+/// Result future of one [`HostBridge`] call, matching its `async_trait` desugaring.
+type BridgeFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, HostBridgeError>> + Send + 'a>>;
+
+/// Controlled host bridge exposed to plugin sidecars.
+///
+/// The bridge is the only host surface a plugin reaches: provider summaries without credentials
+/// or health detail, workspace context without secrets, collaboration commands routed through the
+/// single authoritative runtime and best-effort host notifications.
+pub struct AssemblyHostBridge {
+    storage: Storage,
+    providers: ProviderRegistrySlot,
+    runtime: RuntimeHandleSlot,
+    notifications: Option<Arc<dyn HostNotificationSink>>,
+}
+
+impl AssemblyHostBridge {
+    /// Create the bridge around its late-bound provider and runtime slots.
+    pub fn new(
+        storage: Storage,
+        providers: ProviderRegistrySlot,
+        runtime: RuntimeHandleSlot,
+        notifications: Option<Arc<dyn HostNotificationSink>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            providers,
+            runtime,
+            notifications,
+        })
+    }
+
+    /// Provider registry, failing closed until the entry point has installed it.
+    fn provider_registry(&self) -> Result<Arc<dyn ProviderRegistry>, HostBridgeError> {
+        self.providers
+            .get()
+            .cloned()
+            .ok_or_else(|| HostBridgeError::host_error("host provider registry is not ready"))
+    }
+
+    /// Runtime handle, failing closed until the entry point has spawned the runtime.
+    fn runtime_handle(&self) -> Result<RuntimeHandle, HostBridgeError> {
+        self.runtime
+            .get()
+            .cloned()
+            .ok_or_else(|| HostBridgeError::host_error("host runtime is not ready"))
+    }
+
+    /// Submit one command to the single authoritative runtime and unwrap an accepted response.
+    async fn submit_command(&self, command: Command) -> Result<Value, HostBridgeError> {
+        let runtime = self.runtime_handle()?;
+        let envelope = CommandEnvelope {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            command,
+        };
+        let response = runtime.submit(envelope).await.map_err(map_core_error)?;
+        if response.status == CommandStatus::Accepted {
+            return Ok(response.data);
+        }
+        Err(match response.error {
+            Some(body) if body.code == ErrorCode::NotFound => {
+                HostBridgeError::not_found(body.message)
+            }
+            Some(body) => HostBridgeError::host_error(body.message),
+            None => HostBridgeError::host_error("the runtime rejected the command"),
+        })
+    }
+
+    async fn providers_list_value(&self) -> Result<Value, HostBridgeError> {
+        let registry = self.provider_registry()?;
+        let providers = registry
+            .summaries()
+            .into_iter()
+            .map(|summary| {
+                let models = summary
+                    .models
+                    .iter()
+                    .map(|model| {
+                        json!({
+                            "model_id": model.model_id,
+                            "display_name": model.display_name,
+                            "reasoning_efforts": model.reasoning_efforts,
+                            "default_reasoning_effort": model.default_reasoning_effort,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({
+                    "provider_id": summary.provider_id,
+                    "display_name": summary.display_name,
+                    "version": summary.version,
+                    "health": summary.health.status.as_str(),
+                    "models": models,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({ "providers": providers }))
+    }
+
+    async fn workspace_read_info_value(
+        &self,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Result<Value, HostBridgeError> {
+        if project_id.is_none() && thread_id.is_none() {
+            return Err(HostBridgeError::invalid_params(
+                "project_id or thread_id is required",
+            ));
+        }
+        let mut project_id_out = None;
+        let mut project_name = None;
+        let mut default_branch = None;
+        let mut thread_id_out = None;
+        let mut thread_title = None;
+        let mut workspace_id_out = None;
+        let mut branch = None;
+        let mut working_directory = None;
+
+        if let Some(thread_id) = thread_id {
+            let thread = self
+                .storage
+                .get_thread(thread_id)
+                .await
+                .map_err(map_core_error)?
+                .ok_or_else(|| {
+                    HostBridgeError::not_found(format!("thread `{thread_id}` not found"))
+                })?;
+            if let Some(requested_project_id) = project_id
+                && requested_project_id != thread.project_id.as_str()
+            {
+                return Err(HostBridgeError::invalid_params(format!(
+                    "thread `{thread_id}` does not belong to project `{requested_project_id}`"
+                )));
+            }
+            if let Some(project) = self
+                .storage
+                .get_project(&thread.project_id)
+                .await
+                .map_err(map_core_error)?
+            {
+                project_name = Some(project.name);
+                default_branch = Some(project.default_branch);
+            }
+            if let Some(workspace) = self
+                .storage
+                .get_workspace(&thread.workspace_id)
+                .await
+                .map_err(map_core_error)?
+            {
+                branch = Some(workspace.branch_name);
+                working_directory = Some(workspace.worktree_path);
+            }
+            project_id_out = Some(thread.project_id);
+            thread_id_out = Some(thread.thread_id);
+            thread_title = Some(thread.title);
+            workspace_id_out = Some(thread.workspace_id);
+        } else if let Some(project_id) = project_id {
+            let project = self
+                .storage
+                .get_project(project_id)
+                .await
+                .map_err(map_core_error)?
+                .ok_or_else(|| {
+                    HostBridgeError::not_found(format!("project `{project_id}` not found"))
+                })?;
+            project_id_out = Some(project.project_id);
+            project_name = Some(project.name);
+            default_branch = Some(project.default_branch);
+        }
+
+        Ok(json!({
+            "project_id": project_id_out,
+            "project_name": project_name,
+            "default_branch": default_branch,
+            "thread_id": thread_id_out,
+            "thread_title": thread_title,
+            "workspace_id": workspace_id_out,
+            "branch": branch,
+            "working_directory": working_directory,
+        }))
+    }
+
+    async fn collab_roles_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<CollabRoleListParams>(params)?;
+        self.submit_command(Command::CollabRoleList(params)).await
+    }
+
+    async fn collab_roles_upsert_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<CollabRoleUpsertParams>(params)?;
+        self.submit_command(Command::CollabRoleUpsert(params)).await
+    }
+
+    async fn collab_roles_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<CollabRoleResetParams>(params)?;
+        self.submit_command(Command::CollabRoleReset(params)).await
+    }
+
+    async fn collab_roles_delete_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<CollabRoleDeleteParams>(params)?;
+        self.submit_command(Command::CollabRoleDelete(params)).await
+    }
+
+    async fn collab_roles_preview_prompt_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<CollabRolePreviewPromptParams>(params)?;
+        self.submit_command(Command::CollabRolePreviewPrompt(params))
+            .await
+    }
+
+    async fn collab_policy_get_value(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
+        if thread_id.trim().is_empty() {
+            return Err(HostBridgeError::invalid_params("thread_id is required"));
+        }
+        let policy = self
+            .storage
+            .get_thread_collab_policy(thread_id)
+            .await
+            .map_err(map_core_error)?;
+        let policy = serde_json::to_value(&policy)
+            .map_err(|error| HostBridgeError::host_error(format!("serialize policy: {error}")))?;
+        Ok(json!({ "thread_id": thread_id, "policy": policy }))
+    }
+
+    async fn collab_policy_update_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let mut params = deserialize_params::<CollabPolicyUpdateParams>(params)?;
+        if let Some(max_concurrency) = params.max_concurrency {
+            params.max_concurrency = Some(max_concurrency.clamp(1, 16));
+        }
+        if let Some(review_rounds_limit) = params.review_rounds_limit {
+            params.review_rounds_limit = Some(review_rounds_limit.clamp(1, 10));
+        }
+        self.submit_command(Command::CollabPolicyUpdate(params))
+            .await
+    }
+
+    async fn notifications_show_value(
+        &self,
+        plugin_key: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Value, HostBridgeError> {
+        match &self.notifications {
+            None => Ok(json!({
+                "delivered": false,
+                "degraded": true,
+                "reason": "no_notification_bridge",
+            })),
+            Some(sink) => match sink.notify(plugin_key, title, body).await {
+                Ok(()) => Ok(json!({ "delivered": true, "degraded": false })),
+                Err(error) => Ok(json!({
+                    "delivered": false,
+                    "degraded": true,
+                    "reason": error,
+                })),
+            },
+        }
+    }
+}
+
+impl HostBridge for AssemblyHostBridge {
+    fn providers_list<'life0, 'async_trait>(&'life0 self) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.providers_list_value().await })
+    }
+
+    fn workspace_read_info<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        project_id: Option<&'life1 str>,
+        thread_id: Option<&'life2 str>,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.workspace_read_info_value(project_id, thread_id).await })
+    }
+
+    fn collab_roles_list<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_roles_list_value(params).await })
+    }
+
+    fn collab_roles_upsert<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_roles_upsert_value(params).await })
+    }
+
+    fn collab_roles_reset<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_roles_reset_value(params).await })
+    }
+
+    fn collab_roles_delete<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_roles_delete_value(params).await })
+    }
+
+    fn collab_roles_preview_prompt<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_roles_preview_prompt_value(params).await })
+    }
+
+    fn collab_policy_get<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        thread_id: &'life1 str,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_policy_get_value(thread_id).await })
+    }
+
+    fn collab_policy_update<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.collab_policy_update_value(params).await })
+    }
+
+    fn notifications_show<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        plugin_key: &'life1 str,
+        title: &'life2 str,
+        body: &'life3 str,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.notifications_show_value(plugin_key, title, body).await })
+    }
+}
+
+/// Map a core storage/runtime failure onto the bridge error taxonomy.
+fn map_core_error(error: CoreError) -> HostBridgeError {
+    match error {
+        CoreError::NotFound => HostBridgeError::not_found("not found"),
+        other => HostBridgeError::host_error(other.to_string()),
+    }
+}
+
+/// Deserialize one plugin-supplied parameter document into a protocol RPC parameter type.
+fn deserialize_params<T: DeserializeOwned>(params: Value) -> Result<T, HostBridgeError> {
+    serde_json::from_value(params)
+        .map_err(|error| HostBridgeError::invalid_params(format!("invalid parameters: {error}")))
+}
+
+/// The bridge and its unfilled late-bound slots, handed to an entry point that spawns the runtime
+/// after the plugin service exists.
+pub struct PluginHostBridgeSlots {
+    /// Controlled host bridge passed into the plugin service configuration.
+    pub bridge: Arc<AssemblyHostBridge>,
+    /// Provider registry slot the entry point fills once providers are built.
+    pub providers: ProviderRegistrySlot,
+    /// Runtime handle slot the entry point fills once the runtime has spawned.
+    pub runtime: RuntimeHandleSlot,
+}
+
+/// Create the controlled host bridge with empty provider and runtime slots.
+pub fn plugin_host_bridge(
+    storage: Storage,
+    notifications: Option<Arc<dyn HostNotificationSink>>,
+) -> PluginHostBridgeSlots {
+    let providers: ProviderRegistrySlot = Arc::new(OnceLock::new());
+    let runtime: RuntimeHandleSlot = Arc::new(OnceLock::new());
+    let bridge = AssemblyHostBridge::new(
+        storage,
+        Arc::clone(&providers),
+        Arc::clone(&runtime),
+        notifications,
+    );
+    PluginHostBridgeSlots {
+        bridge,
+        providers,
+        runtime,
+    }
+}
+
+/// Build the host's single authoritative plugin service backed by a controlled host bridge.
+pub async fn build_plugin_service_with_bridge(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+    bridge: Arc<dyn HostBridge>,
+) -> braid_plugins::PluginResult<Arc<PluginService>> {
+    let config =
+        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    PluginService::new(config).await
+}
+
+/// Synchronously build the plugin service backed by a controlled host bridge.
+pub fn build_plugin_service_sync_with_bridge(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+    bridge: Arc<dyn HostBridge>,
+) -> Arc<PluginService> {
+    let config =
+        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    build_plugin_service_sync_config(config, data_dir)
+}
+
+/// Build the default plugin service for a server state assembled with concrete collaborators.
+pub fn build_plugin_service_for_state(
+    data_dir: &Path,
+    workspace_plugins_dir_opt: Option<PathBuf>,
+    storage: Storage,
+    providers: Arc<dyn ProviderRegistry>,
+    runtime: RuntimeHandle,
+    notifications: Option<Arc<dyn HostNotificationSink>>,
+) -> Arc<PluginService> {
+    let slots = plugin_host_bridge(storage, notifications);
+    let _ = slots.providers.set(providers);
+    let _ = slots.runtime.set(runtime);
+    let bridge: Arc<dyn HostBridge> = slots.bridge.clone();
+    build_plugin_service_sync_with_bridge(data_dir, workspace_plugins_dir_opt, bridge)
+}
+
 /// Build the host's single authoritative plugin service.
 pub async fn build_plugin_service(
     data_dir: &Path,
@@ -186,6 +668,14 @@ pub fn build_plugin_service_sync(
     workspace_plugins_dir_opt: Option<PathBuf>,
 ) -> Arc<PluginService> {
     let config = plugin_service_config(data_dir, workspace_plugins_dir_opt);
+    build_plugin_service_sync_config(config, data_dir)
+}
+
+/// Synchronously build one plugin service configuration on the dedicated plugin runtime.
+fn build_plugin_service_sync_config(
+    config: PluginServiceConfig,
+    data_dir: &Path,
+) -> Arc<PluginService> {
     let runtime = plugin_runtime();
     let outcome = std::thread::scope(|scope| {
         scope

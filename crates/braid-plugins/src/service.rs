@@ -1,37 +1,45 @@
 //! Serialized hot-pluggable plugin service: lifecycle, storage, sidecars, panels and settings.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use braid_protocol::plugin::{
-    PluginActionResponse, PluginAuditEntry, PluginAuditResponse, PluginCatalog, PluginCatalogEntry,
-    PluginCatalogRelease, PluginCommandInvokeRequest, PluginCommandInvokeResponse,
-    PluginContributions, PluginExecutionProfile, PluginInstallRequest, PluginInstallSource,
-    PluginInstallSourceKind, PluginListResponse, PluginManifest, PluginPanelActionRequest,
-    PluginPanelActionResponse, PluginPanelRenderRequest, PluginPanelRenderResponse,
-    PluginSettingsResponse, PluginStatus, PluginSummary, PluginUiNavigation, PluginUiTreeNode,
-    PluginValidationReport,
+    PluginActionResponse, PluginAuditEntry, PluginAuditResponse, PluginCapability, PluginCatalog,
+    PluginCatalogEntry, PluginCatalogRelease, PluginCommandInvokeRequest,
+    PluginCommandInvokeResponse, PluginContributions, PluginExecutionProfile, PluginInstallRequest,
+    PluginInstallSource, PluginInstallSourceKind, PluginListResponse, PluginManifest,
+    PluginPanelActionRequest, PluginPanelActionResponse, PluginPanelRenderRequest,
+    PluginPanelRenderResponse, PluginSettingsResponse, PluginStatus, PluginSummary,
+    PluginUiNavigation, PluginUiTreeNode, PluginValidationReport,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::audit::{PluginAuditLog, make_audit_entry, now_millis};
+use crate::bridge::{
+    CAPABILITY_DENIED_CODE, CAPABILITY_DENIED_MESSAGE, HostBridge, HostBridgeError,
+    MAX_KV_TOTAL_BYTES, required_capability,
+};
 use crate::error::{PluginError, PluginResult};
 use crate::hash::{compute_consent_fingerprint, hash_plugin_tree};
-use crate::manifest::load_catalog_file;
+use crate::manifest::{load_catalog_file, parse_capability};
 use crate::sanitize::{
     sanitize_command_response, sanitize_panel_action_response, sanitize_ui_navigation,
     sanitize_ui_tree,
 };
-use crate::sidecar::{SidecarClient, SidecarHealth};
+use crate::sidecar::{
+    RpcError, SidecarClient, SidecarHealth, SidecarHostHandler, SidecarTermination,
+};
 use crate::store::{
-    InstallProvenance, LockedPlugin, PluginLockfile, ensure_plugin_data_dir, load_lockfile,
-    read_provenance, read_settings_overrides, remove_plugin_data, remove_plugin_store,
-    retain_versions, save_lockfile, stage_version_tree, version_dir, write_current_pointer,
-    write_provenance, write_settings_overrides,
+    InstallProvenance, LockedPlugin, PluginLockfile, ensure_plugin_data_dir, kv_delete, kv_get,
+    kv_list, kv_set, kv_used_bytes, load_lockfile, read_provenance, read_settings_overrides,
+    remove_plugin_data, remove_plugin_store, retain_versions, save_lockfile, stage_version_tree,
+    version_dir, write_current_pointer, write_provenance, write_settings_overrides,
 };
 use crate::validate::{
     execution_privilege_rank, extract_archive_to, load_validated_manifest, resolve_extracted_root,
@@ -42,12 +50,26 @@ use crate::validate::{
 pub type ChangeListener = Arc<dyn Fn(u64, &str) + Send + Sync>;
 
 /// Configuration for one authoritative [`PluginService`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PluginServiceConfig {
     pub data_dir: PathBuf,
     pub catalog_paths: Vec<PathBuf>,
     pub bootstrap_official: bool,
     pub official_seed_plugins: Vec<String>,
+    pub host_bridge: Option<Arc<dyn HostBridge>>,
+}
+
+impl fmt::Debug for PluginServiceConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginServiceConfig")
+            .field("data_dir", &self.data_dir)
+            .field("catalog_paths", &self.catalog_paths)
+            .field("bootstrap_official", &self.bootstrap_official)
+            .field("official_seed_plugins", &self.official_seed_plugins)
+            .field("host_bridge", &self.host_bridge.is_some())
+            .finish()
+    }
 }
 
 impl PluginServiceConfig {
@@ -62,6 +84,7 @@ impl PluginServiceConfig {
             catalog_paths,
             bootstrap_official: true,
             official_seed_plugins: vec!["braid.collaboration".into()],
+            host_bridge: None,
         }
     }
 
@@ -80,6 +103,12 @@ impl PluginServiceConfig {
     /// Override the catalog entry ids seeded on first run.
     pub fn with_official_seed_plugins(mut self, seeds: Vec<String>) -> Self {
         self.official_seed_plugins = seeds;
+        self
+    }
+
+    /// Install the controlled host bridge exposed to plugin sidecars.
+    pub fn with_host_bridge(mut self, bridge: Arc<dyn HostBridge>) -> Self {
+        self.host_bridge = Some(bridge);
         self
     }
 }
@@ -118,16 +147,24 @@ pub fn default_catalog_path() -> Option<PathBuf> {
     None
 }
 
+/// Default bridge used when the host has not installed one: every call fails closed.
+struct UnavailableHostBridge;
+
+impl HostBridge for UnavailableHostBridge {}
+
 struct ActiveSidecar {
     content_hash: String,
-    settings: Value,
-    client: SidecarClient,
+    settings: RwLock<Value>,
+    client: Arc<SidecarClient>,
+    runtime_id: u64,
 }
 
 struct ServiceState {
     lockfile: PluginLockfile,
-    runtimes: HashMap<String, ActiveSidecar>,
+    runtimes: HashMap<String, Arc<ActiveSidecar>>,
     errors: HashMap<String, String>,
+    restart_history: HashMap<String, VecDeque<Instant>>,
+    notification_history: HashMap<String, VecDeque<Instant>>,
 }
 
 struct PreparedSource {
@@ -137,14 +174,88 @@ struct PreparedSource {
     catalog_entry: Option<PluginCatalogEntry>,
 }
 
+/// Per-runtime sidecar callback handler enforcing granted capabilities and the host bridge.
+struct ServiceHostHandler {
+    service: Weak<PluginService>,
+    plugin_key: String,
+    manifest: PluginManifest,
+    granted: Arc<RwLock<HashSet<PluginCapability>>>,
+}
+
+#[async_trait::async_trait]
+impl SidecarHostHandler for ServiceHostHandler {
+    async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let Some(service) = self.service.upgrade() else {
+            return Err(RpcError {
+                code: -32000,
+                message: "plugin service unavailable".into(),
+                data: None,
+            });
+        };
+        service
+            .handle_bridge_request(
+                &self.plugin_key,
+                &self.manifest,
+                &self.granted,
+                method,
+                params,
+            )
+            .await
+    }
+
+    async fn handle_notification(&self, _method: &str, _params: Value) {}
+}
+
+enum BridgeAfter {
+    SettingsUpdated {
+        revision: u64,
+        client: Option<Arc<SidecarClient>>,
+        values: Value,
+    },
+    Invalidate {
+        revision: u64,
+    },
+}
+
+struct BridgeOutcome {
+    result: Result<Value, RpcError>,
+    outcome: &'static str,
+    detail: String,
+    after: Option<BridgeAfter>,
+}
+
+impl BridgeOutcome {
+    fn ok(value: Value, detail: String) -> Self {
+        Self {
+            result: Ok(value),
+            outcome: "ok",
+            detail,
+            after: None,
+        }
+    }
+
+    fn error(outcome: &'static str, error: RpcError, detail: String) -> Self {
+        Self {
+            result: Err(error),
+            outcome,
+            detail,
+            after: None,
+        }
+    }
+}
+
 /// Single authoritative hot-plug plugin host service.
 pub struct PluginService {
     config: PluginServiceConfig,
     revision: AtomicU64,
     state: Mutex<ServiceState>,
+    lifecycle: Mutex<()>,
     active_keys: RwLock<HashSet<String>>,
     change_listener: RwLock<Option<ChangeListener>>,
     audit: PluginAuditLog,
+    host_bridge: Arc<dyn HostBridge>,
+    self_weak: OnceLock<Weak<PluginService>>,
+    next_runtime_id: AtomicU64,
 }
 
 impl PluginService {
@@ -156,6 +267,10 @@ impl PluginService {
         let (lockfile, existed) = load_lockfile(&data_dir)?;
         let revision = lockfile.revision;
         let audit = PluginAuditLog::new(&data_dir);
+        let host_bridge = config
+            .host_bridge
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnavailableHostBridge));
         let service = Arc::new(Self {
             config,
             revision: AtomicU64::new(revision),
@@ -163,21 +278,26 @@ impl PluginService {
                 lockfile,
                 runtimes: HashMap::new(),
                 errors: HashMap::new(),
+                restart_history: HashMap::new(),
+                notification_history: HashMap::new(),
             }),
+            lifecycle: Mutex::new(()),
             active_keys: RwLock::new(HashSet::new()),
             change_listener: RwLock::new(None),
             audit,
+            host_bridge,
+            self_weak: OnceLock::new(),
+            next_runtime_id: AtomicU64::new(1),
         });
+        let _ = service.self_weak.set(Arc::downgrade(&service));
         service.load_catalogs()?;
         if !existed {
             if service.config.bootstrap_official {
                 service.bootstrap_official_seed().await?;
             }
         } else {
-            let mut state = service.state.lock().await;
-            service
-                .reconcile_locked(&mut state, "startup", "host")
-                .await?;
+            let _lifecycle = service.lifecycle.lock().await;
+            service.reconcile_core("startup", "host").await?;
         }
         Ok(service)
     }
@@ -215,8 +335,7 @@ impl PluginService {
     /// List installed plugins plus catalog-available entries.
     pub async fn list_plugins(&self) -> PluginResult<PluginListResponse> {
         let catalogs = self.load_catalogs()?;
-        let mut state = self.state.lock().await;
-        self.refresh_health_locked(&mut state);
+        let state = self.state.lock().await;
         let plugins = self.build_summaries(&state, &catalogs);
         let revision = self.revision.load(Ordering::SeqCst);
         Ok(PluginListResponse {
@@ -242,7 +361,8 @@ impl PluginService {
 
     /// Hot-enable an installed plugin.
     pub async fn enable(&self, key: &str) -> PluginResult<PluginActionResponse> {
-        let (revision, summary) = {
+        let lifecycle = self.lifecycle.lock().await;
+        let entry = {
             let mut state = self.state.lock().await;
             let entry = state
                 .lockfile
@@ -258,23 +378,25 @@ impl PluginService {
                 target.updated_at = now_millis();
             }
             state.errors.remove(key);
-            let revision = self
-                .reconcile_locked(&mut state, "enable", "operator")
-                .await?;
-            self.audit(make_audit_entry(
-                "operator",
-                key,
-                "enable",
-                "ok",
-                format!("enabled {}@{}", entry.qualified_key, entry.version),
-            ));
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
-                .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+            state.restart_history.remove(key);
+            entry
         };
+        let revision = self.reconcile_core("enable", "operator").await?;
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "enable",
+            "ok",
+            format!("enabled {}@{}", entry.qualified_key, entry.version),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
+            let catalogs = self.load_catalogs().unwrap_or_default();
+            self.build_summaries(&state, &catalogs)
+                .into_iter()
+                .find(|plugin| plugin.qualified_key == key)
+        };
+        drop(lifecycle);
         self.notify_change(revision, "enable");
         Ok(PluginActionResponse {
             revision,
@@ -291,7 +413,8 @@ impl PluginService {
 
     /// Hot-disable an installed plugin without removing its files or data.
     pub async fn disable(&self, key: &str) -> PluginResult<PluginActionResponse> {
-        let (revision, summary) = {
+        let lifecycle = self.lifecycle.lock().await;
+        let entry = {
             let mut state = self.state.lock().await;
             let entry = state
                 .lockfile
@@ -307,23 +430,25 @@ impl PluginService {
                 target.updated_at = now_millis();
             }
             state.errors.remove(key);
-            let revision = self
-                .reconcile_locked(&mut state, "disable", "operator")
-                .await?;
-            self.audit(make_audit_entry(
-                "operator",
-                key,
-                "disable",
-                "ok",
-                format!("disabled {}@{}", entry.qualified_key, entry.version),
-            ));
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
-                .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+            state.restart_history.remove(key);
+            entry
         };
+        let revision = self.reconcile_core("disable", "operator").await?;
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "disable",
+            "ok",
+            format!("disabled {}@{}", entry.qualified_key, entry.version),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
+            let catalogs = self.load_catalogs().unwrap_or_default();
+            self.build_summaries(&state, &catalogs)
+                .into_iter()
+                .find(|plugin| plugin.qualified_key == key)
+        };
+        drop(lifecycle);
         self.notify_change(revision, "disable");
         Ok(PluginActionResponse {
             revision,
@@ -344,120 +469,124 @@ impl PluginService {
         key: &str,
         approve_access_growth: bool,
     ) -> PluginResult<PluginActionResponse> {
-        let (revision, summary) = {
-            let mut state = self.state.lock().await;
-            let entry = state
+        let lifecycle = self.lifecycle.lock().await;
+        let entry = {
+            let state = self.state.lock().await;
+            state
                 .lockfile
                 .plugins
                 .get(key)
                 .cloned()
                 .filter(LockedPlugin::is_installed)
-                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-            let old_manifest = self.manifest_for_lock(&entry);
-            let prepared = self.prepare_source(&entry.source, Some(key))?;
-            let report = validate_plugin_directory(&prepared.root);
-            if !report.valid {
-                let detail = format_validation_failure(&report);
-                self.audit(make_audit_entry(
-                    "operator",
-                    key,
-                    "update",
-                    "blocked",
-                    detail.clone(),
-                ));
-                return Err(PluginError::Validation(detail));
-            }
-            if report.qualified_key.as_deref() != Some(key) {
-                let detail = format!(
-                    "update source key `{}` does not match installed key `{key}`",
-                    report.qualified_key.as_deref().unwrap_or("unknown")
-                );
-                self.audit(make_audit_entry(
-                    "operator",
-                    key,
-                    "update",
-                    "blocked",
-                    detail.clone(),
-                ));
-                return Err(PluginError::Validation(detail));
-            }
-            let manifest = load_validated_manifest(&prepared.root)?;
-            let content_hash = report
-                .content_hash
-                .clone()
-                .ok_or_else(|| PluginError::Hash("validated tree has no content hash".into()))?;
-            self.verify_catalog_release(&prepared, &manifest, &content_hash)?;
-            let consent = compute_consent_fingerprint(&manifest, &content_hash);
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?
+        };
+        let old_manifest = self.manifest_for_lock(&entry);
+        let prepared = self.prepare_source(&entry.source, Some(key))?;
+        let report = validate_plugin_directory(&prepared.root);
+        if !report.valid {
+            let detail = format_validation_failure(&report);
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "update",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
+        }
+        if report.qualified_key.as_deref() != Some(key) {
+            let detail = format!(
+                "update source key `{}` does not match installed key `{key}`",
+                report.qualified_key.as_deref().unwrap_or("unknown")
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "update",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
+        }
+        let manifest = load_validated_manifest(&prepared.root)?;
+        let content_hash = report
+            .content_hash
+            .clone()
+            .ok_or_else(|| PluginError::Hash("validated tree has no content hash".into()))?;
+        self.verify_catalog_release(&prepared, &manifest, &content_hash)?;
+        let consent = compute_consent_fingerprint(&manifest, &content_hash);
 
-            if let Some(description) = old_manifest
-                .as_ref()
-                .and_then(|old| access_growth_description(old, &manifest))
-                && !approve_access_growth
-            {
-                self.audit(make_audit_entry(
-                    "operator",
-                    key,
-                    "update",
-                    "blocked",
-                    format!("access_growth requires approval: {description}"),
-                ));
-                return Err(PluginError::AccessGrowth(description));
-            }
+        if let Some(description) = old_manifest
+            .as_ref()
+            .and_then(|old| access_growth_description(old, &manifest))
+            && !approve_access_growth
+        {
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "update",
+                "blocked",
+                format!("access_growth requires approval: {description}"),
+            ));
+            return Err(PluginError::AccessGrowth(description));
+        }
 
-            let now = now_millis();
-            let (official, categories, changelog) = match &prepared.catalog_entry {
-                Some(catalog_entry) => {
-                    let release = catalog_release_for_version(catalog_entry, &manifest.version);
-                    (
-                        catalog_entry.official,
-                        catalog_entry.categories.clone(),
-                        release.and_then(|release| release.changelog.clone()),
-                    )
-                }
-                None => (
-                    entry.official,
-                    entry.categories.clone(),
-                    entry.changelog.clone(),
-                ),
-            };
-            stage_version_tree(&self.config.data_dir, key, &prepared.root, &content_hash)?;
-            ensure_plugin_data_dir(&self.config.data_dir, key)?;
-            let provenance = InstallProvenance {
-                qualified_key: key.to_owned(),
-                content_hash: content_hash.clone(),
-                consent_fingerprint: consent.clone(),
-                version: manifest.version.clone(),
-                execution: manifest.execution,
-                capabilities: manifest.capabilities.clone(),
-                main_present: manifest.main.is_some(),
-                manifest: manifest.clone(),
-                source: prepared.source_record.clone(),
-                official,
-                categories: categories.clone(),
-                changelog: changelog.clone(),
-                installed_at: entry.installed_at,
-            };
-            write_provenance(&self.config.data_dir, &provenance)?;
-            write_current_pointer(&self.config.data_dir, key, &content_hash)?;
-
-            let changed_hash = entry.content_hash != content_hash;
-            let (previous_hash, previous_version) = if changed_hash {
+        let now = now_millis();
+        let (official, categories, changelog) = match &prepared.catalog_entry {
+            Some(catalog_entry) => {
+                let release = catalog_release_for_version(catalog_entry, &manifest.version);
                 (
-                    Some(entry.content_hash.clone()),
-                    Some(entry.version.clone()),
+                    catalog_entry.official,
+                    catalog_entry.categories.clone(),
+                    release.and_then(|release| release.changelog.clone()),
                 )
-            } else {
-                (
-                    entry.previous_content_hash.clone(),
-                    entry.previous_version.clone(),
-                )
-            };
-            let mut keep = vec![content_hash.clone()];
-            if let Some(previous) = &previous_hash {
-                keep.push(previous.clone());
             }
-            retain_versions(&self.config.data_dir, key, &keep)?;
+            None => (
+                entry.official,
+                entry.categories.clone(),
+                entry.changelog.clone(),
+            ),
+        };
+        stage_version_tree(&self.config.data_dir, key, &prepared.root, &content_hash)?;
+        ensure_plugin_data_dir(&self.config.data_dir, key)?;
+        let provenance = InstallProvenance {
+            qualified_key: key.to_owned(),
+            content_hash: content_hash.clone(),
+            consent_fingerprint: consent.clone(),
+            version: manifest.version.clone(),
+            execution: manifest.execution,
+            capabilities: manifest.capabilities.clone(),
+            main_present: manifest.main.is_some(),
+            manifest: manifest.clone(),
+            source: prepared.source_record.clone(),
+            official,
+            categories: categories.clone(),
+            changelog: changelog.clone(),
+            installed_at: entry.installed_at,
+        };
+        write_provenance(&self.config.data_dir, &provenance)?;
+        write_current_pointer(&self.config.data_dir, key, &content_hash)?;
 
+        let changed_hash = entry.content_hash != content_hash;
+        let (previous_hash, previous_version) = if changed_hash {
+            (
+                Some(entry.content_hash.clone()),
+                Some(entry.version.clone()),
+            )
+        } else {
+            (
+                entry.previous_content_hash.clone(),
+                entry.previous_version.clone(),
+            )
+        };
+        let mut keep = vec![content_hash.clone()];
+        if let Some(previous) = &previous_hash {
+            keep.push(previous.clone());
+        }
+        retain_versions(&self.config.data_dir, key, &keep)?;
+
+        {
+            let mut state = self.state.lock().await;
             if let Some(target) = state.lockfile.plugins.get_mut(key) {
                 target.version = manifest.version.clone();
                 target.content_hash = content_hash.clone();
@@ -471,34 +600,35 @@ impl PluginService {
                 target.updated_at = now;
             }
             state.errors.remove(key);
-            let revision = self
-                .reconcile_locked(&mut state, "update", "operator")
-                .await?;
-            self.audit(make_audit_entry(
-                "operator",
+            state.restart_history.remove(key);
+        }
+        let revision = self.reconcile_core("update", "operator").await?;
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "update",
+            "ok",
+            format!(
+                "updated {} {} -> {} ({}{})",
                 key,
-                "update",
-                "ok",
-                format!(
-                    "updated {} {} -> {} ({}{})",
-                    key,
-                    entry.version,
-                    manifest.version,
-                    content_hash,
-                    if changed_hash {
-                        ", previous retained"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
+                entry.version,
+                manifest.version,
+                content_hash,
+                if changed_hash {
+                    ", previous retained"
+                } else {
+                    ""
+                }
+            ),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
             let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
+            self.build_summaries(&state, &catalogs)
                 .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+                .find(|plugin| plugin.qualified_key == key)
         };
+        drop(lifecycle);
         self.notify_change(revision, "update");
         Ok(PluginActionResponse {
             revision,
@@ -515,54 +645,57 @@ impl PluginService {
 
     /// Atomically roll back to the retained previous version after provenance verification.
     pub async fn rollback(&self, key: &str) -> PluginResult<PluginActionResponse> {
-        let (revision, summary) = {
-            let mut state = self.state.lock().await;
-            let entry = state
+        let lifecycle = self.lifecycle.lock().await;
+        let entry = {
+            let state = self.state.lock().await;
+            state
                 .lockfile
                 .plugins
                 .get(key)
                 .cloned()
                 .filter(LockedPlugin::is_installed)
-                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-            let previous_hash = entry.previous_content_hash.clone().ok_or_else(|| {
-                PluginError::InvalidState(format!(
-                    "plugin `{key}` has no previous version for rollback"
-                ))
-            })?;
-            let version_path = version_dir(&self.config.data_dir, key, &previous_hash);
-            if !version_path.is_dir() {
-                return Err(PluginError::InvalidState(format!(
-                    "retained previous version directory for `{key}` is missing"
-                )));
-            }
-            let provenance = read_provenance(&self.config.data_dir, key, &previous_hash)?;
-            if provenance.content_hash != previous_hash {
-                return Err(PluginError::InvalidState(format!(
-                    "previous provenance hash mismatch for `{key}`"
-                )));
-            }
-            let actual_hash = hash_plugin_tree(&version_path)?;
-            if actual_hash != previous_hash {
-                return Err(PluginError::InvalidState(format!(
-                    "retained previous tree hash mismatch for `{key}`"
-                )));
-            }
-            let expected_consent =
-                compute_consent_fingerprint(&provenance.manifest, &previous_hash);
-            if expected_consent != provenance.consent_fingerprint {
-                return Err(PluginError::InvalidState(format!(
-                    "previous provenance consent fingerprint mismatch for `{key}`"
-                )));
-            }
-            let old_hash = entry.content_hash.clone();
-            let old_version = entry.version.clone();
-            write_current_pointer(&self.config.data_dir, key, &previous_hash)?;
-            retain_versions(
-                &self.config.data_dir,
-                key,
-                &[previous_hash.clone(), old_hash.clone()],
-            )?;
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?
+        };
+        let previous_hash = entry.previous_content_hash.clone().ok_or_else(|| {
+            PluginError::InvalidState(format!(
+                "plugin `{key}` has no previous version for rollback"
+            ))
+        })?;
+        let version_path = version_dir(&self.config.data_dir, key, &previous_hash);
+        if !version_path.is_dir() {
+            return Err(PluginError::InvalidState(format!(
+                "retained previous version directory for `{key}` is missing"
+            )));
+        }
+        let provenance = read_provenance(&self.config.data_dir, key, &previous_hash)?;
+        if provenance.content_hash != previous_hash {
+            return Err(PluginError::InvalidState(format!(
+                "previous provenance hash mismatch for `{key}`"
+            )));
+        }
+        let actual_hash = hash_plugin_tree(&version_path)?;
+        if actual_hash != previous_hash {
+            return Err(PluginError::InvalidState(format!(
+                "retained previous tree hash mismatch for `{key}`"
+            )));
+        }
+        let expected_consent = compute_consent_fingerprint(&provenance.manifest, &previous_hash);
+        if expected_consent != provenance.consent_fingerprint {
+            return Err(PluginError::InvalidState(format!(
+                "previous provenance consent fingerprint mismatch for `{key}`"
+            )));
+        }
+        let old_hash = entry.content_hash.clone();
+        let old_version = entry.version.clone();
+        write_current_pointer(&self.config.data_dir, key, &previous_hash)?;
+        retain_versions(
+            &self.config.data_dir,
+            key,
+            &[previous_hash.clone(), old_hash.clone()],
+        )?;
 
+        {
+            let mut state = self.state.lock().await;
             if let Some(target) = state.lockfile.plugins.get_mut(key) {
                 target.version = provenance.version.clone();
                 target.content_hash = previous_hash.clone();
@@ -576,26 +709,27 @@ impl PluginService {
                 target.updated_at = now_millis();
             }
             state.errors.remove(key);
-            let revision = self
-                .reconcile_locked(&mut state, "rollback", "operator")
-                .await?;
-            self.audit(make_audit_entry(
-                "operator",
-                key,
-                "rollback",
-                "ok",
-                format!(
-                    "rolled back {} {} -> {} ({})",
-                    key, old_version, provenance.version, previous_hash
-                ),
-            ));
+            state.restart_history.remove(key);
+        }
+        let revision = self.reconcile_core("rollback", "operator").await?;
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "rollback",
+            "ok",
+            format!(
+                "rolled back {} {} -> {} ({})",
+                key, old_version, provenance.version, previous_hash
+            ),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
             let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
+            self.build_summaries(&state, &catalogs)
                 .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+                .find(|plugin| plugin.qualified_key == key)
         };
+        drop(lifecycle);
         self.notify_change(revision, "rollback");
         Ok(PluginActionResponse {
             revision,
@@ -616,7 +750,8 @@ impl PluginService {
         key: &str,
         purge_data: bool,
     ) -> PluginResult<PluginActionResponse> {
-        let (revision, summary) = {
+        let lifecycle = self.lifecycle.lock().await;
+        let entry = {
             let mut state = self.state.lock().await;
             let entry = state
                 .lockfile
@@ -635,32 +770,35 @@ impl PluginService {
                 target.updated_at = now_millis();
             }
             state.errors.remove(key);
-            let revision = self
-                .reconcile_locked(&mut state, "uninstall", "operator")
-                .await?;
-            remove_plugin_store(&self.config.data_dir, key)?;
-            if purge_data {
-                remove_plugin_data(&self.config.data_dir, key)?;
-            }
-            self.audit(make_audit_entry(
-                "operator",
-                key,
-                "uninstall",
-                "ok",
-                format!(
-                    "uninstalled {}@{}; data {}",
-                    entry.qualified_key,
-                    entry.version,
-                    if purge_data { "purged" } else { "preserved" }
-                ),
-            ));
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
-                .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+            state.restart_history.remove(key);
+            state.notification_history.remove(key);
+            entry
         };
+        let revision = self.reconcile_core("uninstall", "operator").await?;
+        remove_plugin_store(&self.config.data_dir, key)?;
+        if purge_data {
+            remove_plugin_data(&self.config.data_dir, key)?;
+        }
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "uninstall",
+            "ok",
+            format!(
+                "uninstalled {}@{}; data {}",
+                entry.qualified_key,
+                entry.version,
+                if purge_data { "purged" } else { "preserved" }
+            ),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
+            let catalogs = self.load_catalogs().unwrap_or_default();
+            self.build_summaries(&state, &catalogs)
+                .into_iter()
+                .find(|plugin| plugin.qualified_key == key)
+        };
+        drop(lifecycle);
         self.notify_change(revision, "uninstall");
         Ok(PluginActionResponse {
             revision,
@@ -677,13 +815,18 @@ impl PluginService {
 
     /// Read effective settings for one installed plugin.
     pub async fn get_settings(&self, key: &str) -> PluginResult<PluginSettingsResponse> {
-        let state = self.state.lock().await;
-        let entry = self
-            .installed_entry(&state, key)
-            .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-        let manifest = self.manifest_for_lock(entry).ok_or_else(|| {
-            PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
-        })?;
+        let (entry, manifest) = {
+            let state = self.state.lock().await;
+            let entry = self
+                .installed_entry(&state, key)
+                .cloned()
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
+            let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+                PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
+            })?;
+            (entry, manifest)
+        };
+        let _ = &entry;
         let overrides = read_settings_overrides(&self.config.data_dir, key)?;
         Ok(PluginSettingsResponse {
             qualified_key: key.to_owned(),
@@ -697,66 +840,42 @@ impl PluginService {
         key: &str,
         values: Value,
     ) -> PluginResult<PluginSettingsResponse> {
-        let (revision, response) = {
-            let mut state = self.state.lock().await;
+        let lifecycle = self.lifecycle.lock().await;
+        let manifest = {
+            let state = self.state.lock().await;
             let entry = self
                 .installed_entry(&state, key)
                 .cloned()
                 .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-            let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+            self.manifest_for_lock(&entry).ok_or_else(|| {
                 PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
-            })?;
-            let Value::Object(updates) = values else {
-                return Err(PluginError::Validation(
-                    "settings values must be a JSON object".into(),
-                ));
-            };
-            validate_settings_update(&manifest, &updates)?;
-            let mut overrides = read_settings_overrides(&self.config.data_dir, key)?;
-            for (name, value) in &updates {
-                overrides.insert(name.clone(), value.clone());
-            }
-            write_settings_overrides(&self.config.data_dir, key, &overrides)?;
-            let revision = self
-                .reconcile_locked(&mut state, "settings", "operator")
-                .await?;
-            let mut public_keys = Vec::new();
-            let mut secret_count = 0usize;
-            for key in updates.keys() {
-                let is_secret = manifest
-                    .contributes
-                    .settings
-                    .iter()
-                    .any(|setting| setting.key == *key && setting.secret);
-                if is_secret {
-                    secret_count += 1;
-                } else {
-                    public_keys.push(key.clone());
-                }
-            }
-            let detail = if secret_count == 0 {
-                format!("updated settings keys: {}", public_keys.join(", "))
-            } else if public_keys.is_empty() {
-                format!("updated {secret_count} secret setting(s)")
-            } else {
-                format!(
-                    "updated settings keys: {}; updated {secret_count} secret setting(s)",
-                    public_keys.join(", ")
-                )
-            };
-            self.audit(make_audit_entry(
-                "operator",
-                key,
-                "settings_update",
-                "ok",
-                detail,
-            ));
-            let response = PluginSettingsResponse {
-                qualified_key: key.to_owned(),
-                values: effective_settings(&manifest, &overrides),
-            };
-            (revision, response)
+            })?
         };
+        let Value::Object(updates) = values else {
+            return Err(PluginError::Validation(
+                "settings values must be a JSON object".into(),
+            ));
+        };
+        validate_settings_update(&manifest, &updates)?;
+        let mut overrides = read_settings_overrides(&self.config.data_dir, key)?;
+        for (name, value) in &updates {
+            overrides.insert(name.clone(), value.clone());
+        }
+        write_settings_overrides(&self.config.data_dir, key, &overrides)?;
+        let revision = self.reconcile_core("settings", "operator").await?;
+        let detail = masked_settings_update_detail(&manifest, &updates);
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "settings_update",
+            "ok",
+            detail,
+        ));
+        let response = PluginSettingsResponse {
+            qualified_key: key.to_owned(),
+            values: effective_settings(&manifest, &overrides),
+        };
+        drop(lifecycle);
         self.notify_change(revision, "settings");
         Ok(response)
     }
@@ -768,29 +887,45 @@ impl PluginService {
         panel_id: &str,
         request: PluginPanelRenderRequest,
     ) -> PluginResult<PluginPanelRenderResponse> {
-        let mut state = self.state.lock().await;
-        self.refresh_health_locked(&mut state);
-        let entry = self
-            .installed_entry(&state, key)
-            .cloned()
-            .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-        if !entry.enabled {
-            return Err(PluginError::InvalidState(format!(
-                "plugin `{key}` is disabled"
-            )));
-        }
-        let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
-            PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
-        })?;
-        let panel = manifest
-            .contributes
-            .panels
-            .iter()
-            .find(|panel| panel.id == panel_id)
-            .cloned()
-            .ok_or_else(|| {
-                PluginError::NotFound(format!("panel `{panel_id}` is not contributed by `{key}`"))
+        let (entry, manifest, panel, runtime) = {
+            let state = self.state.lock().await;
+            let entry = self
+                .installed_entry(&state, key)
+                .cloned()
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
+            if !entry.enabled {
+                return Err(PluginError::InvalidState(format!(
+                    "plugin `{key}` is disabled"
+                )));
+            }
+            let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+                PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
             })?;
+            let panel = manifest
+                .contributes
+                .panels
+                .iter()
+                .find(|panel| panel.id == panel_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PluginError::NotFound(format!(
+                        "panel `{panel_id}` is not contributed by `{key}`"
+                    ))
+                })?;
+            let runtime = if manifest.execution == PluginExecutionProfile::Sidecar {
+                match state.runtimes.get(key) {
+                    Some(runtime) => Some((Arc::clone(runtime), runtime.runtime_id)),
+                    None => {
+                        return Err(PluginError::InvalidState(
+                            self.sidecar_state_message(&state, key),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            (entry, manifest, panel, runtime)
+        };
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
@@ -798,15 +933,8 @@ impl PluginService {
             "scope": request.scope,
         });
         if manifest.execution == PluginExecutionProfile::Sidecar {
-            let response = {
-                let Some(runtime) = state.runtimes.get_mut(key) else {
-                    return Err(PluginError::InvalidState(
-                        self.sidecar_state_message(&state, key),
-                    ));
-                };
-                runtime.client.render_panel(panel_id, &context).await
-            };
-            match response {
+            let (runtime, runtime_id) = runtime.expect("sidecar runtime");
+            match runtime.client.render_panel(panel_id, &context).await {
                 Ok((title, nodes)) => {
                     sanitize_ui_tree(&manifest, &nodes)?;
                     Ok(PluginPanelRenderResponse {
@@ -820,7 +948,7 @@ impl PluginService {
                     })
                 }
                 Err(error) => {
-                    self.fail_runtime(&mut state, key, error.to_string()).await;
+                    self.handle_request_failure(key, runtime_id, &error).await;
                     Err(error)
                 }
             }
@@ -848,29 +976,45 @@ impl PluginService {
         panel_id: &str,
         request: PluginPanelActionRequest,
     ) -> PluginResult<PluginPanelActionResponse> {
-        let mut state = self.state.lock().await;
-        self.refresh_health_locked(&mut state);
-        let entry = self
-            .installed_entry(&state, key)
-            .cloned()
-            .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-        if !entry.enabled {
-            return Err(PluginError::InvalidState(format!(
-                "plugin `{key}` is disabled"
-            )));
-        }
-        let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
-            PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
-        })?;
-        let panel = manifest
-            .contributes
-            .panels
-            .iter()
-            .find(|panel| panel.id == panel_id)
-            .cloned()
-            .ok_or_else(|| {
-                PluginError::NotFound(format!("panel `{panel_id}` is not contributed by `{key}`"))
+        let (entry, manifest, panel, runtime) = {
+            let state = self.state.lock().await;
+            let entry = self
+                .installed_entry(&state, key)
+                .cloned()
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
+            if !entry.enabled {
+                return Err(PluginError::InvalidState(format!(
+                    "plugin `{key}` is disabled"
+                )));
+            }
+            let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+                PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
             })?;
+            let panel = manifest
+                .contributes
+                .panels
+                .iter()
+                .find(|panel| panel.id == panel_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PluginError::NotFound(format!(
+                        "panel `{panel_id}` is not contributed by `{key}`"
+                    ))
+                })?;
+            let runtime = if manifest.execution == PluginExecutionProfile::Sidecar {
+                match state.runtimes.get(key) {
+                    Some(runtime) => Some((Arc::clone(runtime), runtime.runtime_id)),
+                    None => {
+                        return Err(PluginError::InvalidState(
+                            self.sidecar_state_message(&state, key),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            (entry, manifest, panel, runtime)
+        };
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
@@ -878,26 +1022,20 @@ impl PluginService {
             "scope": request.scope,
         });
         let response = if manifest.execution == PluginExecutionProfile::Sidecar {
-            let result = {
-                let Some(runtime) = state.runtimes.get_mut(key) else {
-                    return Err(PluginError::InvalidState(
-                        self.sidecar_state_message(&state, key),
-                    ));
-                };
-                runtime
-                    .client
-                    .panel_action(
-                        panel_id,
-                        &request.action_id,
-                        request.payload.as_ref(),
-                        &context,
-                    )
-                    .await
-            };
-            match result {
+            let (runtime, runtime_id) = runtime.expect("sidecar runtime");
+            match runtime
+                .client
+                .panel_action(
+                    panel_id,
+                    &request.action_id,
+                    request.payload.as_ref(),
+                    &context,
+                )
+                .await
+            {
                 Ok(response) => response,
                 Err(error) => {
-                    self.fail_runtime(&mut state, key, error.to_string()).await;
+                    self.handle_request_failure(key, runtime_id, &error).await;
                     return Err(error);
                 }
             }
@@ -942,31 +1080,48 @@ impl PluginService {
         command_id: &str,
         request: PluginCommandInvokeRequest,
     ) -> PluginResult<PluginCommandInvokeResponse> {
-        let mut state = self.state.lock().await;
-        self.refresh_health_locked(&mut state);
-        let entry = self
-            .installed_entry(&state, key)
-            .cloned()
-            .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
-        if !entry.enabled {
-            return Err(PluginError::InvalidState(format!(
-                "plugin `{key}` is disabled"
-            )));
-        }
-        let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
-            PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
-        })?;
-        let command = manifest
-            .contributes
-            .commands
-            .iter()
-            .find(|command| command.id == command_id)
-            .cloned()
-            .ok_or_else(|| {
-                PluginError::NotFound(format!(
-                    "command `{command_id}` is not contributed by `{key}`"
-                ))
+        let (entry, manifest, command, runtime) = {
+            let state = self.state.lock().await;
+            let entry = self
+                .installed_entry(&state, key)
+                .cloned()
+                .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?;
+            if !entry.enabled {
+                return Err(PluginError::InvalidState(format!(
+                    "plugin `{key}` is disabled"
+                )));
+            }
+            let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+                PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
             })?;
+            let command = manifest
+                .contributes
+                .commands
+                .iter()
+                .find(|command| command.id == command_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PluginError::NotFound(format!(
+                        "command `{command_id}` is not contributed by `{key}`"
+                    ))
+                })?;
+            let runtime = if manifest.execution == PluginExecutionProfile::Sidecar
+                && command.action.is_none()
+            {
+                match state.runtimes.get(key) {
+                    Some(runtime) => Some((Arc::clone(runtime), runtime.runtime_id)),
+                    None => {
+                        return Err(PluginError::InvalidState(
+                            self.sidecar_state_message(&state, key),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            (entry, manifest, command, runtime)
+        };
+        let _ = &entry;
 
         if let Some(action) = &command.action {
             let navigation = PluginUiNavigation {
@@ -1014,18 +1169,12 @@ impl PluginService {
             return Err(PluginError::InvalidState(message));
         }
 
-        let result = {
-            let Some(runtime) = state.runtimes.get_mut(key) else {
-                return Err(PluginError::InvalidState(
-                    self.sidecar_state_message(&state, key),
-                ));
-            };
-            runtime.client.invoke_command(command_id, &request).await
-        };
+        let (runtime, runtime_id) = runtime.expect("sidecar runtime");
+        let result = runtime.client.invoke_command(command_id, &request).await;
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                self.fail_runtime(&mut state, key, error.to_string()).await;
+                self.handle_request_failure(key, runtime_id, &error).await;
                 self.audit(make_audit_entry(
                     "operator",
                     key,
@@ -1076,10 +1225,9 @@ impl PluginService {
 
     /// Trigger a full serialized reconcile for the given reason.
     pub async fn reconcile(&self, reason: &str) -> PluginResult<u64> {
-        let revision = {
-            let mut state = self.state.lock().await;
-            self.reconcile_locked(&mut state, reason, "host").await?
-        };
+        let lifecycle = self.lifecycle.lock().await;
+        let revision = self.reconcile_core(reason, "host").await?;
+        drop(lifecycle);
         self.notify_change(revision, reason);
         Ok(revision)
     }
@@ -1118,92 +1266,96 @@ impl PluginService {
         self.verify_catalog_release(&prepared, &manifest, &content_hash)?;
         let consent = compute_consent_fingerprint(&manifest, &content_hash);
 
-        let (revision, summary) = {
-            let mut state = self.state.lock().await;
-            let existing = state
+        let lifecycle = self.lifecycle.lock().await;
+        let existing = {
+            let state = self.state.lock().await;
+            state
                 .lockfile
                 .plugins
                 .get(&key)
                 .cloned()
-                .filter(LockedPlugin::is_installed);
-            if let Some(description) = existing
-                .as_ref()
-                .and_then(|old| self.manifest_for_lock(old))
-                .and_then(|old_manifest| access_growth_description(&old_manifest, &manifest))
-                && !request.approve_access_growth
-            {
-                self.audit(make_audit_entry(
-                    actor,
-                    &key,
-                    "install",
-                    "blocked",
-                    format!("access_growth requires approval: {description}"),
-                ));
-                return Err(PluginError::AccessGrowth(description));
+                .filter(LockedPlugin::is_installed)
+        };
+        if let Some(description) = existing
+            .as_ref()
+            .and_then(|old| self.manifest_for_lock(old))
+            .and_then(|old_manifest| access_growth_description(&old_manifest, &manifest))
+            && !request.approve_access_growth
+        {
+            self.audit(make_audit_entry(
+                actor,
+                &key,
+                "install",
+                "blocked",
+                format!("access_growth requires approval: {description}"),
+            ));
+            return Err(PluginError::AccessGrowth(description));
+        }
+
+        let now = now_millis();
+        let (official, categories, changelog) = match &prepared.catalog_entry {
+            Some(catalog_entry) => {
+                let release = catalog_release_for_version(catalog_entry, &manifest.version);
+                (
+                    catalog_entry.official,
+                    catalog_entry.categories.clone(),
+                    release.and_then(|release| release.changelog.clone()),
+                )
             }
+            None => (
+                existing
+                    .as_ref()
+                    .map(|entry| entry.official)
+                    .unwrap_or(false),
+                existing
+                    .as_ref()
+                    .map(|entry| entry.categories.clone())
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
+        stage_version_tree(&self.config.data_dir, &key, &prepared.root, &content_hash)?;
+        ensure_plugin_data_dir(&self.config.data_dir, &key)?;
+        let installed_at = existing
+            .as_ref()
+            .map(|entry| entry.installed_at)
+            .unwrap_or(now);
+        let provenance = InstallProvenance {
+            qualified_key: key.clone(),
+            content_hash: content_hash.clone(),
+            consent_fingerprint: consent.clone(),
+            version: manifest.version.clone(),
+            execution: manifest.execution,
+            capabilities: manifest.capabilities.clone(),
+            main_present: manifest.main.is_some(),
+            manifest: manifest.clone(),
+            source: prepared.source_record.clone(),
+            official,
+            categories: categories.clone(),
+            changelog: changelog.clone(),
+            installed_at,
+        };
+        write_provenance(&self.config.data_dir, &provenance)?;
+        write_current_pointer(&self.config.data_dir, &key, &content_hash)?;
 
-            let now = now_millis();
-            let (official, categories, changelog) = match &prepared.catalog_entry {
-                Some(catalog_entry) => {
-                    let release = catalog_release_for_version(catalog_entry, &manifest.version);
-                    (
-                        catalog_entry.official,
-                        catalog_entry.categories.clone(),
-                        release.and_then(|release| release.changelog.clone()),
-                    )
-                }
-                None => (
-                    existing
-                        .as_ref()
-                        .map(|entry| entry.official)
-                        .unwrap_or(false),
-                    existing
-                        .as_ref()
-                        .map(|entry| entry.categories.clone())
-                        .unwrap_or_default(),
-                    None,
-                ),
-            };
-            stage_version_tree(&self.config.data_dir, &key, &prepared.root, &content_hash)?;
-            ensure_plugin_data_dir(&self.config.data_dir, &key)?;
-            let installed_at = existing
-                .as_ref()
-                .map(|entry| entry.installed_at)
-                .unwrap_or(now);
-            let provenance = InstallProvenance {
-                qualified_key: key.clone(),
-                content_hash: content_hash.clone(),
-                consent_fingerprint: consent.clone(),
-                version: manifest.version.clone(),
-                execution: manifest.execution,
-                capabilities: manifest.capabilities.clone(),
-                main_present: manifest.main.is_some(),
-                manifest: manifest.clone(),
-                source: prepared.source_record.clone(),
-                official,
-                categories: categories.clone(),
-                changelog: changelog.clone(),
-                installed_at,
-            };
-            write_provenance(&self.config.data_dir, &provenance)?;
-            write_current_pointer(&self.config.data_dir, &key, &content_hash)?;
-
-            let (previous_hash, previous_version) = match &existing {
-                Some(old) if old.content_hash != content_hash => {
-                    (Some(old.content_hash.clone()), Some(old.version.clone()))
-                }
-                Some(old) => (
-                    old.previous_content_hash.clone(),
-                    old.previous_version.clone(),
-                ),
-                None => (None, None),
-            };
-            let mut keep = vec![content_hash.clone()];
-            if let Some(previous) = &previous_hash {
-                keep.push(previous.clone());
+        let (previous_hash, previous_version) = match &existing {
+            Some(old) if old.content_hash != content_hash => {
+                (Some(old.content_hash.clone()), Some(old.version.clone()))
             }
-            retain_versions(&self.config.data_dir, &key, &keep)?;
+            Some(old) => (
+                old.previous_content_hash.clone(),
+                old.previous_version.clone(),
+            ),
+            None => (None, None),
+        };
+        let mut keep = vec![content_hash.clone()];
+        if let Some(previous) = &previous_hash {
+            keep.push(previous.clone());
+        }
+        retain_versions(&self.config.data_dir, &key, &keep)?;
 
+        {
+            let mut state = self.state.lock().await;
             let locked = LockedPlugin {
                 qualified_key: key.clone(),
                 id: manifest.id.clone(),
@@ -1226,24 +1378,27 @@ impl PluginService {
             };
             state.lockfile.plugins.insert(key.clone(), locked);
             state.errors.remove(&key);
-            let revision = self.reconcile_locked(&mut state, reason, actor).await?;
-            self.audit(make_audit_entry(
-                actor,
-                &key,
-                "install",
-                "ok",
-                format!(
-                    "installed {}@{} ({}) from {:?}",
-                    key, manifest.version, content_hash, prepared.source_record.kind
-                ),
-            ));
+            state.restart_history.remove(&key);
+        }
+        let revision = self.reconcile_core(reason, actor).await?;
+        self.audit(make_audit_entry(
+            actor,
+            &key,
+            "install",
+            "ok",
+            format!(
+                "installed {}@{} ({}) from {:?}",
+                key, manifest.version, content_hash, prepared.source_record.kind
+            ),
+        ));
+        let summary = {
+            let state = self.state.lock().await;
             let catalogs = self.load_catalogs().unwrap_or_default();
-            let summary = self
-                .build_summaries(&state, &catalogs)
+            self.build_summaries(&state, &catalogs)
                 .into_iter()
-                .find(|plugin| plugin.qualified_key == key);
-            (revision, summary)
+                .find(|plugin| plugin.qualified_key == key)
         };
+        drop(lifecycle);
         self.notify_change(revision, reason);
         let message = match &summary {
             Some(item) if item.status == PluginStatus::Error => format!(
@@ -1477,195 +1632,389 @@ impl PluginService {
         Ok(())
     }
 
-    async fn reconcile_locked(
-        &self,
-        state: &mut ServiceState,
-        reason: &str,
-        actor: &str,
-    ) -> PluginResult<u64> {
-        let mut desired_sidecars: HashMap<String, (LockedPlugin, PluginManifest, Value)> =
-            HashMap::new();
-        let mut desired_active: HashSet<String> = HashSet::new();
-
-        for (key, entry) in &state.lockfile.plugins {
-            if !entry.is_installed() || !entry.enabled {
-                continue;
-            }
-            let Some(manifest) = self.manifest_for_lock(entry) else {
-                state.errors.insert(
-                    key.clone(),
-                    "installed manifest is missing or invalid".into(),
-                );
-                continue;
-            };
-            if manifest.execution == PluginExecutionProfile::Sidecar {
-                let overrides = match read_settings_overrides(&self.config.data_dir, key) {
-                    Ok(overrides) => overrides,
-                    Err(error) => {
-                        state.errors.insert(key.clone(), error.to_string());
-                        continue;
-                    }
-                };
-                let settings = effective_settings(&manifest, &overrides);
-                desired_sidecars.insert(key.clone(), (entry.clone(), manifest, settings));
-            } else {
-                if state.errors.remove(key).is_some() {
-                    tracing::debug!(target: "braid_plugins", "cleared error for {key} on reconcile");
-                }
-                desired_active.insert(key.clone());
-            }
-        }
-
-        // Stop runtimes that are no longer desired or whose content/settings changed.
-        let runtime_keys: Vec<String> = state.runtimes.keys().cloned().collect();
-        for key in runtime_keys {
-            let should_stop = match desired_sidecars.get(&key) {
-                None => true,
-                Some((entry, _, settings)) => match state.runtimes.get(&key) {
-                    Some(runtime) => {
-                        runtime.content_hash != entry.content_hash || runtime.settings != *settings
-                    }
-                    None => true,
-                },
-            };
-            if should_stop && let Some(mut runtime) = state.runtimes.remove(&key) {
-                runtime.client.deactivate().await;
-            }
-        }
-
-        // Start or adopt desired sidecars.
-        for (key, (entry, manifest, settings)) in desired_sidecars {
-            if state.errors.contains_key(&key) {
-                continue;
-            }
-            if let Some(runtime) = state.runtimes.get_mut(&key) {
-                match runtime.client.health() {
-                    SidecarHealth::Running => {
-                        desired_active.insert(key.clone());
-                        continue;
-                    }
-                    SidecarHealth::Exited(code) => {
-                        let message = format!(
-                            "sidecar exited unexpectedly with status {}",
-                            code.map(|value| value.to_string())
-                                .unwrap_or_else(|| "signal".into())
-                        );
-                        if state.runtimes.remove(&key).is_some() {
-                            // The exited process is detached; its health was already observed.
-                        }
-                        self.set_runtime_error(state, &key, message);
-                        continue;
-                    }
-                    SidecarHealth::Error(error) => {
-                        if state.runtimes.remove(&key).is_some() {
-                            // The exited process is detached; its health was already observed.
-                        }
-                        self.set_runtime_error(state, &key, error);
-                        continue;
-                    }
-                }
-            }
-            let Some(main) = manifest.main.as_deref() else {
-                self.set_runtime_error(
-                    state,
-                    &key,
-                    "sidecar manifest has no main entrypoint".into(),
-                );
-                continue;
-            };
-            let data_dir = match ensure_plugin_data_dir(&self.config.data_dir, &key) {
-                Ok(dir) => dir,
-                Err(error) => {
-                    self.set_runtime_error(state, &key, error.to_string());
-                    continue;
-                }
-            };
-            let root = version_dir(&self.config.data_dir, &key, &entry.content_hash);
-            let mut client = match SidecarClient::spawn(&key, &root, main, &data_dir).await {
-                Ok(client) => client,
-                Err(error) => {
-                    self.set_runtime_error(state, &key, error.to_string());
-                    continue;
-                }
-            };
-            match client.activate(&entry.version, &settings).await {
-                Ok(_ack) => {
-                    state.runtimes.insert(
-                        key.clone(),
-                        ActiveSidecar {
-                            content_hash: entry.content_hash.clone(),
-                            settings,
-                            client,
-                        },
-                    );
-                    desired_active.insert(key.clone());
-                    self.audit(make_audit_entry(
-                        actor,
-                        &key,
-                        "activate",
-                        "ok",
-                        format!("sidecar activated {}@{}", key, entry.version),
-                    ));
-                }
-                Err(error) => {
-                    client.deactivate().await;
-                    self.set_runtime_error(state, &key, error.to_string());
-                }
-            }
-        }
-
-        // Remove active entries for keys that are no longer installed or enabled.
-        for key in state.lockfile.plugins.keys() {
-            let Some(entry) = state.lockfile.plugins.get(key) else {
-                continue;
-            };
-            if !entry.is_installed() || !entry.enabled {
-                desired_active.remove(key);
-            }
-        }
-
+    async fn reconcile_core(&self, reason: &str, actor: &str) -> PluginResult<u64> {
+        let mut to_stop: Vec<Arc<ActiveSidecar>> = Vec::new();
+        let mut start_list: Vec<(String, LockedPlugin, PluginManifest, Value)> = Vec::new();
+        let mut static_active: HashSet<String> = HashSet::new();
         {
-            let mut active = self
-                .active_keys
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
-            *active = desired_active;
+            let mut state = self.state.lock().await;
+            let mut desired: HashMap<String, (LockedPlugin, PluginManifest, Value)> =
+                HashMap::new();
+            let snapshot: Vec<(String, LockedPlugin)> = state
+                .lockfile
+                .plugins
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect();
+
+            for (key, entry) in snapshot {
+                if !entry.is_installed() || !entry.enabled {
+                    continue;
+                }
+                let Some(manifest) = self.manifest_for_lock(&entry) else {
+                    state.errors.insert(
+                        key.clone(),
+                        "installed manifest is missing or invalid".into(),
+                    );
+                    continue;
+                };
+                if manifest.execution == PluginExecutionProfile::Sidecar {
+                    let overrides = match read_settings_overrides(&self.config.data_dir, &key) {
+                        Ok(overrides) => overrides,
+                        Err(error) => {
+                            state.errors.insert(key.clone(), error.to_string());
+                            continue;
+                        }
+                    };
+                    let settings = effective_settings(&manifest, &overrides);
+                    desired.insert(key, (entry, manifest, settings));
+                } else {
+                    if state.errors.remove(&key).is_some() {
+                        tracing::debug!(target: "braid_plugins", "cleared error for {key} on reconcile");
+                    }
+                    static_active.insert(key);
+                }
+            }
+
+            // Stop runtimes that are no longer desired or whose content/settings changed.
+            let runtime_keys: Vec<String> = state.runtimes.keys().cloned().collect();
+            for key in runtime_keys {
+                let should_stop = match desired.get(&key) {
+                    None => true,
+                    Some((entry, _, settings)) => match state.runtimes.get(&key) {
+                        Some(runtime) => {
+                            let runtime_settings = runtime
+                                .settings
+                                .read()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clone();
+                            runtime.content_hash != entry.content_hash
+                                || runtime_settings != *settings
+                        }
+                        None => true,
+                    },
+                };
+                if should_stop && let Some(runtime) = state.runtimes.remove(&key) {
+                    to_stop.push(runtime);
+                }
+            }
+
+            // Start missing runtimes; drop dead processes before replacing them.
+            let desired_list: Vec<(String, LockedPlugin, PluginManifest, Value)> = desired
+                .into_iter()
+                .map(|(key, (entry, manifest, settings))| (key, entry, manifest, settings))
+                .collect();
+            for (key, entry, manifest, settings) in desired_list {
+                if state.errors.contains_key(&key) {
+                    continue;
+                }
+                if let Some(runtime) = state.runtimes.get(&key).cloned() {
+                    match runtime.client.health() {
+                        SidecarHealth::Running => continue,
+                        SidecarHealth::Exited(_) | SidecarHealth::Error(_) => {
+                            if let Some(removed) = state.runtimes.remove(&key) {
+                                to_stop.push(removed);
+                            }
+                        }
+                    }
+                }
+                start_list.push((key, entry, manifest, settings));
+            }
         }
-        state.lockfile.revision = state.lockfile.revision.saturating_add(1);
-        let revision = state.lockfile.revision;
-        self.revision.store(revision, Ordering::SeqCst);
-        save_lockfile(&self.config.data_dir, &state.lockfile)?;
+
+        for runtime in to_stop {
+            runtime.client.deactivate().await;
+        }
+        for (key, entry, manifest, settings) in start_list {
+            self.start_sidecar_runtime(&key, &entry, &manifest, settings, actor)
+                .await;
+        }
+
+        let revision = {
+            let mut state = self.state.lock().await;
+            let mut active_set = static_active;
+            for (key, entry) in &state.lockfile.plugins {
+                if entry.is_installed()
+                    && entry.enabled
+                    && state.runtimes.contains_key(key)
+                    && !state.errors.contains_key(key)
+                {
+                    active_set.insert(key.clone());
+                }
+            }
+            {
+                let mut active = self
+                    .active_keys
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                *active = active_set;
+            }
+            let revision = state.lockfile.revision.saturating_add(1);
+            state.lockfile.revision = revision;
+            self.revision.store(revision, Ordering::SeqCst);
+            save_lockfile(&self.config.data_dir, &state.lockfile)?;
+            revision
+        };
         tracing::debug!(target: "braid_plugins", "reconciled plugins reason={reason} revision={revision}");
         Ok(revision)
     }
 
-    fn refresh_health_locked(&self, state: &mut ServiceState) {
-        let mut dead = Vec::new();
-        for (key, runtime) in state.runtimes.iter_mut() {
-            match runtime.client.health() {
-                SidecarHealth::Running => {}
-                SidecarHealth::Exited(code) => dead.push((
-                    key.clone(),
-                    format!(
-                        "sidecar exited unexpectedly with status {}",
-                        code.map(|value| value.to_string())
-                            .unwrap_or_else(|| "signal".into())
-                    ),
-                )),
-                SidecarHealth::Error(error) => dead.push((key.clone(), error)),
+    async fn start_sidecar_runtime(
+        &self,
+        key: &str,
+        entry: &LockedPlugin,
+        manifest: &PluginManifest,
+        settings: Value,
+        actor: &str,
+    ) {
+        let Some(main) = manifest.main.as_deref() else {
+            let mut state = self.state.lock().await;
+            self.set_runtime_error(
+                &mut state,
+                key,
+                "sidecar manifest has no main entrypoint".into(),
+            );
+            return;
+        };
+        let data_dir = match ensure_plugin_data_dir(&self.config.data_dir, key) {
+            Ok(dir) => dir,
+            Err(error) => {
+                let mut state = self.state.lock().await;
+                self.set_runtime_error(&mut state, key, error.to_string());
+                return;
             }
+        };
+        let root = version_dir(&self.config.data_dir, key, &entry.content_hash);
+        let granted: Arc<RwLock<HashSet<PluginCapability>>> = Arc::new(RwLock::new(HashSet::new()));
+        let handler: Arc<dyn SidecarHostHandler> = Arc::new(ServiceHostHandler {
+            service: self.self_weak.get().cloned().unwrap_or_else(Weak::new),
+            plugin_key: key.to_owned(),
+            manifest: manifest.clone(),
+            granted: Arc::clone(&granted),
+        });
+        let client = match SidecarClient::spawn(key, &root, main, &data_dir, Some(handler)).await {
+            Ok(client) => client,
+            Err(error) => {
+                let mut state = self.state.lock().await;
+                self.set_runtime_error(&mut state, key, error.to_string());
+                return;
+            }
+        };
+        let acks = match client.activate(&entry.version, &settings).await {
+            Ok(acks) => acks,
+            Err(error) => {
+                client.deactivate().await;
+                let mut state = self.state.lock().await;
+                self.set_runtime_error(&mut state, key, error.to_string());
+                return;
+            }
+        };
+        let resolved = match resolve_granted_capabilities(manifest, &acks) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                client.deactivate().await;
+                let mut state = self.state.lock().await;
+                self.set_runtime_error(&mut state, key, error.to_string());
+                return;
+            }
+        };
+        *granted.write().unwrap_or_else(|error| error.into_inner()) = resolved;
+        let runtime_id = self.next_runtime_id.fetch_add(1, Ordering::SeqCst);
+        let client = Arc::new(client);
+        let runtime = Arc::new(ActiveSidecar {
+            content_hash: entry.content_hash.clone(),
+            settings: RwLock::new(settings),
+            client: Arc::clone(&client),
+            runtime_id,
+        });
+        {
+            let mut state = self.state.lock().await;
+            state.runtimes.insert(key.to_owned(), Arc::clone(&runtime));
+            state.errors.remove(key);
         }
-        for (key, message) in dead {
-            state.runtimes.remove(&key);
-            self.set_runtime_error(state, &key, message);
-        }
+        self.audit(make_audit_entry(
+            actor,
+            key,
+            "activate",
+            "ok",
+            format!("sidecar activated {}@{}", key, entry.version),
+        ));
+        self.spawn_termination_monitor(key.to_owned(), runtime_id, client);
     }
 
-    async fn fail_runtime(&self, state: &mut ServiceState, key: &str, message: String) {
-        if let Some(mut runtime) = state.runtimes.remove(key) {
-            runtime.client.deactivate().await;
+    fn spawn_termination_monitor(&self, key: String, runtime_id: u64, client: Arc<SidecarClient>) {
+        let weak = self.self_weak.get().cloned().unwrap_or_else(Weak::new);
+        tokio::spawn(async move {
+            let termination = client.wait_termination().await;
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            service
+                .handle_runtime_termination(&key, runtime_id, termination)
+                .await;
+        });
+    }
+
+    async fn handle_runtime_termination(
+        &self,
+        key: &str,
+        runtime_id: u64,
+        termination: SidecarTermination,
+    ) {
+        {
+            let mut state = self.state.lock().await;
+            let is_current = state
+                .runtimes
+                .get(key)
+                .map(|runtime| runtime.runtime_id == runtime_id)
+                .unwrap_or(false);
+            if !is_current {
+                return;
+            }
+            state.runtimes.remove(key);
+            self.active_keys
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(key);
         }
-        self.set_runtime_error(state, key, message);
+        if !termination.restartable {
+            let revision = {
+                let mut state = self.state.lock().await;
+                self.set_runtime_error(&mut state, key, termination.message.clone());
+                state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+                let revision = state.lockfile.revision;
+                self.revision.store(revision, Ordering::SeqCst);
+                if let Err(error) = save_lockfile(&self.config.data_dir, &state.lockfile) {
+                    tracing::warn!(target: "braid_plugins", "cannot save plugin lockfile: {error}");
+                }
+                revision
+            };
+            self.notify_change(revision, "sidecar_error");
+            return;
+        }
+
+        enum RestartDecision {
+            Allowed(usize),
+            Limited(u64),
+        }
+        let decision = {
+            let mut state = self.state.lock().await;
+            let now = Instant::now();
+            let history = state.restart_history.entry(key.to_owned()).or_default();
+            while let Some(oldest) = history.front() {
+                if now.duration_since(*oldest) > Duration::from_secs(60) {
+                    history.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if history.len() >= 3 {
+                let message = format!("{}; automatic restart limit reached", termination.message);
+                self.set_runtime_error(&mut state, key, message);
+                state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+                let revision = state.lockfile.revision;
+                self.revision.store(revision, Ordering::SeqCst);
+                if let Err(error) = save_lockfile(&self.config.data_dir, &state.lockfile) {
+                    tracing::warn!(target: "braid_plugins", "cannot save plugin lockfile: {error}");
+                }
+                RestartDecision::Limited(revision)
+            } else {
+                let index = history.len();
+                history.push_back(now);
+                RestartDecision::Allowed(index)
+            }
+        };
+        let attempt_index = match decision {
+            RestartDecision::Limited(revision) => {
+                self.notify_change(revision, "sidecar_error");
+                return;
+            }
+            RestartDecision::Allowed(index) => index,
+        };
+        let delay = match attempt_index {
+            0 => Duration::from_millis(500),
+            1 => Duration::from_secs(2),
+            _ => Duration::from_secs(5),
+        };
+        tokio::time::sleep(delay).await;
+
+        let lifecycle = self.lifecycle.lock().await;
+        {
+            let state = self.state.lock().await;
+            let still_desired = state
+                .lockfile
+                .plugins
+                .get(key)
+                .map(|entry| entry.is_installed() && entry.enabled)
+                .unwrap_or(false);
+            if !still_desired || state.runtimes.contains_key(key) {
+                return;
+            }
+        }
+        match self.reconcile_core("sidecar_restart", "host").await {
+            Ok(revision) => {
+                let failed = {
+                    let state = self.state.lock().await;
+                    state.errors.get(key).cloned()
+                };
+                if failed.is_some() {
+                    self.notify_change(revision, "sidecar_error");
+                } else {
+                    self.audit(make_audit_entry(
+                        "host",
+                        key,
+                        "restart",
+                        "ok",
+                        format!("sidecar restarted for {key}"),
+                    ));
+                    self.notify_change(revision, "sidecar_restart");
+                }
+            }
+            Err(error) => {
+                let revision = {
+                    let mut state = self.state.lock().await;
+                    self.set_runtime_error(&mut state, key, error.to_string());
+                    state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+                    let revision = state.lockfile.revision;
+                    self.revision.store(revision, Ordering::SeqCst);
+                    if let Err(error) = save_lockfile(&self.config.data_dir, &state.lockfile) {
+                        tracing::warn!(target: "braid_plugins", "cannot save plugin lockfile: {error}");
+                    }
+                    revision
+                };
+                self.notify_change(revision, "sidecar_error");
+            }
+        }
+        drop(lifecycle);
+    }
+
+    async fn handle_request_failure(&self, key: &str, runtime_id: u64, error: &PluginError) {
+        let runtime = {
+            let state = self.state.lock().await;
+            match state.runtimes.get(key) {
+                Some(runtime) if runtime.runtime_id == runtime_id => Arc::clone(runtime),
+                _ => return,
+            }
+        };
+        if !runtime.client.is_running() {
+            // The process is already gone; the termination monitor owns recovery.
+            return;
+        }
+        let removed = {
+            let mut state = self.state.lock().await;
+            match state.runtimes.get(key) {
+                Some(runtime) if runtime.runtime_id == runtime_id => state.runtimes.remove(key),
+                _ => None,
+            }
+        };
+        let Some(removed) = removed else {
+            return;
+        };
+        removed.client.deactivate().await;
+        let mut state = self.state.lock().await;
+        if !state.runtimes.contains_key(key) {
+            self.set_runtime_error(&mut state, key, error.to_string());
+        }
     }
 
     fn set_runtime_error(&self, state: &mut ServiceState, key: &str, message: String) {
@@ -1882,6 +2231,398 @@ impl PluginService {
         summaries
     }
 
+    async fn handle_bridge_request(
+        &self,
+        plugin_key: &str,
+        manifest: &PluginManifest,
+        granted: &Arc<RwLock<HashSet<PluginCapability>>>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let required = match required_capability(method) {
+            Some(required) => required,
+            None => {
+                self.audit_host_bridge(plugin_key, "error", format!("method {method} not found"));
+                return Err(RpcError {
+                    code: -32601,
+                    message: "method_not_found".into(),
+                    data: Some(json!({ "method": method })),
+                });
+            }
+        };
+        if let Some(capability) = required {
+            let granted_capability = granted
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(&capability);
+            if !granted_capability {
+                self.audit_host_bridge(
+                    plugin_key,
+                    "denied",
+                    format!(
+                        "method {method} denied: capability `{}` was not granted",
+                        capability.as_str()
+                    ),
+                );
+                return Err(RpcError {
+                    code: CAPABILITY_DENIED_CODE,
+                    message: CAPABILITY_DENIED_MESSAGE.into(),
+                    data: Some(json!({
+                        "method": method,
+                        "capability": capability.as_str(),
+                    })),
+                });
+            }
+        }
+        let outcome = self
+            .dispatch_bridge_request(plugin_key, manifest, method, params)
+            .await;
+        self.audit_host_bridge(plugin_key, outcome.outcome, outcome.detail);
+        match outcome.after {
+            Some(BridgeAfter::SettingsUpdated {
+                revision,
+                client,
+                values,
+            }) => {
+                self.notify_change(revision, "settings.updated");
+                if let Some(client) = client {
+                    let _ = client
+                        .send_notification("settings.updated", json!({ "values": values }))
+                        .await;
+                }
+            }
+            Some(BridgeAfter::Invalidate { revision }) => {
+                self.notify_change(revision, "plugin_invalidate");
+            }
+            None => {}
+        }
+        outcome.result
+    }
+
+    async fn dispatch_bridge_request(
+        &self,
+        plugin_key: &str,
+        manifest: &PluginManifest,
+        method: &str,
+        params: Value,
+    ) -> BridgeOutcome {
+        match method {
+            "host.settings.get" => {
+                let overrides = match read_settings_overrides(&self.config.data_dir, plugin_key) {
+                    Ok(overrides) => overrides,
+                    Err(error) => return bridge_plugin_error(method, error),
+                };
+                let values = effective_settings(manifest, &overrides);
+                BridgeOutcome::ok(
+                    json!({ "plugin_key": plugin_key, "values": values }),
+                    format!("method {method}"),
+                )
+            }
+            "host.settings.set" => {
+                let Some(updates) = params.get("values").and_then(Value::as_object) else {
+                    return bridge_invalid_params(method, "values object is required");
+                };
+                if let Err(error) = validate_settings_update(manifest, updates) {
+                    return bridge_plugin_error(method, error);
+                }
+                let mut overrides = match read_settings_overrides(&self.config.data_dir, plugin_key)
+                {
+                    Ok(overrides) => overrides,
+                    Err(error) => return bridge_plugin_error(method, error),
+                };
+                for (name, value) in updates {
+                    overrides.insert(name.clone(), value.clone());
+                }
+                if let Err(error) =
+                    write_settings_overrides(&self.config.data_dir, plugin_key, &overrides)
+                {
+                    return bridge_plugin_error(method, error);
+                }
+                let effective = effective_settings(manifest, &overrides);
+                let (revision, client) = {
+                    let mut state = self.state.lock().await;
+                    let mut client = None;
+                    if let Some(runtime) = state.runtimes.get(plugin_key) {
+                        *runtime
+                            .settings
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner()) = effective.clone();
+                        client = Some(Arc::clone(&runtime.client));
+                    }
+                    state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+                    let revision = state.lockfile.revision;
+                    self.revision.store(revision, Ordering::SeqCst);
+                    if let Err(error) = save_lockfile(&self.config.data_dir, &state.lockfile) {
+                        tracing::warn!(target: "braid_plugins", "cannot save plugin lockfile: {error}");
+                    }
+                    (revision, client)
+                };
+                let detail = masked_settings_update_detail(manifest, updates);
+                BridgeOutcome {
+                    result: Ok(json!({
+                        "plugin_key": plugin_key,
+                        "values": effective.clone(),
+                    })),
+                    outcome: "ok",
+                    detail: format!("method {method}; {detail}"),
+                    after: Some(BridgeAfter::SettingsUpdated {
+                        revision,
+                        client,
+                        values: effective.clone(),
+                    }),
+                }
+            }
+            "host.storage.get" => {
+                let Some(key) = params.get("key").and_then(Value::as_str) else {
+                    return bridge_invalid_params(method, "key string is required");
+                };
+                match kv_get(&self.config.data_dir, plugin_key, key) {
+                    Ok(value) => {
+                        let found = value.is_some();
+                        BridgeOutcome::ok(
+                            json!({
+                                "key": key,
+                                "found": found,
+                                "value": value.unwrap_or(Value::Null),
+                            }),
+                            format!("method {method} key={key} found={found}"),
+                        )
+                    }
+                    Err(error) => bridge_plugin_error(method, error),
+                }
+            }
+            "host.storage.set" => {
+                let Some(key) = params.get("key").and_then(Value::as_str) else {
+                    return bridge_invalid_params(method, "key string is required");
+                };
+                let Some(value) = params.get("value") else {
+                    return bridge_invalid_params(method, "value is required");
+                };
+                match kv_set(&self.config.data_dir, plugin_key, key, value) {
+                    Ok(bytes) => BridgeOutcome::ok(
+                        json!({ "key": key, "stored": true, "bytes": bytes }),
+                        format!("method {method} key={key} bytes={bytes}"),
+                    ),
+                    Err(error) => bridge_plugin_error(method, error),
+                }
+            }
+            "host.storage.delete" => {
+                let Some(key) = params.get("key").and_then(Value::as_str) else {
+                    return bridge_invalid_params(method, "key string is required");
+                };
+                match kv_delete(&self.config.data_dir, plugin_key, key) {
+                    Ok(deleted) => BridgeOutcome::ok(
+                        json!({ "key": key, "deleted": deleted }),
+                        format!("method {method} key={key} deleted={deleted}"),
+                    ),
+                    Err(error) => bridge_plugin_error(method, error),
+                }
+            }
+            "host.storage.list" => {
+                let keys = match kv_list(&self.config.data_dir, plugin_key) {
+                    Ok(keys) => keys,
+                    Err(error) => return bridge_plugin_error(method, error),
+                };
+                let used_bytes = match kv_used_bytes(&self.config.data_dir, plugin_key) {
+                    Ok(used) => used,
+                    Err(error) => return bridge_plugin_error(method, error),
+                };
+                BridgeOutcome::ok(
+                    json!({
+                        "keys": keys,
+                        "used_bytes": used_bytes,
+                        "quota_bytes": MAX_KV_TOTAL_BYTES,
+                    }),
+                    format!(
+                        "method {method} keys={} used_bytes={used_bytes}",
+                        keys.len()
+                    ),
+                )
+            }
+            "host.notifications.show" => {
+                let Some(title) = params.get("title").and_then(Value::as_str) else {
+                    return bridge_invalid_params(method, "title string is required");
+                };
+                let Some(body) = params.get("body").and_then(Value::as_str) else {
+                    return bridge_invalid_params(method, "body string is required");
+                };
+                let allowed = {
+                    let mut state = self.state.lock().await;
+                    let now = Instant::now();
+                    let history = state
+                        .notification_history
+                        .entry(plugin_key.to_owned())
+                        .or_default();
+                    while let Some(oldest) = history.front() {
+                        if now.duration_since(*oldest) > Duration::from_secs(60) {
+                            history.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if history.len() >= 10 {
+                        false
+                    } else {
+                        history.push_back(now);
+                        true
+                    }
+                };
+                if !allowed {
+                    return BridgeOutcome::error(
+                        "rate_limited",
+                        RpcError {
+                            code: -32000,
+                            message: "rate_limited".into(),
+                            data: None,
+                        },
+                        format!("method {method} rate_limited"),
+                    );
+                }
+                match self
+                    .host_bridge
+                    .notifications_show(plugin_key, title, body)
+                    .await
+                {
+                    Ok(value) => {
+                        let delivered = value
+                            .get("delivered")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let outcome = if delivered { "ok" } else { "degraded" };
+                        BridgeOutcome {
+                            result: Ok(value),
+                            outcome,
+                            detail: format!("method {method} delivered={delivered}"),
+                            after: None,
+                        }
+                    }
+                    Err(error) => BridgeOutcome::error(
+                        "error",
+                        rpc_from_host_error(error.clone()),
+                        format!("method {method} failed: {}", error.message),
+                    ),
+                }
+            }
+            "host.providers.list" => match self.host_bridge.providers_list().await {
+                Ok(value) => BridgeOutcome::ok(value, format!("method {method}")),
+                Err(error) => BridgeOutcome::error(
+                    "error",
+                    rpc_from_host_error(error.clone()),
+                    format!("method {method} failed: {}", error.message),
+                ),
+            },
+            "host.workspace.read_info" => {
+                let project_id = match params.get("project_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.clone()),
+                    Some(_) => {
+                        return bridge_invalid_params(method, "project_id must be a string");
+                    }
+                };
+                let thread_id = match params.get("thread_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.clone()),
+                    Some(_) => {
+                        return bridge_invalid_params(method, "thread_id must be a string");
+                    }
+                };
+                if project_id.is_none() && thread_id.is_none() {
+                    return bridge_invalid_params(method, "project_id or thread_id is required");
+                }
+                match self
+                    .host_bridge
+                    .workspace_read_info(project_id.as_deref(), thread_id.as_deref())
+                    .await
+                {
+                    Ok(value) => BridgeOutcome::ok(value, format!("method {method}")),
+                    Err(error) => BridgeOutcome::error(
+                        "error",
+                        rpc_from_host_error(error.clone()),
+                        format!("method {method} failed: {}", error.message),
+                    ),
+                }
+            }
+            "host.collab.roles.list" => {
+                self.bridge_host_call(method, self.host_bridge.collab_roles_list(params))
+                    .await
+            }
+            "host.collab.roles.upsert" => {
+                self.bridge_host_call(method, self.host_bridge.collab_roles_upsert(params))
+                    .await
+            }
+            "host.collab.roles.reset" => {
+                self.bridge_host_call(method, self.host_bridge.collab_roles_reset(params))
+                    .await
+            }
+            "host.collab.roles.delete" => {
+                self.bridge_host_call(method, self.host_bridge.collab_roles_delete(params))
+                    .await
+            }
+            "host.collab.roles.preview_prompt" => {
+                self.bridge_host_call(method, self.host_bridge.collab_roles_preview_prompt(params))
+                    .await
+            }
+            "host.collab.policy.get" => {
+                let thread_id = params
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let Some(thread_id) = thread_id else {
+                    return bridge_invalid_params(method, "thread_id is required");
+                };
+                self.bridge_host_call(method, self.host_bridge.collab_policy_get(thread_id))
+                    .await
+            }
+            "host.collab.policy.update" => {
+                self.bridge_host_call(method, self.host_bridge.collab_policy_update(params))
+                    .await
+            }
+            "host.ui.invalidate" => {
+                let revision = self.revision.load(Ordering::SeqCst);
+                BridgeOutcome {
+                    result: Ok(json!({ "invalidated": true })),
+                    outcome: "ok",
+                    detail: format!("method {method}"),
+                    after: Some(BridgeAfter::Invalidate { revision }),
+                }
+            }
+            _ => BridgeOutcome::error(
+                "error",
+                RpcError {
+                    code: -32601,
+                    message: "method_not_found".into(),
+                    data: Some(json!({ "method": method })),
+                },
+                format!("method {method} not found"),
+            ),
+        }
+    }
+
+    async fn bridge_host_call(
+        &self,
+        method: &str,
+        future: impl std::future::Future<Output = Result<Value, HostBridgeError>>,
+    ) -> BridgeOutcome {
+        match future.await {
+            Ok(value) => BridgeOutcome::ok(value, format!("method {method}")),
+            Err(error) => BridgeOutcome::error(
+                "error",
+                rpc_from_host_error(error.clone()),
+                format!("method {method} failed: {}", error.message),
+            ),
+        }
+    }
+
+    fn audit_host_bridge(&self, plugin_key: &str, outcome: &str, detail: String) {
+        self.audit(make_audit_entry(
+            "sidecar",
+            plugin_key,
+            "host_bridge",
+            outcome,
+            detail,
+        ));
+    }
+
     fn audit(&self, entry: PluginAuditEntry) {
         if let Err(error) = self.audit.append(&entry) {
             tracing::warn!(target: "braid_plugins", "cannot append plugin audit entry: {error}");
@@ -1897,6 +2638,104 @@ impl PluginService {
         if let Some(listener) = listener {
             listener(revision, reason);
         }
+    }
+}
+
+fn resolve_granted_capabilities(
+    manifest: &PluginManifest,
+    acks: &[String],
+) -> PluginResult<HashSet<PluginCapability>> {
+    let mut granted = HashSet::new();
+    for raw in acks {
+        let capability = parse_capability(raw).map_err(|error| {
+            PluginError::Sidecar(format!(
+                "sidecar acknowledged unknown capability `{raw}`: {error}"
+            ))
+        })?;
+        if !manifest.capabilities.contains(&capability) {
+            return Err(PluginError::Sidecar(format!(
+                "sidecar acknowledged undeclared capability `{raw}`"
+            )));
+        }
+        granted.insert(capability);
+    }
+    Ok(granted)
+}
+
+fn rpc_from_host_error(error: HostBridgeError) -> RpcError {
+    RpcError {
+        code: error.code,
+        message: error.message,
+        data: error.data,
+    }
+}
+
+fn plugin_error_to_rpc(error: &PluginError) -> RpcError {
+    match error {
+        PluginError::Validation(message) => RpcError {
+            code: -32602,
+            message: message.clone(),
+            data: None,
+        },
+        PluginError::NotFound(message) => RpcError {
+            code: -32004,
+            message: message.clone(),
+            data: None,
+        },
+        other => RpcError {
+            code: -32000,
+            message: other.to_string(),
+            data: None,
+        },
+    }
+}
+
+fn bridge_invalid_params(method: &str, message: impl Into<String>) -> BridgeOutcome {
+    let message = message.into();
+    BridgeOutcome::error(
+        "error",
+        RpcError {
+            code: -32602,
+            message: message.clone(),
+            data: None,
+        },
+        format!("method {method} invalid params: {message}"),
+    )
+}
+
+fn bridge_plugin_error(method: &str, error: PluginError) -> BridgeOutcome {
+    let rpc = plugin_error_to_rpc(&error);
+    let detail = format!("method {method} failed: {}", rpc.message);
+    BridgeOutcome::error("error", rpc, detail)
+}
+
+fn masked_settings_update_detail(
+    manifest: &PluginManifest,
+    updates: &Map<String, Value>,
+) -> String {
+    let mut public_keys = Vec::new();
+    let mut secret_count = 0usize;
+    for key in updates.keys() {
+        let is_secret = manifest
+            .contributes
+            .settings
+            .iter()
+            .any(|setting| setting.key == *key && setting.secret);
+        if is_secret {
+            secret_count += 1;
+        } else {
+            public_keys.push(key.clone());
+        }
+    }
+    if secret_count == 0 {
+        format!("updated settings keys: {}", public_keys.join(", "))
+    } else if public_keys.is_empty() {
+        format!("updated {secret_count} secret setting(s)")
+    } else {
+        format!(
+            "updated settings keys: {}; updated {secret_count} secret setting(s)",
+            public_keys.join(", ")
+        )
     }
 }
 

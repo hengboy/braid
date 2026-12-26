@@ -365,6 +365,7 @@ fn plugin_enum_wire_values_round_trip() {
         ("settings:own", PluginCapability::SettingsOwn),
         ("mcp:register", PluginCapability::McpRegister),
         ("notifications:show", PluginCapability::NotificationsShow),
+        ("providers:read", PluginCapability::ProvidersRead),
     ] {
         let decoded: PluginCapability = serde_json::from_value(json!(wire)).unwrap();
         assert_eq!(decoded, value);
@@ -782,7 +783,7 @@ fn generated_plugin_bindings_match_wire_names() {
     );
     assert!(
         bindings.contains(
-            "export type PluginCapability = \"thread:read\" | \"thread:wakeup\" | \"agent:spawn\" | \"role:orchestrate\" | \"worktree:manage\" | \"approval:request\" | \"workspace:read\" | \"storage:own\" | \"settings:own\" | \"mcp:register\" | \"notifications:show\" | \"unknown\";"
+            "export type PluginCapability = \"thread:read\" | \"thread:wakeup\" | \"agent:spawn\" | \"role:orchestrate\" | \"worktree:manage\" | \"approval:request\" | \"workspace:read\" | \"storage:own\" | \"settings:own\" | \"mcp:register\" | \"notifications:show\" | \"providers:read\" | \"unknown\";"
         ),
         "capability TS union must match wire strings and end with unknown"
     );

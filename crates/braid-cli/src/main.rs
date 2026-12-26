@@ -289,7 +289,9 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
-    let plugin_service = assembly::build_plugin_service(&data_dir, None)
+    let bridge_slots = assembly::plugin_host_bridge(storage.clone(), None);
+    let bridge: Arc<dyn braid_plugins::HostBridge> = bridge_slots.bridge.clone();
+    let plugin_service = assembly::build_plugin_service_with_bridge(&data_dir, None, bridge)
         .await
         .context("start the plugin service")?;
     let mut runtime_config = assembly::runtime_config(
@@ -313,6 +315,10 @@ async fn run_serve(args: ServeArgs, data_dir: PathBuf) -> Result<()> {
     )
     .await
     .context("start the turn runtime")?;
+    // The bridge answers plugin sidecar `host.*` calls once the runtime exists, so both slots are
+    // filled before reconciliation or any listener can serve a request.
+    let _ = bridge_slots.runtime.set(runtime.clone());
+    let _ = bridge_slots.providers.set(Arc::clone(&providers.providers));
 
     // Provider maintenance shares the same registry the runtime dispatches through, so a
     // post-update probe observes the CLI that was just replaced.

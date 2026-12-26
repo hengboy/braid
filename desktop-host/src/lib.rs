@@ -298,6 +298,28 @@ impl LocalHostHandle {
     }
 }
 
+/// Desktop notification surface handed to plugin sidecars.
+///
+/// A plugin `notifications:show` request becomes one `notification` event line on the stdio
+/// control channel, which the Electron main process renders as a native notification.
+struct DesktopNotificationSink {
+    output: control::Output,
+}
+
+#[async_trait::async_trait]
+impl braid_plugins::HostNotificationSink for DesktopNotificationSink {
+    async fn notify(&self, _plugin_key: &str, title: &str, body: &str) -> Result<(), String> {
+        let draft = notifications::NotificationDraftWire {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            sound: None,
+        };
+        self.output
+            .write_value(&control::notification_event(&draft))
+            .map_err(|error| format!("write notification event: {error}"))
+    }
+}
+
 /// Start the embedded host in `data_dir` and return once its loopback listener is bound.
 ///
 /// The host runs on its own worker thread and runtime, so this function can be called from a
@@ -305,10 +327,18 @@ impl LocalHostHandle {
 /// survived a crash completes before the listener accepts a client. A malformed or zero-interval
 /// `config.toml` fails closed before the listener binds.
 pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandle, String> {
+    start_local_host_with_notification_sink(data_dir, None)
+}
+
+/// Start the embedded host with a host notification sink for plugin sidecars.
+pub fn start_local_host_with_notification_sink(
+    data_dir: PathBuf,
+    sink: Option<Arc<dyn braid_plugins::HostNotificationSink>>,
+) -> std::result::Result<LocalHostHandle, String> {
     let store = secret::native_store()
         .map(|store| Arc::new(store) as Arc<dyn SecretStore>)
         .map_err(|error| format!("initialize the desktop credential store: {error}"))?;
-    start_local_host_with_secret_store(data_dir, store)
+    start_local_host_with_secret_store_and_sink(data_dir, store, sink)
 }
 
 /// Start the embedded host with an explicit credential store.
@@ -318,6 +348,15 @@ pub fn start_local_host(data_dir: PathBuf) -> std::result::Result<LocalHostHandl
 pub fn start_local_host_with_secret_store(
     data_dir: PathBuf,
     secret_store: Arc<dyn SecretStore>,
+) -> std::result::Result<LocalHostHandle, String> {
+    start_local_host_with_secret_store_and_sink(data_dir, secret_store, None)
+}
+
+/// Start the embedded host with an explicit credential store and optional notification sink.
+fn start_local_host_with_secret_store_and_sink(
+    data_dir: PathBuf,
+    secret_store: Arc<dyn SecretStore>,
+    notification_sink: Option<Arc<dyn braid_plugins::HostNotificationSink>>,
 ) -> std::result::Result<LocalHostHandle, String> {
     let (ready_tx, ready_rx) =
         std::sync::mpsc::sync_channel::<std::result::Result<StartedHost, String>>(1);
@@ -333,7 +372,7 @@ pub fn start_local_host_with_secret_store(
                 .context("build the embedded host runtime")?;
             runtime.block_on(async move {
                 let (started, server, runtime_handle, pty, watcher, bridge, catalog_forwarder) =
-                    match start_host(data_dir, host_secrets).await {
+                    match start_host(data_dir, host_secrets, notification_sink).await {
                         Ok(parts) => parts,
                         Err(error) => {
                             let _ = ready_tx.send(Err(format!("{error:#}")));
@@ -391,6 +430,7 @@ pub fn start_local_host_with_secret_store(
 async fn start_host(
     data_dir: PathBuf,
     secret_store: Arc<dyn SecretStore>,
+    notification_sink: Option<Arc<dyn braid_plugins::HostNotificationSink>>,
 ) -> Result<(
     StartedHost,
     ServerHandle,
@@ -435,7 +475,9 @@ async fn start_host(
     let cli_env = Arc::new(std::sync::RwLock::new(
         None::<braid_core::runtime::HostCliEnv>,
     ));
-    let plugin_service = assembly::build_plugin_service(&data_dir, None)
+    let bridge_slots = assembly::plugin_host_bridge(storage.clone(), notification_sink);
+    let bridge: Arc<dyn braid_plugins::HostBridge> = bridge_slots.bridge.clone();
+    let plugin_service = assembly::build_plugin_service_with_bridge(&data_dir, None, bridge)
         .await
         .context("start the plugin service")?;
     let mut runtime_config = assembly::runtime_config(
@@ -459,6 +501,9 @@ async fn start_host(
     )
     .await
     .context("start the turn runtime")?;
+    // Fill the late-bound bridge slots before reconciliation or the listener can reach them.
+    let _ = bridge_slots.runtime.set(runtime_handle.clone());
+    let _ = bridge_slots.providers.set(Arc::clone(&providers.providers));
 
     // A client must never observe a turn that no process is running any more; the combined pass
     // also restarts the newest turn of every thread that reconciliation marked interrupted.
@@ -637,8 +682,11 @@ pub async fn run() -> std::result::Result<(), String> {
     let preferences = notifications::NotificationPreferencesHandle::load(
         data_dir.join("desktop-preferences.json"),
     );
-    let host = start_local_host(data_dir)?;
     let output = control::Output::stdio();
+    let sink: Arc<dyn braid_plugins::HostNotificationSink> = Arc::new(DesktopNotificationSink {
+        output: output.clone(),
+    });
+    let host = start_local_host_with_notification_sink(data_dir, Some(sink))?;
     let window_focused = Arc::new(AtomicBool::new(false));
     output
         .write_value(&control::ready_message(&host, preferences.get()))

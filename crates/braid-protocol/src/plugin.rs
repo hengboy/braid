@@ -43,6 +43,8 @@ wire_enum! {
         McpRegister => "mcp:register",
         #[serde(rename = "notifications:show")]
         NotificationsShow => "notifications:show",
+        #[serde(rename = "providers:read")]
+        ProvidersRead => "providers:read",
     }
 }
 

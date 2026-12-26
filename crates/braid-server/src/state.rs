@@ -17,7 +17,7 @@ use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
-use braid_plugins::PluginService;
+use braid_plugins::{HostNotificationSink, PluginService};
 use braid_protocol::browser::BrowserCapabilities;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
@@ -90,6 +90,8 @@ pub struct ServerCollaborators {
     pub plugin_service: Option<Arc<PluginService>>,
     /// Explicit official plugins root, or `None` to resolve it automatically.
     pub plugins_dir: Option<PathBuf>,
+    /// Host notification sink exposed to plugins, absent on a host without a notification surface.
+    pub host_notifications: Option<Arc<dyn HostNotificationSink>>,
 }
 
 impl Default for ServerCollaborators {
@@ -118,6 +120,7 @@ impl Default for ServerCollaborators {
             proxy: None,
             plugin_service: None,
             plugins_dir: None,
+            host_notifications: None,
         }
     }
 }
@@ -251,9 +254,13 @@ impl ServerState {
         };
         let plugin_service = match collaborators.plugin_service {
             Some(service) => service,
-            None => crate::assembly::build_plugin_service_sync(
+            None => crate::assembly::build_plugin_service_for_state(
                 &plugin_dir,
                 collaborators.plugins_dir.clone(),
+                storage.clone(),
+                Arc::clone(&providers),
+                runtime.clone(),
+                collaborators.host_notifications.clone(),
             ),
         };
         let listener_runtime = runtime.clone();

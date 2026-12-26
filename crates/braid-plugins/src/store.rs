@@ -404,3 +404,203 @@ pub fn remove_plugin_data(data_dir: &Path, qualified_key: &str) -> PluginResult<
     }
     Ok(())
 }
+
+/// Root directory of one plugin's isolated key-value storage.
+pub fn kv_root(data_dir: &Path, qualified_key: &str) -> PathBuf {
+    plugin_data_dir(data_dir, qualified_key).join("kv")
+}
+
+/// Validate one isolated KV key (ASCII `[A-Za-z0-9._-]{1,128}`, never `.`/`..`).
+pub fn validate_kv_key(key: &str) -> PluginResult<()> {
+    if key.is_empty() || key.len() > 128 {
+        return Err(PluginError::Validation(
+            "kv key must be 1..=128 characters".into(),
+        ));
+    }
+    if key == "." || key == ".." {
+        return Err(PluginError::Validation(
+            "kv key must not be a dot segment".into(),
+        ));
+    }
+    let valid = key
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(PluginError::Validation(
+            "kv key must contain only ASCII letters, digits, `.`, `_` and `-`".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_qualified_key(qualified_key: &str) -> PluginResult<()> {
+    if qualified_key.is_empty()
+        || qualified_key == "."
+        || qualified_key == ".."
+        || qualified_key.contains(['/', '\\', '\0'])
+    {
+        return Err(PluginError::Validation(
+            "plugin key must be a single safe path segment".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_kv_root(data_dir: &Path, qualified_key: &str) -> PluginResult<PathBuf> {
+    validate_qualified_key(qualified_key)?;
+    let root = kv_root(data_dir, qualified_key);
+    fs::create_dir_all(&root)?;
+    let root_meta = fs::symlink_metadata(&root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(PluginError::Validation(
+            "kv root must be a regular directory".into(),
+        ));
+    }
+    Ok(fs::canonicalize(&root).unwrap_or(root))
+}
+
+fn kv_file_path(
+    data_dir: &Path,
+    qualified_key: &str,
+    key: &str,
+) -> PluginResult<(PathBuf, PathBuf)> {
+    validate_kv_key(key)?;
+    let root = ensure_kv_root(data_dir, qualified_key)?;
+    let path = root.join(format!("{key}.json"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(PluginError::Validation(format!(
+                    "kv entry `{key}` must be a regular file"
+                )));
+            }
+            let canonical = fs::canonicalize(&path)?;
+            if canonical.parent() != Some(root.as_path()) {
+                return Err(PluginError::Validation(format!(
+                    "kv entry `{key}` escapes the plugin kv root"
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok((root, path))
+}
+
+/// Read one KV entry, returning `None` when the key is absent.
+pub fn kv_get(data_dir: &Path, qualified_key: &str, key: &str) -> PluginResult<Option<Value>> {
+    let (_, path) = kv_file_path(data_dir, qualified_key, key)?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(serde_json::from_str(&raw)?))
+}
+
+/// Write one KV entry atomically, enforcing the per-value and per-plugin quotas.
+///
+/// Returns the number of serialized bytes stored.
+pub fn kv_set(data_dir: &Path, qualified_key: &str, key: &str, value: &Value) -> PluginResult<u64> {
+    let (root, path) = kv_file_path(data_dir, qualified_key, key)?;
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > crate::bridge::MAX_KV_VALUE_BYTES {
+        return Err(PluginError::Validation(format!(
+            "kv value exceeds maximum size of {} bytes",
+            crate::bridge::MAX_KV_VALUE_BYTES
+        )));
+    }
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    };
+    let used = kv_used_bytes_in(&root)?;
+    let retained = used.saturating_sub(existing);
+    let new_total = retained.saturating_add(bytes.len() as u64);
+    if new_total > crate::bridge::MAX_KV_TOTAL_BYTES {
+        return Err(PluginError::Validation(format!(
+            "kv storage quota of {} bytes exceeded",
+            crate::bridge::MAX_KV_TOTAL_BYTES
+        )));
+    }
+    atomic_write(&path, &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// Delete one KV entry, returning whether it existed.
+pub fn kv_delete(data_dir: &Path, qualified_key: &str, key: &str) -> PluginResult<bool> {
+    let (_, path) = kv_file_path(data_dir, qualified_key, key)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// List the keys currently stored for one plugin, sorted.
+pub fn kv_list(data_dir: &Path, qualified_key: &str) -> PluginResult<Vec<String>> {
+    validate_qualified_key(qualified_key)?;
+    let root = kv_root(data_dir, qualified_key);
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let mut keys = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(key) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if validate_kv_key(key).is_err() {
+            continue;
+        }
+        keys.push(key.to_owned());
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// Total serialized bytes currently used by one plugin's KV storage.
+pub fn kv_used_bytes(data_dir: &Path, qualified_key: &str) -> PluginResult<u64> {
+    validate_qualified_key(qualified_key)?;
+    let root = kv_root(data_dir, qualified_key);
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    kv_used_bytes_in(&root)
+}
+
+fn kv_used_bytes_in(root: &Path) -> PluginResult<u64> {
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(key) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if validate_kv_key(key).is_err() {
+            continue;
+        }
+        total = total.saturating_add(entry.metadata()?.len());
+    }
+    Ok(total)
+}

@@ -1,5 +1,7 @@
 #[path = "plugin_suite/common/mod.rs"]
 mod common;
+#[path = "plugin_suite/host_bridge_tests.rs"]
+mod host_bridge_tests;
 #[path = "plugin_suite/lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "plugin_suite/performance_tests.rs"]

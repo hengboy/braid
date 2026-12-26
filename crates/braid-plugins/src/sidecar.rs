@@ -1,7 +1,14 @@
 //! Language-agnostic NDJSON JSON-RPC sidecar subprocess manager.
+//!
+//! The transport is full-duplex and multiplexed: one background task reads bounded NDJSON frames
+//! from stdout, one task drains a bounded stdin writer queue, and one task observes process exit.
+//! Host requests and sidecar callbacks are matched by canonical JSON id.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use braid_protocol::plugin::{
@@ -9,17 +16,49 @@ use braid_protocol::plugin::{
     PluginUiDialog, PluginUiNavigation, PluginUiToast, PluginUiTreeNode,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::time::timeout;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::error::{PluginError, PluginResult};
 
 /// Default request timeout for sidecar RPC methods other than deactivate.
-pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SIDECAR_TIMEOUT: Duration = std::time::Duration::from_secs(10);
+/// Timeout applied to one sidecar-to-host callback.
+pub const CALLBACK_TIMEOUT: Duration = std::time::Duration::from_secs(5);
+/// Maximum size of one NDJSON frame in either direction.
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent host-to-sidecar in-flight requests.
+pub const MAX_INFLIGHT_HOST_REQUESTS: usize = 16;
+/// Maximum concurrent sidecar-to-host callbacks.
+pub const MAX_INFLIGHT_CALLBACKS: usize = 16;
 /// Grace window granted to a sidecar during `deactivate` before group termination.
-pub const DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
+pub const DEACTIVATE_GRACE: Duration = std::time::Duration::from_secs(2);
+
+/// JSON-RPC error returned by the sidecar or produced by a host callback.
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+/// Why one sidecar transport ended.
+#[derive(Debug, Clone)]
+pub struct SidecarTermination {
+    pub message: String,
+    pub restartable: bool,
+}
+
+/// Host handler answering sidecar callbacks and notifications.
+#[async_trait::async_trait]
+pub trait SidecarHostHandler: Send + Sync {
+    async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError>;
+    async fn handle_notification(&self, _method: &str, _params: Value) {}
+}
 
 /// Live process health of one sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,15 +103,503 @@ struct CommandResult {
     navigation: Option<PluginUiNavigation>,
 }
 
-/// One running sidecar child process with JSON-RPC stdio transport.
-pub struct SidecarClient {
+/// Shared transport state of one sidecar process.
+struct Inner {
     plugin_key: String,
     root: PathBuf,
     data_dir: PathBuf,
-    child: Child,
-    stdin: ChildStdin,
-    stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    next_id: u64,
+    pid: Option<u32>,
+    child: Mutex<Child>,
+    stdin_tx: mpsc::Sender<String>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>,
+    next_id: AtomicU64,
+    host_slots: Arc<Semaphore>,
+    callback_slots: Arc<Semaphore>,
+    termination_tx: watch::Sender<Option<SidecarTermination>>,
+    termination: Mutex<Option<SidecarTermination>>,
+    fatal: Mutex<Option<String>>,
+    closing: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Inner {
+    fn lock_child(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn child_status(&self) -> std::io::Result<Option<ExitStatus>> {
+        let mut child = self.lock_child();
+        child.try_wait()
+    }
+
+    fn current_termination(&self) -> Option<SidecarTermination> {
+        self.termination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_fatal(&self, message: String) {
+        *self.fatal.lock().unwrap_or_else(|error| error.into_inner()) = Some(message);
+    }
+
+    fn fatal_message(&self) -> Option<String> {
+        self.fatal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn kill_process_group(&self) {
+        let mut child = self.lock_child();
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // The child was spawned into its own process group, so a negative pid reaches the
+            // whole tree without touching the host process group.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        let _ = child.start_kill();
+    }
+
+    async fn terminate_process_group(&self) {
+        self.kill_process_group();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.child_status() {
+                Ok(Some(_)) => break,
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn finish(&self, termination: SidecarTermination) {
+        let mut slot = self
+            .termination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let termination = if self.closing.load(Ordering::SeqCst) && termination.restartable {
+            SidecarTermination {
+                message: format!("sidecar for {} deactivated", self.plugin_key),
+                restartable: false,
+            }
+        } else {
+            termination
+        };
+        *slot = Some(termination.clone());
+        let _ = self.termination_tx.send(Some(termination.clone()));
+        drop(slot);
+        let drained: Vec<oneshot::Sender<Result<Value, RpcError>>> = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.drain().map(|(_, sender)| sender).collect()
+        };
+        for sender in drained {
+            let _ = sender.send(Err(RpcError {
+                code: -32000,
+                message: termination.message.clone(),
+                data: None,
+            }));
+        }
+    }
+
+    fn build_outbound(&self, envelope: &Value) -> Result<String, String> {
+        let mut payload = serde_json::to_string(envelope)
+            .map_err(|error| format!("cannot serialize sidecar frame: {error}"))?;
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(format!(
+                "outbound frame exceeds the limit of {MAX_FRAME_BYTES} bytes"
+            ));
+        }
+        payload.push('\n');
+        Ok(payload)
+    }
+
+    async fn send_response(&self, id: Value, result: Option<Value>, error: Option<RpcError>) {
+        let mut envelope = Map::new();
+        envelope.insert("jsonrpc".into(), json!("2.0"));
+        envelope.insert("id".into(), id.clone());
+        match (result, error) {
+            (Some(result), _) => {
+                envelope.insert("result".into(), result);
+            }
+            (None, error) => {
+                let error = error.unwrap_or(RpcError {
+                    code: -32000,
+                    message: "callback_failed".into(),
+                    data: None,
+                });
+                envelope.insert("error".into(), rpc_error_to_json(&error));
+            }
+        }
+        let frame = match self.build_outbound(&Value::Object(envelope)) {
+            Ok(frame) => frame,
+            Err(_) => {
+                let mut envelope = Map::new();
+                envelope.insert("jsonrpc".into(), json!("2.0"));
+                envelope.insert("id".into(), id);
+                envelope.insert(
+                    "error".into(),
+                    rpc_error_to_json(&RpcError {
+                        code: -32000,
+                        message: "response_too_large".into(),
+                        data: None,
+                    }),
+                );
+                match self.build_outbound(&Value::Object(envelope)) {
+                    Ok(frame) => frame,
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = self.stdin_tx.send(frame).await;
+    }
+
+    fn handle_inbound(
+        self: &Arc<Self>,
+        frame: &[u8],
+        handler: Option<Arc<dyn SidecarHostHandler>>,
+    ) {
+        let text = String::from_utf8_lossy(frame);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let message: Value = match serde_json::from_str(trimmed) {
+            Ok(message) => message,
+            Err(_) => {
+                tracing::debug!(
+                    target: "braid_plugins::sidecar",
+                    "ignoring non-JSON sidecar output line: {trimmed}"
+                );
+                return;
+            }
+        };
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = message.get("id").cloned().filter(|value| !value.is_null());
+        match (method, id) {
+            (Some(method), Some(id)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    run_callback(inner, handler, id, method, params).await;
+                });
+            }
+            (Some(method), None) => {
+                if let Some(handler) = handler {
+                    let params = message.get("params").cloned().unwrap_or(Value::Null);
+                    tokio::spawn(async move {
+                        let _ = timeout(
+                            CALLBACK_TIMEOUT,
+                            handler.handle_notification(&method, params),
+                        )
+                        .await;
+                    });
+                }
+            }
+            (None, Some(id)) => {
+                let key = canonical_json_id(&id);
+                let sender = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&key);
+                if let Some(sender) = sender {
+                    let outcome = match message.get("error") {
+                        Some(error) => Err(parse_rpc_error(error)),
+                        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                    };
+                    let _ = sender.send(outcome);
+                }
+            }
+            (None, None) => {
+                tracing::debug!(
+                    target: "braid_plugins::sidecar",
+                    "ignoring sidecar message without method or id"
+                );
+            }
+        }
+    }
+}
+
+fn rpc_error_to_json(error: &RpcError) -> Value {
+    let mut map = Map::new();
+    map.insert("code".into(), json!(error.code));
+    map.insert("message".into(), json!(error.message));
+    if let Some(data) = &error.data {
+        map.insert("data".into(), data.clone());
+    }
+    Value::Object(map)
+}
+
+fn parse_rpc_error(error: &Value) -> RpcError {
+    let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let data = error.get("data").cloned();
+    RpcError {
+        code,
+        message,
+        data,
+    }
+}
+
+fn canonical_json_id(id: &Value) -> String {
+    match id {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_status(status: ExitStatus) -> String {
+    status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".into())
+}
+
+enum FrameError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+/// Read one newline-delimited frame without ever buffering more than `max` bytes.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut buffer = Vec::new();
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FrameError::Io(error)),
+        };
+        if available.is_empty() {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(buffer));
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            if buffer.len() + position > max {
+                reader.consume(position + 1);
+                return Err(FrameError::TooLarge);
+            }
+            buffer.extend_from_slice(&available[..position]);
+            reader.consume(position + 1);
+            return Ok(Some(buffer));
+        }
+        let len = available.len();
+        if buffer.len() + len > max {
+            reader.consume(len);
+            return Err(FrameError::TooLarge);
+        }
+        buffer.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+async fn run_callback(
+    inner: Arc<Inner>,
+    handler: Option<Arc<dyn SidecarHostHandler>>,
+    id: Value,
+    method: String,
+    params: Value,
+) {
+    let permit = match Arc::clone(&inner.callback_slots).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            inner
+                .send_response(
+                    id,
+                    None,
+                    Some(RpcError {
+                        code: -32000,
+                        message: "too_many_callbacks".into(),
+                        data: None,
+                    }),
+                )
+                .await;
+            return;
+        }
+    };
+    let outcome = match handler {
+        None => Err(RpcError {
+            code: -32601,
+            message: "method_not_found".into(),
+            data: None,
+        }),
+        Some(handler) => {
+            match timeout(CALLBACK_TIMEOUT, handler.handle_request(&method, params)).await {
+                Err(_) => Err(RpcError {
+                    code: -32000,
+                    message: "callback_timeout".into(),
+                    data: None,
+                }),
+                Ok(outcome) => outcome,
+            }
+        }
+    };
+    match outcome {
+        Ok(result) => inner.send_response(id, Some(result), None).await,
+        Err(error) => inner.send_response(id, None, Some(error)).await,
+    }
+    drop(permit);
+}
+
+async fn reader_task(
+    inner: Arc<Inner>,
+    stdout: tokio::process::ChildStdout,
+    handler: Option<Arc<dyn SidecarHostHandler>>,
+) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        match read_frame(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(Some(frame)) => inner.handle_inbound(&frame, handler.clone()),
+            Ok(None) => {
+                let message = match inner.child_status() {
+                    Ok(Some(status)) => format!(
+                        "sidecar for {} exited unexpectedly with status {}",
+                        inner.plugin_key,
+                        format_status(status)
+                    ),
+                    _ => format!(
+                        "sidecar for {} exited unexpectedly (stdout closed)",
+                        inner.plugin_key
+                    ),
+                };
+                inner.kill_process_group();
+                inner.finish(SidecarTermination {
+                    message,
+                    restartable: true,
+                });
+                return;
+            }
+            Err(FrameError::TooLarge) => {
+                let message = format!(
+                    "sidecar for {}: frame exceeds the limit of {MAX_FRAME_BYTES} bytes",
+                    inner.plugin_key
+                );
+                inner.set_fatal(message.clone());
+                inner.kill_process_group();
+                inner.finish(SidecarTermination {
+                    message,
+                    restartable: false,
+                });
+                return;
+            }
+            Err(FrameError::Io(error)) => {
+                let message = format!(
+                    "sidecar for {} exited unexpectedly: cannot read stdout: {error}",
+                    inner.plugin_key
+                );
+                inner.kill_process_group();
+                inner.finish(SidecarTermination {
+                    message,
+                    restartable: true,
+                });
+                return;
+            }
+        }
+    }
+}
+
+async fn writer_task(inner: Arc<Inner>, mut stdin: ChildStdin, mut rx: mpsc::Receiver<String>) {
+    while let Some(frame) = rx.recv().await {
+        if let Err(error) = stdin.write_all(frame.as_bytes()).await {
+            let message = format!(
+                "sidecar for {} exited unexpectedly: cannot write stdin: {error}",
+                inner.plugin_key
+            );
+            inner.kill_process_group();
+            inner.finish(SidecarTermination {
+                message,
+                restartable: true,
+            });
+            return;
+        }
+        if let Err(error) = stdin.flush().await {
+            let message = format!(
+                "sidecar for {} exited unexpectedly: cannot flush stdin: {error}",
+                inner.plugin_key
+            );
+            inner.kill_process_group();
+            inner.finish(SidecarTermination {
+                message,
+                restartable: true,
+            });
+            return;
+        }
+    }
+}
+
+async fn monitor_task(inner: Arc<Inner>, mut shutdown_rx: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+        }
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        match inner.child_status() {
+            Ok(Some(status)) => {
+                let message = format!(
+                    "sidecar for {} exited unexpectedly with status {}",
+                    inner.plugin_key,
+                    format_status(status)
+                );
+                inner.kill_process_group();
+                inner.finish(SidecarTermination {
+                    message,
+                    restartable: true,
+                });
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let message = format!(
+                    "sidecar for {} exited unexpectedly: cannot inspect process: {error}",
+                    inner.plugin_key
+                );
+                inner.finish(SidecarTermination {
+                    message,
+                    restartable: true,
+                });
+                return;
+            }
+        }
+    }
+}
+
+/// One running sidecar child process with multiplexed JSON-RPC stdio transport.
+pub struct SidecarClient {
+    inner: Arc<Inner>,
 }
 
 impl SidecarClient {
@@ -86,6 +613,7 @@ impl SidecarClient {
         root: &Path,
         main: &str,
         data_dir: &Path,
+        handler: Option<Arc<dyn SidecarHostHandler>>,
     ) -> PluginResult<Self> {
         let main_path = root.join(main);
         let metadata = std::fs::symlink_metadata(&main_path).map_err(|error| {
@@ -135,6 +663,7 @@ impl SidecarClient {
                 main_path.display()
             ))
         })?;
+        let pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -151,40 +680,68 @@ impl SidecarClient {
                 }
             });
         }
-        Ok(Self {
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>(64);
+        let (termination_tx, _) = watch::channel::<Option<SidecarTermination>>(None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let inner = Arc::new(Inner {
             plugin_key: plugin_key.to_owned(),
             root: root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
-            child,
-            stdin,
-            stdout: BufReader::new(stdout).lines(),
-            next_id: 1,
-        })
+            pid,
+            child: Mutex::new(child),
+            stdin_tx,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            host_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_HOST_REQUESTS)),
+            callback_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_CALLBACKS)),
+            termination_tx,
+            termination: Mutex::new(None),
+            fatal: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            shutdown_tx,
+            tasks: Mutex::new(Vec::new()),
+        });
+        let reader = tokio::spawn(reader_task(Arc::clone(&inner), stdout, handler));
+        let writer = tokio::spawn(writer_task(Arc::clone(&inner), stdin, stdin_rx));
+        let monitor = tokio::spawn(monitor_task(Arc::clone(&inner), shutdown_rx));
+        {
+            let mut tasks = inner
+                .tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            tasks.push(reader);
+            tasks.push(writer);
+            tasks.push(monitor);
+        }
+        Ok(Self { inner })
     }
 
     /// Identifier of the plugin this process belongs to.
     pub fn plugin_key(&self) -> &str {
-        &self.plugin_key
+        &self.inner.plugin_key
     }
 
     /// Package root used to launch the sidecar.
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.inner.root
     }
 
     /// Isolated plugin data directory passed to the sidecar.
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        &self.inner.data_dir
     }
 
     /// Operating system process id, when available.
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.inner.pid
     }
 
     /// Poll process liveness without blocking.
-    pub fn health(&mut self) -> SidecarHealth {
-        match self.child.try_wait() {
+    pub fn health(&self) -> SidecarHealth {
+        if let Some(message) = self.inner.fatal_message() {
+            return SidecarHealth::Error(message);
+        }
+        match self.inner.child_status() {
             Ok(None) => SidecarHealth::Running,
             Ok(Some(status)) => SidecarHealth::Exited(status.code()),
             Err(error) => SidecarHealth::Error(error.to_string()),
@@ -192,17 +749,17 @@ impl SidecarClient {
     }
 
     /// Whether the child process is still running.
-    pub fn is_running(&mut self) -> bool {
+    pub fn is_running(&self) -> bool {
         self.health().is_running()
     }
 
     /// Send the `activate` JSON-RPC request and return acknowledged capabilities.
-    pub async fn activate(&mut self, version: &str, settings: &Value) -> PluginResult<Vec<String>> {
+    pub async fn activate(&self, version: &str, settings: &Value) -> PluginResult<Vec<String>> {
         let params = json!({
-            "plugin_key": self.plugin_key,
+            "plugin_key": self.inner.plugin_key,
             "version": version,
             "settings": settings,
-            "data_dir": self.data_dir,
+            "data_dir": self.inner.data_dir,
         });
         let result = self
             .request("activate", params, DEFAULT_SIDECAR_TIMEOUT)
@@ -226,26 +783,45 @@ impl SidecarClient {
     }
 
     /// Gracefully deactivate the sidecar and terminate its process group after the grace window.
-    pub async fn deactivate(&mut self) {
-        let responded = self
+    pub async fn deactivate(&self) {
+        self.inner.closing.store(true, Ordering::SeqCst);
+        let _ = self
             .request("deactivate", json!({}), DEACTIVATE_GRACE)
-            .await
-            .is_ok();
-        if responded {
-            if timeout(DEACTIVATE_GRACE, self.child.wait()).await.is_err() {
-                self.terminate_process_group().await;
+            .await;
+        let deadline = Instant::now() + DEACTIVATE_GRACE;
+        loop {
+            if let Ok(Some(_)) = self.inner.child_status() {
+                break;
             }
-        } else {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {}
-                _ => self.terminate_process_group().await,
+            if Instant::now() >= deadline {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if !matches!(self.inner.child_status(), Ok(Some(_))) {
+            self.inner.terminate_process_group().await;
+        }
+        let _ = self.inner.shutdown_tx.send(true);
+        let handles: Vec<JoinHandle<()>> = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            tasks.drain(..).collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
+        self.inner.finish(SidecarTermination {
+            message: format!("sidecar for {} deactivated", self.inner.plugin_key),
+            restartable: false,
+        });
     }
 
     /// Render one dynamic panel through the sidecar.
     pub async fn render_panel(
-        &mut self,
+        &self,
         panel_id: &str,
         context: &Value,
     ) -> PluginResult<(String, Vec<PluginUiTreeNode>)> {
@@ -264,7 +840,7 @@ impl SidecarClient {
 
     /// Invoke one panel action through the sidecar.
     pub async fn panel_action(
-        &mut self,
+        &self,
         panel_id: &str,
         action_id: &str,
         payload: Option<&Value>,
@@ -286,7 +862,7 @@ impl SidecarClient {
 
     /// Invoke one contributed command through the sidecar.
     pub async fn invoke_command(
-        &mut self,
+        &self,
         command_id: &str,
         request: &PluginCommandInvokeRequest,
     ) -> PluginResult<PluginCommandInvokeResponse> {
@@ -320,128 +896,160 @@ impl SidecarClient {
         })
     }
 
+    /// Fire a JSON-RPC notification without waiting for a response or blocking the caller.
+    pub async fn send_notification(&self, method: &str, params: Value) -> bool {
+        let envelope = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        match self.inner.build_outbound(&envelope) {
+            Ok(frame) => self.inner.stdin_tx.try_send(frame).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Resolve when the transport ends or the process exits.
+    pub async fn wait_termination(&self) -> SidecarTermination {
+        let mut rx = self.inner.termination_tx.subscribe();
+        loop {
+            let current = {
+                let guard = rx.borrow();
+                (*guard).clone()
+            };
+            if let Some(termination) = current {
+                return termination;
+            }
+            if rx.changed().await.is_err() {
+                if let Some(termination) = self.inner.current_termination() {
+                    return termination;
+                }
+                return SidecarTermination {
+                    message: format!("sidecar for {} terminated", self.inner.plugin_key),
+                    restartable: false,
+                };
+            }
+        }
+    }
+
     async fn request(
-        &mut self,
+        &self,
         method: &str,
         params: Value,
         request_timeout: Duration,
     ) -> PluginResult<Value> {
-        match self.child.try_wait() {
+        let inner = &self.inner;
+        if let Some(termination) = inner.current_termination() {
+            return Err(PluginError::Sidecar(termination.message));
+        }
+        match inner.child_status() {
             Ok(Some(status)) => {
                 return Err(PluginError::Sidecar(format!(
-                    "sidecar for {} exited before {method} (status: {status})",
-                    self.plugin_key
+                    "sidecar for {} exited unexpectedly with status {}",
+                    inner.plugin_key,
+                    format_status(status)
                 )));
             }
             Ok(None) => {}
             Err(error) => {
                 return Err(PluginError::Sidecar(format!(
                     "cannot inspect sidecar for {}: {error}",
-                    self.plugin_key
+                    inner.plugin_key
                 )));
             }
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let deadline = Instant::now() + request_timeout;
+        let permit = match timeout_at(deadline, Arc::clone(&inner.host_slots).acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Err(PluginError::Sidecar(format!(
+                    "sidecar {} host request gate closed",
+                    inner.plugin_key
+                )));
+            }
+            Err(_) => {
+                return Err(PluginError::Sidecar(format!(
+                    "sidecar {} timed out waiting for {method}",
+                    inner.plugin_key
+                )));
+            }
+        };
+        let id = format!("h-{}", inner.next_id.fetch_add(1, Ordering::SeqCst));
         let envelope = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        let mut payload = serde_json::to_string(&envelope)?;
-        payload.push('\n');
-        self.stdin
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|error| {
-                PluginError::Sidecar(format!(
-                    "cannot write {method} to sidecar {}: {error}",
-                    self.plugin_key
-                ))
-            })?;
-        self.stdin.flush().await.map_err(|error| {
-            PluginError::Sidecar(format!(
-                "cannot flush {method} to sidecar {}: {error}",
-                self.plugin_key
-            ))
-        })?;
-
-        let deadline = tokio::time::Instant::now() + request_timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+        let frame = match inner.build_outbound(&envelope) {
+            Ok(frame) => frame,
+            Err(message) => {
+                drop(permit);
                 return Err(PluginError::Sidecar(format!(
+                    "sidecar {} {method} failed: {message}",
+                    inner.plugin_key
+                )));
+            }
+        };
+        let (sender, receiver) = oneshot::channel();
+        inner
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.clone(), sender);
+        let send_outcome = match timeout_at(deadline, inner.stdin_tx.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(format!(
+                "cannot write {method} to sidecar {}: transport closed",
+                inner.plugin_key
+            )),
+            Err(_) => Err(format!(
+                "sidecar {} timed out waiting for {method}",
+                inner.plugin_key
+            )),
+        };
+        if let Err(message) = send_outcome {
+            inner
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+            drop(permit);
+            return Err(PluginError::Sidecar(message));
+        }
+        let outcome = match timeout_at(deadline, receiver).await {
+            Err(_) => {
+                inner
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                Err(PluginError::Sidecar(format!(
                     "sidecar {} timed out waiting for {method}",
-                    self.plugin_key
-                )));
+                    inner.plugin_key
+                )))
             }
-            let line = match timeout(remaining, self.stdout.next_line()).await {
-                Err(_) => {
-                    return Err(PluginError::Sidecar(format!(
-                        "sidecar {} timed out waiting for {method}",
-                        self.plugin_key
-                    )));
-                }
-                Ok(Err(error)) => {
-                    return Err(PluginError::Sidecar(format!(
-                        "cannot read sidecar {} stdout: {error}",
-                        self.plugin_key
-                    )));
-                }
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => {
-                    return Err(PluginError::Sidecar(format!(
-                        "sidecar {} closed stdout while handling {method}",
-                        self.plugin_key
-                    )));
-                }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+            Ok(Err(_)) => {
+                let message = inner
+                    .current_termination()
+                    .map(|termination| termination.message)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "sidecar {} closed while handling {method}",
+                            inner.plugin_key
+                        )
+                    });
+                Err(PluginError::Sidecar(message))
             }
-            let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
-                tracing::debug!(
-                    target: "braid_plugins::sidecar",
-                    "ignoring non-JSON sidecar output line: {trimmed}"
-                );
-                continue;
-            };
-            let response_id = message.get("id").and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_str().and_then(|raw| raw.parse().ok()))
-            });
-            if response_id != Some(id) {
-                continue;
-            }
-            if let Some(error) = message.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| error.to_string());
-                return Err(PluginError::Sidecar(format!(
-                    "sidecar {} returned error for {method}: {text}",
-                    self.plugin_key
-                )));
-            }
-            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
-        }
-    }
-
-    async fn terminate_process_group(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // The child was spawned into its own process group, so a negative pid reaches the
-            // whole tree without touching the host process group.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        let _ = self.child.start_kill();
-        let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
+            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Err(error))) => Err(PluginError::Sidecar(format!(
+                "sidecar {} returned error for {method}: {}",
+                inner.plugin_key, error.message
+            ))),
+        };
+        drop(permit);
+        outcome
     }
 }
 

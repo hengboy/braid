@@ -530,6 +530,7 @@ pub fn parse_capability(raw: &str) -> PluginResult<PluginCapability> {
         "settings:own" => Ok(PluginCapability::SettingsOwn),
         "mcp:register" => Ok(PluginCapability::McpRegister),
         "notifications:show" => Ok(PluginCapability::NotificationsShow),
+        "providers:read" => Ok(PluginCapability::ProvidersRead),
         other => Err(PluginError::Validation(format!(
             "unknown capability `{other}`"
         ))),

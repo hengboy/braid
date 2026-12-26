@@ -617,6 +617,7 @@ dependencies = [
 name = "braid-plugins"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "braid-protocol",
  "flate2",
  "hex",

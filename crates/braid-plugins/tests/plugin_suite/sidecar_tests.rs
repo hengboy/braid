@@ -2,6 +2,7 @@ use crate::common;
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use braid_plugins::{PluginService, PluginServiceConfig};
@@ -464,8 +465,25 @@ process.stdin.on("data", (chunk) => {
     service.uninstall(key, true).await.unwrap();
 }
 
+async fn wait_for<F, Fut>(mut predicate: F, deadline: Duration) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let started = Instant::now();
+    loop {
+        if predicate().await {
+            return true;
+        }
+        if started.elapsed() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
-async fn sidecar_rpc_failure_marks_plugin_error_without_crashing_host() {
+async fn sidecar_rpc_failure_returns_sidecar_error_and_auto_restarts_without_crashing_host() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     let source = temp.path().join("crash-plugin");
@@ -505,31 +523,76 @@ process.stdin.on("data", (chunk) => {
         ],
     );
     let service = test_service(&data_dir).await;
+    let reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reasons.clone();
+    service.set_change_listener(move |_revision, reason| {
+        recorded.lock().unwrap().push(reason.to_owned());
+    });
     let key = "acme.crasher";
     let installed = service.install(local_request(&source)).await.unwrap();
     assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
 
+    // A sidecar that dies while handling a request fails that request without taking the host
+    // down. Because the process is gone, the termination monitor owns recovery and auto-restarts.
     let render_error = service
         .render_panel(key, "crash-panel", PluginPanelRenderRequest::default())
         .await
         .unwrap_err();
     assert_eq!(render_error.category(), "sidecar");
+    assert!(
+        render_error.to_string().contains("exited unexpectedly"),
+        "{render_error}"
+    );
 
+    let service_for_poll = service.clone();
+    let restarted = wait_for(
+        move || {
+            let service = service_for_poll.clone();
+            async move {
+                service.is_plugin_active(key)
+                    && service
+                        .list_plugins()
+                        .await
+                        .unwrap()
+                        .plugins
+                        .iter()
+                        .any(|plugin| {
+                            plugin.qualified_key == key && plugin.status == PluginStatus::Active
+                        })
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        restarted,
+        "exited sidecar must be auto-restarted after the backoff window"
+    );
     let listed = service.list_plugins().await.unwrap();
     let plugin = listed
         .plugins
         .iter()
         .find(|plugin| plugin.qualified_key == key)
         .unwrap();
-    assert_eq!(plugin.status, PluginStatus::Error);
-    assert!(plugin.error_message.is_some());
-    assert!(!service.is_plugin_active(key));
+    assert_eq!(plugin.status, PluginStatus::Active);
+    assert_eq!(plugin.error_message, None);
+    assert!(service.is_plugin_active(key));
     assert!(
         service
             .list_audit(100)
             .entries
             .iter()
-            .any(|entry| entry.plugin_key == key && entry.action == "sidecar_error")
+            .any(|entry| entry.plugin_key == key
+                && entry.action == "restart"
+                && entry.outcome == "ok")
+    );
+    assert!(
+        reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "sidecar_restart"),
+        "change listener must observe the restart"
     );
 
     // The host remains fully operational: unrelated operations still work.
@@ -539,13 +602,16 @@ process.stdin.on("data", (chunk) => {
 }
 
 #[tokio::test]
-async fn abnormal_sidecar_exit_is_detected_and_marked_error_on_list() {
+async fn unexpected_sidecar_exit_is_auto_restarted_after_backoff_until_it_succeeds() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let source = temp.path().join("exit-plugin");
-    let mut manifest = base_manifest("exiter", "acme", "Exiter", "1.0.0", "sidecar");
-    manifest["main"] = json!("bin/exit.mjs");
+    let source = temp.path().join("exit-once-plugin");
+    let mut manifest = base_manifest("exit-once", "acme", "Exit Once", "1.0.0", "sidecar");
+    manifest["main"] = json!("bin/exit-once.mjs");
     let script = r#"
+import fs from "node:fs";
+import path from "node:path";
+const marker = path.join(process.env.BRAID_PLUGIN_DATA_DIR, "starts.txt");
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -558,47 +624,206 @@ process.stdin.on("data", (chunk) => {
     if (!line) continue;
     const message = JSON.parse(line);
     if (message.method === "activate") {
+      let count = 0;
+      try { count = parseInt(fs.readFileSync(marker, "utf8"), 10) || 0; } catch {}
+      count += 1;
+      fs.writeFileSync(marker, String(count));
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true, capabilities_ack: [] } }) + "\n");
-      setTimeout(() => process.exit(3), 120);
+      if (count <= 1) setTimeout(() => process.exit(3), 120);
     } else if (message.method === "deactivate") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
     }
   }
 });
 "#;
-    write_plugin(&source, &manifest, &[("bin/exit.mjs", script)]);
+    write_plugin(&source, &manifest, &[("bin/exit-once.mjs", script)]);
     let service = test_service(&data_dir).await;
-    let key = "acme.exiter";
+    let reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reasons.clone();
+    service.set_change_listener(move |_revision, reason| {
+        recorded.lock().unwrap().push(reason.to_owned());
+    });
+    let key = "acme.exit-once";
     let installed = service.install(local_request(&source)).await.unwrap();
     assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
-    assert!(service.is_plugin_active(key));
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // First process crashes shortly after activate; the host restarts it after the initial
+    // 500 ms backoff and the second process stays alive.
+    let service_for_poll = service.clone();
+    let recovered = wait_for(
+        move || {
+            let service = service_for_poll.clone();
+            async move {
+                service.is_plugin_active(key)
+                    && service.list_audit(100).entries.iter().any(|entry| {
+                        entry.plugin_key == key
+                            && entry.action == "restart"
+                            && entry.outcome == "ok"
+                    })
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(recovered, "sidecar must auto-restart and stay active");
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let listed = service.list_plugins().await.unwrap();
     let plugin = listed
         .plugins
         .iter()
         .find(|plugin| plugin.qualified_key == key)
         .unwrap();
-    assert_eq!(plugin.status, PluginStatus::Error);
+    assert_eq!(plugin.status, PluginStatus::Active);
+    assert_eq!(plugin.error_message, None);
+    assert!(service.is_plugin_active(key));
     assert!(
-        plugin
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("exited unexpectedly")
+        reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "sidecar_restart"),
+        "change listener must observe sidecar_restart"
     );
-    assert!(!service.is_plugin_active(key));
     assert!(
-        service
+        !service
             .list_audit(100)
             .entries
             .iter()
-            .any(|entry| entry.plugin_key == key && entry.action == "sidecar_error")
+            .any(|entry| entry.plugin_key == key && entry.action == "sidecar_error"),
+        "a successful auto-restart must not leave a sidecar_error audit entry"
+    );
+    service.disable(key).await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_sidecar_exit_hits_restart_limit_then_manual_enable_resets_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("exit-loop-plugin");
+    let mut manifest = base_manifest("exit-loop", "acme", "Exit Loop", "1.0.0", "sidecar");
+    manifest["main"] = json!("bin/exit-loop.mjs");
+    // Crashes on the first four starts: one initial launch plus three automatic restarts. The
+    // fifth start (after an operator enable resets history) stays alive.
+    let script = r#"
+import fs from "node:fs";
+import path from "node:path";
+const marker = path.join(process.env.BRAID_PLUGIN_DATA_DIR, "starts.txt");
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (!line) continue;
+    const message = JSON.parse(line);
+    if (message.method === "activate") {
+      let count = 0;
+      try { count = parseInt(fs.readFileSync(marker, "utf8"), 10) || 0; } catch {}
+      count += 1;
+      fs.writeFileSync(marker, String(count));
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true, capabilities_ack: [] } }) + "\n");
+      if (count <= 4) setTimeout(() => process.exit(3), 120);
+    } else if (message.method === "deactivate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { ok: true } }) + "\n", () => process.exit(0));
+    }
+  }
+});
+"#;
+    write_plugin(&source, &manifest, &[("bin/exit-loop.mjs", script)]);
+    let service = test_service(&data_dir).await;
+    let reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reasons.clone();
+    service.set_change_listener(move |_revision, reason| {
+        recorded.lock().unwrap().push(reason.to_owned());
+    });
+    let key = "acme.exit-loop";
+    let installed = service.install(local_request(&source)).await.unwrap();
+    assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
+    assert!(service.is_plugin_active(key));
+
+    // Backoff schedule 500 ms -> 2 s -> 5 s takes ~7.5 s; bound the wait at 20 s.
+    let error_message = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let listed = service.list_plugins().await.unwrap();
+            let plugin = listed
+                .plugins
+                .iter()
+                .find(|plugin| plugin.qualified_key == key)
+                .expect("plugin listed");
+            if plugin.status == PluginStatus::Error {
+                break plugin.error_message.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("sidecar must hit the 3-restart/60s limit within 20s");
+    let error_message = error_message.expect("error message");
+    assert!(
+        error_message.contains("exited unexpectedly"),
+        "error message must mention unexpected exit: {error_message}"
+    );
+    assert!(
+        error_message.contains("automatic restart limit reached"),
+        "error message must mention restart limit: {error_message}"
+    );
+    assert!(!service.is_plugin_active(key));
+
+    let audit = service.list_audit(200);
+    let restart_count = audit
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.plugin_key == key && entry.action == "restart" && entry.outcome == "ok"
+        })
+        .count();
+    assert_eq!(
+        restart_count, 3,
+        "exactly three automatic restarts before the limit"
+    );
+    assert!(
+        audit.entries.iter().any(|entry| {
+            entry.plugin_key == key
+                && entry.action == "sidecar_error"
+                && entry.outcome == "error"
+                && entry.detail.contains("automatic restart limit reached")
+        }),
+        "restart limit must write a sidecar_error audit entry"
+    );
+    assert!(
+        reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "sidecar_error"),
+        "change listener must observe sidecar_error"
     );
 
-    // Re-enabling retries activation and clears the transient error.
+    // Manual disable clears the error; manual enable resets restart history and activates the
+    // fifth (healthy) process.
+    let disabled = service.disable(key).await.unwrap();
+    let disabled_plugin = disabled.plugin.unwrap();
+    assert_eq!(disabled_plugin.status, PluginStatus::Disabled);
+    assert_eq!(disabled_plugin.error_message, None);
+    assert!(!service.is_plugin_active(key));
+
     let enabled = service.enable(key).await.unwrap();
-    assert_eq!(enabled.plugin.unwrap().status, PluginStatus::Active);
+    let enabled_plugin = enabled.plugin.unwrap();
+    assert_eq!(enabled_plugin.status, PluginStatus::Active);
+    assert_eq!(enabled_plugin.error_message, None);
+    assert!(service.is_plugin_active(key));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let listed = service.list_plugins().await.unwrap();
+    let plugin = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == key)
+        .unwrap();
+    assert_eq!(plugin.status, PluginStatus::Active);
+    assert_eq!(plugin.error_message, None);
+    assert!(service.is_plugin_active(key));
     service.disable(key).await.unwrap();
 }
