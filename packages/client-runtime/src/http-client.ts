@@ -33,6 +33,8 @@ import type {
   PairResponse,
   PluginActionResponse,
   PluginAuditResponse,
+  PluginCommandInvokeRequest,
+  PluginCommandInvokeResponse,
   PluginInstallRequest,
   PluginListResponse,
   PluginPanelActionRequest,
@@ -1029,6 +1031,19 @@ export class HttpClient {
       "POST",
       `/api/plugins/${encodeURIComponent(key)}/panels/${encodeURIComponent(panelId)}/action`,
       request,
+    );
+  }
+
+  /** Invokes one command a plugin contributes to the host command surfaces. */
+  invokePluginCommand(
+    key: string,
+    commandId: string,
+    request?: PluginCommandInvokeRequest,
+  ): Promise<PluginCommandInvokeResponse> {
+    return this.send<PluginCommandInvokeResponse>(
+      "POST",
+      `/api/plugins/${encodeURIComponent(key)}/commands/${encodeURIComponent(commandId)}`,
+      request ?? {},
     );
   }
 

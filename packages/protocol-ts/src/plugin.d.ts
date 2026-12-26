@@ -36,9 +36,29 @@ export type PluginCatalogEntry = { id: string, name: string, description: string
 export type PluginCatalogRelease = { version: string, content_hash?: string | null, execution: PluginExecutionProfile, minimum_braid: string, changelog?: string | null, capabilities: Array<PluginCapability>, };
 
 /**
- * One command a plugin contributes to the command palette.
+ * Declarative navigation intent allowed in manifest commands.
  */
-export type PluginCommandContribution = { id: string, title: string, };
+export type PluginCommandAction = { kind: PluginUiNavigationKind, section_id?: string | null, panel_id?: string | null, scope?: string | null, };
+
+/**
+ * One command a plugin contributes to the host command surfaces.
+ */
+export type PluginCommandContribution = { id: string, title: string, description?: string | null, icon?: string | null, surfaces: Array<PluginCommandSurface>, action?: PluginCommandAction | null, };
+
+/**
+ * Request to invoke one contributed plugin command from any host surface.
+ */
+export type PluginCommandInvokeRequest = { payload?: Record<string, unknown> | null, project_id?: string | null, thread_id?: string | null, scope?: string | null, };
+
+/**
+ * Unified result of invoking a plugin command.
+ */
+export type PluginCommandInvokeResponse = { ok: boolean, message?: string | null, result?: Record<string, unknown> | null, dialog?: PluginUiDialog | null, close_dialog: boolean, toast?: PluginUiToast | null, navigation?: PluginUiNavigation | null, };
+
+/**
+ * One host UI surface where a plugin command is offered.
+ */
+export type PluginCommandSurface = "palette" | "thread_actions" | "session_context" | "unknown";
 
 /**
  * Every UI, command, MCP and role surface a plugin contributes.
@@ -93,7 +113,7 @@ export type PluginPanelActionRequest = { action_id: string, payload?: Record<str
 /**
  * Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.
  */
-export type PluginPanelActionResponse = { ok: boolean, message?: string | null, nodes?: Array<PluginUiTreeNode> | null, };
+export type PluginPanelActionResponse = { ok: boolean, message?: string | null, nodes?: Array<PluginUiTreeNode> | null, dialog?: PluginUiDialog | null, close_dialog: boolean, toast?: PluginUiToast | null, navigation?: PluginUiNavigation | null, };
 
 /**
  * One panel a plugin contributes to the host UI.
@@ -176,9 +196,49 @@ export type PluginStatus = "available" | "installed" | "active" | "disabled" | "
 export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, };
 
 /**
+ * Native confirmation dialog a button may require before firing its action.
+ */
+export type PluginUiConfirmSpec = { title?: string | null, message?: string | null, confirm_label?: string | null, cancel_label?: string | null, };
+
+/**
+ * Native modal dialog returned by a plugin action or command.
+ */
+export type PluginUiDialog = { id: string, title: string, description?: string | null, size?: string | null, nodes: Array<PluginUiTreeNode>, };
+
+/**
+ * Controlled navigation intent returned by a plugin action or command.
+ */
+export type PluginUiNavigation = { kind: PluginUiNavigationKind, section_id?: string | null, panel_id?: string | null, scope?: string | null, };
+
+/**
+ * Declarative navigation intent a plugin command or UI action may request.
+ */
+export type PluginUiNavigationKind = "open_settings_section" | "open_panel" | "unknown";
+
+/**
+ * One option rendered by a native select or tabs node.
+ */
+export type PluginUiSelectOption = { value: string, label: string, description?: string | null, };
+
+/**
+ * One column header of a native table node.
+ */
+export type PluginUiTableColumn = { key: string, label: string, };
+
+/**
+ * One row of a native table node.
+ */
+export type PluginUiTableRow = { cells: Array<string>, action_id?: string | null, };
+
+/**
+ * Lightweight toast feedback returned by a plugin action or command.
+ */
+export type PluginUiToast = { tone: string, message: string, };
+
+/**
  * One node of the declarative UI tree a plugin panel renders.
  */
-export type PluginUiTreeNode = { kind: string, id?: string | null, label?: string | null, text?: string | null, tone?: string | null, value?: string | null, action_id?: string | null, placeholder?: string | null, children: Array<PluginUiTreeNode>, };
+export type PluginUiTreeNode = { kind: string, id?: string | null, label?: string | null, text?: string | null, tone?: string | null, value?: string | null, action_id?: string | null, placeholder?: string | null, description?: string | null, icon?: string | null, collapsible?: boolean | null, collapsed?: boolean | null, columns?: number | null, rows?: number | null, table_columns?: Array<PluginUiTableColumn> | null, table_rows?: Array<PluginUiTableRow> | null, monospace?: boolean | null, input_type?: string | null, min?: number | null, max?: number | null, step?: number | null, disabled?: boolean | null, required?: boolean | null, error?: string | null, checked?: boolean | null, options?: Array<PluginUiSelectOption> | null, allow_custom?: boolean | null, custom_placeholder?: string | null, suggestions?: Array<string> | null, on_change_action_id?: string | null, confirm?: PluginUiConfirmSpec | null, children: Array<PluginUiTreeNode>, };
 
 /**
  * Request to update an installed plugin.

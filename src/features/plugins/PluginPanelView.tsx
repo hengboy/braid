@@ -3,10 +3,14 @@ import type {
   PluginPanelActionResponse,
   PluginPanelRenderRequest,
   PluginPanelRenderResponse,
+  PluginUiDialog,
+  PluginUiNavigation,
 } from "@braid/protocol-ts";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Skeleton } from "@/components/ui/skeleton";
 import { failureOr } from "@/lib/errors";
 import { cn } from "@/lib/utils";
@@ -36,10 +40,58 @@ export type PluginPanelViewProps = {
   surface?: string | null;
   /** Scope of a settings section render, e.g. `global`, `project`, `thread`. */
   scope?: string | null;
+  /** Handles a controlled navigation intent returned by a plugin action. */
+  onNavigation?: (navigation: PluginUiNavigation) => void;
   className?: string;
 };
 
-type Feedback = { tone: "success" | "danger"; message: string };
+type FeedbackTone = "success" | "info" | "warning" | "danger";
+
+type Feedback = { tone: FeedbackTone; message: string };
+
+function toastTone(tone: string | null | undefined): FeedbackTone {
+  switch ((tone ?? "").toLowerCase()) {
+    case "success":
+      return "success";
+    case "warning":
+      return "warning";
+    case "error":
+    case "danger":
+      return "danger";
+    case "info":
+    default:
+      return "info";
+  }
+}
+
+function feedbackClass(tone: FeedbackTone): string {
+  switch (tone) {
+    case "success":
+      return "border-success/35 bg-success-surface text-success";
+    case "warning":
+      return "border-warning/35 bg-warning-surface text-warning";
+    case "danger":
+      return "border-danger/35 bg-danger-surface text-danger";
+    case "info":
+    default:
+      return "border-accent/35 bg-accent/15 text-accent";
+  }
+}
+
+/** Width class shared by host and panel dialogs returned from plugins. */
+export function pluginDialogWidthClass(
+  size: string | null | undefined,
+): string {
+  switch ((size ?? "").toLowerCase()) {
+    case "sm":
+      return "w-[24rem] max-w-[92vw]";
+    case "lg":
+      return "w-[44rem] max-w-[92vw]";
+    case "md":
+    default:
+      return "w-[32rem] max-w-[92vw]";
+  }
+}
 
 /**
  * Generic right-hand Workbench host for one `sandboxed-ui` plugin panel. It
@@ -55,6 +107,7 @@ export function PluginPanelView({
   projectId,
   surface,
   scope,
+  onNavigation,
   className,
 }: PluginPanelViewProps) {
   const [panel, setPanel] = useState<PluginPanelRenderResponse | null>(null);
@@ -62,6 +115,12 @@ export function PluginPanelView({
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [dialog, setDialog] = useState<PluginUiDialog | null>(null);
+
+  // The shared Dialog primitive owns Escape for the modal itself; registering
+  // the open dialog with the escape layer too keeps the topmost-only rule
+  // when this panel sits above another non-modal layer that handles Escape.
+  useEscapeDismiss(dialog !== null, () => setDialog(null));
 
   useEffect(() => {
     let cancelled = false;
@@ -126,13 +185,26 @@ export function PluginPanelView({
             updated_at: Date.now(),
           }));
         }
-        if (result.message) {
+        if (result.dialog) {
+          setDialog(result.dialog);
+        } else if (result.close_dialog) {
+          setDialog(null);
+        }
+        if (result.toast) {
+          setFeedback({
+            tone: toastTone(result.toast.tone),
+            message: result.toast.message,
+          });
+        } else if (result.message) {
           setFeedback({
             tone: result.ok ? "success" : "danger",
             message: result.message,
           });
         } else if (!result.ok) {
           setFeedback({ tone: "danger", message: "Plugin action failed." });
+        }
+        if (result.navigation) {
+          onNavigation?.(result.navigation);
         }
       } catch (caught: unknown) {
         setFeedback({
@@ -141,7 +213,17 @@ export function PluginPanelView({
         });
       }
     },
-    [client, panelId, pluginKey, projectId, scope, surface, threadId, title],
+    [
+      client,
+      onNavigation,
+      panelId,
+      pluginKey,
+      projectId,
+      scope,
+      surface,
+      threadId,
+      title,
+    ],
   );
 
   const heading = panel?.title || title || "Plugin panel";
@@ -174,9 +256,7 @@ export function PluginPanelView({
           role={feedback.tone === "danger" ? "alert" : "status"}
           className={cn(
             "rounded-lg border px-3 py-2 text-xs",
-            feedback.tone === "danger"
-              ? "border-danger/35 bg-danger-surface text-danger"
-              : "border-success/35 bg-success-surface text-success",
+            feedbackClass(feedback.tone),
           )}
         >
           {feedback.message}
@@ -230,6 +310,25 @@ export function PluginPanelView({
             />
           )}
         </>
+      ) : null}
+
+      {dialog ? (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) {
+              setDialog(null);
+            }
+          }}
+          title={dialog.title}
+          description={dialog.description ?? undefined}
+          className={pluginDialogWidthClass(dialog.size)}
+        >
+          <PluginComponentsRenderer
+            nodes={dialog.nodes}
+            onAction={handleAction}
+          />
+        </Dialog>
       ) : null}
     </section>
   );

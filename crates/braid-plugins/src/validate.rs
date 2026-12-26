@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use braid_protocol::plugin::{
     PluginCapability, PluginExecutionProfile, PluginManifest, PluginPanelUiKind, PluginSettingType,
-    PluginSettingsSectionMode, PluginValidationCheck, PluginValidationReport,
+    PluginSettingsSectionMode, PluginUiNavigationKind, PluginValidationCheck,
+    PluginValidationReport,
 };
 use flate2::read::GzDecoder;
 use serde_json::Value;
@@ -15,9 +16,10 @@ use serde_json::Value;
 use crate::error::{PluginError, PluginResult};
 use crate::hash::{MAX_PLUGIN_BYTES, MAX_PLUGIN_FILES, hash_plugin_tree};
 use crate::manifest::{
-    StrictPluginManifest, StrictPluginSetting, parse_capability, parse_execution_profile,
-    parse_panel_ui, parse_setting_control, parse_setting_type, parse_settings_scope,
-    parse_settings_section_mode, parse_strict_manifest_file, strict_manifest_to_protocol,
+    StrictPluginManifest, StrictPluginSetting, parse_capability, parse_command_surface,
+    parse_execution_profile, parse_navigation_kind, parse_panel_ui, parse_setting_control,
+    parse_setting_type, parse_settings_scope, parse_settings_section_mode,
+    parse_strict_manifest_file, strict_manifest_to_protocol,
 };
 
 /// Controlled icon tokens a settings section may reference.
@@ -374,6 +376,21 @@ fn validate_strict(
         if panel.title.trim().is_empty() {
             panel_failures.push(format!("panel `{}` title must not be empty", panel.id));
         }
+        if panel.id.contains("://")
+            || panel.id.contains("..")
+            || panel.id.contains('\\')
+            || panel.id.starts_with('/')
+            || panel.id.contains('?')
+            || panel
+                .id
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            panel_failures.push(format!(
+                "panel id `{}` must be a plugin-local identifier, not a URL or path",
+                panel.id
+            ));
+        }
         if let Err(error) = parse_panel_ui(&panel.ui) {
             panel_failures.push(format!("panel `{}`: {error}", panel.id));
         }
@@ -713,9 +730,83 @@ fn validate_strict(
     });
 
     let mut contribution_failures = Vec::new();
+    let mut seen_command_ids = HashSet::new();
     for command in &strict.contributes.commands {
+        let label = if command.id.trim().is_empty() {
+            "<empty>"
+        } else {
+            command.id.as_str()
+        };
         if command.id.trim().is_empty() || command.title.trim().is_empty() {
             contribution_failures.push("command id and title must not be empty".to_string());
+        } else if !seen_command_ids.insert(command.id.clone()) {
+            contribution_failures.push(format!("duplicate command id `{}`", command.id));
+        }
+        if let Some(icon) = &command.icon
+            && !SETTINGS_SECTION_ICONS.contains(&icon.as_str())
+        {
+            contribution_failures.push(format!(
+                "command `{label}` icon `{icon}` is not in the approved icon set"
+            ));
+        }
+        let mut seen_surfaces = HashSet::new();
+        for surface in &command.surfaces {
+            match parse_command_surface(surface) {
+                Ok(parsed) => {
+                    if !seen_surfaces.insert(parsed) {
+                        contribution_failures.push(format!(
+                            "command `{label}` has duplicate surface `{surface}`"
+                        ));
+                    }
+                }
+                Err(error) => contribution_failures.push(format!("command `{label}`: {error}")),
+            }
+        }
+        if let Some(action) = &command.action {
+            match parse_navigation_kind(&action.kind) {
+                Ok(PluginUiNavigationKind::OpenSettingsSection) => {
+                    if action.panel_id.is_some() {
+                        contribution_failures.push(format!(
+                            "command `{label}` action `open_settings_section` must not declare panelId"
+                        ));
+                    }
+                    match &action.section_id {
+                        Some(section_id) if all_section_ids.contains(section_id) => {}
+                        Some(section_id) => contribution_failures.push(format!(
+                            "command `{label}` action `open_settings_section` references undeclared settings section `{section_id}`"
+                        )),
+                        None => contribution_failures.push(format!(
+                            "command `{label}` action `open_settings_section` requires sectionId"
+                        )),
+                    }
+                }
+                Ok(PluginUiNavigationKind::OpenPanel) => {
+                    if action.section_id.is_some() {
+                        contribution_failures.push(format!(
+                            "command `{label}` action `open_panel` must not declare sectionId"
+                        ));
+                    }
+                    match &action.panel_id {
+                        Some(panel_id) if component_panel_ids.contains(panel_id) => {}
+                        Some(panel_id) => contribution_failures.push(format!(
+                            "command `{label}` action `open_panel` references undeclared panel `{panel_id}`"
+                        )),
+                        None => contribution_failures.push(format!(
+                            "command `{label}` action `open_panel` requires panelId"
+                        )),
+                    }
+                }
+                Ok(PluginUiNavigationKind::Unknown) => contribution_failures.push(format!(
+                    "command `{label}` action kind `{}` is unknown",
+                    action.kind
+                )),
+                Err(error) => contribution_failures.push(format!("command `{label}`: {error}")),
+            }
+            if let Some(scope) = &action.scope
+                && let Err(error) = parse_settings_scope(scope)
+            {
+                contribution_failures.push(format!("command `{label}`: {error}"));
+            }
         }
     }
     for server in &strict.contributes.mcp_servers {

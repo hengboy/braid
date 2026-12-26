@@ -24,6 +24,7 @@ import {
   MenuSubmenu,
 } from "@/components/ui/menu";
 import { useT } from "@/lib/i18n";
+import { type ActivePluginCommand, getPluginSectionIcon } from "../plugins";
 import { threadReference } from "./thread-drag";
 
 /** Clipboard values the row's Copy submenu offers. */
@@ -84,6 +85,10 @@ export type ThreadActionsMenuProps = {
   onRename: () => void;
   onFork?: () => void;
   onOpenCollaborationRoles?: () => void;
+  /** Plugin commands contributed to the thread actions surface. */
+  pluginCommands?: readonly ActivePluginCommand[];
+  /** Invoked with the selected plugin command entry. */
+  onPluginCommand?: (command: ActivePluginCommand) => void;
   onDismissMergeConflict?: () => void;
   onCopy: (target: ThreadCopyTarget) => void;
   onArchive: () => void;
@@ -108,6 +113,8 @@ export function ThreadActionsMenu({
   onRename,
   onFork,
   onOpenCollaborationRoles,
+  pluginCommands,
+  onPluginCommand,
   onDismissMergeConflict,
   onCopy,
   onArchive,
@@ -154,6 +161,20 @@ export function ThreadActionsMenu({
           {t("Collaboration roles…")}
         </MenuItem>
       ) : null}
+      {pluginCommands?.map((entry) => {
+        const Icon = entry.command.icon
+          ? getPluginSectionIcon(entry.command.icon)
+          : null;
+        return (
+          <MenuItem
+            key={`${entry.plugin.qualified_key}:${entry.command.id}`}
+            icon={Icon ? <Icon className="size-3.5" /> : undefined}
+            onClick={() => onPluginCommand?.(entry)}
+          >
+            {entry.command.title}
+          </MenuItem>
+        );
+      })}
       {mergeConflict && onDismissMergeConflict ? (
         <MenuItem
           icon={<GitMerge className="size-3.5" />}

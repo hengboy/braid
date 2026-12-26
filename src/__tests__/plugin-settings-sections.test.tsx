@@ -145,6 +145,7 @@ function panelClient(
       ok: true,
       message: "Pong",
       nodes: null,
+      close_dialog: false,
     }),
   );
   const client: PluginPanelClient = {
@@ -443,6 +444,78 @@ describe("HostSettingsDialog plugin panel sections", () => {
           project_id: "proj-9",
           surface: "settings_section",
           scope: "thread",
+        },
+      ),
+    );
+  });
+
+  it("forwards embedded panel action navigation to the host callback", async () => {
+    const user = userEvent.setup();
+    const panelPlugin = plugin({
+      qualified_key: "acme.panel-nav",
+      id: "panel-nav",
+      publisher: "acme",
+      name: "Panel Nav Plugin",
+      official: true,
+      contributes: contributions({
+        settings_sections: [
+          section({
+            id: "main",
+            title: "Panel Nav Section",
+            order: 1,
+            mode: "panel",
+            panel_id: "nav-panel",
+            scopes: ["global", "project", "thread"],
+          }),
+        ],
+      }),
+    });
+    const { client, invokePluginPanelAction } = panelClient({
+      title: "Panel Nav",
+      nodes: [
+        {
+          kind: "button",
+          action_id: "nav.open",
+          label: "Navigate",
+          children: [],
+        },
+      ],
+    });
+    invokePluginPanelAction.mockResolvedValueOnce({
+      ok: true,
+      close_dialog: false,
+      nodes: null,
+      navigation: {
+        kind: "open_settings_section",
+        section_id: "main",
+        scope: "project",
+      },
+    });
+    const onPluginNavigation = vi.fn();
+    renderDialog({
+      plugins: [panelPlugin],
+      pluginPanelClient: client,
+      onPluginNavigation,
+      initialCategory: "plugin:acme.panel-nav:main",
+      initialSettingsContext: {
+        projectId: "proj-9",
+        threadId: "thread-9",
+        scope: "project",
+      },
+    });
+    await user.click(await screen.findByRole("button", { name: "Navigate" }));
+    await waitFor(() =>
+      expect(onPluginNavigation).toHaveBeenCalledWith(
+        "acme.panel-nav",
+        {
+          kind: "open_settings_section",
+          section_id: "main",
+          scope: "project",
+        },
+        {
+          projectId: "proj-9",
+          threadId: "thread-9",
+          scope: "project",
         },
       ),
     );

@@ -8,12 +8,13 @@ use std::fs;
 use std::path::Path;
 
 use braid_protocol::plugin::{
-    PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease,
-    PluginCommandContribution, PluginContributions, PluginEngines, PluginExecutionProfile,
-    PluginInstallSource, PluginInstallSourceKind, PluginManifest, PluginMcpServerContribution,
-    PluginPanelContribution, PluginPanelUiKind, PluginRoleContribution, PluginSettingContribution,
-    PluginSettingControl, PluginSettingDependency, PluginSettingType, PluginSettingsScope,
-    PluginSettingsSectionContribution, PluginSettingsSectionMode,
+    PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease, PluginCommandAction,
+    PluginCommandContribution, PluginCommandSurface, PluginContributions, PluginEngines,
+    PluginExecutionProfile, PluginInstallSource, PluginInstallSourceKind, PluginManifest,
+    PluginMcpServerContribution, PluginPanelContribution, PluginPanelUiKind,
+    PluginRoleContribution, PluginSettingContribution, PluginSettingControl,
+    PluginSettingDependency, PluginSettingType, PluginSettingsScope,
+    PluginSettingsSectionContribution, PluginSettingsSectionMode, PluginUiNavigationKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -151,6 +152,27 @@ pub struct StrictPluginSettingsSection {
 pub struct StrictPluginCommand {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub surfaces: Vec<String>,
+    #[serde(default)]
+    pub action: Option<StrictPluginCommandAction>,
+}
+
+/// Strict declarative navigation action for one command.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictPluginCommandAction {
+    pub kind: String,
+    #[serde(default, rename = "sectionId", alias = "section_id")]
+    pub section_id: Option<String>,
+    #[serde(default, rename = "panelId", alias = "panel_id")]
+    pub panel_id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Strict MCP server contribution.
@@ -408,14 +430,30 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
         });
     }
 
-    let commands = contributions
-        .commands
-        .iter()
-        .map(|command| PluginCommandContribution {
+    let mut commands = Vec::with_capacity(contributions.commands.len());
+    for command in &contributions.commands {
+        let mut surfaces = Vec::with_capacity(command.surfaces.len());
+        for surface in &command.surfaces {
+            surfaces.push(parse_command_surface(surface)?);
+        }
+        let action = match &command.action {
+            Some(action) => Some(PluginCommandAction {
+                kind: parse_navigation_kind(&action.kind)?,
+                section_id: action.section_id.clone(),
+                panel_id: action.panel_id.clone(),
+                scope: action.scope.clone(),
+            }),
+            None => None,
+        };
+        commands.push(PluginCommandContribution {
             id: command.id.clone(),
             title: command.title.clone(),
-        })
-        .collect();
+            description: command.description.clone(),
+            icon: command.icon.clone(),
+            surfaces,
+            action,
+        });
+    }
 
     let mcp_servers = contributions
         .mcp_servers
@@ -507,6 +545,29 @@ pub fn parse_panel_ui(raw: &str) -> PluginResult<PluginPanelUiKind> {
         )),
         other => Err(PluginError::Validation(format!(
             "unknown panel ui kind `{other}`"
+        ))),
+    }
+}
+
+/// Parse a closed command surface spelling.
+pub fn parse_command_surface(raw: &str) -> PluginResult<PluginCommandSurface> {
+    match raw {
+        "palette" => Ok(PluginCommandSurface::Palette),
+        "thread_actions" => Ok(PluginCommandSurface::ThreadActions),
+        "session_context" => Ok(PluginCommandSurface::SessionContext),
+        other => Err(PluginError::Validation(format!(
+            "unknown command surface `{other}`"
+        ))),
+    }
+}
+
+/// Parse a closed declarative navigation kind spelling.
+pub fn parse_navigation_kind(raw: &str) -> PluginResult<PluginUiNavigationKind> {
+    match raw {
+        "open_settings_section" => Ok(PluginUiNavigationKind::OpenSettingsSection),
+        "open_panel" => Ok(PluginUiNavigationKind::OpenPanel),
+        other => Err(PluginError::Validation(format!(
+            "unknown navigation kind `{other}`"
         ))),
     }
 }

@@ -31,6 +31,7 @@ import { StatusIcon } from "@/components/agentic/status-icon";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import type { ActivePluginCommand } from "../plugins";
 import {
   ArchivedCleanupDialog,
   type ArchivedCleanupHttp,
@@ -233,6 +234,15 @@ export type ThreadListColumnProps = {
   draftThreadIds?: ReadonlySet<string>;
   /** Clears a recorded workspace merge conflict from its thread's card. */
   onDismissMergeConflict?: (threadId: string, hostId?: string) => void;
+  /** Plugin commands contributed to the thread actions surface. */
+  pluginThreadActionCommands?: readonly ActivePluginCommand[];
+  /** Invokes one plugin command with the acted-on project and thread ids. */
+  onPluginThreadAction?: (
+    pluginKey: string,
+    commandId: string,
+    projectId: string,
+    threadId: string,
+  ) => void;
   onPinThread?: (threadId: string, hostId?: string) => void;
   onUnpinThread?: (threadId: string, hostId?: string) => void;
   onArchiveThread?: (threadId: string, hostId?: string) => void;
@@ -524,6 +534,8 @@ export function ThreadListColumn({
   backgroundRunningThreadIds,
   draftThreadIds,
   onDismissMergeConflict,
+  pluginThreadActionCommands,
+  onPluginThreadAction,
   onPinThread,
   onUnpinThread,
   onArchiveThread,
@@ -860,6 +872,18 @@ export function ThreadListColumn({
         }
         onDelete={(threadId) =>
           invokeHost1(view.hostId, onDeleteThread, threadId)
+        }
+        pluginCommands={pluginThreadActionCommands}
+        onPluginCommand={
+          onPluginThreadAction
+            ? (pluginKey, commandId) =>
+                onPluginThreadAction(
+                  pluginKey,
+                  commandId,
+                  project.project_id,
+                  thread.thread_id,
+                )
+            : undefined
         }
       />
     );

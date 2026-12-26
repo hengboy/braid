@@ -1222,3 +1222,152 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     rig.provider.release_cancel();
     rig.runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
+    let rig = Rig::new().await;
+
+    let source = rig._dir.path().join("commander-source");
+    let manifest = json!({
+        "schema": "braid-plugin",
+        "id": "commander",
+        "publisher": "acme",
+        "name": "Commander",
+        "version": "1.0.0",
+        "execution": "declarative",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "capabilities": [],
+        "contributes": {
+            "panels": [],
+            "settings": [],
+            "settingsSections": [{
+                "id": "commander-section",
+                "title": "Commander",
+                "mode": "form"
+            }],
+            "composerMentions": [],
+            "commands": [{
+                "id": "commander.open",
+                "title": "Open Commander",
+                "description": "Jump to commander settings",
+                "icon": "blocks",
+                "surfaces": ["palette", "session_context"],
+                "action": {
+                    "kind": "open_settings_section",
+                    "sectionId": "commander-section",
+                    "scope": "project"
+                }
+            }],
+            "mcpServers": [],
+            "roles": []
+        }
+    });
+    write_plugin_package(&source, &manifest);
+    let (status, installed) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": {
+                    "kind": "local-path",
+                    "location": source.to_string_lossy()
+                },
+                "approve_access_growth": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let key = "acme.commander";
+    assert_eq!(
+        installed["plugin"]["status"],
+        json!("active"),
+        "{installed}"
+    );
+
+    // Empty body defaults to an empty invoke request and declarative navigation needs no sidecar.
+    let (status, invoked) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{key}/commands/commander.open"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{invoked}");
+    assert_eq!(invoked["ok"], json!(true), "{invoked}");
+    assert_eq!(invoked["close_dialog"], json!(false), "{invoked}");
+    assert!(invoked["dialog"].is_null(), "{invoked}");
+    assert_eq!(
+        invoked["navigation"]["kind"],
+        json!("open_settings_section"),
+        "{invoked}"
+    );
+    assert_eq!(
+        invoked["navigation"]["section_id"],
+        json!("commander-section"),
+        "{invoked}"
+    );
+    assert_eq!(
+        invoked["navigation"]["scope"],
+        json!("project"),
+        "{invoked}"
+    );
+
+    // A non-empty invoke request body is accepted for the same command.
+    let (status, invoked_with_body) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{key}/commands/commander.open"),
+            Some(json!({
+                "payload": { "source": "palette" },
+                "project_id": rig.project_id,
+                "scope": "project"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{invoked_with_body}");
+    assert_eq!(invoked_with_body["ok"], json!(true), "{invoked_with_body}");
+
+    // Unknown command ids map to 404.
+    let (status, missing) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{key}/commands/commander.missing"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["code"], json!("not_found"), "{missing}");
+
+    // The command route sits behind the authenticated API subtree.
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/plugins/{key}/commands/commander.open"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .expect("request");
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Sidecar commands return their result payload through the same route.
+    let (status, collab) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{COLLAB_KEY}/commands/collaboration.open_roles"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{collab}");
+    assert_eq!(collab["ok"], json!(true), "{collab}");
+    assert_eq!(collab["close_dialog"], json!(false), "{collab}");
+    let roles = collab["result"]["roles"]
+        .as_array()
+        .expect("sidecar command result roles");
+    assert_eq!(roles.len(), 4, "{collab}");
+
+    rig.runtime.shutdown().await;
+}

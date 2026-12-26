@@ -83,7 +83,15 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
     "commands": [
       {
         "id": "collaboration.open_roles",
-        "title": "Open Collaboration Roles"
+        "title": "Open Collaboration Roles",
+        "description": "Open the Collaboration settings section at thread scope.",
+        "icon": "users",
+        "surfaces": ["palette", "thread_actions", "session_context"],
+        "action": {
+          "kind": "open_settings_section",
+          "sectionId": "collaboration",
+          "scope": "thread"
+        }
       }
     ],
     "mcpServers": [
@@ -104,6 +112,8 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
 }
 ```
 
+> The manifest above illustrates the full command contribution shape. The bundled `braid.collaboration` package in this phase still declares `collaboration.open_roles` without a declarative `action` or `settingsSections` and serves it through its sidecar `command.invoke` handler; Phase 4 migrates it to the declarative form.
+
 ### 2.2 Mandatory Validation Rules
 
 1. **Identity**: `id` and `publisher` must match `^[a-z0-9][a-z0-9-]{1,47}$`. Qualified plugin key is `<publisher>.<id>`.
@@ -117,10 +127,52 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
 5. **Filesystem Safety**: No symlinks, no `..` traversal, no absolute paths, maximum 2,000 files and 50 MiB total uncompressed size per package.
 6. **Closed Capability Enum**: Only host-declared capabilities are accepted:
    - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`.
+7. **Command Contributions**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the same 24-token controlled whitelist as settings sections, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]`, and an optional declarative `action` whose `sectionId`/`panelId` reference a settings section or panel declared by the same plugin. Unknown icons, unknown surfaces, and foreign references are rejected (see 2.3).
+
+### 2.3 Commands Manifest (`contributes.commands`)
+
+`contributes.commands` exposes host-surfaced actions without plugin UI code. Entries are strict-parsed (unknown fields rejected) and contribute to one or more host surfaces.
+
+| Field | Type | Required | Constraints and semantics |
+| --- | --- | --- | --- |
+| `id` | `string` | Yes | Unique per plugin, non-empty, stable semantic identifier (for example `collaboration.open_roles`). |
+| `title` | `string` | Yes | Non-empty label shown on the host command surfaces. |
+| `description` | `string` | No | Optional helper text shown beside the title. |
+| `icon` | `string` | No | One of the controlled 24-token icon whitelist in 3.1; URLs, SVG markup, and file paths are rejected. |
+| `surfaces` | `enum[]` | No | Subset of `["palette", "thread_actions", "session_context"]`; defaults to empty. Duplicate surfaces are rejected. |
+| `action` | `object` | No | Declarative navigation intent: `{ kind: "open_settings_section" or "open_panel", sectionId / panelId, scope? }`. `sectionId` must reference a declared `contributes.settingsSections` entry of the same plugin, `panelId` must reference a declared `contributes.panels` entry of the same plugin, and `scope` is one of `global`, `project`, or `thread`. |
+
+Manifest keys are `camelCase`; the `snake_case` spellings (`section_id`, `panel_id`, …) remain accepted as parse aliases. Validation rejects unknown icon tokens, unknown surface spellings, and `action` references to undeclared or foreign-plugin sections or panels.
+
+Commands with a declarative `action` resolve entirely in the host: invoking the command returns a `PluginUiNavigation` directly without a sidecar round-trip. A command without an `action` on a `sidecar` plugin forwards to its `command.invoke` handler; a command without an `action` on any other execution profile fails invocation with `invalid_state`.
+
+```json
+{
+  "contributes": {
+    "settingsSections": [
+      { "id": "general", "title": "General", "mode": "form" }
+    ],
+    "commands": [
+      {
+        "id": "example.open_settings",
+        "title": "Open Example Settings",
+        "description": "Open the Example settings section at thread scope.",
+        "icon": "users",
+        "surfaces": ["palette", "thread_actions", "session_context"],
+        "action": {
+          "kind": "open_settings_section",
+          "sectionId": "general",
+          "scope": "thread"
+        }
+      }
+    ]
+  }
+}
+```
 
 ---
 
-## 3. Plugin Settings & Native Settings UI
+## 3. Plugin Settings & Native UI DSL
 
 ### 3.1 Settings Sections (`contributes.settingsSections`)
 
@@ -207,6 +259,77 @@ Declaring settings sections or form enhancements adds no capability and does not
 - In this phase the bundled `braid.collaboration` plugin keeps its native `System` category; its Marketplace `Configure` action opens that existing Collaboration page, while other enabled plugins appear under `Plugins`.
 
 Validation of the manifest and settings fields runs through `braid plugin validate <path>` and the fast verification gate (`pnpm verify:fast`).
+
+### 3.4 Native UI Component Tree (`PluginUiTreeNode`)
+
+`sandboxed-ui` panels and sidecar panels return declarative `PluginUiTreeNode` trees from `panel.render`; `panel.action` may return a refreshed tree. Every primitive maps to a native Braid React component over OKLCH theme tokens, so plugins never inject HTML, scripts, or remote assets (strict CSP `script-src 'self'`).
+
+Wire structures remain `snake_case` and additive: optional fields use `#[serde(default)]`, and unknown `kind` values degrade safely (an unknown primitive renders as a neutral container when children are present, or its text when present, without failing the panel).
+
+| Category | Primitive | Fields and semantics |
+| --- | --- | --- |
+| Layout | `stack` | Vertical flow container; `children`. |
+| Layout | `row` | Horizontal flow container (wraps); `children`. |
+| Layout | `card` | Bordered card; optional `label`; `children`. |
+| Layout | `section` | Titled section; `label`, `description?`, `collapsible?`, `collapsed?`, `children`. |
+| Layout | `tabs` | Tab container; `value` (selected option), `options` (`{ value, label, description? }[]`), `on_change_action_id?`; `children`. |
+| Layout | `grid` | Grid container; `columns` clamped to `1..=4`; `children`. |
+| Layout | `divider` | Horizontal separator; no content. |
+| Display | `text` | Plain text; `text` (falls back to `label`/`value`). |
+| Display | `badge` | Compact status badge; `label`/`text`, `tone` (`neutral`, `success`, `warning`, `danger`/`error`, `info`/`accent`). |
+| Display | `kv` | Key/value row; `label`, `value` (or `text`). |
+| Display | `callout` | Tinted note; `tone`, `label?`, `text`/`value`, `children`. |
+| Display | `code` | Monospace block; `text` (or `value`/`label`). |
+| Display | `list` | Bulleted list; `children` items (or one `text` item). |
+| Display | `table` | Data table; `table_columns: { key, label }[]`, `table_rows: { cells: string[], action_id? }[]`; a row `action_id` fires as a row action. |
+| Display | `empty_state` | Empty placeholder; `icon?` (whitelisted token), `label?`, `text?`, `children` action buttons. |
+| Forms | `input` | Single-line field; `input_type` (`text`, `number`, `password`, `search`), `value`, `placeholder?`, `min?`/`max?`/`step?`, `suggestions?`, `disabled?`, `required?`, `error?`, `on_change_action_id?`. |
+| Forms | `textarea` | Multi-line field; `rows?`, `monospace?`, `placeholder?`, `value`, `disabled?`, `error?`, `on_change_action_id?`. |
+| Forms | `select` | Option picker; `options: { value, label, description? }[]`, `value`, `allow_custom?`, `custom_placeholder?`, `on_change_action_id?`, `disabled?`, `error?`. |
+| Forms | `switch` / `checkbox` | Boolean toggle; `checked`, `label`, `description?`, `on_change_action_id?`, `disabled?`. |
+| Interaction | `button` | Action button; `label`, `action_id`, `icon?` (whitelisted 24-token token), `tone?`, `disabled?`, `confirm?` (`PluginUiConfirmSpec` native second confirmation). |
+
+`PluginUiConfirmSpec` fields are `title?`, `message?`, `confirm_label?`, and `cancel_label?`. A button with `confirm` renders a native confirmation modal before firing `panel.action`.
+
+### 3.5 Field Linkage & Action Protocol
+
+Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may declare `on_change_action_id`. Changing a linked control fires `panel.action` with payload:
+
+```json
+{ "field_id": "<control id>", "value": "<current value>", "form_values": { "<field_id>": "<value>" } }
+```
+
+`field_id` is the control node's `id` (or the host-generated field key when `id` is absent), `value` is the current control value, and `form_values` maps every current field in the rendered form to its value. Text-entry controls (`input`, `textarea`) debounce change dispatch by 250 ms; discrete controls dispatch immediately. No plugin JavaScript is executed in the workbench—every form change, button click, and confirmation is a host-mediated HTTP call to the plugin.
+
+`button` nodes fire `panel.action` with their `action_id` and the current `form_values` as payload after optional `confirm` approval.
+
+### 3.6 Native Response Extensions
+
+`PluginPanelActionResponse` and `PluginCommandInvokeResponse` share optional host-rendered feedback fields alongside `ok`, `message?`, `nodes?`, and `result?`:
+
+| Field | Type | Semantics |
+| --- | --- | --- |
+| `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }`. Its `nodes` reuse the same component renderer and sanitization limits as panels. |
+| `close_dialog` | `boolean` | When `true`, closes the currently open native plugin dialog (defaults to `false`). |
+| `toast` | `PluginUiToast` (optional) | Lightweight toast `{ tone, message }`. |
+| `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope? }` where `kind` is `open_settings_section` or `open_panel`. |
+
+Dialog nodes join the host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` must name a declared settings section of the same plugin, `open_panel` must name a declared panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
+
+### 3.7 Server-Side Sanitization Limits (`sanitize_ui_tree`)
+
+Before any tree reaches the workbench, server-side `sanitize_ui_tree` enforces volume and security bounds on every response returned to the host frontend. Validation applies to `panel.render`, `panel.action` (including `dialog.nodes`), and command invoke responses (including dialog nodes and navigation targets).
+
+| Limit | Bound | Applies to |
+| --- | --- | --- |
+| Maximum depth | `32` in server validation (`64` renderer hard fallback) | Node nesting in render, action, and dialog trees. |
+| Maximum nodes | `500` | Per render response, per action response, and per dialog. |
+| Maximum text/value size | `64 KiB` per field | Each node `text` and `value` string. |
+| Maximum selector options | `200` | `options` per `select` or `tabs` node. |
+| Action identifier format | `^[a-z0-9][a-z0-9._:-]{1,63}$` | Every `action_id`, `on_change_action_id`, and table row `action_id`. |
+| Navigation target | Same-plugin declared section or panel | `PluginUiNavigation` in action and command responses must target only declared `settingsSections` or `panels` of the same plugin. |
+
+Responses outside these limits are rejected with a validation error before the tree reaches the renderer; the frontend depth fallback (`64`) independently stops rendering beyond the server cap.
 
 ---
 
@@ -299,11 +422,13 @@ Sidecar executables receive an allowlisted environment (`BRAID_PLUGIN_KEY`, `BRA
 - Host -> Sidecar requests:
   - `activate` `{ plugin_key, version, settings, data_dir }` -> `{ ok: true, capabilities_ack: [...] }`
   - `panel.render` `{ panel_id, context }` -> `{ title, nodes: PluginUiTreeNode[] }`
-  - `panel.action` `{ panel_id, action_id, payload, context }` -> `{ ok, message?, nodes? }`
-  - `command.invoke` `{ command_id, payload }` -> `{ ok, result }`
+  - `panel.action` `{ panel_id, action_id, payload, context }` -> `{ ok, message?, nodes?, dialog?, close_dialog?, toast?, navigation? }`
+  - `command.invoke` `{ command_id, payload, project_id?, thread_id?, scope? }` -> `{ ok, result?, message?, dialog?, close_dialog?, toast?, navigation? }`
   - `deactivate` `{}` -> `{ ok: true }` (2s graceful shutdown timeout before process-group termination)
 
 The `context` on `panel.render` and `panel.action` can include `surface` (for example `"settings_section"` when rendered inside a settings section) and `scope` (`"global"`, `"project"`, or `"thread"`) alongside `thread_id` and `project_id`. Settings sections in `panel` or `hybrid` mode pass the currently selected scope in this context.
+
+`panel.action` payload carries `{ field_id, value, form_values }` when triggered by an `on_change_action_id` linkage (3.5). Both `panel.action` and `command.invoke` responses may include the native response extensions in 3.6 (`dialog`, `close_dialog`, `toast`, `navigation`), and all returned trees, dialog nodes, and navigation intents are subject to the server-side sanitization limits in 3.7. The sidecar protocol remains host-driven request/response; plugin-initiated calls into host capabilities are not part of this standard.
 
 ### 6.3 Host HTTP Surface (`/api/plugins/*`)
 
@@ -315,7 +440,8 @@ The `context` on `panel.render` and `panel.action` can include `surface` (for ex
 - `POST /api/plugins/{key}/rollback` — Atomic hot rollback to retained previous version
 - `DELETE /api/plugins/{key}?purge_data=false` — Hot uninstall
 - `GET` / `PUT /api/plugins/{key}/settings` — Read/update declarative settings
-- `POST /api/plugins/{key}/panels/{panel_id}/render` & `/action` — Render & interact with `components` component trees for panels and settings sections
+- `POST /api/plugins/{key}/panels/{panel_id}/render` & `/action` — Render & interact with `components` component trees for panels and settings sections; responses honor the native response extensions (3.6) and sanitization limits (3.7)
+- `POST /api/plugins/{key}/commands/{command_id}` — Authenticated protected route invoking one contributed command. The request body is `PluginCommandInvokeRequest` (`payload?`, `project_id?`, `thread_id?`, `scope?`); the response is `PluginCommandInvokeResponse` (`ok`, `message?`, `result?`, `dialog?`, `close_dialog`, `toast?`, `navigation?`). Commands with a declarative manifest `action` return `navigation` directly without a sidecar round-trip; all other commands forward to `PluginService::invoke_command` / sidecar `command.invoke`.
 - `GET /api/plugins/audit` — Query recent audit log entries
 
 ### 6.4 CLI Authoring & Management (`braid plugin ...`)
@@ -332,15 +458,21 @@ The `context` on `panel.render` and `panel.action` can include `surface` (for ex
 2. **Real-Time Hot Plugging**: `@braid/client-runtime` listens to `ServerEvent::PluginsChanged` and re-fetches `/api/plugins`. React views derive active UI slots from the live store—enabling, disabling, updating, rolling back, or uninstalling a plugin immediately mounts or removes its UI slots without page reload or host restart.
 3. **Strict CSP Compliance (`script-src 'self'`)**:
    - Plugins never inject arbitrary remote scripts or inline JS into the Braid workbench DOM.
-   - `sandboxed-ui` panels emit declarative `PluginUiTreeNode` structures (`stack`, `row`, `card`, `text`, `badge`, `button`, `input`, `kv`, `callout`, `code`, `list`), which Braid's `PluginComponentsRenderer` renders with native Braid React components and OKLCH theme tokens. `panels[].ui` only accepts `components`; `ui: "html"` is rejected by strict validation.
+   - `sandboxed-ui` panels emit declarative `PluginUiTreeNode` structures covering the full primitive set in 3.4 (`stack`, `row`, `card`, `section`, `tabs`, `grid`, `divider`, `text`, `badge`, `kv`, `callout`, `code`, `list`, `table`, `empty_state`, `input`, `textarea`, `select`, `switch`, `checkbox`, `button`), which Braid's `PluginComponentsRenderer` renders with native Braid React components and OKLCH theme tokens. Unknown primitives degrade safely; `panels[].ui` only accepts `components`, and `ui: "html"` is rejected by strict validation.
 4. **Standard Workbench Slots**:
-   - `sidebar.plugins` (marketplace host page)
-   - `composer.mentions` (`@agent` / `@role` menu items)
-   - `timeline.items` (thread timeline extensions)
-   - `workbench.tabs` (dynamic right-hand workbench tabs, both specialized and generic `plugin_panel` tabs)
-   - `session.context` (session context panel sections)
-   - `thread.actions` (thread header actions)
-   - `settings.section` (Settings `Plugins` group sections from `contributes.settingsSections` or implicit `contributes.settings` entries)
+
+| Slot | Source | Mount mechanism |
+| --- | --- | --- |
+| `settings.section` | `contributes.settingsSections`, or an implicit entry from `contributes.settings` | Settings dialog `Plugins` group; category id `plugin:<qualified_key>:<section_id>` (implicit `plugin:<qualified_key>`); renders `form`, `panel`, or `hybrid`, mounting `panel.render` with `surface: "settings_section"` and the selected scope. |
+| `workbench.tabs` | `contributes.panels` | Dynamic right-hand workbench tabs; generic `plugin_panel` tabs mount `PluginPanelView` for one panel alongside specialized tabs. |
+| `command.palette` | `contributes.commands` entries with `palette` in `surfaces` | Palette entries invoke `POST /api/plugins/{key}/commands/{command_id}` through the command route; declarative actions navigate directly. |
+| `thread.actions` | `contributes.commands` entries with `thread_actions` in `surfaces` | Thread header actions; invocation sends `project_id` and `thread_id`. |
+| `session.context` | `contributes.commands` entries with `session_context` in `surfaces` | Session context panel sections; invocation sends `project_id` and `thread_id`. |
+| `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@agent`, `@role:*`, …). |
+| `sidebar.plugins` | live plugin store | Left sidebar `Plugins` entry and `PluginMarketplacePage`. |
+| `timeline.items` | active plugin contributions | Thread timeline extension items (for example Collaboration run cards). |
+
+`App` dispatches controlled navigation responses: `open_settings_section` opens Settings at category `plugin:<qualified_key>:<section_id>`, forwarding `scope`, `projectId`, and `threadId` into the settings dialog context; `open_panel` opens a right-hand workbench `plugin_panel` tab. Navigation is whitelist-only and cannot target external URLs or another plugin's pages. The bundled `braid.collaboration` plugin keeps its hardcoded Settings, composer, thread-action, session-context, and workbench entries until the Phase 4 migration moves them onto generic slots.
 
 ---
 

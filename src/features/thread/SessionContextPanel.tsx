@@ -49,6 +49,7 @@ import { isRejectedCommandResult } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
+import { type ActivePluginCommand, getPluginSectionIcon } from "../plugins";
 import { collabRunActive, collabStatusMeta } from "./collab-runs";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
@@ -121,6 +122,10 @@ export type SessionContextPanelProps = {
   onOpenCollabRun?: (runId: string, title?: string) => void;
   /** Opens the collaboration roles settings entry. */
   onOpenCollaborationRoles?: () => void;
+  /** Plugin commands contributed to the session context surface. */
+  pluginCommands?: readonly ActivePluginCommand[];
+  /** Invoked with the selected plugin command entry. */
+  onPluginCommand?: (command: ActivePluginCommand) => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
   /** Opens or focuses one background task in the right-hand workbench panel. */
@@ -342,6 +347,8 @@ export function SessionContextPanel({
   collabEnabled = true,
   onOpenCollabRun,
   onOpenCollaborationRoles,
+  pluginCommands,
+  onPluginCommand,
   backgroundTasks = [],
   onOpenBackgroundTask,
   onCancelBackgroundTask,
@@ -1381,6 +1388,48 @@ export function SessionContextPanel({
               ) : null}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {pluginCommands && pluginCommands.length > 0 && onPluginCommand ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-plugin-commands"
+        >
+          <div className="px-2.5 pt-2 pb-1 text-xs font-semibold text-foreground">
+            {t("Plugin actions")}
+          </div>
+          <div className="flex flex-col pb-1">
+            {pluginCommands.map((entry) => {
+              const Icon = entry.command.icon
+                ? getPluginSectionIcon(entry.command.icon)
+                : null;
+              return (
+                <button
+                  key={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                  type="button"
+                  data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                  title={entry.command.description ?? undefined}
+                  onClick={() => onPluginCommand(entry)}
+                  className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                >
+                  {Icon ? (
+                    <Icon
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 text-muted-foreground"
+                    />
+                  ) : null}
+                  <span className="min-w-0 flex-1 truncate text-foreground">
+                    {entry.command.title}
+                  </span>
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-muted-foreground"
+                  />
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : null}
 

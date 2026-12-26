@@ -11,6 +11,7 @@ import type {
   CollabRunStatus,
   CollabRunSummary,
   CommitMessageResponse,
+  PluginUiNavigation,
   SubagentStatus,
   ToolCallProgress,
   Workspace,
@@ -160,6 +161,12 @@ export type WorkbenchPanelProps = {
   collabPluginActive?: boolean;
   /** Client used to render generic plugin-contributed panels. */
   pluginPanelClient?: PluginPanelClient | null;
+  /** Dispatches a controlled navigation intent returned by a plugin panel. */
+  onPluginNavigation?: (
+    pluginKey: string,
+    navigation: PluginUiNavigation,
+    context: { projectId: string | null; threadId: string | null },
+  ) => void;
   /** Reads a collaborative run's paginated trace history. */
   onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
   /** Opens one collaborative worktree diff tab. */
@@ -378,6 +385,7 @@ export function WorkbenchPanel({
   collabPolicy = null,
   collabPluginActive = true,
   pluginPanelClient = null,
+  onPluginNavigation,
   onLoadCollabHistory,
   onOpenCollabDiff,
   resolveBackgroundTask,
@@ -1162,6 +1170,15 @@ export function WorkbenchPanel({
               title={activeTab.title}
               threadId={threadId ?? null}
               projectId={projectId ?? null}
+              onNavigation={
+                onPluginNavigation
+                  ? (navigation) =>
+                      onPluginNavigation(activeTab.pluginKey, navigation, {
+                        projectId: projectId ?? null,
+                        threadId: threadId ?? null,
+                      })
+                  : undefined
+              }
             />
           ) : (
             <p className="px-3 pt-2 text-xs text-muted-foreground">

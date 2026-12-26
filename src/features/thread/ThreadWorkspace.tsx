@@ -55,6 +55,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
+import type { ActivePluginCommand } from "../plugins";
 import type { ProviderQuotaHttp } from "../provider-quota";
 import { CollabRunPanel } from "./CollabRunPanel";
 import {
@@ -279,6 +280,19 @@ export type ThreadWorkspaceProps = {
   onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
   /** Opens the collaboration roles settings entry. */
   onOpenCollaborationRoles?: () => void;
+  /** Plugin commands contributed to the thread actions surface. */
+  pluginThreadActionCommands?: readonly ActivePluginCommand[];
+  /** Invokes one thread-actions plugin command for the selected thread. */
+  onPluginThreadAction?: (pluginKey: string, commandId: string) => void;
+  /** Plugin commands contributed to the session context surface. */
+  pluginSessionContextCommands?: readonly ActivePluginCommand[];
+  /** Invokes one session-context plugin command for the selected thread. */
+  onPluginSessionContextCommand?: (
+    pluginKey: string,
+    commandId: string,
+  ) => void;
+  /** Raw `@mention` tokens contributed by active plugins for the composer. */
+  pluginComposerMentions?: readonly string[];
   /** Reads one child run's ordered history and applies it to the store. */
   onLoadSubagentHistory?: (
     threadId: string,
@@ -597,6 +611,11 @@ export function ThreadWorkspace({
   onOpenCollabRun,
   onOpenCollabDiff,
   onOpenCollaborationRoles,
+  pluginThreadActionCommands,
+  onPluginThreadAction,
+  pluginSessionContextCommands,
+  onPluginSessionContextCommand,
+  pluginComposerMentions,
   backgroundTasks = [],
   onOpenBackgroundTask,
   attachments,
@@ -1363,6 +1382,7 @@ export function ThreadWorkspace({
                   onOpenUsage={onOpenUsage}
                   onLoadAgentExtensions={onLoadAgentExtensions}
                   collabRoles={collabEnabled ? visibleCollabRoles : undefined}
+                  pluginMentions={pluginComposerMentions}
                   collabMenuEnabled={collabEnabled}
                   defaults={resolvedDefaults}
                   adoptDefaultsOnChange
@@ -1725,6 +1745,16 @@ export function ThreadWorkspace({
               onOpenCollaborationRoles={
                 collabEnabled ? onOpenCollaborationRoles : undefined
               }
+              pluginCommands={pluginThreadActionCommands}
+              onPluginCommand={
+                onPluginThreadAction
+                  ? (entry) =>
+                      onPluginThreadAction(
+                        entry.plugin.qualified_key,
+                        entry.command.id,
+                      )
+                  : undefined
+              }
               onDismissMergeConflict={
                 workspace?.merge_conflict && onDismissMergeConflict
                   ? () => onDismissMergeConflict(thread.thread_id)
@@ -1990,6 +2020,16 @@ export function ThreadWorkspace({
                 onOpenCollaborationRoles={
                   collabEnabled ? onOpenCollaborationRoles : undefined
                 }
+                pluginCommands={pluginSessionContextCommands}
+                onPluginCommand={
+                  onPluginSessionContextCommand
+                    ? (entry) =>
+                        onPluginSessionContextCommand(
+                          entry.plugin.qualified_key,
+                          entry.command.id,
+                        )
+                    : undefined
+                }
                 backgroundTasks={backgroundTasks}
                 onOpenBackgroundTask={openBackgroundTaskFromPanel}
                 onCancelBackgroundTask={cancelBackgroundTaskFromPanel}
@@ -2131,6 +2171,7 @@ export function ThreadWorkspace({
                 onOpenUsage={onOpenUsage}
                 onLoadAgentExtensions={onLoadAgentExtensions}
                 collabRoles={collabEnabled ? visibleCollabRoles : undefined}
+                pluginMentions={pluginComposerMentions}
                 collabMenuEnabled={collabEnabled}
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}

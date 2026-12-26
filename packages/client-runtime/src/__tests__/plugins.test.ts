@@ -107,6 +107,13 @@ describe("HttpClient plugin surface", () => {
       ok: true,
       message: "done",
       nodes: [],
+      close_dialog: false,
+    };
+    const commandResponse = {
+      ok: true,
+      message: "role settings opened",
+      result: { section: "collaboration" },
+      close_dialog: false,
     };
     const audit = {
       entries: [
@@ -138,6 +145,9 @@ describe("HttpClient plugin surface", () => {
         }
         if (url.includes("/panels/") && url.endsWith("/action")) {
           return jsonResponse(panelAction);
+        }
+        if (url.includes("/commands/")) {
+          return jsonResponse(commandResponse);
         }
         if (url.includes("/api/plugins/audit")) return jsonResponse(audit);
         if (init?.method === "DELETE") return jsonResponse(action);
@@ -192,6 +202,14 @@ describe("HttpClient plugin surface", () => {
         scope: "thread",
       }),
     ).resolves.toEqual(panelAction);
+    await expect(
+      client.invokePluginCommand("braid.collab", "collaboration.open_roles", {
+        payload: { source: "palette" },
+        project_id: "proj-1",
+        thread_id: "thread-1",
+        scope: "thread",
+      }),
+    ).resolves.toEqual(commandResponse);
     await expect(client.listPluginAudit(5)).resolves.toEqual(audit);
 
     const calls = fetchImpl.mock.calls.map(([url, init]) => ({
@@ -259,7 +277,17 @@ describe("HttpClient plugin surface", () => {
         scope: "thread",
       },
     });
-    expect(calls[12]?.url).toBe(
+    expect(calls[12]).toEqual({
+      url: "http://127.0.0.1:9000/api/plugins/braid.collab/commands/collaboration.open_roles",
+      method: "POST",
+      body: {
+        payload: { source: "palette" },
+        project_id: "proj-1",
+        thread_id: "thread-1",
+        scope: "thread",
+      },
+    });
+    expect(calls[13]?.url).toBe(
       "http://127.0.0.1:9000/api/plugins/audit?limit=5",
     );
   });

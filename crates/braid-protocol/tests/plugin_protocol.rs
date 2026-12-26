@@ -75,6 +75,18 @@ fn plugin_manifest_round_trips() {
             commands: vec![braid_protocol::plugin::PluginCommandContribution {
                 id: "review.run".into(),
                 title: "Run review".into(),
+                description: Some("Open review settings".into()),
+                icon: Some("search".into()),
+                surfaces: vec![
+                    braid_protocol::plugin::PluginCommandSurface::Palette,
+                    braid_protocol::plugin::PluginCommandSurface::ThreadActions,
+                ],
+                action: Some(braid_protocol::plugin::PluginCommandAction {
+                    kind: braid_protocol::plugin::PluginUiNavigationKind::OpenSettingsSection,
+                    section_id: Some("review".into()),
+                    panel_id: None,
+                    scope: Some("thread".into()),
+                }),
             }],
             mcp_servers: vec![braid_protocol::plugin::PluginMcpServerContribution {
                 name: "review".into(),
@@ -180,6 +192,44 @@ fn plugin_panel_tree_round_trips() {
             value: None,
             action_id: None,
             placeholder: Some("Type here".into()),
+            description: Some("Panel root".into()),
+            icon: Some("search".into()),
+            collapsible: Some(true),
+            collapsed: Some(false),
+            columns: Some(2),
+            rows: Some(3),
+            table_columns: Some(vec![braid_protocol::plugin::PluginUiTableColumn {
+                key: "name".into(),
+                label: "Name".into(),
+            }]),
+            table_rows: Some(vec![braid_protocol::plugin::PluginUiTableRow {
+                cells: vec!["Value".into()],
+                action_id: Some("review.row".into()),
+            }]),
+            monospace: Some(true),
+            input_type: Some("text".into()),
+            min: Some(0.0),
+            max: Some(10.0),
+            step: Some(1.0),
+            disabled: Some(false),
+            required: Some(true),
+            error: Some("Required".into()),
+            checked: Some(false),
+            options: Some(vec![braid_protocol::plugin::PluginUiSelectOption {
+                value: "a".into(),
+                label: "Alpha".into(),
+                description: Some("First".into()),
+            }]),
+            allow_custom: Some(true),
+            custom_placeholder: Some("Custom".into()),
+            suggestions: Some(vec!["one".into(), "two".into()]),
+            on_change_action_id: Some("review.changed".into()),
+            confirm: Some(braid_protocol::plugin::PluginUiConfirmSpec {
+                title: Some("Confirm".into()),
+                message: Some("Proceed?".into()),
+                confirm_label: Some("Yes".into()),
+                cancel_label: Some("No".into()),
+            }),
             children: vec![PluginUiTreeNode {
                 kind: "button".into(),
                 id: Some("go".into()),
@@ -190,6 +240,7 @@ fn plugin_panel_tree_round_trips() {
                 action_id: Some("review.go".into()),
                 placeholder: None,
                 children: vec![],
+                ..Default::default()
             }],
         }],
         updated_at: 1234,
@@ -271,6 +322,23 @@ fn unknown_plugin_enum_values_degrade_to_unknown() {
         serde_json::from_value(json!("color")).expect("unknown control degrades to Unknown");
     assert_eq!(control, PluginSettingControl::Unknown);
     assert_eq!(serde_json::to_value(control).unwrap(), json!("unknown"));
+
+    let surface: braid_protocol::plugin::PluginCommandSurface =
+        serde_json::from_value(json!("toolbar")).expect("unknown surface degrades to Unknown");
+    assert_eq!(
+        surface,
+        braid_protocol::plugin::PluginCommandSurface::Unknown
+    );
+    assert_eq!(serde_json::to_value(surface).unwrap(), json!("unknown"));
+
+    let navigation: braid_protocol::plugin::PluginUiNavigationKind =
+        serde_json::from_value(json!("open_external_url"))
+            .expect("unknown navigation kind degrades to Unknown");
+    assert_eq!(
+        navigation,
+        braid_protocol::plugin::PluginUiNavigationKind::Unknown
+    );
+    assert_eq!(serde_json::to_value(navigation).unwrap(), json!("unknown"));
 }
 
 #[test]
@@ -371,6 +439,79 @@ fn plugin_enum_wire_values_round_trip() {
         assert_eq!(decoded, value);
         assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
     }
+    for (wire, value) in [
+        (
+            "palette",
+            braid_protocol::plugin::PluginCommandSurface::Palette,
+        ),
+        (
+            "thread_actions",
+            braid_protocol::plugin::PluginCommandSurface::ThreadActions,
+        ),
+        (
+            "session_context",
+            braid_protocol::plugin::PluginCommandSurface::SessionContext,
+        ),
+    ] {
+        let decoded: braid_protocol::plugin::PluginCommandSurface =
+            serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+    for (wire, value) in [
+        (
+            "open_settings_section",
+            braid_protocol::plugin::PluginUiNavigationKind::OpenSettingsSection,
+        ),
+        (
+            "open_panel",
+            braid_protocol::plugin::PluginUiNavigationKind::OpenPanel,
+        ),
+    ] {
+        let decoded: braid_protocol::plugin::PluginUiNavigationKind =
+            serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
+    }
+}
+
+#[test]
+fn plugin_command_and_ui_response_additive_fields_default() {
+    let command: braid_protocol::plugin::PluginCommandContribution =
+        serde_json::from_value(json!({
+            "id": "review.run",
+            "title": "Run review"
+        }))
+        .expect("legacy command must decode");
+    assert_eq!(command.description, None);
+    assert_eq!(command.icon, None);
+    assert!(command.surfaces.is_empty());
+    assert_eq!(command.action, None);
+
+    let action: braid_protocol::plugin::PluginPanelActionResponse =
+        serde_json::from_value(json!({ "ok": true })).expect("minimal action response must decode");
+    assert_eq!(action.message, None);
+    assert_eq!(action.nodes, None);
+    assert_eq!(action.dialog, None);
+    assert!(!action.close_dialog);
+    assert_eq!(action.toast, None);
+    assert_eq!(action.navigation, None);
+
+    let invoke: braid_protocol::plugin::PluginCommandInvokeRequest =
+        serde_json::from_value(json!({})).expect("empty command invoke request must decode");
+    assert_eq!(invoke.payload, None);
+    assert_eq!(invoke.project_id, None);
+    assert_eq!(invoke.thread_id, None);
+    assert_eq!(invoke.scope, None);
+
+    let response: braid_protocol::plugin::PluginCommandInvokeResponse =
+        serde_json::from_value(json!({ "ok": true }))
+            .expect("minimal command invoke response must decode");
+    assert!(!response.close_dialog);
+    assert_eq!(response.result, None);
+    assert_eq!(response.dialog, None);
+    assert_eq!(response.toast, None);
+    assert_eq!(response.navigation, None);
 }
 
 #[test]
@@ -654,5 +795,33 @@ fn generated_plugin_bindings_match_wire_names() {
     assert!(
         bindings.contains("export type PluginUiTreeNode = { kind: string,"),
         "UI tree node TS type must be generated"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginPanelActionResponse = { ok: boolean, message?: string | null, nodes?: Array<PluginUiTreeNode> | null, dialog?: PluginUiDialog | null, close_dialog: boolean, toast?: PluginUiToast | null, navigation?: PluginUiNavigation | null, };"
+        ),
+        "panel action response TS type must include dialog, close_dialog, toast and navigation"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginCommandSurface = \"palette\" | \"thread_actions\" | \"session_context\" | \"unknown\";"
+        ),
+        "command surface TS union must contain the closed surface set"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginUiNavigationKind = \"open_settings_section\" | \"open_panel\" | \"unknown\";"
+        ),
+        "navigation kind TS union must contain the closed navigation set"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginCommandInvokeResponse = { ok: boolean, message?: string | null, result?: Record<string, unknown> | null, dialog?: PluginUiDialog | null, close_dialog: boolean, toast?: PluginUiToast | null, navigation?: PluginUiNavigation | null, };"
+        ),
+        "command invoke response TS type must be generated"
+    );
+    assert!(
+        bindings.contains("on_change_action_id?: string | null,"),
+        "UI tree node TS type must include on_change_action_id"
     );
 }

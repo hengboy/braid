@@ -1,4 +1,6 @@
 import type {
+  PluginCommandContribution,
+  PluginCommandSurface,
   PluginPanelContribution,
   PluginSettingsScope,
   PluginSettingsSectionContribution,
@@ -12,6 +14,12 @@ export const COLLAB_PLUGIN_KEY = "braid.collaboration";
 export type ActivePluginPanel = {
   plugin: PluginSummary;
   panel: PluginPanelContribution;
+};
+
+/** One active plugin command offered on a host command surface. */
+export type ActivePluginCommand = {
+  plugin: PluginSummary;
+  command: PluginCommandContribution;
 };
 
 /** Icon token used by an implicit default settings entry. */
@@ -339,6 +347,84 @@ export function getActivePluginPanels(
     }
   }
   return active;
+}
+
+/**
+ * Active plugin commands declared for one host surface, in plugin and manifest
+ * order. Unknown surfaces never match, so an unrecognized wire value can never
+ * leak a command into a concrete slot.
+ */
+export function getActivePluginCommands(
+  plugins: readonly PluginSummary[],
+  surface: PluginCommandSurface,
+): ActivePluginCommand[] {
+  if (surface === "unknown") {
+    return [];
+  }
+  const active: ActivePluginCommand[] = [];
+  for (const plugin of plugins) {
+    if (!plugin.installed || !plugin.enabled) {
+      continue;
+    }
+    for (const command of plugin.contributes?.commands ?? []) {
+      if (!command.surfaces?.includes(surface)) {
+        continue;
+      }
+      active.push({ plugin, command });
+    }
+  }
+  return active;
+}
+
+/**
+ * Composer `@` mention tokens contributed by active plugins, deduplicated in
+ * contribution order.
+ */
+export function getActiveComposerMentions(
+  plugins: readonly PluginSummary[],
+): string[] {
+  const mentions: string[] = [];
+  const seen = new Set<string>();
+  for (const plugin of plugins) {
+    if (!plugin.installed || !plugin.enabled) {
+      continue;
+    }
+    for (const raw of plugin.contributes?.composer_mentions ?? []) {
+      const mention = raw.trim();
+      if (mention.length === 0 || seen.has(mention)) {
+        continue;
+      }
+      seen.add(mention);
+      mentions.push(mention);
+    }
+  }
+  return mentions;
+}
+
+/** Display title of one contributed panel, resolved from plugin summaries. */
+export function getActivePluginPanelTitle(
+  plugins: readonly PluginSummary[],
+  pluginKey: string,
+  panelId: string,
+): string | null {
+  const plugin = plugins.find(
+    (candidate) =>
+      candidate.qualified_key === pluginKey &&
+      candidate.installed &&
+      candidate.enabled,
+  );
+  if (!plugin) {
+    return null;
+  }
+  const panel = plugin.contributes?.panels?.find(
+    (candidate) => candidate.id === panelId,
+  );
+  const title = panel?.title?.trim();
+  if (title) {
+    return title;
+  }
+  const pluginName = plugin.name?.trim();
+  return pluginName || null;
 }
 
 /** Active plugins that contribute declarative settings fields. */

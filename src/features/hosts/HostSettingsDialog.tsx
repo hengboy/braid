@@ -14,6 +14,7 @@ import type {
   NetworkProxyStatus,
   PluginSettingContribution,
   PluginSummary,
+  PluginUiNavigation,
   Project,
   ProviderSummary,
   ProviderUpdateCheck,
@@ -210,6 +211,12 @@ export type HostSettingsDialogProps = {
   pluginSettingsClient?: PluginSettingsClient | null;
   /** Client for embedded plugin panels; omitted shows an unavailable notice. */
   pluginPanelClient?: PluginPanelClient | null;
+  /** Dispatches controlled navigation returned by embedded plugin panels. */
+  onPluginNavigation?: (
+    pluginKey: string,
+    navigation: PluginUiNavigation,
+    context: HostSettingsContext,
+  ) => void;
   /** Generic context forwarded to plugin settings sections and panels. */
   initialSettingsContext?: HostSettingsContext;
   /** Active host descriptor used by Hosts and About panes. */
@@ -479,6 +486,7 @@ export function HostSettingsDialog({
   plugins = [],
   pluginSettingsClient = null,
   pluginPanelClient = null,
+  onPluginNavigation,
   initialSettingsContext,
   descriptor,
   composerDefaults,
@@ -835,6 +843,16 @@ export function HostSettingsDialog({
           projectId={contextProjectId}
           surface="settings_section"
           scope={effectiveScope}
+          onNavigation={
+            onPluginNavigation
+              ? (navigation) =>
+                  onPluginNavigation(plugin.qualified_key, navigation, {
+                    projectId: contextProjectId,
+                    threadId: contextThreadId,
+                    scope: effectiveScope,
+                  })
+              : undefined
+          }
         />
       );
     };

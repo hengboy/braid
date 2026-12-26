@@ -5,11 +5,11 @@ use std::path::Path;
 
 use braid_plugins::{
     hash_plugin_tree, host_version, load_catalog_file, load_validated_manifest,
-    validate_plugin_directory, validate_plugin_path,
+    parse_command_surface, parse_navigation_kind, validate_plugin_directory, validate_plugin_path,
 };
 use braid_protocol::plugin::{
-    PluginExecutionProfile, PluginSettingControl, PluginSettingsScope, PluginSettingsSectionMode,
-    PluginValidationReport,
+    PluginCommandSurface, PluginExecutionProfile, PluginSettingControl, PluginSettingsScope,
+    PluginSettingsSectionMode, PluginUiNavigationKind, PluginValidationReport,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -1068,4 +1068,261 @@ fn rejects_invalid_setting_enhancements() {
             report.checks
         );
     }
+}
+
+fn command_manifest(id: &str) -> Value {
+    let mut manifest = base_manifest(id, "acme", "Commands", "1.0.0", "sandboxed-ui");
+    manifest["contributes"]["panels"] = json!([{
+        "id": "commands-panel",
+        "title": "Commands",
+        "ui": "components",
+        "entry": "ui/panel.json"
+    }]);
+    manifest["contributes"]["settingsSections"] = json!([{
+        "id": "commands-section",
+        "title": "Commands",
+        "mode": "form"
+    }]);
+    manifest
+}
+
+#[test]
+fn parses_command_surfaces_and_navigation_kinds() {
+    assert_eq!(
+        parse_command_surface("palette").unwrap(),
+        PluginCommandSurface::Palette
+    );
+    assert_eq!(
+        parse_command_surface("thread_actions").unwrap(),
+        PluginCommandSurface::ThreadActions
+    );
+    assert_eq!(
+        parse_command_surface("session_context").unwrap(),
+        PluginCommandSurface::SessionContext
+    );
+    assert_eq!(
+        parse_command_surface("dock").unwrap_err().category(),
+        "validation"
+    );
+    assert_eq!(
+        parse_navigation_kind("open_settings_section").unwrap(),
+        PluginUiNavigationKind::OpenSettingsSection
+    );
+    assert_eq!(
+        parse_navigation_kind("open_panel").unwrap(),
+        PluginUiNavigationKind::OpenPanel
+    );
+    assert_eq!(
+        parse_navigation_kind("execute_script")
+            .unwrap_err()
+            .category(),
+        "validation"
+    );
+}
+
+#[test]
+fn validates_declarative_command_contributions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut manifest = command_manifest("cmd-valid");
+    manifest["contributes"]["commands"] = json!([
+        {
+            "id": "cmd.open-section",
+            "title": "Open section",
+            "description": "Open the section",
+            "icon": "sparkles",
+            "surfaces": ["palette", "thread_actions", "session_context"],
+            "action": {
+                "kind": "open_settings_section",
+                "sectionId": "commands-section",
+                "scope": "thread"
+            }
+        },
+        {
+            "id": "cmd.open-panel",
+            "title": "Open panel",
+            "surfaces": ["palette"],
+            "action": {
+                "kind": "open_panel",
+                "panel_id": "commands-panel"
+            }
+        }
+    ]);
+    let dir = temp.path().join("cmd-valid");
+    write_plugin(&dir, &manifest, &[("ui/panel.json", "{\"kind\":\"text\"}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(report.valid, "{:?}", report.checks);
+    let converted = load_validated_manifest(&dir).expect("manifest must convert");
+    let commands = &converted.contributes.commands;
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].id, "cmd.open-section");
+    assert_eq!(commands[0].description.as_deref(), Some("Open the section"));
+    assert_eq!(commands[0].icon.as_deref(), Some("sparkles"));
+    assert_eq!(
+        commands[0].surfaces,
+        vec![
+            PluginCommandSurface::Palette,
+            PluginCommandSurface::ThreadActions,
+            PluginCommandSurface::SessionContext
+        ]
+    );
+    let section_action = commands[0].action.as_ref().expect("section action");
+    assert_eq!(
+        section_action.kind,
+        PluginUiNavigationKind::OpenSettingsSection
+    );
+    assert_eq!(
+        section_action.section_id.as_deref(),
+        Some("commands-section")
+    );
+    assert_eq!(section_action.panel_id, None);
+    assert_eq!(section_action.scope.as_deref(), Some("thread"));
+
+    let panel_action = commands[1].action.as_ref().expect("panel action");
+    assert_eq!(panel_action.kind, PluginUiNavigationKind::OpenPanel);
+    assert_eq!(panel_action.panel_id.as_deref(), Some("commands-panel"));
+    assert_eq!(panel_action.section_id, None);
+    assert_eq!(panel_action.scope, None);
+    assert_eq!(commands[1].surfaces, vec![PluginCommandSurface::Palette]);
+}
+
+#[test]
+fn rejects_invalid_command_contributions() {
+    let temp = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "command-icon-unknown",
+            json!({ "id": "cmd.one", "title": "One", "icon": "rocket" }),
+        ),
+        (
+            "command-icon-url",
+            json!({ "id": "cmd.one", "title": "One", "icon": "https://evil.example/icon.svg" }),
+        ),
+        (
+            "command-surface-invalid",
+            json!({ "id": "cmd.one", "title": "One", "surfaces": ["dock"] }),
+        ),
+        (
+            "command-surface-duplicate",
+            json!({ "id": "cmd.one", "title": "One", "surfaces": ["palette", "palette"] }),
+        ),
+        (
+            "command-action-unknown-kind",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": { "kind": "execute_script" }
+            }),
+        ),
+        (
+            "command-action-section-missing-id",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": { "kind": "open_settings_section" }
+            }),
+        ),
+        (
+            "command-action-section-undeclared",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": { "kind": "open_settings_section", "sectionId": "missing-section" }
+            }),
+        ),
+        (
+            "command-action-section-with-panel",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": {
+                    "kind": "open_settings_section",
+                    "sectionId": "commands-section",
+                    "panelId": "commands-panel"
+                }
+            }),
+        ),
+        (
+            "command-action-section-bad-scope",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": {
+                    "kind": "open_settings_section",
+                    "sectionId": "commands-section",
+                    "scope": "workspace"
+                }
+            }),
+        ),
+        (
+            "command-action-panel-missing-id",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": { "kind": "open_panel" }
+            }),
+        ),
+        (
+            "command-action-panel-undeclared",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": { "kind": "open_panel", "panelId": "missing-panel" }
+            }),
+        ),
+        (
+            "command-action-panel-with-section",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": {
+                    "kind": "open_panel",
+                    "panelId": "commands-panel",
+                    "sectionId": "commands-section"
+                }
+            }),
+        ),
+        (
+            "command-action-panel-bad-scope",
+            json!({
+                "id": "cmd.one",
+                "title": "One",
+                "action": {
+                    "kind": "open_panel",
+                    "panelId": "commands-panel",
+                    "scope": "bogus"
+                }
+            }),
+        ),
+    ];
+    for (name, command) in cases {
+        let mut manifest = command_manifest(name);
+        manifest["contributes"]["commands"] = json!([command]);
+        let dir = temp.path().join(name);
+        write_plugin(&dir, &manifest, &[("ui/panel.json", "{\"kind\":\"text\"}")]);
+        let report = validate_plugin_directory(&dir);
+        assert!(!report.valid, "case {name} must be rejected");
+        let codes = failed_codes(&report);
+        assert!(
+            codes.contains(&"contributions".to_string()),
+            "case {name} must fail contributions, got {codes:?}: {:?}",
+            report.checks
+        );
+    }
+
+    // Unknown fields inside a command action are rejected by strict parsing.
+    let mut unknown_action = command_manifest("command-action-unknown-field");
+    unknown_action["contributes"]["commands"] = json!([{
+        "id": "cmd.one",
+        "title": "One",
+        "action": { "kind": "open_panel", "panelId": "commands-panel", "mystery": true }
+    }]);
+    let dir = temp.path().join("command-action-unknown-field");
+    write_plugin(&dir, &unknown_action, &[("ui/panel.json", "{}")]);
+    let report = validate_plugin_directory(&dir);
+    assert!(!report.valid);
+    assert!(
+        failed_codes(&report).contains(&"manifest_strict".to_string()),
+        "{:?}",
+        report.checks
+    );
 }

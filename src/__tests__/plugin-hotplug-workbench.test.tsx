@@ -316,6 +316,7 @@ function installPluginHarness(initialPlugins?: PluginSummary[]) {
     ok: true,
     message: "Notes updated.",
     nodes: null,
+    close_dialog: false,
   }));
   const getPluginSettings = vi.fn(async (key: string) => ({
     qualified_key: key,

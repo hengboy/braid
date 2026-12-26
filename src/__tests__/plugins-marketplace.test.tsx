@@ -1123,6 +1123,7 @@ describe("PluginPanelView", () => {
         ok: true,
         message: "Pong",
         nodes: [{ kind: "text", text: "Refreshed body", children: [] }],
+        close_dialog: false,
       }),
     );
     render(
@@ -1279,6 +1280,7 @@ describe("PluginPanelView surface forwarding", () => {
         ok: true,
         message: "Pong",
         nodes: null,
+        close_dialog: false,
       }),
     );
     render(

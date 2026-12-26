@@ -32,6 +32,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import type { ActivePluginCommand } from "../plugins";
 import { collabStatusMeta, shortCollabModel } from "./collab-runs";
 import {
   ThreadActionsMenu,
@@ -281,6 +282,10 @@ export type ThreadRowProps = {
   onFork?: (threadId: string) => void;
   onDismissMergeConflict?: (threadId: string) => void;
   onDelete?: (threadId: string) => void;
+  /** Plugin commands contributed to the thread actions surface. */
+  pluginCommands?: readonly ActivePluginCommand[];
+  /** Invoked with the command's plugin key and id for this thread. */
+  onPluginCommand?: (pluginKey: string, commandId: string) => void;
 };
 
 /**
@@ -332,6 +337,8 @@ export function ThreadRow({
   onFork,
   onDismissMergeConflict,
   onDelete,
+  pluginCommands,
+  onPluginCommand,
 }: ThreadRowProps) {
   const t = useT();
   const [editing, setEditing] = useState(false);
@@ -1279,6 +1286,16 @@ export function ThreadRow({
                   : undefined
               }
               onDelete={() => setConfirmingDelete(true)}
+              pluginCommands={pluginCommands}
+              onPluginCommand={
+                onPluginCommand
+                  ? (entry) =>
+                      onPluginCommand(
+                        entry.plugin.qualified_key,
+                        entry.command.id,
+                      )
+                  : undefined
+              }
               onOpenChange={setMenuOpen}
             />
           </div>

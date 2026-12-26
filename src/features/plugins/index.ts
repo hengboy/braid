@@ -12,6 +12,7 @@ export {
   type PluginPanelClient,
   PluginPanelView,
   type PluginPanelViewProps,
+  pluginDialogWidthClass,
 } from "./PluginPanelView";
 export {
   type PluginSettingsClient,
@@ -26,6 +27,7 @@ export {
   type PluginIconToken,
 } from "./plugin-icons";
 export {
+  type ActivePluginCommand,
   type ActivePluginPanel,
   COLLAB_PLUGIN_KEY,
   comparePluginSettingsEntries,
@@ -33,8 +35,11 @@ export {
   countInstalledPlugins,
   DEFAULT_PLUGIN_SETTINGS_DESCRIPTION,
   flattenPluginSettingsEntries,
+  getActiveComposerMentions,
   getActiveDeclarativeSettingsPlugins,
+  getActivePluginCommands,
   getActivePluginPanels,
+  getActivePluginPanelTitle,
   getActivePluginSettingsEntries,
   getPluginPrimarySettingsCategory,
   getPluginSettingsCategoryEntries,

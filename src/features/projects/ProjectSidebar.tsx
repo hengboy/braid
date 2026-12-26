@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { failureOr } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { getPlatform, type PlatformMode } from "@/platform";
+import type { ActivePluginCommand } from "../plugins";
 import {
   type ArchivedCleanupHttp,
   type SidebarHostGroup,
@@ -128,6 +129,15 @@ export type ProjectSidebarProps = {
   onDeleteThread?: (threadId: string, hostId?: string) => void;
   onPinThread?: (threadId: string, hostId?: string) => void;
   onUnpinThread?: (threadId: string, hostId?: string) => void;
+  /** Plugin commands contributed to the thread actions surface. */
+  pluginThreadActionCommands?: readonly ActivePluginCommand[];
+  /** Invokes one plugin command with the acted-on project and thread ids. */
+  onPluginThreadAction?: (
+    pluginKey: string,
+    commandId: string,
+    projectId: string,
+    threadId: string,
+  ) => void;
 };
 
 /**
@@ -184,6 +194,8 @@ export function ProjectSidebar({
   onDeleteThread,
   onPinThread,
   onUnpinThread,
+  pluginThreadActionCommands,
+  onPluginThreadAction,
 }: ProjectSidebarProps) {
   const t = useT();
   const [name, setName] = useState("");
@@ -396,6 +408,8 @@ export function ProjectSidebar({
         onDeleteThread={onDeleteThread}
         onPinThread={onPinThread}
         onUnpinThread={onUnpinThread}
+        pluginThreadActionCommands={pluginThreadActionCommands}
+        onPluginThreadAction={onPluginThreadAction}
         hideHeading
       />
     </section>

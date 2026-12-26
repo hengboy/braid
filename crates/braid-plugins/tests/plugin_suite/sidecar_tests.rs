@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use braid_plugins::{PluginService, PluginServiceConfig};
 use braid_protocol::plugin::{
-    PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind, PluginPanelActionRequest,
-    PluginPanelRenderRequest, PluginStatus, PluginUiTreeNode,
+    PluginCommandInvokeRequest, PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind,
+    PluginPanelActionRequest, PluginPanelRenderRequest, PluginStatus, PluginUiTreeNode,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -164,10 +164,20 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert!(!unknown_action.ok);
 
-    let command_result = service
-        .invoke_command(key, "collaboration.open_roles", json!({}))
+    let command_response = service
+        .invoke_command(
+            key,
+            "collaboration.open_roles",
+            PluginCommandInvokeRequest {
+                payload: Some(json!({})),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
+    assert!(command_response.ok);
+    assert!(!command_response.close_dialog);
+    let command_result = command_response.result.expect("command result payload");
     let roles = command_result["roles"].as_array().unwrap();
     assert_eq!(roles.len(), 4);
     let role_ids: HashSet<&str> = roles
@@ -270,6 +280,10 @@ async fn sidecar_environment_is_allowlisted_and_command_payload_round_trips() {
     manifest["contributes"]["panels"] = json!([{
         "id": "env-panel", "title": "Env", "ui": "components", "entry": "ui/panel.json"
     }]);
+    manifest["contributes"]["commands"] = json!([
+        { "id": "env.probe", "title": "Env Probe" },
+        { "id": "env.fail", "title": "Env Fail" }
+    ]);
     let script = r#"
 let buffer = "";
 process.stdin.setEncoding("utf8");
@@ -286,17 +300,21 @@ process.stdin.on("data", (chunk) => {
     if (message.method === "activate") {
       result = { ok: true, capabilities_ack: ["thread:read"] };
     } else if (message.method === "command.invoke") {
-      result = {
-        ok: true,
-        result: {
-          env_keys: Object.keys(process.env).sort(),
-          command_id: message.params.command_id,
-          payload: message.params.payload,
-          root: process.env.BRAID_PLUGIN_ROOT,
-          data_dir: process.env.BRAID_PLUGIN_DATA_DIR,
-          key: process.env.BRAID_PLUGIN_KEY,
-        },
-      };
+      if (message.params.command_id === "env.fail") {
+        result = { ok: false, message: "permission denied", close_dialog: true };
+      } else {
+        result = {
+          ok: true,
+          result: {
+            env_keys: Object.keys(process.env).sort(),
+            command_id: message.params.command_id,
+            payload: message.params.payload,
+            root: process.env.BRAID_PLUGIN_ROOT,
+            data_dir: process.env.BRAID_PLUGIN_DATA_DIR,
+            key: process.env.BRAID_PLUGIN_KEY,
+          },
+        };
+      }
     } else if (message.method === "panel.render") {
       result = {
         title: "Env",
@@ -325,10 +343,19 @@ process.stdin.on("data", (chunk) => {
     let installed = service.install(local_request(&source)).await.unwrap();
     assert_eq!(installed.plugin.unwrap().status, PluginStatus::Active);
 
-    let result: Value = service
-        .invoke_command(key, "env.probe", json!({ "hello": "world" }))
+    let command_response = service
+        .invoke_command(
+            key,
+            "env.probe",
+            PluginCommandInvokeRequest {
+                payload: Some(json!({ "hello": "world" })),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
+    assert!(command_response.ok);
+    let result: Value = command_response.result.expect("command result payload");
     let env_keys: HashSet<String> = result["env_keys"]
         .as_array()
         .unwrap()
@@ -363,6 +390,23 @@ process.stdin.on("data", (chunk) => {
     assert_eq!(result["command_id"], json!("env.probe"));
     let data_dir_value = result["data_dir"].as_str().unwrap();
     assert!(data_dir_value.ends_with("acme.env-probe"));
+
+    // A structured ok:false response stays a normal response and keeps the sidecar alive.
+    let failed_command = service
+        .invoke_command(key, "env.fail", PluginCommandInvokeRequest::default())
+        .await
+        .unwrap();
+    assert!(!failed_command.ok);
+    assert_eq!(failed_command.message.as_deref(), Some("permission denied"));
+    assert!(failed_command.close_dialog);
+    assert!(service.is_plugin_active(key));
+    assert!(
+        service
+            .invoke_command(key, "env.probe", PluginCommandInvokeRequest::default())
+            .await
+            .unwrap()
+            .ok
+    );
 
     let rendered = service
         .render_panel(key, "env-panel", PluginPanelRenderRequest::default())

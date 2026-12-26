@@ -570,6 +570,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_plugins::panel_action),
         )
         .route(
+            "/plugins/{key}/commands/{command_id}",
+            post(api_plugins::invoke_command),
+        )
+        .route(
             "/projects",
             get(api_projects::list_projects).post(api_projects::create_project),
         )

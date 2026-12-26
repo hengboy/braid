@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use braid_plugins::PluginError;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::plugin::{
-    PluginActionResponse, PluginAuditResponse, PluginInstallRequest, PluginListResponse,
+    PluginActionResponse, PluginAuditResponse, PluginCommandInvokeRequest,
+    PluginCommandInvokeResponse, PluginInstallRequest, PluginListResponse,
     PluginPanelActionRequest, PluginPanelActionResponse, PluginPanelRenderRequest,
     PluginPanelRenderResponse, PluginSettingsResponse, PluginSettingsUpdateRequest,
     PluginUpdateRequest, PluginValidateRequest, PluginValidationReport,
@@ -227,6 +228,21 @@ pub(crate) async fn panel_action(
     let response = state
         .plugin_service
         .invoke_panel_action(&key, &panel_id, request)
+        .await
+        .map_err(plugin_error)?;
+    Ok(Json(response))
+}
+
+/// Invoke one contributed plugin command from any host surface.
+pub(crate) async fn invoke_command(
+    State(state): State<Arc<ServerState>>,
+    UrlPath((key, command_id)): UrlPath<(String, String)>,
+    body: Bytes,
+) -> Result<Json<PluginCommandInvokeResponse>, ApiError> {
+    let request: PluginCommandInvokeRequest = parse_body(&body)?;
+    let response = state
+        .plugin_service
+        .invoke_command(&key, &command_id, request)
         .await
         .map_err(plugin_error)?;
     Ok(Json(response))

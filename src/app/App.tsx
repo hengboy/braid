@@ -77,7 +77,10 @@ import type {
   PaginatedDiffResponse,
   PairRequest,
   PairResponse,
+  PluginCommandInvokeRequest,
   PluginListResponse,
+  PluginUiDialog,
+  PluginUiNavigation,
   PrereviewResponse,
   Project,
   ProjectBranchesResponse,
@@ -165,12 +168,17 @@ import {
   COLLAB_PLUGIN_KEY,
   countAvailablePluginUpdates,
   countInstalledPlugins,
+  getActiveComposerMentions,
+  getActivePluginCommands,
+  getActivePluginPanelTitle,
   getPluginPrimarySettingsCategory,
   isPluginActive,
+  PluginComponentsRenderer,
   type PluginMarketplaceClient,
   PluginMarketplacePage,
   type PluginPanelClient,
   type PluginSettingsClient,
+  pluginDialogWidthClass,
 } from "../features/plugins";
 import { ArchiveNoticeStack } from "../features/projects/ArchiveNoticeStack";
 import { NewProjectDialog } from "../features/projects/NewProjectDialog";
@@ -448,6 +456,7 @@ export type AppHttp = {
   updatePluginSettings?: HttpClient["updatePluginSettings"];
   renderPluginPanel?: HttpClient["renderPluginPanel"];
   invokePluginPanelAction?: HttpClient["invokePluginPanelAction"];
+  invokePluginCommand?: HttpClient["invokePluginCommand"];
 };
 
 /** Structural client contract the workbench drives. */
@@ -575,6 +584,52 @@ type SelectedThreadSync = {
   threadId: string;
   phase: "loading" | "ready" | "error";
 };
+
+/** Context forwarded when a plugin command is invoked from a host surface. */
+type PluginCommandContext = {
+  projectId?: string | null;
+  threadId?: string | null;
+  scope?: string | null;
+};
+
+/** Open command-returned dialog plus the invocation that produced it. */
+type PluginCommandDialogState = {
+  pluginKey: string;
+  commandId: string;
+  context: PluginCommandContext;
+  dialog: PluginUiDialog;
+};
+
+/** Transient feedback returned by a plugin command invocation. */
+type PluginToastState = {
+  tone: string;
+  message: string;
+};
+
+function normalizePluginCommandScope(
+  raw: string | null | undefined,
+): "global" | "project" | "thread" {
+  return raw === "project" || raw === "thread" ? raw : "global";
+}
+
+function pluginToastRole(tone: string): "alert" | "status" {
+  const normalized = tone.toLowerCase();
+  return normalized === "error" || normalized === "danger" ? "alert" : "status";
+}
+
+function pluginToastClass(tone: string): string {
+  switch (tone.toLowerCase()) {
+    case "success":
+      return "border-success/35 bg-success-surface text-success";
+    case "warning":
+      return "border-warning/35 bg-warning-surface text-warning";
+    case "error":
+    case "danger":
+      return "border-danger/35 bg-danger-surface text-danger";
+    default:
+      return "border-accent/35 bg-accent/15 text-accent";
+  }
+}
 
 const ACTIVE_STATUSES = new Set<Turn["status"]>([
   "preparing",
@@ -1286,6 +1341,22 @@ function AppContent({
         http.invokePluginPanelAction!(key, panelId, request),
     };
   }, [client.http]);
+  const pluginPaletteCommands = useMemo(
+    () => getActivePluginCommands(pluginsState.items, "palette"),
+    [pluginsState.items],
+  );
+  const pluginThreadActionCommands = useMemo(
+    () => getActivePluginCommands(pluginsState.items, "thread_actions"),
+    [pluginsState.items],
+  );
+  const pluginSessionContextCommands = useMemo(
+    () => getActivePluginCommands(pluginsState.items, "session_context"),
+    [pluginsState.items],
+  );
+  const pluginComposerMentions = useMemo(
+    () => getActiveComposerMentions(pluginsState.items),
+    [pluginsState.items],
+  );
   const handlePluginsChanged = useCallback(
     (response: PluginListResponse) => {
       client.store.setPlugins(client.hostId, response);
@@ -1806,6 +1877,9 @@ function AppContent({
   }, []);
 
   const [commandError, setCommandError] = useState<string | null>(null);
+  const [pluginToast, setPluginToast] = useState<PluginToastState | null>(null);
+  const [pluginCommandDialog, setPluginCommandDialog] =
+    useState<PluginCommandDialogState | null>(null);
   const [selectedThreadSync, setSelectedThreadSync] =
     useState<SelectedThreadSync | null>(null);
   const [threadSyncNonce, setThreadSyncNonce] = useState(0);
@@ -4317,6 +4391,121 @@ function AppContent({
     openSettingsCategory("collaboration", { scope: "thread" });
   }, [openSettingsCategory]);
 
+  const dispatchPluginNavigation = useCallback(
+    (
+      pluginKey: string,
+      navigation: PluginUiNavigation,
+      context: PluginCommandContext = {},
+    ) => {
+      switch (navigation.kind) {
+        case "open_settings_section": {
+          const sectionId = navigation.section_id?.trim();
+          const category = (
+            sectionId
+              ? `plugin:${pluginKey}:${sectionId}`
+              : `plugin:${pluginKey}`
+          ) as SettingsCategory;
+          setPluginCommandDialog(null);
+          openSettingsCategory(category, {
+            scope: normalizePluginCommandScope(
+              navigation.scope ?? context.scope,
+            ),
+            projectId: context.projectId ?? null,
+            threadId: context.threadId ?? null,
+          });
+          break;
+        }
+        case "open_panel": {
+          const panelId = navigation.panel_id?.trim();
+          if (!panelId) {
+            break;
+          }
+          const title = getActivePluginPanelTitle(
+            pluginsState.items,
+            pluginKey,
+            panelId,
+          );
+          setToolNavTarget(null);
+          setToolPage(null);
+          setSettingsOpen(false);
+          setPluginCommandDialog(null);
+          openPluginPanel(pluginKey, panelId, title ?? pluginKey);
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [openPluginPanel, openSettingsCategory, pluginsState.items],
+  );
+
+  const handlePluginNavigation = useCallback(
+    (
+      pluginKey: string,
+      navigation: PluginUiNavigation,
+      context: PluginCommandContext = {},
+    ) => {
+      dispatchPluginNavigation(pluginKey, navigation, context);
+    },
+    [dispatchPluginNavigation],
+  );
+
+  const runPluginCommand = useCallback(
+    async (
+      pluginKey: string,
+      commandId: string,
+      context: PluginCommandContext = {},
+      payload?: Record<string, unknown>,
+    ): Promise<void> => {
+      const invoke = client.http.invokePluginCommand;
+      if (!invoke) {
+        return;
+      }
+      setPluginToast(null);
+      try {
+        const request: PluginCommandInvokeRequest = {
+          ...(payload !== undefined ? { payload } : {}),
+          project_id: context.projectId ?? null,
+          thread_id: context.threadId ?? null,
+          scope: context.scope ?? null,
+        };
+        const response = await invoke(pluginKey, commandId, request);
+        if (response.toast) {
+          setPluginToast({
+            tone: response.toast.tone,
+            message: response.toast.message,
+          });
+        } else if (response.message) {
+          setPluginToast({
+            tone: response.ok ? "success" : "error",
+            message: response.message,
+          });
+        } else if (!response.ok) {
+          setPluginToast({ tone: "error", message: "Plugin command failed." });
+        }
+        if (response.dialog) {
+          setPluginCommandDialog({
+            pluginKey,
+            commandId,
+            context,
+            dialog: response.dialog,
+          });
+        } else if (response.close_dialog) {
+          setPluginCommandDialog(null);
+        }
+        if (response.navigation) {
+          dispatchPluginNavigation(pluginKey, response.navigation, context);
+        }
+      } catch (caught: unknown) {
+        setPluginToast({
+          tone: "error",
+          message: describeError(caught, "Plugin command failed."),
+        });
+      }
+    },
+    [client.http, dispatchPluginNavigation],
+  );
+
   const openSettings = () => {
     openSettingsCategory("appearance");
   };
@@ -4998,6 +5187,18 @@ function AppContent({
               }
               unpinThread(threadId);
             }}
+            pluginThreadActionCommands={pluginThreadActionCommands}
+            onPluginThreadAction={(
+              pluginKey,
+              commandId,
+              projectId,
+              threadId,
+            ) => {
+              void runPluginCommand(pluginKey, commandId, {
+                projectId,
+                threadId,
+              });
+            }}
           />
         </ThreadErrorHintsProvider>
       </div>
@@ -5262,6 +5463,21 @@ function AppContent({
         onOpenCollaborationRoles={
           collabPluginActive ? openCollaborationRoles : undefined
         }
+        pluginThreadActionCommands={pluginThreadActionCommands}
+        onPluginThreadAction={(pluginKey, commandId) => {
+          void runPluginCommand(pluginKey, commandId, {
+            projectId: selectedThread?.project_id ?? selectedProjectId ?? null,
+            threadId: selectedThread?.thread_id ?? null,
+          });
+        }}
+        pluginSessionContextCommands={pluginSessionContextCommands}
+        onPluginSessionContextCommand={(pluginKey, commandId) => {
+          void runPluginCommand(pluginKey, commandId, {
+            projectId: selectedThread?.project_id ?? selectedProjectId ?? null,
+            threadId: selectedThread?.thread_id ?? null,
+          });
+        }}
+        pluginComposerMentions={pluginComposerMentions}
         backgroundTasks={backgroundTasks}
         onOpenBackgroundTask={handleOpenBackgroundTask}
         onOpenToolCall={openToolCall}
@@ -5485,6 +5701,7 @@ function AppContent({
         collabPolicy={collabPluginActive ? collabPolicy : null}
         collabPluginActive={collabPluginActive}
         pluginPanelClient={pluginPanelClient}
+        onPluginNavigation={handlePluginNavigation}
         onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
         onOpenCollabDiff={
           collabPluginActive
@@ -5605,6 +5822,24 @@ function AppContent({
       },
     },
   });
+  for (const entry of pluginPaletteCommands) {
+    const { plugin, command } = entry;
+    const keywords = [plugin.name, command.description].filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    );
+    paletteItems.push({
+      id: `plugin:${plugin.qualified_key}:${command.id}`,
+      label: command.title,
+      group: t("Plugins"),
+      keywords,
+      run: () => {
+        void runPluginCommand(plugin.qualified_key, command.id, {
+          projectId: selectedThread?.project_id ?? selectedProjectId ?? null,
+          threadId: selectedThread?.thread_id ?? null,
+        });
+      },
+    });
+  }
   if (canOpenBrowser) {
     paletteItems.push({
       id: "open_browser",
@@ -5691,6 +5926,26 @@ function AppContent({
             size="sm"
             variant="ghost"
             onClick={() => setCommandError(null)}
+          >
+            {t("Dismiss")}
+          </Button>
+        </div>
+      ) : null}
+      {pluginToast ? (
+        <div
+          role={pluginToastRole(pluginToast.tone)}
+          className={cn(
+            "flex items-center justify-between gap-2 border-b px-4 py-1 text-xs",
+            pluginToastClass(pluginToast.tone),
+          )}
+        >
+          <span className="min-w-0 truncate" title={pluginToast.message}>
+            {pluginToast.message}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setPluginToast(null)}
           >
             {t("Dismiss")}
           </Button>
@@ -5843,6 +6098,38 @@ function AppContent({
           </Button>
         </div>
       </Dialog>
+      {pluginCommandDialog ? (
+        <Dialog
+          open
+          onOpenChange={(next) => {
+            if (!next) {
+              setPluginCommandDialog(null);
+            }
+          }}
+          title={pluginCommandDialog.dialog.title}
+          description={pluginCommandDialog.dialog.description ?? undefined}
+          className={pluginDialogWidthClass(pluginCommandDialog.dialog.size)}
+        >
+          <PluginComponentsRenderer
+            nodes={pluginCommandDialog.dialog.nodes}
+            onAction={(actionId, payload) => {
+              const current = pluginCommandDialog;
+              if (!current) {
+                return;
+              }
+              return runPluginCommand(
+                current.pluginKey,
+                current.commandId,
+                current.context,
+                {
+                  ...(payload ?? {}),
+                  action_id: actionId,
+                },
+              );
+            }}
+          />
+        </Dialog>
+      ) : null}
       <Suspense fallback={null}>
         <CommandPalette
           open={paletteOpen}
@@ -5903,6 +6190,7 @@ function AppContent({
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}
             pluginPanelClient={pluginPanelClient}
+            onPluginNavigation={handlePluginNavigation}
             descriptor={descriptor ?? null}
             composerDefaults={preferences.composerDefaults}
             onComposerDefaultsChange={updateComposerDefaults}

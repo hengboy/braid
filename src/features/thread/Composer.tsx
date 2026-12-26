@@ -237,6 +237,11 @@ export type ComposerProps = {
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   /** Effective collaborative role profiles offered by `@role:` mentions. */
   collabRoles?: readonly CollabRoleProfile[];
+  /**
+   * Raw `@mention` tokens contributed by active plugins; shown in the `@`
+   * menu and inserted verbatim into the draft.
+   */
+  pluginMentions?: readonly string[];
   /** Loads the effective collaborative roles when the caller has no ready list. */
   onLoadCollabRoles?: () => Promise<
     readonly CollabRoleProfile[] | CollabRoleListResult
@@ -601,6 +606,7 @@ export function Composer({
   onOpenUsage,
   onLoadAgentExtensions,
   collabRoles,
+  pluginMentions = [],
   onLoadCollabRoles,
   collabMenuEnabled: collabMenuEnabledProp = true,
   hideContextBar = false,
@@ -812,7 +818,12 @@ export function Composer({
     collabMenuEnabledProp !== false &&
     (collabRoles !== undefined || onLoadCollabRoles !== undefined);
   const effectiveCollabRoles = collabRoles ?? loadedCollabRoles ?? [];
-  const extensionMenuAvailable = extensionsSupported || collabMenuEnabled;
+  const hasPluginMentions = pluginMentions.some((raw) => {
+    const token = raw.trim();
+    return token.startsWith("@") && token.length > 1;
+  });
+  const extensionMenuAvailable =
+    extensionsSupported || collabMenuEnabled || hasPluginMentions;
   // The orchestrator role leads the role list so the workflow coordinator is
   // the first delegation option, followed by the standard specialist roles.
   const rolePriority = (roleId: string): number => {
@@ -962,7 +973,7 @@ export function Composer({
   const normalizedPillQuery = extensionQuery.trim().toLowerCase();
   const matchesPill = (pill: ComposerPill): boolean =>
     normalizedPillQuery.length === 0 ||
-    `${pill.kind} ${pill.kind}:${pill.name} ${pill.name} ${pill.description ?? ""}`
+    `${pill.kind} ${pill.kind}:${pill.name} ${pill.name} ${pill.token ?? ""} ${pill.description ?? ""}`
       .toLowerCase()
       .includes(normalizedPillQuery);
   const agentPills: ComposerPill[] = collabMenuEnabled
@@ -982,11 +993,42 @@ export function Composer({
             : `${role.display_name} · ${role.provider}/${role.model}`,
       }))
     : [];
+  const existingMentionTokens = new Set<string>([
+    ...(collabMenuEnabled
+      ? (descriptor?.available_providers ?? []).map(
+          (provider) => `@agent:${provider.provider_id}`,
+        )
+      : []),
+    ...(collabMenuEnabled
+      ? orderedCollabRoles.map((role) => `@role:${role.role_id}`)
+      : []),
+  ]);
+  const seenPluginMentions = new Set<string>();
+  const pluginMentionPills: ComposerPill[] = [];
+  for (const raw of pluginMentions) {
+    const token = raw.trim();
+    if (
+      !token.startsWith("@") ||
+      token.length <= 1 ||
+      existingMentionTokens.has(token) ||
+      seenPluginMentions.has(token)
+    ) {
+      continue;
+    }
+    seenPluginMentions.add(token);
+    pluginMentionPills.push({
+      kind: "mention",
+      name: token.slice(1),
+      token,
+    });
+  }
   const visibleAgents = agentPills.filter(matchesPill);
   const visibleRoles = rolePills.filter(matchesPill);
+  const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
   const visibleOptions: ComposerPill[] = [
     ...visibleRoles,
     ...visibleAgents,
+    ...visiblePluginMentions,
     ...visibleExtensions,
   ];
   const activeExtensionIndex = Math.min(
@@ -1160,7 +1202,7 @@ export function Composer({
           return;
         }
         setExtensionEntries(list.extensions);
-        if (!list.supported && !collabMenuEnabled) {
+        if (!list.supported && !collabMenuEnabled && !hasPluginMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1170,7 +1212,7 @@ export function Composer({
         }
         extensionRequestRef.current = null;
         setExtensionEntries([]);
-        if (!collabMenuEnabled) {
+        if (!collabMenuEnabled && !hasPluginMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1185,6 +1227,7 @@ export function Composer({
     collabRoles,
     extensionMenuAvailable,
     extensionsSupported,
+    hasPluginMentions,
     loadedCollabRoles,
     onLoadAgentExtensions,
     onLoadCollabRoles,
@@ -1558,6 +1601,10 @@ export function Composer({
   const chooseOption = (option: ComposerPill) => {
     if (option.kind === "agent" || option.kind === "role") {
       chooseMention(option);
+      return;
+    }
+    if (option.kind === "mention") {
+      insertComposerPill(option);
       return;
     }
     const entry = extensionEntries?.find(
@@ -1976,13 +2023,15 @@ export function Composer({
   };
 
   const renderExtensionMenuOption = (option: ComposerPill, index: number) => {
-    const isMention = option.kind === "agent" || option.kind === "role";
+    const isCollabMention = option.kind === "agent" || option.kind === "role";
+    const isRawMention = option.kind === "mention";
+    const isMention = isCollabMention || isRawMention;
     const sourceLabel =
       !isMention && option.source === "project" ? t("Project") : t("User");
     const description = option.description ?? "";
     return (
       <div
-        key={`${option.kind}:${isMention ? "" : `${option.source ?? ""}:`}${option.name}`}
+        key={`${option.kind}:${isMention ? "" : `${option.source ?? ""}:`}${option.token ?? option.name}`}
         role="option"
         data-extension-row={index}
         data-extension-option-kind={option.kind}
@@ -2035,10 +2084,18 @@ export function Composer({
             className="size-3.5 shrink-0 text-muted-foreground"
           />
         )}
-        <span className="shrink-0 font-mono text-xs">
-          <span className="text-muted-foreground">{`@${option.kind}:`}</span>
-          <span className="font-semibold text-foreground">{option.name}</span>
-        </span>
+        {isRawMention ? (
+          <span className="shrink-0 font-mono text-xs">
+            <span className="font-semibold text-foreground">
+              {extensionToken(option)}
+            </span>
+          </span>
+        ) : (
+          <span className="shrink-0 font-mono text-xs">
+            <span className="text-muted-foreground">{`@${option.kind}:`}</span>
+            <span className="font-semibold text-foreground">{option.name}</span>
+          </span>
+        )}
         <span
           className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
           title={description}
@@ -2775,10 +2832,29 @@ export function Composer({
                     )}
                   </fieldset>
                 ) : null}
+                {visiblePluginMentions.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Plugin mentions")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Mentions")}
+                    </div>
+                    {visiblePluginMentions.map((pill, index) =>
+                      renderExtensionMenuOption(
+                        pill,
+                        visibleRoles.length + visibleAgents.length + index,
+                      ),
+                    )}
+                  </fieldset>
+                ) : null}
                 {visibleExtensions.map((entry, index) =>
                   renderExtensionMenuOption(
                     entry,
-                    visibleRoles.length + visibleAgents.length + index,
+                    visibleRoles.length +
+                      visibleAgents.length +
+                      visiblePluginMentions.length +
+                      index,
                   ),
                 )}
               </div>

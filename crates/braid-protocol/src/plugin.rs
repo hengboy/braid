@@ -101,6 +101,28 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// One host UI surface where a plugin command is offered.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginCommandSurface {
+        Palette => "palette",
+        ThreadActions => "thread_actions",
+        SessionContext => "session_context",
+    }
+}
+
+wire_enum! {
+    /// Declarative navigation intent a plugin command or UI action may request.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginUiNavigationKind {
+        OpenSettingsSection => "open_settings_section",
+        OpenPanel => "open_panel",
+    }
+}
+
+/// Alias used by manifest command actions for the closed navigation kind set.
+pub type PluginCommandActionKind = PluginUiNavigationKind;
+
+wire_enum! {
     /// Lifecycle state of a plugin on a host.
     #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
     PluginStatus {
@@ -242,13 +264,83 @@ pub struct PluginSettingContribution {
     pub secret: bool,
 }
 
-/// One command a plugin contributes to the command palette.
+/// Declarative navigation intent allowed in manifest commands.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCommandAction {
+    pub kind: PluginUiNavigationKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub panel_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<String>,
+}
+
+/// One command a plugin contributes to the host command surfaces.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
 pub struct PluginCommandContribution {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub icon: Option<String>,
+    pub surfaces: Vec<PluginCommandSurface>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub action: Option<PluginCommandAction>,
+}
+
+/// Request to invoke one contributed plugin command from any host surface.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCommandInvokeRequest {
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<String>,
+}
+
+/// Unified result of invoking a plugin command.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCommandInvokeResponse {
+    pub ok: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub result: Option<Value>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub dialog: Option<PluginUiDialog>,
+    pub close_dialog: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub toast: Option<PluginUiToast>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub navigation: Option<PluginUiNavigation>,
 }
 
 /// One MCP server a plugin registers with the host.
@@ -514,6 +606,99 @@ pub struct PluginSettingsUpdateRequest {
     pub values: Value,
 }
 
+/// One option rendered by a native select or tabs node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiSelectOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+}
+
+/// One column header of a native table node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiTableColumn {
+    pub key: String,
+    pub label: String,
+}
+
+/// One row of a native table node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiTableRow {
+    pub cells: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub action_id: Option<String>,
+}
+
+/// Native confirmation dialog a button may require before firing its action.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiConfirmSpec {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub confirm_label: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub cancel_label: Option<String>,
+}
+
+/// Native modal dialog returned by a plugin action or command.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiDialog {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub size: Option<String>,
+    pub nodes: Vec<PluginUiTreeNode>,
+}
+
+/// Lightweight toast feedback returned by a plugin action or command.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiToast {
+    pub tone: String,
+    pub message: String,
+}
+
+/// Controlled navigation intent returned by a plugin action or command.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginUiNavigation {
+    pub kind: PluginUiNavigationKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub panel_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub scope: Option<String>,
+}
+
 /// One node of the declarative UI tree a plugin panel renders.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -541,6 +726,75 @@ pub struct PluginUiTreeNode {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub placeholder: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub collapsible: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub collapsed: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub columns: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub rows: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub table_columns: Option<Vec<PluginUiTableColumn>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub table_rows: Option<Vec<PluginUiTableRow>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub monospace: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub input_type: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub disabled: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub required: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub checked: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub options: Option<Vec<PluginUiSelectOption>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub allow_custom: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub custom_placeholder: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub suggestions: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub on_change_action_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub confirm: Option<PluginUiConfirmSpec>,
     pub children: Vec<PluginUiTreeNode>,
 }
 
@@ -608,6 +862,16 @@ pub struct PluginPanelActionResponse {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub nodes: Option<Vec<PluginUiTreeNode>>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub dialog: Option<PluginUiDialog>,
+    pub close_dialog: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub toast: Option<PluginUiToast>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub navigation: Option<PluginUiNavigation>,
 }
 
 /// One recorded plugin lifecycle or consent audit event.

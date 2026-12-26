@@ -8,11 +8,12 @@ use std::sync::{Arc, RwLock};
 
 use braid_protocol::plugin::{
     PluginActionResponse, PluginAuditEntry, PluginAuditResponse, PluginCatalog, PluginCatalogEntry,
-    PluginCatalogRelease, PluginContributions, PluginExecutionProfile, PluginInstallRequest,
-    PluginInstallSource, PluginInstallSourceKind, PluginListResponse, PluginManifest,
-    PluginPanelActionRequest, PluginPanelActionResponse, PluginPanelRenderRequest,
-    PluginPanelRenderResponse, PluginSettingsResponse, PluginStatus, PluginSummary,
-    PluginUiTreeNode, PluginValidationReport,
+    PluginCatalogRelease, PluginCommandInvokeRequest, PluginCommandInvokeResponse,
+    PluginContributions, PluginExecutionProfile, PluginInstallRequest, PluginInstallSource,
+    PluginInstallSourceKind, PluginListResponse, PluginManifest, PluginPanelActionRequest,
+    PluginPanelActionResponse, PluginPanelRenderRequest, PluginPanelRenderResponse,
+    PluginSettingsResponse, PluginStatus, PluginSummary, PluginUiNavigation, PluginUiTreeNode,
+    PluginValidationReport,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -21,6 +22,10 @@ use crate::audit::{PluginAuditLog, make_audit_entry, now_millis};
 use crate::error::{PluginError, PluginResult};
 use crate::hash::{compute_consent_fingerprint, hash_plugin_tree};
 use crate::manifest::load_catalog_file;
+use crate::sanitize::{
+    sanitize_command_response, sanitize_panel_action_response, sanitize_ui_navigation,
+    sanitize_ui_tree,
+};
 use crate::sidecar::{SidecarClient, SidecarHealth};
 use crate::store::{
     InstallProvenance, LockedPlugin, PluginLockfile, ensure_plugin_data_dir, load_lockfile,
@@ -802,15 +807,18 @@ impl PluginService {
                 runtime.client.render_panel(panel_id, &context).await
             };
             match response {
-                Ok((title, nodes)) => Ok(PluginPanelRenderResponse {
-                    title: if title.trim().is_empty() {
-                        panel.title
-                    } else {
-                        title
-                    },
-                    nodes,
-                    updated_at: now_millis(),
-                }),
+                Ok((title, nodes)) => {
+                    sanitize_ui_tree(&manifest, &nodes)?;
+                    Ok(PluginPanelRenderResponse {
+                        title: if title.trim().is_empty() {
+                            panel.title
+                        } else {
+                            title
+                        },
+                        nodes,
+                        updated_at: now_millis(),
+                    })
+                }
                 Err(error) => {
                     self.fail_runtime(&mut state, key, error.to_string()).await;
                     Err(error)
@@ -824,6 +832,7 @@ impl PluginService {
                 &panel.title,
                 &panel.entry,
             )?;
+            sanitize_ui_tree(&manifest, &nodes)?;
             Ok(PluginPanelRenderResponse {
                 title,
                 nodes,
@@ -907,8 +916,11 @@ impl PluginService {
                     request.action_id
                 )),
                 nodes: Some(nodes),
+                close_dialog: false,
+                ..PluginPanelActionResponse::default()
             }
         };
+        sanitize_panel_action_response(&manifest, &response)?;
         self.audit(make_audit_entry(
             "operator",
             key,
@@ -923,13 +935,13 @@ impl PluginService {
         Ok(response)
     }
 
-    /// Invoke one contributed command on an active sidecar plugin.
+    /// Invoke one contributed command, using declarative navigation or a sidecar round-trip.
     pub async fn invoke_command(
         &self,
         key: &str,
         command_id: &str,
-        payload: Value,
-    ) -> PluginResult<Value> {
+        request: PluginCommandInvokeRequest,
+    ) -> PluginResult<PluginCommandInvokeResponse> {
         let mut state = self.state.lock().await;
         self.refresh_health_locked(&mut state);
         let entry = self
@@ -941,25 +953,77 @@ impl PluginService {
                 "plugin `{key}` is disabled"
             )));
         }
+        let manifest = self.manifest_for_lock(&entry).ok_or_else(|| {
+            PluginError::InvalidState(format!("manifest for `{key}` is unavailable"))
+        })?;
+        let command = manifest
+            .contributes
+            .commands
+            .iter()
+            .find(|command| command.id == command_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginError::NotFound(format!(
+                    "command `{command_id}` is not contributed by `{key}`"
+                ))
+            })?;
+
+        if let Some(action) = &command.action {
+            let navigation = PluginUiNavigation {
+                kind: action.kind,
+                section_id: action.section_id.clone(),
+                panel_id: action.panel_id.clone(),
+                scope: action.scope.clone(),
+            };
+            if let Err(error) = sanitize_ui_navigation(&manifest, &navigation) {
+                self.audit(make_audit_entry(
+                    "operator",
+                    key,
+                    "command_invoke",
+                    "error",
+                    format!("command `{command_id}`: {error}"),
+                ));
+                return Err(error);
+            }
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "command_invoke",
+                "ok",
+                format!("command `{command_id}` navigates declaratively"),
+            ));
+            return Ok(PluginCommandInvokeResponse {
+                ok: true,
+                navigation: Some(navigation),
+                close_dialog: false,
+                ..PluginCommandInvokeResponse::default()
+            });
+        }
+
+        if manifest.execution != PluginExecutionProfile::Sidecar {
+            let message = format!(
+                "command `{command_id}` on plugin `{key}` has no declarative action and requires a sidecar runtime"
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "command_invoke",
+                "error",
+                format!("command `{command_id}`: {message}"),
+            ));
+            return Err(PluginError::InvalidState(message));
+        }
+
         let result = {
             let Some(runtime) = state.runtimes.get_mut(key) else {
                 return Err(PluginError::InvalidState(
                     self.sidecar_state_message(&state, key),
                 ));
             };
-            runtime.client.invoke_command(command_id, &payload).await
+            runtime.client.invoke_command(command_id, &request).await
         };
-        match result {
-            Ok(value) => {
-                self.audit(make_audit_entry(
-                    "operator",
-                    key,
-                    "command_invoke",
-                    "ok",
-                    format!("command `{command_id}`"),
-                ));
-                Ok(value)
-            }
+        let response = match result {
+            Ok(response) => response,
             Err(error) => {
                 self.fail_runtime(&mut state, key, error.to_string()).await;
                 self.audit(make_audit_entry(
@@ -969,9 +1033,34 @@ impl PluginService {
                     "error",
                     format!("command `{command_id}`: {error}"),
                 ));
-                Err(error)
+                return Err(error);
             }
+        };
+        if let Err(error) = sanitize_command_response(&manifest, &response) {
+            self.audit(make_audit_entry(
+                "operator",
+                key,
+                "command_invoke",
+                "error",
+                format!("command `{command_id}`: {error}"),
+            ));
+            return Err(error);
         }
+        let outcome = if response.ok { "ok" } else { "error" };
+        let detail = response
+            .message
+            .as_deref()
+            .filter(|message| !message.trim().is_empty())
+            .map(|message| format!("command `{command_id}`: {message}"))
+            .unwrap_or_else(|| format!("command `{command_id}`"));
+        self.audit(make_audit_entry(
+            "operator",
+            key,
+            "command_invoke",
+            outcome,
+            detail,
+        ));
+        Ok(response)
     }
 
     /// Read recent audit entries (chronological order of the most recent `limit` items).

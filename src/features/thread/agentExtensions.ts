@@ -6,11 +6,13 @@ import type {
 
 /** One inline composer pill: a skill/command extension or an agent/role mention. */
 export type ComposerPill = {
-  kind: AgentExtensionKind | "agent" | "role";
+  kind: AgentExtensionKind | "agent" | "role" | "mention";
   name: string;
   description?: string;
   source?: AgentExtensionSource;
   invocation?: string;
+  /** Raw token inserted verbatim, used by plugin-contributed mentions. */
+  token?: string;
 };
 
 /** Mention pills persisted with a draft, separate from provider extensions. */
@@ -78,7 +80,14 @@ export function insertExtensionToken(
 }
 
 /** Display token shown in the menu, e.g. `@skill:bro` or `@command:review`. */
-export function extensionToken(entry: { kind: string; name: string }): string {
+export function extensionToken(entry: {
+  kind: string;
+  name: string;
+  token?: string;
+}): string {
+  if (entry.token && entry.token.length > 0) {
+    return entry.token;
+  }
   return `@${entry.kind}:${entry.name}`;
 }
 

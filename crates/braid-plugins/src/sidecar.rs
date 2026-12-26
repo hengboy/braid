@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use braid_protocol::plugin::{PluginPanelActionResponse, PluginUiTreeNode};
+use braid_protocol::plugin::{
+    PluginCommandInvokeRequest, PluginCommandInvokeResponse, PluginPanelActionResponse,
+    PluginUiDialog, PluginUiNavigation, PluginUiToast, PluginUiTreeNode,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -48,9 +51,17 @@ struct CommandResult {
     #[serde(default)]
     ok: bool,
     #[serde(default)]
-    result: Value,
+    result: Option<Value>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    dialog: Option<PluginUiDialog>,
+    #[serde(default)]
+    close_dialog: bool,
+    #[serde(default)]
+    toast: Option<PluginUiToast>,
+    #[serde(default)]
+    navigation: Option<PluginUiNavigation>,
 }
 
 /// One running sidecar child process with JSON-RPC stdio transport.
@@ -277,26 +288,36 @@ impl SidecarClient {
     pub async fn invoke_command(
         &mut self,
         command_id: &str,
-        payload: &Value,
-    ) -> PluginResult<Value> {
+        request: &PluginCommandInvokeRequest,
+    ) -> PluginResult<PluginCommandInvokeResponse> {
+        let params = json!({
+            "command_id": command_id,
+            "payload": request.payload.clone().unwrap_or(Value::Null),
+            "project_id": request.project_id.clone(),
+            "thread_id": request.thread_id.clone(),
+            "scope": request.scope.clone(),
+        });
         let result = self
-            .request(
-                "command.invoke",
-                json!({ "command_id": command_id, "payload": payload }),
-                DEFAULT_SIDECAR_TIMEOUT,
-            )
+            .request("command.invoke", params, DEFAULT_SIDECAR_TIMEOUT)
             .await?;
         let parsed: CommandResult = serde_json::from_value(result).map_err(|error| {
             PluginError::Sidecar(format!("invalid command.invoke response: {error}"))
         })?;
-        if !parsed.ok {
-            return Err(PluginError::Sidecar(
-                parsed
-                    .message
-                    .unwrap_or_else(|| format!("command `{command_id}` failed")),
-            ));
-        }
-        Ok(parsed.result)
+        let ok = parsed.ok;
+        let message = if !ok && parsed.message.is_none() {
+            Some(format!("command `{command_id}` failed"))
+        } else {
+            parsed.message
+        };
+        Ok(PluginCommandInvokeResponse {
+            ok,
+            message,
+            result: parsed.result.filter(|value| !value.is_null()),
+            dialog: parsed.dialog,
+            close_dialog: parsed.close_dialog,
+            toast: parsed.toast,
+            navigation: parsed.navigation,
+        })
     }
 
     async fn request(
