@@ -588,6 +588,33 @@ pub fn detect_auth_notice(
     ]
     .iter()
     .any(|needle| lower_text.contains(needle));
+    // A navigation link such as "Sign in" or "登录" on an ordinary homepage is not a sign-in
+    // screen. Require a password/verification prompt (or an explicit login form phrase) before
+    // classifying page text as an authentication wall.
+    let password_prompt = [
+        "password",
+        "密码",
+        "passcode",
+        "verification code",
+        "验证码",
+        "one-time code",
+        "enter your password",
+        "输入密码",
+        "forgot password",
+        "忘记密码",
+    ]
+    .iter()
+    .any(|needle| lower_text.contains(needle));
+    let login_form_phrase = [
+        "sign in to continue",
+        "log in to continue",
+        "sign in to your account",
+        "登录以继续",
+        "登录后继续",
+        "请先登录",
+    ]
+    .iter()
+    .any(|needle| lower_text.contains(needle));
     if status == Some(404) && login_prompt {
         return Some(BrowserAuthNotice {
             kind: BrowserAuthNoticeKind::NotFoundSignInPrompt,
@@ -595,7 +622,7 @@ pub fn detect_auth_notice(
             message: "Not-found page prompted for sign-in".to_owned(),
         });
     }
-    if login_prompt {
+    if login_prompt && (password_prompt || login_form_phrase) {
         return Some(BrowserAuthNotice {
             kind: BrowserAuthNoticeKind::SignInPage,
             url: url.to_owned(),

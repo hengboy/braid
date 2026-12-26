@@ -212,7 +212,10 @@ import { useTheme } from "../lib/theme";
 import { isHttpUrl } from "../lib/url";
 import type { ApprovalOpenTarget, TrayAction } from "../platform";
 import { getPlatform, platformMode } from "../platform";
-import { hasDesktopBrowserBridge } from "../platform/desktop-browser-bridge";
+import {
+  getDesktopBrowserBridge,
+  hasDesktopBrowserBridge,
+} from "../platform/desktop-browser-bridge";
 import { createdThreadFromCommand, nextCommandId } from "./command-results";
 import {
   eventMatchesShortcut,
@@ -2740,6 +2743,31 @@ function AppContent({
       selectedThreadId,
     ],
   );
+
+  // The Electron browser hub can only drive a session whose sandboxed <webview>
+  // guest is mounted by the renderer. When an agent snapshot/act finds no live
+  // guest (tab closed, unmounted or crashed), the hub asks the workbench to
+  // reopen and focus the bound Browser tab so the guest mounts and the call can
+  // continue on retry.
+  useEffect(() => {
+    if (!hasDesktopBrowserBridge()) {
+      return;
+    }
+    return getDesktopBrowserBridge().onEvent((message) => {
+      if (!message || typeof message !== "object") {
+        return;
+      }
+      const event = message as { type?: unknown; session_id?: unknown };
+      if (
+        event.type !== "session_remount_requested" ||
+        typeof event.session_id !== "string" ||
+        !event.session_id
+      ) {
+        return;
+      }
+      openBrowserSession(event.session_id, true, null);
+    });
+  }, [openBrowserSession]);
 
   // An agent-opened or agent-navigated session asks the workbench to focus its
   // bound Browser tab once. Each tab belongs to the session's own conversation,

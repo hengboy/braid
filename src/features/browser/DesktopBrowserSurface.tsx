@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import {
   prepareDesktopBrowserSurface,
   registerDesktopBrowserGuest,
+  syncDesktopBrowserViewport,
   unregisterDesktopBrowserGuest,
 } from "../../platform/desktop-browser-bridge";
 import type { BrowserAnnotation } from "./annotate/annotations/annotation-model";
@@ -63,6 +64,7 @@ export type DesktopBrowserSurfaceProps = {
   pageAnnotationBusy?: boolean;
   emulatedViewport?: { width: number; height: number } | null;
   zoomPercent?: number;
+  fitWidth?: boolean;
 };
 
 const EMPTY_ANNOTATIONS: readonly BrowserAnnotation[] = [];
@@ -134,6 +136,7 @@ export function DesktopBrowserSurface({
   pageAnnotationBusy = false,
   emulatedViewport = null,
   zoomPercent = 100,
+  fitWidth = false,
 }: DesktopBrowserSurfaceProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<WebviewElement | null>(null);
@@ -188,6 +191,24 @@ export function DesktopBrowserSurface({
       overlayViewport.height,
     );
   }, [overlayViewport.width, overlayViewport.height]);
+
+  // Keep the Electron browser hub in sync with the mounted panel dimensions so
+  // pages adapt their resolution/zoom to fit the available width on open and
+  // whenever the workbench is resized.
+  useEffect(() => {
+    if (containerSize.width <= 0 || containerSize.height <= 0) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncDesktopBrowserViewport({
+        sessionId,
+        width: Math.round(containerSize.width),
+        height: Math.round(containerSize.height),
+        fitWidth,
+      }).catch(() => {});
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [sessionId, containerSize.width, containerSize.height, fitWidth]);
 
   useEffect(() => {
     const webview = webviewRef.current;

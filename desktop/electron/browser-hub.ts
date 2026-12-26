@@ -54,8 +54,62 @@ type BrowserSessionRecord = {
   loading: boolean;
   status: "active" | "idle" | "waiting_human" | "closed" | "crashed";
   last_snapshot_id: string | null;
+  last_error?: BrowserNavigationErrorPayload | null;
   created_at: number;
   updated_at: number;
+};
+
+export type BrowserNavigationErrorPayload = {
+  kind:
+    | "connection_refused"
+    | "dns_failed"
+    | "timed_out"
+    | "cert_invalid"
+    | "offline"
+    | "connection_reset"
+    | "blocked"
+    | "other";
+  url: string;
+  error_code: string;
+  message: string;
+  can_proceed_unsafe: boolean;
+  auto_retry_eligible: boolean;
+  occurred_at: number;
+};
+
+export type BrowserNetworkEntryPayload = {
+  request_id: string;
+  session_id: string;
+  url: string;
+  method: string;
+  resource_type: string;
+  status: number | null;
+  status_text: string | null;
+  mime_type: string | null;
+  started_at: number;
+  duration_ms: number | null;
+  failed: boolean;
+  failure_reason: string | null;
+  redacted_headers: Record<string, string>;
+};
+
+export type BrowserConsoleEntryPayload = {
+  entry_id: string;
+  session_id: string;
+  level: "debug" | "info" | "warning" | "error";
+  text: string;
+  url: string | null;
+  line: number | null;
+  column: number | null;
+  timestamp: number;
+};
+
+type PendingNetworkRequest = {
+  request_id: string;
+  url: string;
+  method: string;
+  resource_type: string;
+  started_at: number;
 };
 
 type BrowserDownloadRecord = {
@@ -85,13 +139,30 @@ type ControlLeaseRecord = {
   updated_at: number;
 };
 
+type PageRef = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
 type PageRecord = {
   sessionId: string;
   guest: WebContents;
-  refs: Map<string, { x: number; y: number }>;
+  refs: Map<string, PageRef>;
   lastSnapshotId: string | null;
+  generation: number;
   zoomPercent: number;
   listenersInstalled: boolean;
+  lastError: BrowserNavigationErrorPayload | null;
+  cursor: { x: number; y: number } | null;
+  debuggerBound: boolean;
+  loadWaiters: Array<() => void>;
+  manualZoom: boolean;
+  fitWidth: boolean;
+  emulatedViewport: boolean;
+  autoFitScale: number;
+  autoFitTimer: ReturnType<typeof setTimeout> | null;
 };
 
 type PersistedState = {
@@ -231,7 +302,377 @@ function keyPayload(
     payload.text = key;
     payload.unmodifiedText = key;
   }
+  if (type === "keyDown" && key === "Enter" && (mask & (1 | 2 | 4)) === 0) {
+    payload.text = "\r";
+    payload.unmodifiedText = "\r";
+  }
   return payload;
+}
+
+const CHROMIUM_ERROR_NAMES: Record<number, string> = {
+  [-2]: "ERR_FAILED",
+  [-3]: "ERR_ABORTED",
+  [-7]: "ERR_TIMED_OUT",
+  [-20]: "ERR_BLOCKED_BY_CLIENT",
+  [-21]: "ERR_NETWORK_CHANGED",
+  [-27]: "ERR_BLOCKED_BY_RESPONSE",
+  [-100]: "ERR_CONNECTION_CLOSED",
+  [-101]: "ERR_CONNECTION_RESET",
+  [-102]: "ERR_CONNECTION_REFUSED",
+  [-104]: "ERR_CONNECTION_FAILED",
+  [-105]: "ERR_NAME_NOT_RESOLVED",
+  [-106]: "ERR_INTERNET_DISCONNECTED",
+  [-109]: "ERR_ADDRESS_UNREACHABLE",
+  [-118]: "ERR_CONNECTION_TIMED_OUT",
+  [-137]: "ERR_NAME_RESOLUTION_FAILED",
+  [-200]: "ERR_CERT_COMMON_NAME_INVALID",
+  [-201]: "ERR_CERT_DATE_INVALID",
+  [-202]: "ERR_CERT_AUTHORITY_INVALID",
+  [-203]: "ERR_CERT_CONTAINS_ERRORS",
+  [-204]: "ERR_CERT_NO_REVOCATION_MECHANISM",
+  [-207]: "ERR_CERT_UNABLE_TO_CHECK_REVOCATION",
+  [-208]: "ERR_CERT_REVOKED",
+  [-210]: "ERR_CERT_INVALID",
+  [-211]: "ERR_CERT_WEAK_SIGNATURE_ALGORITHM",
+  [-212]: "ERR_CERT_NON_UNIQUE_NAME",
+  [-213]: "ERR_CERT_WEAK_KEY",
+  [-214]: "ERR_CERT_NAME_CONSTRAINT_VIOLATION",
+  [-215]: "ERR_CERT_VALIDITY_TOO_LONG",
+  [-216]: "ERR_CERT_SYMANTEC_LEGACY",
+  [-324]: "ERR_EMPTY_RESPONSE",
+};
+
+export function classifyNavigationErrorCode(
+  errorCode: number,
+  errorName: string,
+): BrowserNavigationErrorPayload["kind"] {
+  const name = errorName.toUpperCase();
+  if (name.includes("CERT_") || (errorCode <= -200 && errorCode >= -299)) {
+    return "cert_invalid";
+  }
+  if (
+    errorCode === -105 ||
+    errorCode === -137 ||
+    name.includes("NAME_NOT_RESOLVED") ||
+    name.includes("NAME_RESOLUTION_FAILED")
+  ) {
+    return "dns_failed";
+  }
+  if (errorCode === -102 || name.includes("CONNECTION_REFUSED")) {
+    return "connection_refused";
+  }
+  if (errorCode === -7 || errorCode === -118 || name.includes("TIMED_OUT")) {
+    return "timed_out";
+  }
+  if (errorCode === -106 || name.includes("INTERNET_DISCONNECTED")) {
+    return "offline";
+  }
+  if (
+    errorCode === -100 ||
+    errorCode === -101 ||
+    errorCode === -104 ||
+    errorCode === -324 ||
+    name.includes("CONNECTION_RESET") ||
+    name.includes("CONNECTION_CLOSED") ||
+    name.includes("CONNECTION_FAILED") ||
+    name.includes("EMPTY_RESPONSE")
+  ) {
+    return "connection_reset";
+  }
+  if (errorCode === -20 || errorCode === -27 || name.includes("BLOCKED_BY")) {
+    return "blocked";
+  }
+  return "other";
+}
+
+export function mapNavigationError(
+  errorCode: number,
+  errorDescription: string,
+  url: string,
+  occurredAt = now(),
+): BrowserNavigationErrorPayload {
+  const description = String(errorDescription ?? "").trim();
+  const cleaned = description.replace(/^net::/, "").trim();
+  const fromDescription = /^[A-Z][A-Z0-9_]+$/.test(cleaned) ? cleaned : "";
+  const errorName =
+    fromDescription ||
+    CHROMIUM_ERROR_NAMES[errorCode] ||
+    `ERR_${Math.abs(errorCode)}`;
+  const kind = classifyNavigationErrorCode(errorCode, errorName);
+  return {
+    kind,
+    url,
+    error_code: errorName,
+    message: description
+      ? `${errorName} (${errorCode}): ${description}`
+      : `${errorName} (${errorCode})`,
+    can_proceed_unsafe: false,
+    auto_retry_eligible: [
+      "connection_refused",
+      "dns_failed",
+      "timed_out",
+      "offline",
+      "connection_reset",
+      "blocked",
+    ].includes(kind),
+    occurred_at: occurredAt,
+  };
+}
+
+export function parseLoadUrlError(
+  error: unknown,
+  url: string,
+): BrowserNavigationErrorPayload {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const match = /(?:net::)?([A-Z][A-Z0-9_]+)\s*\((-?\d+)\)/.exec(message);
+  if (match) {
+    const code = Number.parseInt(match[2], 10);
+    return mapNavigationError(code, match[1], url);
+  }
+  const nameMatch = /(?:net::)?(ERR_[A-Z0-9_]+)/.exec(message);
+  if (nameMatch) {
+    return mapNavigationError(0, nameMatch[1], url);
+  }
+  return {
+    kind: "other",
+    url,
+    error_code: "ERR_FAILED",
+    message: message || "navigation failed",
+    can_proceed_unsafe: false,
+    auto_retry_eligible: false,
+    occurred_at: now(),
+  };
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+}
+
+export function pointerTrajectory(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  steps = 10,
+): Array<{ x: number; y: number }> {
+  const count = Math.max(1, Math.round(steps));
+  const points: Array<{ x: number; y: number }> = [];
+  for (let index = 1; index <= count; index += 1) {
+    const eased = easeInOutCubic(index / count);
+    points.push({
+      x: Math.round((fromX + (toX - fromX) * eased) * 100) / 100,
+      y: Math.round((fromY + (toY - fromY) * eased) * 100) / 100,
+    });
+  }
+  return points;
+}
+
+export function scrollSteps(delta: number, steps = 8): number[] {
+  const count = Math.max(1, Math.round(steps));
+  const parts: number[] = [];
+  let emitted = 0;
+  for (let index = 1; index <= count; index += 1) {
+    const target = delta * easeInOutCubic(index / count);
+    const part = target - emitted;
+    emitted = target;
+    parts.push(part);
+  }
+  return parts;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export const SUPPORTED_ACTION_KINDS = [
+  "click",
+  "dblclick",
+  "hover",
+  "type",
+  "press",
+  "key",
+  "scroll",
+  "navigate",
+  "back",
+  "forward",
+  "reload",
+  "wait",
+  "script_evaluate",
+] as const;
+
+export const NAVIGATION_ERROR_TITLE_PREFIX = "Navigation failed:";
+
+const AGENT_OVERLAY_SCRIPT = `(() => {
+  const KEY = '__braidAgentOverlay';
+  try {
+    if (window[KEY] && document.getElementById('braid-agent-overlay')) return true;
+    const previous = document.getElementById('braid-agent-overlay');
+    if (previous) previous.remove();
+    const host = document.createElement('div');
+    host.id = 'braid-agent-overlay';
+    host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = [
+      '<style>',
+      '.cursor{position:fixed;left:0;top:0;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:rgba(239,68,68,.9);border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);opacity:0;transition:opacity .12s ease}',
+      '.cursor.on{opacity:1}',
+      '.ripple{position:fixed;width:38px;height:38px;margin:-19px 0 0 -19px;border-radius:50%;border:3px solid rgba(239,68,68,.9);box-sizing:border-box;animation:braid-ripple .5s ease-out forwards}',
+      '@keyframes braid-ripple{from{transform:scale(.25);opacity:.95}to{transform:scale(1.7);opacity:0}}',
+      '.badge{position:fixed;padding:4px 10px;border-radius:999px;background:rgba(17,24,39,.9);color:#fff;font:600 12px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.3);opacity:0;transition:opacity .12s ease;transform:translate(14px,14px);white-space:nowrap}',
+      '.badge.on{opacity:1}',
+      '.scroll{position:fixed;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;background:rgba(17,24,39,.78);color:#fff;display:flex;align-items:center;justify-content:center;font:700 14px sans-serif;opacity:0;transition:opacity .15s ease}',
+      '.scroll.on{opacity:1}',
+      '</style>',
+      '<div class="cursor"></div><div class="badge"></div><div class="scroll">↓</div>'
+    ].join('');
+    const cursor = shadow.querySelector('.cursor');
+    const badge = shadow.querySelector('.badge');
+    const scrollBadge = shadow.querySelector('.scroll');
+    let x = window.innerWidth / 2;
+    let y = window.innerHeight / 2;
+    let hideTimer = 0;
+    const show = () => {
+      cursor.classList.add('on');
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => { cursor.classList.remove('on'); badge.classList.remove('on'); }, 8000);
+    };
+    const api = {
+      moveTo(nx, ny, duration) {
+        show();
+        const sx = x;
+        const sy = y;
+        const started = performance.now();
+        const ms = Math.max(1, Number(duration) || 120);
+        const step = (clock) => {
+          const t = Math.min(1, (clock - started) / ms);
+          const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+          x = sx + (nx - sx) * e;
+          y = sy + (ny - sy) * e;
+          cursor.style.transform = 'translate(' + x + 'px,' + y + 'px)';
+          if (t < 1) requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      },
+      click(px, py) {
+        x = px;
+        y = py;
+        cursor.style.transform = 'translate(' + px + 'px,' + py + 'px)';
+        show();
+        const ripple = document.createElement('div');
+        ripple.className = 'ripple';
+        ripple.style.left = px + 'px';
+        ripple.style.top = py + 'px';
+        shadow.appendChild(ripple);
+        window.setTimeout(() => ripple.remove(), 520);
+      },
+      typing(label) {
+        show();
+        if (label) {
+          badge.textContent = label;
+          badge.style.left = x + 'px';
+          badge.style.top = y + 'px';
+          badge.classList.add('on');
+        } else {
+          badge.classList.remove('on');
+        }
+      },
+      scroll(dx, dy) {
+        show();
+        scrollBadge.style.left = x + 'px';
+        scrollBadge.style.top = y + 'px';
+        scrollBadge.textContent = (Number(dy) || Number(dx) || 0) >= 0 ? '↓' : '↑';
+        scrollBadge.classList.add('on');
+        window.clearTimeout(scrollBadge.__hideTimer);
+        scrollBadge.__hideTimer = window.setTimeout(() => scrollBadge.classList.remove('on'), 600);
+      },
+      hide() {
+        cursor.classList.remove('on');
+        badge.classList.remove('on');
+        scrollBadge.classList.remove('on');
+      },
+    };
+    Object.defineProperty(window, KEY, { value: api, configurable: true });
+    const attach = () => {
+      if (!document.getElementById('braid-agent-overlay')) {
+        (document.documentElement || document.body).appendChild(host);
+      }
+    };
+    attach();
+    return true;
+  } catch (error) {
+    return false;
+  }
+})()`;
+
+const SNAPSHOT_SCRIPT = `(() => {
+  const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="combobox"],[role="searchbox"],[contenteditable="true"],summary';
+  const elements = Array.from(document.querySelectorAll(selector)).slice(0, 200);
+  const nodes = elements.map((el, index) => {
+    const rect = el.getBoundingClientRect();
+    const tag = el.tagName.toLowerCase();
+    const inputType = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+    let role = el.getAttribute('role');
+    if (!role) {
+      if (tag === 'a') role = 'link';
+      else if (tag === 'button') role = 'button';
+      else if (tag === 'input') role = inputType === 'search' ? 'searchbox' : ['button', 'submit', 'reset', 'image'].includes(inputType) ? 'button' : inputType === 'checkbox' ? 'checkbox' : inputType === 'radio' ? 'radio' : 'textbox';
+      else if (tag === 'textarea') role = 'textbox';
+      else if (tag === 'select') role = 'combobox';
+      else role = tag;
+    }
+    const imgAlt = tag === 'a' ? (el.querySelector('img[alt]')?.getAttribute('alt') || '') : '';
+    const label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.innerText || '').trim() || el.getAttribute('title') || (el.value && inputType !== 'password' ? el.value : '') || imgAlt || (el.getAttribute('href') || '');
+    let value = null;
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      const raw = el.value == null ? '' : String(el.value);
+      value = inputType === 'password' ? (raw ? '••••' : '') : raw;
+    }
+    const href = el.getAttribute('href');
+    return {
+      ref: 'e' + (index + 1),
+      tag,
+      role,
+      name: String(label).trim().replace(/\\s+/g, ' ').slice(0, 240),
+      value,
+      url: href && href !== '#' ? href : null,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height,
+      visible: rect.width > 0 && rect.height > 0,
+      interactive: !el.disabled,
+      disabled: Boolean(el.disabled),
+    };
+  }).filter((node) => node.visible);
+  return {
+    url: location.href,
+    title: document.title,
+    ready_state: document.readyState,
+    text: (document.body?.innerText || '').slice(0, 12000),
+    nodes,
+  };
+})()`;
+
+const ACTIVE_ELEMENT_EDITABLE_SCRIPT = `(() => {
+  const el = document.activeElement;
+  if (!el) return { editable: false, tag: 'none', role: 'none', value: '' };
+  const tag = el.tagName.toLowerCase();
+  const inputType = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+  const nonTextInput = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'].includes(inputType);
+  const editable = (tag === 'input' && !nonTextInput && !el.disabled && !el.readOnly) || (tag === 'textarea' && !el.disabled && !el.readOnly) || el.isContentEditable === true;
+  return {
+    editable: editable === true,
+    tag,
+    role: el.getAttribute('role') || tag,
+    value: tag === 'input' && inputType === 'password' ? (el.value ? '••••' : '') : (el.value == null ? '' : String(el.value)),
+  };
+})()`;
+
+function isErrorPageUrl(url: string): boolean {
+  return (
+    url.startsWith("chrome-error://") ||
+    url.startsWith("data:text/html,chrome-error")
+  );
 }
 
 function makeAction(
@@ -318,6 +759,16 @@ export class DesktopBrowserHub {
   private pages = new Map<string, PageRecord>();
   private pageSessionByWebContentsId = new Map<number, string>();
   private admittedGuests = new Set<number>();
+  private networkBySession = new Map<string, BrowserNetworkEntryPayload[]>();
+  private consoleBySession = new Map<string, BrowserConsoleEntryPayload[]>();
+  private pendingNetworkBySession = new Map<
+    string,
+    Map<string, PendingNetworkRequest>
+  >();
+  private viewportPrefsBySession = new Map<
+    string,
+    { width: number; height: number; fitWidth: boolean }
+  >();
   private pendingAttach = new Map<
     string,
     { sessionId: string; partition: string; expiresAt: number }
@@ -396,8 +847,8 @@ export class DesktopBrowserHub {
       seq: this.bridgeEventSeq,
       event: clone(message),
     });
-    if (this.bridgeEvents.length > 500) {
-      this.bridgeEvents.splice(0, this.bridgeEvents.length - 500);
+    if (this.bridgeEvents.length > 4000) {
+      this.bridgeEvents.splice(0, this.bridgeEvents.length - 4000);
     }
     const win = this.options.getWindow();
     if (win && !win.isDestroyed()) {
@@ -580,6 +1031,7 @@ export class DesktopBrowserHub {
       loading: url !== "about:blank",
       status: "active",
       last_snapshot_id: null,
+      last_error: null,
       created_at: ts,
       updated_at: ts,
     };
@@ -853,22 +1305,33 @@ export class DesktopBrowserHub {
     return session;
   }
 
-  private attachPage(
+  private async attachPage(
     session: BrowserSessionRecord,
     guest: WebContents,
     requestedUrl: string,
-  ): void {
+  ): Promise<void> {
     const previous = this.pages.get(session.session_id);
     if (previous && previous.guest.id !== guest.id) {
       this.pageSessionByWebContentsId.delete(previous.guest.id);
     }
+    const prefs = this.viewportPrefsBySession.get(session.session_id);
     const page: PageRecord = {
       sessionId: session.session_id,
       guest,
       refs: new Map(),
       lastSnapshotId: null,
+      generation: 0,
       zoomPercent: 100,
       listenersInstalled: true,
+      lastError: null,
+      cursor: null,
+      debuggerBound: false,
+      loadWaiters: [],
+      manualZoom: false,
+      fitWidth: prefs?.fitWidth ?? false,
+      emulatedViewport: false,
+      autoFitScale: 1,
+      autoFitTimer: null,
     };
     this.pages.set(session.session_id, page);
     this.pageSessionByWebContentsId.set(guest.id, session.session_id);
@@ -890,14 +1353,69 @@ export class DesktopBrowserHub {
       if (current() !== page) return;
       this.updateSession(session, { loading: true, status: "active" });
     });
+    guest.on("did-finish-load", () => {
+      if (current() !== page) return;
+      page.lastError = null;
+      this.refreshGuestMeta(page);
+      this.updateSession(session, {
+        loading: false,
+        status: "active",
+        last_error: null,
+      });
+      this.resolveLoadWaiters(page);
+      this.scheduleAutoFit(page, 120);
+    });
+    guest.on(
+      "did-fail-load",
+      (
+        _event: ElectronEvent,
+        errorCode: number,
+        errorDescription: string,
+        validatedURL: string,
+        isMainFrame: boolean,
+      ) => {
+        if (current() !== page) return;
+        if (isMainFrame === false) return;
+        if (errorCode === -3) return;
+        const targetUrl =
+          validatedURL || session.url || guest.getURL() || "about:blank";
+        const error = mapNavigationError(
+          errorCode,
+          errorDescription,
+          targetUrl,
+        );
+        page.lastError = error;
+        page.generation += 1;
+        this.updateSession(session, {
+          loading: false,
+          status: "active",
+          url: targetUrl,
+          title: `${NAVIGATION_ERROR_TITLE_PREFIX} ${error.error_code}`,
+          last_error: error,
+        });
+        this.resolveLoadWaiters(page);
+      },
+    );
     guest.on("did-stop-loading", () => {
       if (current() !== page) return;
-      this.refreshGuestMeta(page);
-      this.updateSession(session, { loading: false, status: "active" });
+      if (!page.lastError) {
+        this.refreshGuestMeta(page);
+      }
+      this.updateSession(session, {
+        loading: false,
+        status: page.lastError ? session.status : "active",
+        last_error: page.lastError,
+      });
+      this.resolveLoadWaiters(page);
+      if (!page.lastError) {
+        this.scheduleAutoFit(page, 120);
+      }
     });
     const onNavigate = (): void => {
       if (current() !== page) return;
-      this.refreshGuestMeta(page);
+      if (!page.lastError) {
+        this.refreshGuestMeta(page);
+      }
       this.updateSession(session, {
         loading: guest.isLoading(),
         status: guest.isLoading() ? "active" : session.status,
@@ -907,10 +1425,12 @@ export class DesktopBrowserHub {
     guest.on("did-navigate-in-page", onNavigate);
     guest.on("page-title-updated", (_event, title) => {
       if (current() !== page) return;
+      if (page.lastError || isErrorPageUrl(guest.getURL())) return;
       this.updateSession(session, { title: title || session.title });
     });
     guest.on("page-favicon-updated", (_event, favicons) => {
       if (current() !== page) return;
+      if (page.lastError) return;
       const favicon = Array.isArray(favicons) ? favicons[0] : undefined;
       if (favicon) {
         this.updateSession(session, { favicon_url: favicon });
@@ -923,12 +1443,18 @@ export class DesktopBrowserHub {
         status: "crashed",
         title: session.title,
       });
+      this.resolveLoadWaiters(page);
       void details;
     });
     guest.once("destroyed", () => {
+      if (page.autoFitTimer !== null) {
+        clearTimeout(page.autoFitTimer);
+        page.autoFitTimer = null;
+      }
       if (this.pages.get(session.session_id) === page) {
         this.pages.delete(session.session_id);
         this.pageSessionByWebContentsId.delete(guest.id);
+        this.resolveLoadWaiters(page);
         this.updateSession(session, { loading: false, status: "idle" });
       }
     });
@@ -939,14 +1465,36 @@ export class DesktopBrowserHub {
         ? requestedUrl
         : "about:blank";
     if (targetUrl !== "about:blank") {
-      void guest.loadURL(targetUrl).catch(() => {
-        if (current() === page) {
-          this.updateSession(session, { loading: false, status: "idle" });
+      page.lastError = null;
+      await this.debuggerFor(page).catch(() => undefined);
+      void guest.loadURL(targetUrl).catch((error: unknown) => {
+        if (current() !== page) return;
+        if (!page.lastError) {
+          page.lastError = parseLoadUrlError(error, targetUrl);
         }
+        this.updateSession(session, {
+          loading: false,
+          status: "active",
+          url: targetUrl,
+          title: `${NAVIGATION_ERROR_TITLE_PREFIX} ${page.lastError.error_code}`,
+          last_error: page.lastError,
+        });
+        this.resolveLoadWaiters(page);
       });
     }
     if (page.zoomPercent !== 100) {
       guest.setZoomFactor(page.zoomPercent / 100);
+    }
+  }
+
+  private resolveLoadWaiters(page: PageRecord): void {
+    const waiters = page.loadWaiters.splice(0, page.loadWaiters.length);
+    for (const resolve of waiters) {
+      try {
+        resolve();
+      } catch {
+        // A waiter must never block the remaining waiters.
+      }
     }
   }
 
@@ -962,12 +1510,17 @@ export class DesktopBrowserHub {
       return;
     }
     const url = guest.getURL();
+    if (!url || isErrorPageUrl(url)) {
+      // Chromium error pages report a synthetic URL/title; never let them
+      // overwrite the attempted navigation target or error description.
+      return;
+    }
     const title = guest.getTitle();
     const patch: Partial<BrowserSessionRecord> = {};
-    if (url && isAllowedNavigationUrl(url) && url !== session.url) {
+    if (isAllowedNavigationUrl(url) && url !== session.url) {
       patch.url = url;
     }
-    if (title && title !== session.title) {
+    if (title && title !== session.title && !page.lastError) {
       patch.title = title;
     }
     if (Object.keys(patch).length > 0) {
@@ -987,7 +1540,209 @@ export class DesktopBrowserHub {
         );
       }
     }
+    if (!page.debuggerBound) {
+      page.debuggerBound = true;
+      const withEvents = dbg as Debugger & {
+        on?: (
+          event: string,
+          listener: (
+            event: ElectronEvent,
+            method: string,
+            params: unknown,
+          ) => void,
+        ) => void;
+      };
+      if (typeof withEvents.on === "function") {
+        withEvents.on("message", (_event, method, params) => {
+          this.onDebuggerMessage(page.sessionId, method, params);
+        });
+      }
+      for (const domain of ["Network.enable", "Runtime.enable", "Log.enable"]) {
+        try {
+          await dbg.sendCommand(domain, {});
+        } catch {
+          // Domain capture is best-effort; some pages may reject a domain.
+        }
+      }
+    }
     return dbg;
+  }
+
+  private onDebuggerMessage(
+    sessionId: string,
+    method: string,
+    rawParams: unknown,
+  ): void {
+    const params =
+      rawParams && typeof rawParams === "object"
+        ? (rawParams as Record<string, unknown>)
+        : {};
+    if (method === "Network.requestWillBeSent") {
+      const requestId = String(params.requestId ?? "");
+      const request =
+        params.request && typeof params.request === "object"
+          ? (params.request as Record<string, unknown>)
+          : {};
+      if (!requestId) return;
+      let pending = this.pendingNetworkBySession.get(sessionId);
+      if (!pending) {
+        pending = new Map();
+        this.pendingNetworkBySession.set(sessionId, pending);
+      }
+      pending.set(requestId, {
+        request_id: requestId,
+        url: String(request.url ?? ""),
+        method: String(request.method ?? "GET"),
+        resource_type: String(params.type ?? "Other"),
+        started_at: now(),
+      });
+      return;
+    }
+    if (method === "Network.responseReceived") {
+      const requestId = String(params.requestId ?? "");
+      if (!requestId) return;
+      const pending = this.pendingNetworkBySession
+        .get(sessionId)
+        ?.get(requestId);
+      const response =
+        params.response && typeof params.response === "object"
+          ? (params.response as Record<string, unknown>)
+          : {};
+      const status = Number(response.status);
+      const entry: BrowserNetworkEntryPayload = {
+        request_id: requestId,
+        session_id: sessionId,
+        url: String(response.url ?? pending?.url ?? ""),
+        method: pending?.method ?? "GET",
+        resource_type: String(params.type ?? pending?.resource_type ?? "Other"),
+        status: Number.isFinite(status) ? status : null,
+        status_text:
+          typeof response.statusText === "string" ? response.statusText : null,
+        mime_type:
+          typeof response.mimeType === "string" ? response.mimeType : null,
+        started_at: pending?.started_at ?? now(),
+        duration_ms: pending ? Math.max(0, now() - pending.started_at) : null,
+        failed: false,
+        failure_reason: null,
+        redacted_headers: {},
+      };
+      this.pendingNetworkBySession.get(sessionId)?.delete(requestId);
+      this.pushNetworkEntry(entry);
+      return;
+    }
+    if (method === "Network.loadingFailed") {
+      const requestId = String(params.requestId ?? "");
+      if (!requestId) return;
+      const pending = this.pendingNetworkBySession
+        .get(sessionId)
+        ?.get(requestId);
+      this.pendingNetworkBySession.get(sessionId)?.delete(requestId);
+      const errorText =
+        typeof params.errorText === "string" ? params.errorText : "failed";
+      const cancelled = params.canceled === true;
+      const entry: BrowserNetworkEntryPayload = {
+        request_id: requestId,
+        session_id: sessionId,
+        url: pending?.url ?? "",
+        method: pending?.method ?? "GET",
+        resource_type: String(params.type ?? pending?.resource_type ?? "Other"),
+        status: null,
+        status_text: null,
+        mime_type: null,
+        started_at: pending?.started_at ?? now(),
+        duration_ms: pending ? Math.max(0, now() - pending.started_at) : null,
+        failed: true,
+        failure_reason: cancelled ? `${errorText} (cancelled)` : errorText,
+        redacted_headers: {},
+      };
+      this.pushNetworkEntry(entry);
+      return;
+    }
+    if (method === "Runtime.consoleAPICalled") {
+      const rawLevel = String(params.type ?? "log").toLowerCase();
+      const level: BrowserConsoleEntryPayload["level"] =
+        rawLevel === "error" || rawLevel === "assert"
+          ? "error"
+          : rawLevel === "warning" || rawLevel === "warn"
+            ? "warning"
+            : rawLevel === "debug" || rawLevel === "trace"
+              ? "debug"
+              : "info";
+      const args = Array.isArray(params.args) ? params.args : [];
+      const text = args
+        .map((arg) => {
+          if (!arg || typeof arg !== "object") return String(arg ?? "");
+          const item = arg as Record<string, unknown>;
+          if (item.value !== undefined && item.value !== null) {
+            return typeof item.value === "string"
+              ? item.value
+              : JSON.stringify(item.value);
+          }
+          if (typeof item.description === "string") return item.description;
+          if (typeof item.type === "string") return item.type;
+          return "";
+        })
+        .join(" ")
+        .slice(0, 2000);
+      this.pushConsoleEntry({
+        entry_id: randomUUID(),
+        session_id: sessionId,
+        level,
+        text,
+        url: null,
+        line: null,
+        column: null,
+        timestamp: now(),
+      });
+      return;
+    }
+    if (method === "Log.entryAdded") {
+      const entry =
+        params.entry && typeof params.entry === "object"
+          ? (params.entry as Record<string, unknown>)
+          : null;
+      if (!entry) return;
+      const rawLevel = String(entry.level ?? "info").toLowerCase();
+      const level: BrowserConsoleEntryPayload["level"] =
+        rawLevel === "error"
+          ? "error"
+          : rawLevel === "warning" || rawLevel === "warn"
+            ? "warning"
+            : rawLevel === "verbose" || rawLevel === "debug"
+              ? "debug"
+              : "info";
+      this.pushConsoleEntry({
+        entry_id: randomUUID(),
+        session_id: sessionId,
+        level,
+        text: String(entry.text ?? "").slice(0, 2000),
+        url: typeof entry.url === "string" ? entry.url : null,
+        line: typeof entry.lineNumber === "number" ? entry.lineNumber : null,
+        column:
+          typeof entry.columnNumber === "number" ? entry.columnNumber : null,
+        timestamp: now(),
+      });
+    }
+  }
+
+  private pushNetworkEntry(entry: BrowserNetworkEntryPayload): void {
+    const list = this.networkBySession.get(entry.session_id) ?? [];
+    list.push(entry);
+    if (list.length > 200) {
+      list.splice(0, list.length - 200);
+    }
+    this.networkBySession.set(entry.session_id, list);
+    this.emit({ type: "network_entry", entry: clone(entry) });
+  }
+
+  private pushConsoleEntry(entry: BrowserConsoleEntryPayload): void {
+    const list = this.consoleBySession.get(entry.session_id) ?? [];
+    list.push(entry);
+    if (list.length > 200) {
+      list.splice(0, list.length - 200);
+    }
+    this.consoleBySession.set(entry.session_id, list);
+    this.emit({ type: "console_entry", entry: clone(entry) });
   }
 
   private async evaluate<T>(
@@ -1021,22 +1776,61 @@ export class DesktopBrowserHub {
     return this.pages.get(sessionId);
   }
 
+  private requestRemount(sessionId: string): void {
+    const session = this.sessions.find(
+      (candidate) => candidate.session_id === sessionId,
+    );
+    this.emit({
+      type: "session_remount_requested",
+      session_id: sessionId,
+      space_id: session?.space_id ?? null,
+    });
+  }
+
   /** Wait briefly for the renderer to mount and register the session's webview guest. */
   private async waitForPage(
     sessionId: string,
     timeoutMs = 8_000,
   ): Promise<PageRecord | undefined> {
     const deadline = Date.now() + timeoutMs;
+    const startedAt = Date.now();
+    let requestedRemount = false;
     for (;;) {
       const page = this.pageFor(sessionId);
       if (page && !page.guest.isDestroyed()) {
         return page;
       }
-      if (Date.now() >= deadline) {
-        return page;
+      if (page?.guest.isDestroyed()) {
+        this.pages.delete(sessionId);
+        this.pageSessionByWebContentsId.delete(page.guest.id);
       }
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      if (!requestedRemount && Date.now() - startedAt >= 150) {
+        requestedRemount = true;
+        this.requestRemount(sessionId);
+      }
+      if (Date.now() >= deadline) {
+        return this.pageFor(sessionId);
+      }
+      await delay(40);
     }
+  }
+
+  private pageMounted(page: PageRecord | undefined): page is PageRecord {
+    return Boolean(page && !page.guest.isDestroyed());
+  }
+
+  private pageError(page: PageRecord): BrowserNavigationErrorPayload | null {
+    return page.lastError;
+  }
+
+  private unmountedPageError(sessionId: string): Error {
+    const session = this.sessions.find(
+      (candidate) => candidate.session_id === sessionId,
+    );
+    const state = session?.status === "crashed" ? "crashed" : "not mounted yet";
+    return new Error(
+      `browser page is ${state}: open or focus the Browser tab for session \`${sessionId}\` so the renderer mounts its webview, then retry`,
+    );
   }
 
   private async evaluateGrabExpression(
@@ -1126,19 +1920,46 @@ export class DesktopBrowserHub {
   private async resolvePoint(
     sessionId: string,
     payload: Record<string, unknown>,
+    knownPage?: PageRecord,
   ): Promise<{ x: number; y: number }> {
-    const x = typeof payload.x === "number" ? payload.x : null;
-    const y = typeof payload.y === "number" ? payload.y : null;
+    const x =
+      typeof payload.x === "number" && Number.isFinite(payload.x)
+        ? payload.x
+        : null;
+    const y =
+      typeof payload.y === "number" && Number.isFinite(payload.y)
+        ? payload.y
+        : null;
     if (x !== null && y !== null) {
       return { x, y };
     }
     const ref = typeof payload.ref === "string" ? payload.ref : "";
-    const page = this.pageFor(sessionId);
-    const point = ref ? page?.refs.get(ref) : undefined;
-    if (!point) {
-      throw new Error("browser action target is missing or stale");
+    const page = knownPage ?? this.pageFor(sessionId);
+    if (this.pageMounted(page) && ref) {
+      let point = page.refs.get(ref);
+      if (!point) {
+        // The snapshot may have come from a remounted guest or the renderer may
+        // have re-rendered; refresh element refs once before failing.
+        try {
+          const data = await this.captureSnapshotData(page);
+          this.applyRefs(page, data);
+          point = page.refs.get(ref);
+        } catch {
+          point = undefined;
+        }
+      }
+      if (point) {
+        return { x: point.x, y: point.y };
+      }
+      throw new Error(
+        `browser action target is missing or stale (ref \`${ref}\`): call browser_snapshot for fresh refs and retry`,
+      );
     }
-    return point;
+    throw new Error(
+      ref
+        ? `browser action target is missing or stale (ref \`${ref}\`): the page is not ready; call browser_snapshot and retry`
+        : "browser action target requires finite x/y coordinates or a ref",
+    );
   }
 
   private async navigate(
@@ -1159,10 +1980,63 @@ export class DesktopBrowserHub {
       title: "",
       loading: true,
       status: "active",
+      last_error: null,
     });
-    const page = this.pageFor(sessionId);
-    if (page && !page.guest.isDestroyed()) {
-      await page.guest.loadURL(url).catch(() => undefined);
+    const page = await this.waitForPage(sessionId);
+    if (this.pageMounted(page)) {
+      page.lastError = null;
+      page.generation += 1;
+      await this.debuggerFor(page).catch(() => undefined);
+      const timeoutMs = 15_000;
+      const completion = new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = (): void => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        page.loadWaiters.push(finish);
+      });
+      await page.guest.loadURL(url).catch((error: unknown) => {
+        if (!page.lastError) {
+          page.lastError = parseLoadUrlError(error, url);
+        }
+        const failure = page.lastError;
+        this.updateSession(session, {
+          loading: false,
+          status: "active",
+          url,
+          title: `${NAVIGATION_ERROR_TITLE_PREFIX} ${failure.error_code}`,
+          last_error: failure,
+        });
+        this.resolveLoadWaiters(page);
+      });
+      await completion;
+      this.refreshGuestMeta(page);
+      await this.applyAutoFit(page).catch(() => undefined);
+      const error = this.pageError(page);
+      const guestUrl = page.guest.getURL();
+      const finalUrl = error
+        ? error.url || url
+        : !guestUrl || isErrorPageUrl(guestUrl)
+          ? url
+          : guestUrl;
+      this.updateSession(session, {
+        loading: false,
+        status: "active",
+        url: finalUrl,
+        title: error
+          ? `${NAVIGATION_ERROR_TITLE_PREFIX} ${error.error_code}`
+          : session.title,
+        last_error: error,
+      });
+      return {
+        session: clone(session),
+        snapshot: null,
+        navigation_error: error,
+      };
     }
     return { session: clone(session), snapshot: null, navigation_error: null };
   }
@@ -1181,106 +2055,331 @@ export class DesktopBrowserHub {
     };
   }
 
-  private async snapshot(sessionId: string): Promise<Record<string, unknown>> {
-    const session = this.requireSession(sessionId);
-    const page = await this.waitForPage(sessionId);
-    if (!page || page.guest.isDestroyed()) {
-      throw new Error("browser page is not mounted yet");
+  private async waitForDocumentReady(
+    page: PageRecord,
+    timeoutMs = 2_500,
+  ): Promise<string> {
+    const started = Date.now();
+    let state = "complete";
+    for (;;) {
+      try {
+        state = await this.evaluate<string>(page, "document.readyState");
+      } catch {
+        return "complete";
+      }
+      if (state === "complete" || Date.now() - started >= timeoutMs) {
+        return state;
+      }
+      await delay(60);
     }
-    const expression = `(() => {
-      const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"],summary';
-      const elements = Array.from(document.querySelectorAll(selector)).slice(0, 200);
-      const nodes = elements.map((el, index) => {
-        const rect = el.getBoundingClientRect();
-        const tag = el.tagName.toLowerCase();
-        const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? (el.getAttribute('type') || 'textbox') : tag === 'textarea' ? 'textbox' : tag === 'select' ? 'combobox' : tag);
-        const label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || el.getAttribute('title') || '';
-        return {
-          ref: 'e' + (index + 1),
-          tag,
-          role,
-          name: String(label).trim().replace(/\\s+/g, ' ').slice(0, 240),
-          url: el.getAttribute('href') || null,
-          x: rect.left + rect.width / 2,
-          y: rect.top + rect.height / 2,
-          width: rect.width,
-          height: rect.height,
-          visible: rect.width > 0 && rect.height > 0,
-          interactive: !el.disabled,
-          disabled: Boolean(el.disabled),
-        };
-      }).filter((node) => node.visible);
-      return {
-        url: location.href,
-        title: document.title,
-        text: (document.body?.innerText || '').slice(0, 4000),
-        nodes,
-      };
-    })()`;
-    const data = await this.evaluate<{
-      url: string;
-      title: string;
-      text: string;
+  }
+
+  private async captureSnapshotData(page: PageRecord): Promise<{
+    url: string;
+    title: string;
+    ready_state?: string;
+    text: string;
+    nodes: Array<{
+      ref: string;
+      tag: string;
+      role: string;
+      name: string;
+      value: string | null;
+      url: string | null;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      visible: boolean;
+      interactive: boolean;
+      disabled: boolean;
+    }>;
+  }> {
+    return this.evaluate(page, SNAPSHOT_SCRIPT);
+  }
+
+  private applyRefs(
+    page: PageRecord,
+    data: {
       nodes: Array<{
         ref: string;
-        tag: string;
-        role: string;
-        name: string;
-        url: string | null;
         x: number;
         y: number;
         width: number;
         height: number;
-        visible: boolean;
-        interactive: boolean;
-        disabled: boolean;
       }>;
-    }>(page, expression);
+    },
+  ): void {
     page.refs.clear();
-    const nodes = data.nodes.map((node) => {
-      page.refs.set(node.ref, { x: node.x, y: node.y });
-      return {
-        ref: node.ref,
-        frame_id: "main",
-        backend_node_id: null,
-        role: node.role,
-        name: node.name,
-        value: null,
-        url: node.url,
+    for (const node of data.nodes) {
+      page.refs.set(node.ref, {
         x: node.x,
         y: node.y,
         width: node.width,
         height: node.height,
-        visible: node.visible,
-        interactive: node.interactive,
-        disabled: node.disabled,
-      };
-    });
+      });
+    }
+  }
+
+  private errorSnapshot(
+    session: BrowserSessionRecord,
+    page: PageRecord,
+    error: BrowserNavigationErrorPayload,
+  ): Record<string, unknown> {
+    page.lastError = error;
+    page.generation += 1;
     const snapshotId = randomUUID();
     page.lastSnapshotId = snapshotId;
+    const title = `${NAVIGATION_ERROR_TITLE_PREFIX} ${error.error_code}`;
+    const text = `${title} (${error.kind}) — ${error.message} — ${error.url}`;
+    this.updateSession(session, {
+      last_snapshot_id: snapshotId,
+      url: error.url || session.url,
+      title,
+      loading: false,
+      last_error: error,
+    });
+    return {
+      snapshot: {
+        snapshot_id: snapshotId,
+        session_id: session.session_id,
+        generation: page.generation,
+        url: error.url || session.url,
+        title,
+        format: "ax_tree",
+        nodes: [],
+        node_count: 0,
+        text_excerpt: text,
+        text_truncated: false,
+        screenshot_blob_sha256: null,
+        captured_at: now(),
+        diff: null,
+      },
+    };
+  }
+
+  private async snapshot(sessionId: string): Promise<Record<string, unknown>> {
+    const session = this.requireSession(sessionId);
+    const page = await this.waitForPage(sessionId);
+    if (!this.pageMounted(page)) {
+      throw this.unmountedPageError(sessionId);
+    }
+    if (page.lastError) {
+      return this.errorSnapshot(session, page, page.lastError);
+    }
+    const guestUrl = page.guest.getURL();
+    if (isErrorPageUrl(guestUrl)) {
+      const error = mapNavigationError(
+        0,
+        "ERR_FAILED",
+        session.url || guestUrl,
+      );
+      return this.errorSnapshot(session, page, error);
+    }
+    await this.waitForDocumentReady(page);
+    const data = await this.captureSnapshotData(page);
+    if (isErrorPageUrl(data.url)) {
+      const error =
+        page.lastError ?? mapNavigationError(0, "ERR_FAILED", session.url);
+      return this.errorSnapshot(session, page, error);
+    }
+    this.applyRefs(page, data);
+    const nodes = data.nodes.map((node) => ({
+      ref: node.ref,
+      frame_id: "main",
+      backend_node_id: null,
+      role: node.role,
+      name: node.name,
+      value: node.value ?? null,
+      url: node.url,
+      x: node.x,
+      y: node.y,
+      width: node.width,
+      height: node.height,
+      visible: node.visible,
+      interactive: node.interactive,
+      disabled: node.disabled,
+    }));
+    const snapshotId = randomUUID();
+    page.lastSnapshotId = snapshotId;
+    page.generation += 1;
     this.updateSession(session, {
       last_snapshot_id: snapshotId,
       url: data.url || session.url,
       title: data.title || session.title,
+      last_error: null,
     });
     const snapshot = {
       snapshot_id: snapshotId,
       session_id: session.session_id,
-      generation: (page as PageRecord & { generation?: number }).generation
-        ? ((page as PageRecord & { generation?: number }).generation ?? 0) + 1
-        : 1,
+      generation: page.generation,
       url: data.url,
       title: data.title,
       format: "ax_tree",
       nodes,
       node_count: nodes.length,
       text_excerpt: data.text,
-      text_truncated: data.text.length >= 4000,
+      text_truncated: data.text.length >= 12000,
       screenshot_blob_sha256: null,
       captured_at: now(),
       diff: null,
     };
     return { snapshot };
+  }
+
+  private async ensureAgentOverlay(page: PageRecord): Promise<void> {
+    try {
+      await this.evaluate(page, AGENT_OVERLAY_SCRIPT);
+    } catch {
+      // Visual feedback is best-effort and must never fail the action.
+    }
+  }
+
+  private async callOverlay(page: PageRecord, body: string): Promise<void> {
+    try {
+      await this.evaluate(
+        page,
+        `(() => { const api = window.__braidAgentOverlay; if (!api) return false; ${body}; return true; })()`,
+      );
+    } catch {
+      // Best-effort overlay call.
+    }
+  }
+
+  private async viewportSize(page: PageRecord): Promise<{
+    width: number;
+    height: number;
+  }> {
+    try {
+      const size = await this.evaluate<{ width: number; height: number }>(
+        page,
+        "({ width: window.innerWidth, height: window.innerHeight })",
+      );
+      if (
+        size &&
+        Number.isFinite(size.width) &&
+        Number.isFinite(size.height) &&
+        size.width > 0 &&
+        size.height > 0
+      ) {
+        return size;
+      }
+    } catch {
+      // fall through to the default viewport
+    }
+    return { width: 1280, height: 800 };
+  }
+
+  private async movePointer(
+    page: PageRecord,
+    dbg: Debugger,
+    target: { x: number; y: number },
+  ): Promise<void> {
+    const viewport = await this.viewportSize(page);
+    const start = page.cursor ?? {
+      x: Math.max(0, Math.min(viewport.width, target.x - 56)),
+      y: Math.max(0, Math.min(viewport.height, target.y - 40)),
+    };
+    const trajectory = pointerTrajectory(
+      start.x,
+      start.y,
+      target.x,
+      target.y,
+      10,
+    );
+    const durationMs = 140;
+    await this.ensureAgentOverlay(page);
+    await this.callOverlay(
+      page,
+      `api.moveTo(${target.x}, ${target.y}, ${durationMs})`,
+    );
+    for (const point of trajectory) {
+      await dbg.sendCommand("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: point.x,
+        y: point.y,
+      });
+      await delay(14);
+    }
+    page.cursor = { x: target.x, y: target.y };
+  }
+
+  private async waitForActionSettle(
+    page: PageRecord,
+    waitMs?: number,
+  ): Promise<void> {
+    const timeout = Math.min(
+      15_000,
+      Math.max(300, Number.isFinite(waitMs) ? Number(waitMs) : 8_000),
+    );
+    const started = Date.now();
+    const initialUrl = page.guest.getURL();
+    let navigationStarted = page.guest.isLoading();
+    while (Date.now() - started < timeout) {
+      const loading = page.guest.isLoading();
+      if (loading) {
+        navigationStarted = true;
+      }
+      const url = page.guest.getURL();
+      if (navigationStarted || url !== initialUrl) {
+        if (!loading) {
+          await this.waitForDocumentReady(
+            page,
+            Math.min(1_500, Math.max(0, timeout - (Date.now() - started))),
+          );
+          break;
+        }
+      } else if (Date.now() - started >= 350) {
+        await delay(30);
+        if (!page.guest.isLoading() && page.guest.getURL() === initialUrl) {
+          break;
+        }
+      }
+      await delay(35);
+    }
+    await delay(25);
+  }
+
+  private async scrollPosition(
+    page: PageRecord,
+  ): Promise<{ x: number; y: number }> {
+    try {
+      const value = await this.evaluate<{ x: number; y: number }>(
+        page,
+        "({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })",
+      );
+      if (value && Number.isFinite(value.x) && Number.isFinite(value.y)) {
+        return value;
+      }
+    } catch {
+      // Ignore pages that restrict script evaluation.
+    }
+    return { x: 0, y: 0 };
+  }
+
+  private normalizeKeyName(raw: string): string {
+    const trimmed = raw.trim();
+    const aliases: Record<string, string> = {
+      return: "Enter",
+      esc: "Escape",
+      escape: "Escape",
+      space: " ",
+      spacebar: " ",
+      enter: "Enter",
+      tab: "Tab",
+      backspace: "Backspace",
+      delete: "Delete",
+      del: "Delete",
+      arrowup: "ArrowUp",
+      arrowdown: "ArrowDown",
+      arrowleft: "ArrowLeft",
+      arrowright: "ArrowRight",
+      home: "Home",
+      end: "End",
+      pageup: "PageUp",
+      pagedown: "PageDown",
+    };
+    return aliases[trimmed.toLowerCase()] ?? raw;
   }
 
   private async act(
@@ -1289,16 +2388,23 @@ export class DesktopBrowserHub {
   ): Promise<Record<string, unknown>> {
     const session = this.requireSession(sessionId);
     const page = await this.waitForPage(sessionId);
-    if (!page || page.guest.isDestroyed()) {
-      throw new Error("browser page is not mounted yet");
+    if (!this.pageMounted(page)) {
+      throw this.unmountedPageError(sessionId);
     }
-    const kind = String(request.kind ?? "");
+    const rawKind = String(request.kind ?? "");
+    const kind = rawKind === "key" ? "press" : rawKind;
+    if (!(SUPPORTED_ACTION_KINDS as readonly string[]).includes(kind)) {
+      throw new Error(
+        `browser action \`${rawKind}\` is not supported yet; supported kinds: ${SUPPORTED_ACTION_KINDS.join(", ")}`,
+      );
+    }
+    if (kind === "navigate") {
+      return this.navigate(sessionId, { url: request.url ?? "" });
+    }
     const started = now();
     let facts: string[] = [];
     try {
       switch (kind) {
-        case "navigate":
-          return this.navigate(sessionId, { url: request.url ?? "" });
         case "back":
         case "forward": {
           const history = page.guest.navigationHistory;
@@ -1307,25 +2413,31 @@ export class DesktopBrowserHub {
           } else if (kind === "forward" && history.canGoForward()) {
             history.goForward();
           }
+          await this.waitForActionSettle(
+            page,
+            request.wait_ms as number | undefined,
+          );
           facts = [`history ${kind}`];
           break;
         }
         case "reload": {
           page.guest.reload();
+          await this.waitForActionSettle(
+            page,
+            request.wait_ms as number | undefined,
+          );
           facts = ["reloaded page"];
           break;
         }
         case "click":
         case "dblclick": {
-          const point = await this.resolvePoint(sessionId, request);
+          const point = await this.resolvePoint(sessionId, request, page);
           const button = String(request.button ?? "left");
           const count = kind === "dblclick" ? 2 : 1;
           const dbg = await this.debuggerFor(page);
-          await dbg.sendCommand("Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: point.x,
-            y: point.y,
-          });
+          await this.movePointer(page, dbg, point);
+          await this.callOverlay(page, `api.click(${point.x}, ${point.y})`);
+          await delay(25);
           for (let clickCount = 1; clickCount <= count; clickCount += 1) {
             await dbg.sendCommand("Input.dispatchMouseEvent", {
               type: "mousePressed",
@@ -1335,6 +2447,7 @@ export class DesktopBrowserHub {
               buttons: 1,
               clickCount,
             });
+            await delay(30);
             await dbg.sendCommand("Input.dispatchMouseEvent", {
               type: "mouseReleased",
               x: point.x,
@@ -1343,43 +2456,114 @@ export class DesktopBrowserHub {
               buttons: 0,
               clickCount,
             });
+            if (clickCount < count) {
+              await delay(70);
+              await this.callOverlay(page, `api.click(${point.x}, ${point.y})`);
+            }
           }
+          await this.waitForActionSettle(
+            page,
+            request.wait_ms as number | undefined,
+          );
           facts = [`clicked at ${point.x},${point.y}`];
           break;
         }
         case "hover": {
-          const point = await this.resolvePoint(sessionId, request);
+          const point = await this.resolvePoint(sessionId, request, page);
           const dbg = await this.debuggerFor(page);
-          await dbg.sendCommand("Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: point.x,
-            y: point.y,
-          });
+          await this.movePointer(page, dbg, point);
           facts = [`hovered at ${point.x},${point.y}`];
           break;
         }
         case "scroll": {
-          const point = await this.resolvePoint(sessionId, request);
+          let point: { x: number; y: number };
+          try {
+            point = await this.resolvePoint(sessionId, request, page);
+          } catch {
+            const viewport = await this.viewportSize(page);
+            point = {
+              x: Math.round(viewport.width / 2),
+              y: Math.round(viewport.height / 2),
+            };
+          }
+          const deltaX = Number(request.delta_x ?? 0);
+          const deltaY = Number(request.delta_y ?? 0);
+          const finiteDeltaX = Number.isFinite(deltaX) ? deltaX : 0;
+          const finiteDeltaY = Number.isFinite(deltaY) ? deltaY : 0;
           const dbg = await this.debuggerFor(page);
-          await dbg.sendCommand("Input.dispatchMouseEvent", {
-            type: "mouseWheel",
-            x: point.x,
-            y: point.y,
-            deltaX: Number(request.delta_x ?? 0),
-            deltaY: Number(request.delta_y ?? 0),
-          });
-          facts = ["scrolled page"];
+          const before = await this.scrollPosition(page);
+          await this.ensureAgentOverlay(page);
+          await this.callOverlay(
+            page,
+            `api.moveTo(${point.x}, ${point.y}, 80)`,
+          );
+          await this.callOverlay(
+            page,
+            `api.scroll(${finiteDeltaX}, ${finiteDeltaY})`,
+          );
+          const xParts = scrollSteps(finiteDeltaX, 8);
+          const yParts = scrollSteps(finiteDeltaY, 8);
+          for (let index = 0; index < 8; index += 1) {
+            await dbg.sendCommand("Input.dispatchMouseEvent", {
+              type: "mouseWheel",
+              x: point.x,
+              y: point.y,
+              deltaX: xParts[index],
+              deltaY: yParts[index],
+            });
+            await delay(18);
+          }
+          await delay(80);
+          const after = await this.scrollPosition(page);
+          page.cursor = point;
+          facts = [
+            `scrolled page from (${before.x},${before.y}) to (${after.x},${after.y})`,
+          ];
           break;
         }
         case "type": {
           const text = String(request.text ?? "");
+          const target = await this.evaluate<{
+            editable: boolean;
+            tag: string;
+            role: string;
+            value: string;
+          }>(page, ACTIVE_ELEMENT_EDITABLE_SCRIPT);
+          if (!target?.editable) {
+            throw new Error(
+              "type target is not editable: click an input, textarea or contenteditable element first, then call type again",
+            );
+          }
           const dbg = await this.debuggerFor(page);
-          await dbg.sendCommand("Input.insertText", { text });
-          facts = ["inserted text"];
+          await this.ensureAgentOverlay(page);
+          await this.callOverlay(page, `api.typing("Typing…")`);
+          const delayMs = Math.max(
+            0,
+            Math.min(80, Number(request.type_delay_ms ?? 15)),
+          );
+          for (const character of Array.from(text)) {
+            await dbg.sendCommand("Input.insertText", { text: character });
+            if (delayMs > 0) {
+              await delay(delayMs);
+            }
+          }
+          await this.callOverlay(page, `api.typing("")`);
+          const after = await this.evaluate<{ value: string }>(
+            page,
+            ACTIVE_ELEMENT_EDITABLE_SCRIPT,
+          );
+          await this.waitForActionSettle(
+            page,
+            request.wait_ms as number | undefined,
+          );
+          facts = [
+            `typed ${Array.from(text).length} characters into ${target.role}`,
+            `field value: ${JSON.stringify(after?.value ?? "").slice(0, 200)}`,
+          ];
           break;
         }
         case "press": {
-          const key = String(request.key ?? "");
+          const key = this.normalizeKeyName(String(request.key ?? ""));
           if (!key) {
             throw new Error("press requires a key");
           }
@@ -1388,9 +2572,14 @@ export class DesktopBrowserHub {
             "Input.dispatchKeyEvent",
             keyPayload(key, request.modifiers, "keyDown"),
           );
+          await delay(20);
           await dbg.sendCommand(
             "Input.dispatchKeyEvent",
             keyPayload(key, request.modifiers, "keyUp"),
+          );
+          await this.waitForActionSettle(
+            page,
+            request.wait_ms as number | undefined,
           );
           facts = [`pressed ${key}`];
           break;
@@ -1413,14 +2602,50 @@ export class DesktopBrowserHub {
           break;
         }
         default:
-          throw new Error(`browser action \`${kind}\` is not supported yet`);
+          throw new Error(
+            `browser action \`${rawKind}\` is not supported yet; supported kinds: ${SUPPORTED_ACTION_KINDS.join(", ")}`,
+          );
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(message);
     }
-    this.refreshGuestMeta(page);
-    const finalUrl = page.guest.getURL() || session.url;
+    if (
+      ["click", "dblclick", "press", "back", "forward", "reload"].includes(
+        kind,
+      ) &&
+      !page.lastError
+    ) {
+      await this.applyAutoFit(page).catch(() => undefined);
+    }
+    if (!page.lastError && !isErrorPageUrl(page.guest.getURL())) {
+      this.refreshGuestMeta(page);
+    }
+    const guestUrl = page.guest.getURL();
+    const error = page.lastError;
+    const finalUrl = error
+      ? error.url || session.url
+      : !guestUrl || isErrorPageUrl(guestUrl)
+        ? session.url
+        : guestUrl;
+    const loading = page.guest.isLoading();
+    if (error) {
+      facts = [
+        ...facts,
+        `navigation failed: ${error.error_code} (${error.kind})`,
+      ];
+    }
+    if (finalUrl !== session.url || (error && session.last_error !== error)) {
+      this.updateSession(session, {
+        url: finalUrl,
+        last_error: error,
+        title: error
+          ? `${NAVIGATION_ERROR_TITLE_PREFIX} ${error.error_code}`
+          : session.title,
+        loading,
+        status: error ? "active" : session.status,
+      });
+    }
     return {
       action: makeAction(
         session,
@@ -1437,36 +2662,130 @@ export class DesktopBrowserHub {
         auth_notice: null,
         console_errors: [],
         new_downloads: [],
-        settled: true,
+        settled: !loading,
       },
+      session: clone(session),
       started_at: started,
     };
   }
 
   private async screenshot(
     sessionId: string,
+    request: Record<string, unknown> = {},
   ): Promise<Record<string, unknown>> {
     const session = this.requireSession(sessionId);
     const page = await this.waitForPage(sessionId);
-    if (!page || page.guest.isDestroyed()) {
-      throw new Error("browser page is not mounted yet");
+    if (!this.pageMounted(page)) {
+      throw this.unmountedPageError(sessionId);
     }
-    const image = await page.guest.capturePage();
-    const size = image.getSize();
-    const bytes = image.toPNG();
+    if (page.lastError || isErrorPageUrl(page.guest.getURL())) {
+      const error =
+        page.lastError ?? mapNavigationError(0, "ERR_FAILED", session.url);
+      throw new Error(
+        `screenshot unavailable: ${NAVIGATION_ERROR_TITLE_PREFIX} ${error.error_code} (${error.kind}) — ${error.message} — ${error.url}`,
+      );
+    }
+    const ref =
+      typeof request.ref === "string"
+        ? request.ref
+        : typeof request.node_ref === "string"
+          ? request.node_ref
+          : "";
+    const fullPage = request.full_page === true;
+    let bytes: Buffer | null = null;
+    let width = 0;
+    let height = 0;
+    let captureFacts = ["captured page screenshot"];
+    if (ref || fullPage) {
+      const dbg = await this.debuggerFor(page).catch(() => undefined);
+      if (dbg) {
+        try {
+          let clip: Record<string, unknown> | null = null;
+          if (ref) {
+            let rect = page.refs.get(ref);
+            if (!rect) {
+              const data = await this.captureSnapshotData(page);
+              this.applyRefs(page, data);
+              rect = page.refs.get(ref);
+            }
+            if (!rect) {
+              throw new Error(
+                `screenshot ref \`${ref}\` is missing or stale: call browser_snapshot for fresh refs and retry`,
+              );
+            }
+            clip = {
+              x: Math.max(0, rect.x - rect.width / 2 - 4),
+              y: Math.max(0, rect.y - rect.height / 2 - 4),
+              width: Math.max(1, rect.width + 8),
+              height: Math.max(1, rect.height + 8),
+              scale: 1,
+            };
+          } else {
+            const metrics = (await dbg.sendCommand(
+              "Page.getLayoutMetrics",
+              {},
+            )) as {
+              cssContentSize?: { width: number; height: number };
+              contentSize?: { width: number; height: number };
+            };
+            const size = metrics.cssContentSize ?? metrics.contentSize;
+            if (size && size.width > 0 && size.height > 0) {
+              clip = {
+                x: 0,
+                y: 0,
+                width: Math.max(1, Math.ceil(size.width)),
+                height: Math.max(1, Math.ceil(size.height)),
+                scale: 1,
+              };
+            }
+          }
+          const result = (await dbg.sendCommand("Page.captureScreenshot", {
+            format: "png",
+            fromSurface: true,
+            captureBeyondViewport: true,
+            ...(clip ? { clip } : {}),
+          })) as { data?: unknown };
+          if (typeof result.data === "string" && result.data.length > 0) {
+            const captured = Buffer.from(result.data, "base64");
+            if (captured.length >= 24) {
+              bytes = captured;
+              width = captured.readUInt32BE(16);
+              height = captured.readUInt32BE(20);
+              captureFacts = [
+                ref
+                  ? `captured element screenshot for ref ${ref}`
+                  : "captured full-page screenshot",
+              ];
+            }
+          }
+        } catch (error) {
+          if (ref) {
+            throw error;
+          }
+          // Full-page capture is best-effort; fall back to the viewport below.
+        }
+      }
+    }
+    if (!bytes) {
+      const image = await page.guest.capturePage();
+      const size = image.getSize();
+      width = size.width;
+      height = size.height;
+      bytes = image.toPNG();
+    }
     const sha = createHash("sha256").update(bytes).digest("hex");
     this.screenshots.set(sha, { bytes, mime: "image/png" });
     return {
       blob_sha256: sha,
       mime: "image/png",
-      width: size.width,
-      height: size.height,
+      width,
+      height,
       action: makeAction(
         session,
         "screenshot",
-        "viewport",
+        ref || (fullPage ? "full_page" : "viewport"),
         page.guest.getURL() || session.url,
-        ["captured page screenshot"],
+        captureFacts,
       ),
     };
   }
@@ -1509,6 +2828,154 @@ export class DesktopBrowserHub {
     });
   }
 
+  private scheduleAutoFit(page: PageRecord, delayMs = 80): void {
+    if (page.guest.isDestroyed()) {
+      return;
+    }
+    if (page.autoFitTimer !== null) {
+      clearTimeout(page.autoFitTimer);
+    }
+    page.autoFitTimer = setTimeout(() => {
+      page.autoFitTimer = null;
+      void this.applyAutoFit(page).catch(() => undefined);
+    }, delayMs);
+  }
+
+  private async measureFitMetrics(page: PageRecord): Promise<{
+    clientWidth: number;
+    scrollWidth: number;
+    innerHeight: number;
+  }> {
+    try {
+      const value = await this.evaluate<{
+        clientWidth: number;
+        scrollWidth: number;
+        innerHeight: number;
+      }>(
+        page,
+        `({
+          clientWidth: document.documentElement ? document.documentElement.clientWidth : window.innerWidth,
+          scrollWidth: Math.max(
+            document.documentElement ? document.documentElement.scrollWidth : 0,
+            document.body ? document.body.scrollWidth : 0
+          ),
+          innerHeight: window.innerHeight
+        })`,
+      );
+      if (
+        value &&
+        Number.isFinite(value.clientWidth) &&
+        Number.isFinite(value.scrollWidth) &&
+        value.clientWidth > 0 &&
+        value.scrollWidth > 0
+      ) {
+        return value;
+      }
+    } catch {
+      // The page is not measurable yet (e.g. navigating or error page).
+    }
+    return { clientWidth: 0, scrollWidth: 0, innerHeight: 0 };
+  }
+
+  /**
+   * Adapt the page resolution to the mounted webview: keep the layout at the
+   * requested base zoom, then shrink/expand the effective zoom until any
+   * horizontal overflow fits the panel width. This makes wide or fixed-width
+   * target pages fully visible when the browser opens or the panel resizes.
+   * Explicit non-100% zoom choices and emulated viewport presets are preserved.
+   */
+  private async applyAutoFit(page: PageRecord): Promise<void> {
+    if (page.autoFitTimer !== null) {
+      clearTimeout(page.autoFitTimer);
+      page.autoFitTimer = null;
+    }
+    if (
+      page.guest.isDestroyed() ||
+      page.lastError ||
+      isErrorPageUrl(page.guest.getURL())
+    ) {
+      return;
+    }
+    if (page.guest.isLoading()) {
+      this.scheduleAutoFit(page, 120);
+      return;
+    }
+    if (page.emulatedViewport || page.manualZoom) {
+      page.autoFitScale = 1;
+      try {
+        page.guest.setZoomFactor(page.zoomPercent / 100);
+      } catch {
+        // Ignore guests that are already gone.
+      }
+      return;
+    }
+    const baseZoom = Math.max(0.25, Math.min(3, page.zoomPercent / 100));
+    try {
+      page.guest.setZoomFactor(baseZoom);
+    } catch {
+      return;
+    }
+    await delay(40);
+    let scale = 1;
+    for (let pass = 0; pass < 3; pass += 1) {
+      const metrics = await this.measureFitMetrics(page);
+      if (!metrics.clientWidth || !metrics.scrollWidth) {
+        scale = 1;
+        break;
+      }
+      const overflow = metrics.scrollWidth > metrics.clientWidth + 1;
+      const forceFit = page.fitWidth;
+      if (!overflow && !forceFit) {
+        break;
+      }
+      const ratio = metrics.clientWidth / metrics.scrollWidth;
+      if (ratio >= 0.999) {
+        break;
+      }
+      const nextScale = Math.max(
+        0.25 / baseZoom,
+        Math.min(3 / baseZoom, scale * ratio),
+      );
+      if (Math.abs(nextScale - scale) < 0.004) {
+        scale = nextScale;
+        break;
+      }
+      scale = nextScale;
+      try {
+        page.guest.setZoomFactor(baseZoom * scale);
+      } catch {
+        break;
+      }
+      await delay(45);
+    }
+    page.autoFitScale = scale;
+    try {
+      page.guest.setZoomFactor(baseZoom * scale);
+    } catch {
+      // Ignore guests that are already gone.
+    }
+  }
+
+  private async syncViewport(
+    sessionId: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const width = Number(payload.width ?? 0);
+    const height = Number(payload.height ?? 0);
+    const fitWidth = payload.fitWidth === true;
+    this.viewportPrefsBySession.set(sessionId, {
+      width: Number.isFinite(width) ? width : 0,
+      height: Number.isFinite(height) ? height : 0,
+      fitWidth,
+    });
+    const page = this.pageFor(sessionId);
+    if (!page || page.guest.isDestroyed()) {
+      return;
+    }
+    page.fitWidth = fitWidth;
+    this.scheduleAutoFit(page, 50);
+  }
+
   private async setViewport(
     sessionId: string,
     request: Record<string, unknown>,
@@ -1527,9 +2994,13 @@ export class DesktopBrowserHub {
       width <= 0 ||
       height <= 0
     ) {
+      page.emulatedViewport = false;
       await dbg.sendCommand("Emulation.clearDeviceMetricsOverride", {});
+      this.scheduleAutoFit(page, 60);
       return;
     }
+    page.emulatedViewport = true;
+    this.scheduleAutoFit(page, 0);
     const scale = Math.max(1, Number(request.dpr_x100 ?? 100)) / 100;
     await dbg.sendCommand("Emulation.setDeviceMetricsOverride", {
       width: Math.round(width),
@@ -1748,6 +3219,7 @@ export class DesktopBrowserHub {
           loading: url !== "about:blank",
           status: "active",
           last_snapshot_id: null,
+          last_error: null,
           created_at: ts,
           updated_at: ts,
         };
@@ -1813,7 +3285,7 @@ export class DesktopBrowserHub {
         }
         const partition = this.partitionForSpace(session.space_id);
         this.configureSession(partition);
-        this.attachPage(
+        await this.attachPage(
           session,
           guest,
           typeof payload.initialUrl === "string"
@@ -1948,10 +3420,18 @@ export class DesktopBrowserHub {
         );
       case "listAudit":
         return { actions: [] };
-      case "network":
-        return { entries: [], console: [] };
-      case "clearConsole":
+      case "network": {
+        const sessionId = String(payload.sessionId ?? "");
+        return {
+          entries: clone(this.networkBySession.get(sessionId) ?? []),
+          console: clone(this.consoleBySession.get(sessionId) ?? []),
+        };
+      }
+      case "clearConsole": {
+        const sessionId = String(payload.sessionId ?? "");
+        this.consoleBySession.set(sessionId, []);
         return null;
+      }
       case "listVisits":
         return { visits: [] };
       case "deleteVisit":
@@ -1964,7 +3444,10 @@ export class DesktopBrowserHub {
         return { space: clone(this.requireSpace(spaceId)) };
       }
       case "screenshot":
-        return this.screenshot(String(payload.sessionId ?? ""));
+        return this.screenshot(
+          String(payload.sessionId ?? ""),
+          (payload.request ?? payload ?? {}) as Record<string, unknown>,
+        );
       case "fetchScreenshot": {
         const sha = String(payload.sha256 ?? "");
         const shot = this.screenshots.get(sha);
@@ -1995,10 +3478,18 @@ export class DesktopBrowserHub {
         const page = this.pageFor(sessionId);
         if (page && !page.guest.isDestroyed()) {
           page.zoomPercent = desired;
+          page.manualZoom = desired !== 100;
+          page.autoFitScale = 1;
           page.guest.setZoomFactor(desired / 100);
+          if (!page.manualZoom && !page.emulatedViewport) {
+            this.scheduleAutoFit(page, 40);
+          }
         }
         return { session_id: session.session_id, zoom_percent: desired };
       }
+      case "syncViewport":
+        await this.syncViewport(String(payload.sessionId ?? ""), payload);
+        return null;
       case "setViewport":
         await this.setViewport(
           String(payload.sessionId ?? ""),

@@ -3445,6 +3445,7 @@ export function BrowserPanel({
                   }}
                   emulatedViewport={emulatedViewport}
                   zoomPercent={activeHistory.zoomPercent}
+                  fitWidth={fitWidth}
                 />
               ) : (
                 <BrowserCanvas

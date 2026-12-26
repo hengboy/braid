@@ -264,6 +264,25 @@ impl BrowserLeaseManager {
         Ok(lease)
     }
 
+    /// Extend the active lease deadline without rotating the fencing token, so a busy agent
+    /// keeps its lease across long interaction sequences.
+    pub async fn extend(
+        &self,
+        session_id: &str,
+        fencing_token: u64,
+    ) -> BrowserResult<ControlLease> {
+        let _guard = self.operation_lock.lock().await;
+        let now = braid_core::now_ms();
+        self.verify_fencing(session_id, fencing_token, now).await?;
+        let ttl = self.effective_ttl_ms(None);
+        let lease = self
+            .storage
+            .extend_browser_lease(session_id, fencing_token, now.saturating_add(ttl), now)
+            .await?;
+        self.broadcast(lease.clone());
+        Ok(lease)
+    }
+
     /// Persistently expire the active lease when its deadline has passed and promote the next
     /// queued agent, if any.
     pub async fn expire_if_due(&self, session_id: &str) -> BrowserResult<Option<ControlLease>> {

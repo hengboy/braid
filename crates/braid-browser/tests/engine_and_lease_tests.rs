@@ -803,6 +803,43 @@ async fn lease_takeover_preempts_agents_and_queues_waiters() {
 }
 
 #[tokio::test]
+async fn lease_extend_slides_deadline_without_rotating_fencing_token() {
+    let dir = test_dir();
+    let storage = open_storage(&dir.path().join("data")).await;
+    seed_browser_session(&storage, "space-extend", "session-extend").await;
+    let session = "session-extend";
+    let manager = BrowserLeaseManager::new(storage.clone(), LeaseConfig::default());
+
+    let first = manager
+        .acquire(session, "agent-a", false, Some(100))
+        .await
+        .expect("initial acquire");
+    assert_eq!(first.lease.fencing_token, 1);
+    let expires_before = first.lease.expires_at;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let extended = manager
+        .extend(session, first.lease.fencing_token)
+        .await
+        .expect("extend active lease");
+    assert_eq!(extended.fencing_token, first.lease.fencing_token);
+    assert_eq!(extended.lease_id, first.lease.lease_id);
+    assert_eq!(extended.owner_id, "agent-a");
+    assert!(extended.expires_at > expires_before);
+    assert!(
+        manager
+            .verify_fencing(session, first.lease.fencing_token, braid_core::now_ms())
+            .await
+            .is_ok(),
+        "sliding extension must keep the same fencing token valid"
+    );
+    assert!(matches!(
+        manager.extend(session, 0).await,
+        Err(BrowserError::ControlRevoked)
+    ));
+}
+
+#[tokio::test]
 async fn lease_renewal_expiry_and_revocation_advance_fencing_token() {
     let dir = test_dir();
     let storage = open_storage(&dir.path().join("data")).await;

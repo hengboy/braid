@@ -4,6 +4,8 @@ import {
   hasDesktopBrowserBridge as hasAdapterDesktopBrowserBridge,
 } from "./electron-adapter";
 
+export { getDesktopBrowserBridge };
+
 export type DesktopBrowserSurfaceDescriptor = {
   session: BrowserSession;
   partition: string;
@@ -49,4 +51,14 @@ export function unregisterDesktopBrowserGuest(args: {
   webContentsId?: number;
 }): Promise<void> {
   return desktopBrowserCall("unregisterGuest", args);
+}
+
+/** Report the mounted panel size so the hub can adapt page width/zoom to fit. */
+export function syncDesktopBrowserViewport(args: {
+  sessionId: string;
+  width: number;
+  height: number;
+  fitWidth: boolean;
+}): Promise<void> {
+  return desktopBrowserCall("syncViewport", args);
 }

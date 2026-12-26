@@ -2107,6 +2107,68 @@ async fn mcp_browser_act_broadcasts_agent_cursor_on_summary_stream() {
 }
 
 #[tokio::test]
+async fn mcp_session_open_returns_ready_fencing_token_and_accepts_key_alias() {
+    let rig = rig().await;
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    let (_, opened) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_session_open",
+                "arguments": { "url": format!("{BROWSER_ORIGIN}/opened") }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(opened["result"]["isError"], json!(false), "{opened}");
+    let structured = &opened["result"]["structuredContent"];
+    let session_id = structured["session"]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let fencing_token = structured["fencing_token"]
+        .as_u64()
+        .expect("session_open must return an active fencing token");
+    assert!(fencing_token >= 1);
+    assert_eq!(
+        structured["lease"]["status"],
+        json!("active"),
+        "lease: {structured}"
+    );
+
+    let (_, acted) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_act",
+                "arguments": {
+                    "session_id": session_id,
+                    "fencing_token": fencing_token,
+                    "kind": "key",
+                    "key": "Enter"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(acted["result"]["isError"], json!(false), "{acted}");
+    assert_eq!(
+        acted["result"]["structuredContent"]["action"]["action_kind"],
+        json!("press"),
+        "key must alias press: {acted}"
+    );
+}
+
+#[tokio::test]
 async fn mcp_navigate_existing_session_broadcasts_agent_opened_signal() {
     let rig = rig().await;
     let space_id = create_browser_subagent_space(&rig).await;

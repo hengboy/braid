@@ -16,11 +16,11 @@ use base64::Engine as _;
 use braid_core::sync::MutexRecovery;
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActResponse, BrowserAppearanceMode, BrowserCapabilities,
-    BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload, BrowserGrabRequest,
-    BrowserNavigateResponse, BrowserNavigationError, BrowserPolicy, BrowserPromptRespondRequest,
-    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSnapshot,
-    BrowserSnapshotRequest, BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest,
-    PolicyDecision,
+    BrowserConsoleEntry, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
+    BrowserGrabRequest, BrowserNavigateResponse, BrowserNavigationError, BrowserNetworkEntry,
+    BrowserPolicy, BrowserPromptRespondRequest, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSession, BrowserSnapshot, BrowserSnapshotRequest,
+    BrowserSpace, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -219,6 +219,30 @@ impl ElectronBrowserEngine {
                                 let _ = download_value;
                             }
                         }
+                        "network_entry" => {
+                            let Some(entry_value) = raw.get("entry") else {
+                                continue;
+                            };
+                            let Ok(entry) =
+                                serde_json::from_value::<BrowserNetworkEntry>(entry_value.clone())
+                            else {
+                                continue;
+                            };
+                            let _ = inner.events.send(EngineEvent::NetworkEntry {
+                                entry: Box::new(entry),
+                            });
+                        }
+                        "console_entry" => {
+                            let Some(entry_value) = raw.get("entry") else {
+                                continue;
+                            };
+                            let Ok(entry) =
+                                serde_json::from_value::<BrowserConsoleEntry>(entry_value.clone())
+                            else {
+                                continue;
+                            };
+                            let _ = inner.events.send(EngineEvent::ConsoleEntry(entry));
+                        }
                         _ => {}
                     }
                 }
@@ -399,6 +423,12 @@ impl BrowserEngine for ElectronBrowserEngine {
                 json!({ "sessionId": session_id, "request": request }),
             )
             .await?;
+        if let Some(session_value) = value.get("session")
+            && !session_value.is_null()
+            && let Ok(session) = serde_json::from_value::<BrowserSession>(session_value.clone())
+        {
+            self.remember_session(&session);
+        }
         let response: BrowserActResponse = serde_json::from_value(value)?;
         Ok(response)
     }
@@ -527,12 +557,15 @@ impl BrowserEngine for ElectronBrowserEngine {
     async fn screenshot(
         &self,
         session_id: &str,
-        _request: &BrowserScreenshotRequest,
+        request: &BrowserScreenshotRequest,
     ) -> BrowserResult<BrowserScreenshotResponse> {
         let value = self
             .inner
             .bridge
-            .call("screenshot", json!({ "sessionId": session_id }))
+            .call(
+                "screenshot",
+                json!({ "sessionId": session_id, "request": request }),
+            )
             .await?;
         let response: BrowserScreenshotResponse = serde_json::from_value(value)?;
         Ok(response)
@@ -952,6 +985,151 @@ mod tests {
         );
         let expression = params.get("expression").and_then(Value::as_str).unwrap();
         assert!(expression.contains("elementFromPoint"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn act_remembers_the_session_returned_by_the_bridge() {
+        let (bridge, _calls, handle) = spawn_mock_bridge(|method, _params| match method {
+            "act" => json!({
+                "action": {
+                    "action_id": "action-1",
+                    "session_id": "session-act",
+                    "action_kind": "click",
+                    "result_status": "ok",
+                    "host_facts": {
+                        "facts": ["clicked at 1,2"],
+                        "final_url": "https://example.test/next"
+                    }
+                },
+                "snapshot": null,
+                "effects": {
+                    "url": "https://example.test/next",
+                    "title": "Next Page",
+                    "console_errors": [],
+                    "new_downloads": [],
+                    "settled": true
+                },
+                "session": {
+                    "session_id": "session-act",
+                    "space_id": "space-1",
+                    "url": "https://example.test/next",
+                    "title": "Next Page",
+                    "loading": false,
+                    "status": "active"
+                }
+            }),
+            _ => json!({}),
+        })
+        .await;
+        let engine = ElectronBrowserEngine::new(bridge);
+        let response = engine
+            .act(
+                "session-act",
+                &BrowserActRequest {
+                    kind: braid_protocol::browser::BrowserActionKind::Click,
+                    x: Some(1.0),
+                    y: Some(2.0),
+                    ..BrowserActRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.action.host_facts.final_url.as_deref(),
+            Some("https://example.test/next")
+        );
+        assert_eq!(
+            response
+                .effects
+                .as_ref()
+                .map(|effects| effects.title.as_str()),
+            Some("Next Page")
+        );
+        let remembered = engine
+            .inner
+            .sessions
+            .lock_or_recover()
+            .get("session-act")
+            .cloned()
+            .expect("session remembered from act response");
+        assert_eq!(remembered.url, "https://example.test/next");
+        assert_eq!(remembered.title, "Next Page");
+        assert!(!remembered.loading);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn event_poll_surfaces_network_and_console_entries() {
+        let (bridge, _calls, handle) = spawn_mock_bridge(|method, params| match method {
+            "events" => {
+                let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
+                if since == 0 {
+                    json!({
+                        "next_seq": 2,
+                        "events": [
+                            {
+                                "type": "network_entry",
+                                "entry": {
+                                    "request_id": "req-1",
+                                    "session_id": "session-net",
+                                    "url": "https://example.test/api",
+                                    "method": "POST",
+                                    "resource_type": "XHR",
+                                    "status": null,
+                                    "failed": true,
+                                    "failure_reason": "net::ERR_CONNECTION_REFUSED",
+                                    "started_at": 10
+                                }
+                            },
+                            {
+                                "type": "console_entry",
+                                "entry": {
+                                    "entry_id": "console-1",
+                                    "session_id": "session-net",
+                                    "level": "error",
+                                    "text": "TypeError: boom",
+                                    "timestamp": 11
+                                }
+                            }
+                        ]
+                    })
+                } else {
+                    json!({ "next_seq": 2, "events": [] })
+                }
+            }
+            _ => json!({}),
+        })
+        .await;
+        let engine = ElectronBrowserEngine::new(bridge);
+        let mut events = engine.subscribe_events().expect("event subscription");
+        let mut network = None;
+        let mut console = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while network.is_none() || console.is_none() {
+                match events.recv().await {
+                    Ok(EngineEvent::NetworkEntry { entry }) => network = Some(*entry),
+                    Ok(EngineEvent::ConsoleEntry(entry)) => console = Some(entry),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .await
+        .expect("network and console events must arrive through the event poll");
+        let network = network.expect("network entry");
+        assert!(network.failed);
+        assert_eq!(network.url, "https://example.test/api");
+        assert_eq!(
+            network.failure_reason.as_deref(),
+            Some("net::ERR_CONNECTION_REFUSED")
+        );
+        let console = console.expect("console entry");
+        assert_eq!(console.text, "TypeError: boom");
+        assert_eq!(
+            console.level,
+            braid_protocol::browser::BrowserConsoleLevel::Error
+        );
         handle.abort();
     }
 }

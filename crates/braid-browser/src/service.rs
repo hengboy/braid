@@ -2121,6 +2121,9 @@ impl BrowserService {
         self.leases
             .verify_fencing(session_id, request.fencing_token, braid_core::now_ms())
             .await?;
+        // Slide the lease deadline on every successful agent action so long, careful
+        // interaction sequences do not expire mid-flight without changing the token.
+        let _ = self.leases.extend(session_id, request.fencing_token).await;
         let session = self.sessions.get_session(session_id).await?;
         if matches!(
             session.status,
@@ -2163,6 +2166,7 @@ impl BrowserService {
             .map(|download| download.download_id)
             .collect();
         let mut response = self.sessions.act(session_id, request).await?;
+        let engine_effects = response.effects.take();
         let origin = origin_of(&session.url);
         let facts = response.action.host_facts.clone();
         let input = serde_json::to_string(request)?;
@@ -2196,12 +2200,27 @@ impl BrowserService {
         }
         response.action = audited;
         let mut effective_session = session.clone();
-        if let Some(final_url) = facts.final_url.clone()
-            && !final_url.is_empty()
-            && final_url != session.url
-        {
+        let engine_url = engine_effects
+            .as_ref()
+            .map(|effects| effects.url.clone())
+            .filter(|url| !url.is_empty());
+        let engine_title = engine_effects
+            .as_ref()
+            .map(|effects| effects.title.clone())
+            .filter(|title| !title.is_empty());
+        let target_url = engine_url
+            .clone()
+            .or_else(|| facts.final_url.clone())
+            .filter(|url| !url.is_empty() && *url != session.url);
+        let target_title = engine_title.clone().filter(|title| *title != session.title);
+        if target_url.is_some() || target_title.is_some() {
             let mut updated = session.clone();
-            updated.url = final_url.clone();
+            if let Some(url) = target_url {
+                updated.url = url;
+            }
+            if let Some(title) = target_title {
+                updated.title = title;
+            }
             updated.updated_at = braid_core::now_ms();
             if let Ok(persisted) = self.storage.upsert_browser_session(&updated).await {
                 self.publish(ServerEvent::BrowserSessionUpdated {
@@ -2215,15 +2234,34 @@ impl BrowserService {
         } else if let Ok(Some(persisted)) = self.storage.get_browser_session(session_id).await {
             effective_session = persisted;
         }
-        response.effects = Some(
-            self.settle_action_effects(
+        let mut settled = self
+            .settle_action_effects(
                 session_id,
                 &effective_session,
                 &before_console_ids,
                 &before_download_ids,
             )
-            .await,
-        );
+            .await;
+        if let Some(engine) = &engine_effects {
+            if !engine.url.is_empty() {
+                settled.url = engine.url.clone();
+            }
+            if !engine.title.is_empty() {
+                settled.title = engine.title.clone();
+            }
+            for error in &engine.console_errors {
+                if !settled.console_errors.contains(error) {
+                    settled.console_errors.push(error.clone());
+                }
+            }
+            for download in &engine.new_downloads {
+                if !settled.new_downloads.contains(download) {
+                    settled.new_downloads.push(download.clone());
+                }
+            }
+            settled.settled = engine.settled && !self.session_has_pending_prompt(session_id);
+        }
+        response.effects = Some(settled);
         Ok(response)
     }
 
@@ -2485,6 +2523,50 @@ impl BrowserService {
         Ok(response)
     }
 
+    /// Local content-addressed path of one stored blob.
+    pub fn blob_path(&self, sha256: &str) -> Option<String> {
+        self.storage
+            .blob_store()
+            .path_for(sha256)
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// Write a directly viewable copy of a stored blob with a proper extension (for screenshots).
+    pub async fn viewable_blob_path(
+        &self,
+        sha256: &str,
+        extension: &str,
+    ) -> BrowserResult<Option<String>> {
+        let store = self.storage.blob_store();
+        if !sha256
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let bytes = match store.get(sha256).await {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(None),
+        };
+        let clean_extension: String = extension
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect();
+        let extension = if clean_extension.is_empty() {
+            "bin".to_owned()
+        } else {
+            clean_extension.to_ascii_lowercase()
+        };
+        let dir = store.dir().join("screenshots");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(format!("{sha256}.{extension}"));
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            tokio::fs::write(&path, &bytes).await?;
+        }
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
     /// Probe the deepest element under viewport coordinates `(x, y)` for grab highlighting.
     pub async fn grab_hover(
         &self,
@@ -2611,13 +2693,30 @@ impl BrowserService {
                     "agent",
                 )
                 .await?;
-            if request.wait_for.is_empty()
-                || wait_matches(&snapshot, needle)
-                || tokio::time::Instant::now() >= deadline
-            {
-                let matched = request.wait_for.is_empty() || wait_matches(&snapshot, needle);
+            let error_page = is_error_page_snapshot(&snapshot);
+            let current = self
+                .sessions
+                .get_session(session_id)
+                .await
+                .unwrap_or_else(|_| session.clone());
+            let loading = current.loading;
+            let raw_match = request.wait_for.is_empty() || wait_matches(&snapshot, needle);
+            let ready_match = raw_match && !loading && !error_page;
+            let expired = tokio::time::Instant::now() >= deadline;
+            if error_page || ready_match || expired {
+                let matched = !error_page && raw_match && !loading;
+                let mut fact_lines = vec![format!("wait matched={matched}")];
+                if loading {
+                    fact_lines.push("page is still loading".to_owned());
+                }
+                if error_page {
+                    fact_lines.push(format!(
+                        "wait aborted on error page: {} — {}",
+                        snapshot.title, snapshot.text_excerpt
+                    ));
+                }
                 let facts = BrowserHostFacts {
-                    facts: vec![format!("wait matched={matched}")],
+                    facts: fact_lines,
                     final_url: Some(snapshot.url.clone()),
                     origin: Some(origin_of(&snapshot.url)).filter(|origin| !origin.is_empty()),
                     navigation_hops: Vec::new(),
@@ -3580,7 +3679,14 @@ fn browser_act_request(fencing_token: u64, kind: BrowserActionKind) -> BrowserAc
     }
 }
 
+fn is_error_page_snapshot(snapshot: &BrowserSnapshot) -> bool {
+    snapshot.url.starts_with("chrome-error://") || snapshot.title.starts_with("Navigation failed:")
+}
+
 fn wait_matches(snapshot: &BrowserSnapshot, needle: &str) -> bool {
+    if is_error_page_snapshot(snapshot) {
+        return false;
+    }
     let lowered = needle.to_ascii_lowercase();
     if let Some(expected) = lowered.strip_prefix("url:") {
         return snapshot.url.to_ascii_lowercase().contains(expected.trim());
@@ -3818,6 +3924,71 @@ fn platform_supports_native_window() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_matches_rejects_chromium_error_pages_and_error_titles() {
+        let failed = BrowserSnapshot {
+            url: "https://www.google.com/search?q=放假".to_owned(),
+            title: "Navigation failed: ERR_NAME_NOT_RESOLVED".to_owned(),
+            text_excerpt:
+                "Navigation failed: ERR_NAME_NOT_RESOLVED (dns_failed) — 放假信息 — https://www.google.com/search?q=放假"
+                    .to_owned(),
+            ..Default::default()
+        };
+        assert!(is_error_page_snapshot(&failed));
+        assert!(!wait_matches(&failed, "放假"));
+
+        let chrome_error = BrowserSnapshot {
+            url: "chrome-error://chromewebdata/".to_owned(),
+            title: "google.com/search?q=放假".to_owned(),
+            ..Default::default()
+        };
+        assert!(is_error_page_snapshot(&chrome_error));
+        assert!(!wait_matches(&chrome_error, "放假"));
+
+        let ready = BrowserSnapshot {
+            url: "https://www.bing.com/search?q=美国圣诞节放假几天".to_owned(),
+            title: "Search".to_owned(),
+            text_excerpt: "美国圣诞节放假几天 - 搜索结果".to_owned(),
+            ..Default::default()
+        };
+        assert!(!is_error_page_snapshot(&ready));
+        assert!(wait_matches(&ready, "放假"));
+        assert!(wait_matches(&ready, "text:搜索结果"));
+        assert!(wait_matches(&ready, "url:bing.com/search"));
+    }
+
+    #[test]
+    fn auth_notice_ignores_homepage_sign_in_links_but_flags_real_login_prompts() {
+        use braid_protocol::browser::BrowserAuthNoticeKind;
+        assert!(
+            detect_auth_notice("https://www.google.com/", Some(200), "Google 登录 Gmail").is_none()
+        );
+        assert!(
+            detect_auth_notice("https://www.bing.com/", Some(200), "Sign in Rewards Search")
+                .is_none()
+        );
+        let path = detect_auth_notice("https://accounts.example.com/signin", Some(200), "Sign in")
+            .expect("login path notice");
+        assert_eq!(path.kind, BrowserAuthNoticeKind::SignInPage);
+        let prompt = detect_auth_notice(
+            "https://example.com/portal",
+            Some(200),
+            "Sign in to your account. Password",
+        )
+        .expect("password prompt notice");
+        assert_eq!(prompt.kind, BrowserAuthNoticeKind::SignInPage);
+        let missing = detect_auth_notice(
+            "https://example.com/missing",
+            Some(404),
+            "404 Not Found login",
+        )
+        .expect("not-found login notice");
+        assert_eq!(missing.kind, BrowserAuthNoticeKind::NotFoundSignInPrompt);
+        let http = detect_auth_notice("https://example.com/", Some(401), "Unauthorized")
+            .expect("401 notice");
+        assert_eq!(http.kind, BrowserAuthNoticeKind::HttpAuthError);
+    }
 
     #[test]
     fn subagent_console_error_cache_prunes_session_and_caps_recent_entries() {

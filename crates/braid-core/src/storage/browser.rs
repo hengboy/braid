@@ -504,6 +504,38 @@ impl Storage {
         Ok(lease)
     }
 
+    /// Extend an active lease deadline without advancing its fencing token.
+    pub async fn extend_browser_lease(
+        &self,
+        session_id: &str,
+        fencing_token: u64,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<ControlLease, CoreError> {
+        let token = to_i64_unsigned(fencing_token, "fencing_token")?;
+        let sql = format!(
+            "UPDATE browser_leases SET expires_at = ?, updated_at = ? \
+             WHERE session_id = ? AND fencing_token = ? AND status = 'active' AND expires_at > ? \
+             RETURNING {LEASE_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(expires_at)
+            .bind(now)
+            .bind(session_id)
+            .bind(token)
+            .bind(now)
+            .fetch_all(self.write_pool())
+            .await?;
+        rows.first()
+            .map(lease_from_row)
+            .transpose()?
+            .ok_or_else(|| {
+                CoreError::InvalidState(format!(
+                    "lease is not active for browser session `{session_id}`"
+                ))
+            })
+    }
+
     /// Release an active session lease, advancing its fencing token.
     pub async fn release_browser_lease(
         &self,
