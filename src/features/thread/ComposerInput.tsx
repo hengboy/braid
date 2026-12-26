@@ -56,10 +56,13 @@ export type ComposerInputProps = {
 };
 
 const ROOT_CLASSES = [
-  "whitespace-pre-wrap break-words overflow-y-auto min-h-12 max-h-48 min-w-0 flex-1",
+  "w-full whitespace-pre-wrap break-words overflow-y-auto min-h-12 max-h-48 min-w-0",
   "border-0 bg-transparent px-1 py-2 text-sm text-foreground focus-visible:outline-none",
-  "before:pointer-events-none data-[empty=true]:before:content-[attr(placeholder)]",
-  "data-[empty=true]:before:text-muted-foreground",
+].join(" ");
+
+const PLACEHOLDER_CLASSES = [
+  "pointer-events-none absolute top-2 right-1 left-1 select-none",
+  "whitespace-pre-wrap break-words text-sm text-muted-foreground",
 ].join(" ");
 
 const PILL_CLASSES = [
@@ -676,53 +679,63 @@ export function ComposerInput({
   } = { placeholder };
 
   return (
-    <div
-      {...rootAttributes}
-      ref={rootRef}
-      contentEditable={!disabled}
-      suppressContentEditableWarning
-      tabIndex={disabled ? -1 : 0}
-      role="textbox"
-      aria-multiline="true"
-      aria-label={t("Message")}
-      data-empty={value.length === 0 ? "true" : "false"}
-      className={cn(
-        ROOT_CLASSES,
-        disabled ? "cursor-not-allowed opacity-50" : null,
-      )}
-      onInput={handleInput}
-      onKeyDown={handleKeyDown}
-      onKeyUp={handleCaret}
-      onMouseUp={handleCaret}
-      onPaste={handlePaste}
-      onDragOver={onDragOver}
-      onDrop={handleDrop}
-    >
-      {pillHosts.map(({ node, entry }, index) => {
-        const target = node.querySelector("[data-pill-icon]");
-        if (!target) {
-          return null;
-        }
-        return createPortal(
-          entry.kind === "command" ? (
-            <SquareSlash
-              aria-hidden="true"
-              className="size-3 shrink-0 text-accent"
-            />
-          ) : entry.kind === "agent" ? (
-            <AgentLogo providerId={entry.name} className="size-3 shrink-0" />
-          ) : entry.kind === "role" ? (
-            <Users aria-hidden="true" className="size-3 shrink-0 text-accent" />
-          ) : (
-            <Sparkles
-              aria-hidden="true"
-              className="size-3 shrink-0 text-accent"
-            />
-          ),
-          target,
-          `${extensionToken(entry)}:${index}`,
-        );
-      })}
+    <div className="relative min-w-0 flex-1">
+      <div
+        {...rootAttributes}
+        ref={rootRef}
+        contentEditable={!disabled}
+        suppressContentEditableWarning
+        tabIndex={disabled ? -1 : 0}
+        role="textbox"
+        aria-multiline="true"
+        aria-label={t("Message")}
+        data-empty={value.length === 0 ? "true" : "false"}
+        className={cn(
+          ROOT_CLASSES,
+          disabled ? "cursor-not-allowed opacity-50" : null,
+        )}
+        onInput={handleInput}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleCaret}
+        onMouseUp={handleCaret}
+        onPaste={handlePaste}
+        onDragOver={onDragOver}
+        onDrop={handleDrop}
+      >
+        {pillHosts.map(({ node, entry }, index) => {
+          const target = node.querySelector("[data-pill-icon]");
+          if (!target) {
+            return null;
+          }
+          return createPortal(
+            entry.kind === "command" ? (
+              <SquareSlash
+                aria-hidden="true"
+                className="size-3 shrink-0 text-accent"
+              />
+            ) : entry.kind === "agent" ? (
+              <AgentLogo providerId={entry.name} className="size-3 shrink-0" />
+            ) : entry.kind === "role" ? (
+              <Users
+                aria-hidden="true"
+                className="size-3 shrink-0 text-accent"
+              />
+            ) : (
+              <Sparkles
+                aria-hidden="true"
+                className="size-3 shrink-0 text-accent"
+              />
+            ),
+            target,
+            `${extensionToken(entry)}:${index}`,
+          );
+        })}
+      </div>
+      {value.length === 0 ? (
+        <span aria-hidden="true" className={PLACEHOLDER_CLASSES}>
+          {placeholder}
+        </span>
+      ) : null}
     </div>
   );
 }

@@ -286,4 +286,22 @@ describe("ComposerInput inline pills", () => {
     // WebKit commits composition with keyCode 229 even though isComposing is false.
     expect(onKeyDown).toHaveBeenCalledTimes(1);
   });
+
+  it("renders the placeholder outside the editable field once the draft is cleared", () => {
+    render(<Harness initial="draft" />);
+    const field = messageField();
+    expect(field).toHaveAttribute("data-empty", "false");
+
+    field.replaceChildren();
+    fireEvent.input(field);
+
+    expect(currentValue()).toBe("");
+    expect(field).toHaveAttribute("data-empty", "true");
+    expect(field.textContent).toBe("");
+    const placeholder = screen.getByText(
+      "Ask anything, @ for skills and commands",
+    );
+    expect(field).not.toContainElement(placeholder);
+    expect(placeholder).toHaveAttribute("aria-hidden", "true");
+  });
 });
