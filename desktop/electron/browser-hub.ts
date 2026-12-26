@@ -1039,6 +1039,90 @@ export class DesktopBrowserHub {
     }
   }
 
+  private async evaluateGrabExpression(
+    sessionId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ page: PageRecord; raw: string }> {
+    const expression =
+      typeof payload.expression === "string" ? payload.expression.trim() : "";
+    if (!expression) {
+      throw new Error("grab script expression is required");
+    }
+    const x = typeof payload.x === "number" ? payload.x : Number.NaN;
+    const y = typeof payload.y === "number" ? payload.y : Number.NaN;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Error("grab coordinates must be finite numbers");
+    }
+    this.requireSession(sessionId);
+    const page = await this.waitForPage(sessionId);
+    if (!page || page.guest.isDestroyed()) {
+      throw new Error("browser page is not mounted yet");
+    }
+    const raw = await this.evaluate<unknown>(page, expression);
+    if (typeof raw !== "string") {
+      throw new Error("grab script returned a non-string result");
+    }
+    return { page, raw };
+  }
+
+  private async captureGrabClip(
+    page: PageRecord,
+    raw: string,
+  ): Promise<string | null> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (record.found !== true) {
+      return null;
+    }
+    const clipValue = record.clip;
+    if (!clipValue || typeof clipValue !== "object") {
+      return null;
+    }
+    const clip = clipValue as Record<string, unknown>;
+    const { x, y, width, height } = clip;
+    if (
+      typeof x !== "number" ||
+      !Number.isFinite(x) ||
+      x < 0 ||
+      typeof y !== "number" ||
+      !Number.isFinite(y) ||
+      y < 0 ||
+      typeof width !== "number" ||
+      !Number.isFinite(width) ||
+      width <= 0 ||
+      typeof height !== "number" ||
+      !Number.isFinite(height) ||
+      height <= 0
+    ) {
+      return null;
+    }
+    const clamp = (value: number): number => Math.min(4096, Math.max(1, value));
+    const dbg = await this.debuggerFor(page);
+    const result = (await dbg.sendCommand("Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+      captureBeyondViewport: true,
+      clip: {
+        x,
+        y,
+        width: clamp(width),
+        height: clamp(height),
+        scale: 1,
+      },
+    })) as { data?: unknown };
+    return typeof result.data === "string" && result.data.length > 0
+      ? result.data
+      : null;
+  }
+
   private async resolvePoint(
     sessionId: string,
     payload: Record<string, unknown>,
@@ -1942,12 +2026,23 @@ export class DesktopBrowserHub {
         this.updateSession(session, { status: "active", loading: false });
         return { session: clone(session) };
       }
-      case "grabHover":
-        return { found: false, rect: null };
-      case "grabElement":
-        throw new Error(
-          "element grab is not implemented in the Electron browser yet",
+      case "grabHover": {
+        const sessionId = String(payload.sessionId ?? "");
+        const { raw } = await this.evaluateGrabExpression(sessionId, payload);
+        return { raw };
+      }
+      case "grabElement": {
+        const sessionId = String(payload.sessionId ?? "");
+        const { page, raw } = await this.evaluateGrabExpression(
+          sessionId,
+          payload,
         );
+        let pngBase64: string | null = null;
+        if (payload.includeScreenshot === true) {
+          pngBase64 = await this.captureGrabClip(page, raw);
+        }
+        return { raw, pngBase64 };
+      }
       case "respondPrompt":
         return null;
       case "listPrompts":

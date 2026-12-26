@@ -25,6 +25,10 @@ use braid_protocol::browser::{
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use crate::engine::grab::{
+    build_grab_element_script, build_grab_hover_script, parse_grab_element_result,
+    parse_grab_hover_result,
+};
 use crate::engine::{
     BrowserEngine, BrowserLaunchConfig, BrowserSpaceRuntime, EngineEvent, NativeWindowBounds,
     NavigationOutcome, ScreencastConfig,
@@ -434,18 +438,90 @@ impl BrowserEngine for ElectronBrowserEngine {
 
     async fn grab_hover(
         &self,
-        _session_id: &str,
-        _request: &BrowserGrabHoverRequest,
+        session_id: &str,
+        request: &BrowserGrabHoverRequest,
     ) -> BrowserResult<BrowserGrabHoverResponse> {
-        Err(BrowserError::Unsupported("element grab hover".to_owned()))
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab hover coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let expression = build_grab_hover_script(request.x, request.y);
+        let value = self
+            .inner
+            .bridge
+            .call(
+                "grabHover",
+                json!({
+                    "sessionId": session_id,
+                    "x": request.x,
+                    "y": request.y,
+                    "expression": expression,
+                }),
+            )
+            .await?;
+        let raw = value.get("raw").and_then(Value::as_str).ok_or_else(|| {
+            BrowserError::Cdp("grab hover script returned no serialized result".to_owned())
+        })?;
+        parse_grab_hover_result(raw)
     }
 
     async fn grab_element(
         &self,
-        _session_id: &str,
-        _request: &BrowserGrabRequest,
+        session_id: &str,
+        request: &BrowserGrabRequest,
     ) -> BrowserResult<(BrowserGrabPayload, Option<Vec<u8>>)> {
-        Err(BrowserError::Unsupported("element grab".to_owned()))
+        if !request.x.is_finite() || !request.y.is_finite() {
+            return Err(BrowserError::InvalidRequest(
+                "grab element coordinates must be finite numbers".to_owned(),
+            ));
+        }
+        let expression = build_grab_element_script(request.x, request.y);
+        let value = self
+            .inner
+            .bridge
+            .call(
+                "grabElement",
+                json!({
+                    "sessionId": session_id,
+                    "x": request.x,
+                    "y": request.y,
+                    "expression": expression,
+                    "includeScreenshot": request.include_screenshot,
+                }),
+            )
+            .await?;
+        let raw = value.get("raw").and_then(Value::as_str).ok_or_else(|| {
+            BrowserError::Cdp("grab element script returned no serialized result".to_owned())
+        })?;
+        let (fallback_url, fallback_title): (String, String) = self
+            .inner
+            .sessions
+            .lock_or_recover()
+            .get(session_id)
+            .map(|session| (session.url.clone(), session.title.clone()))
+            .unwrap_or_default();
+        let (payload, _clip) = parse_grab_element_result(raw, &fallback_url, &fallback_title)?;
+        let png = if request.include_screenshot {
+            let encoded = value
+                .get("pngBase64")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if encoded.is_empty() {
+                None
+            } else {
+                Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|error| {
+                            BrowserError::Cdp(format!("decode grab element screenshot: {error}"))
+                        })?,
+                )
+            }
+        } else {
+            None
+        };
+        Ok((payload, png))
     }
 
     async fn screenshot(
@@ -694,5 +770,188 @@ impl BrowserEngine for ElectronBrowserEngine {
 
     async fn health(&self, _space_id: &str) -> BrowserResult<bool> {
         Ok(self.inner.bridge.is_connected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type RecordedCalls = Arc<StdMutex<Vec<(String, Value)>>>;
+
+    async fn spawn_mock_bridge<F>(
+        responder: F,
+    ) -> (ElectronBridge, RecordedCalls, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls: RecordedCalls = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let responder = Arc::new(responder);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                let responder = Arc::clone(&responder);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + content_length {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    let end = (header_end + content_length).min(buffer.len());
+                    let request: Value =
+                        serde_json::from_slice(&buffer[header_end..end]).unwrap_or(Value::Null);
+                    let method = request
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let params = request.get("params").cloned().unwrap_or(Value::Null);
+                    recorded
+                        .lock_or_recover()
+                        .push((method.clone(), params.clone()));
+                    let result = responder(&method, &params);
+                    let body = json!({ "ok": true, "result": result }).to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let bridge = ElectronBridge::new();
+        bridge.set_endpoint(format!("http://{addr}/rpc"), "test-token");
+        (bridge, calls, handle)
+    }
+
+    #[tokio::test]
+    async fn grab_hover_delegates_expression_and_parses_found_response() {
+        let raw = r#"{"found":true,"rect":{"x":1,"y":2,"width":30,"height":40},"tag_name":"BUTTON","role":"button"}"#;
+        let (bridge, calls, handle) =
+            spawn_mock_bridge(move |_method, _params| json!({ "raw": raw })).await;
+        let engine = ElectronBrowserEngine::new(bridge);
+
+        let response = engine
+            .grab_hover("session-1", &BrowserGrabHoverRequest { x: 12.5, y: 34.0 })
+            .await
+            .unwrap();
+
+        assert!(response.found);
+        assert_eq!(response.tag_name.as_deref(), Some("button"));
+        assert_eq!(
+            response.rect,
+            Some(braid_protocol::browser::BrowserGrabRect {
+                x: 1.0,
+                y: 2.0,
+                width: 30.0,
+                height: 40.0,
+            })
+        );
+
+        let recorded = calls.lock_or_recover().clone();
+        assert_eq!(recorded.len(), 1);
+        let (method, params) = &recorded[0];
+        assert_eq!(method, "grabHover");
+        assert_eq!(
+            params.get("sessionId").and_then(Value::as_str),
+            Some("session-1")
+        );
+        assert_eq!(params.get("x").and_then(Value::as_f64), Some(12.5));
+        assert_eq!(params.get("y").and_then(Value::as_f64), Some(34.0));
+        let expression = params.get("expression").and_then(Value::as_str).unwrap();
+        assert!(expression.contains("elementFromPoint"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn grab_element_parses_payload_and_decodes_screenshot_png() {
+        let raw = r##"{"found":true,"payload":{"url":"","title":"","tag_name":"BUTTON","selector":"#save","element_path":"main > button#save","text_snippet":"Save","html_snippet":"<button id=\"save\">Save</button>","css_classes":["btn"],"react_components":[],"computed_styles":{"display":"inline-flex"},"nearby_text":"Cancel | Save","rect":{"x":5,"y":6,"width":50,"height":20},"captured_at":123},"clip":{"x":5,"y":106,"width":50,"height":20}}"##;
+        let screenshot = "iVBORw0KGgo=";
+        let (bridge, calls, handle) = spawn_mock_bridge(
+            move |_method, _params| json!({ "raw": raw, "pngBase64": screenshot }),
+        )
+        .await;
+        let engine = ElectronBrowserEngine::new(bridge);
+        engine.remember_session(&BrowserSession {
+            session_id: "session-2".to_owned(),
+            url: "https://fallback.test/page".to_owned(),
+            title: "Fallback Title".to_owned(),
+            ..BrowserSession::default()
+        });
+
+        let (payload, png) = engine
+            .grab_element(
+                "session-2",
+                &BrowserGrabRequest {
+                    x: 20.0,
+                    y: 30.0,
+                    include_screenshot: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(payload.tag_name, "button");
+        assert_eq!(payload.selector, "#save");
+        assert_eq!(payload.url, "https://fallback.test/page");
+        assert_eq!(payload.title, "Fallback Title");
+        assert_eq!(payload.rect.x, 5.0);
+        assert_eq!(payload.rect.y, 6.0);
+        assert_eq!(payload.rect.width, 50.0);
+        assert_eq!(payload.rect.height, 20.0);
+        assert_eq!(
+            png.as_deref(),
+            Some(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a][..])
+        );
+
+        let recorded = calls.lock_or_recover().clone();
+        assert_eq!(recorded.len(), 1);
+        let (method, params) = &recorded[0];
+        assert_eq!(method, "grabElement");
+        assert_eq!(
+            params.get("sessionId").and_then(Value::as_str),
+            Some("session-2")
+        );
+        assert_eq!(
+            params.get("includeScreenshot").and_then(Value::as_bool),
+            Some(true)
+        );
+        let expression = params.get("expression").and_then(Value::as_str).unwrap();
+        assert!(expression.contains("elementFromPoint"));
+        handle.abort();
     }
 }
