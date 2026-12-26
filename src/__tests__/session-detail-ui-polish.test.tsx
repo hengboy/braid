@@ -380,6 +380,51 @@ describe("session detail UI polish", () => {
     }
   });
 
+  it("forwards wheel gestures over the rail and floating scroll buttons into the timeline", async () => {
+    render(
+      <VirtualTimeline
+        turns={[
+          makeTurn({
+            turn_id: "wheel-1",
+            user_message: { text: "first prompt", attachments: [] },
+          }),
+          makeTurn({
+            turn_id: "wheel-2",
+            ordinal: 2,
+            user_message: { text: "second prompt", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+    const scroller = screen.getByTestId("virtual-timeline-scroll");
+    stubScrollable(scroller, 500);
+    const wheelCalls: ScrollToOptions[] = [];
+    Object.defineProperty(scroller, "scrollBy", {
+      configurable: true,
+      value: (options?: ScrollToOptions) => {
+        wheelCalls.push(options ?? {});
+      },
+    });
+    act(() => {
+      fireEvent.scroll(scroller);
+    });
+    const top = rawTake('[data-scroll-edge="top"]') as HTMLButtonElement;
+    const bottom = rawTake('[data-scroll-edge="bottom"]') as HTMLButtonElement;
+    await waitFor(() => expect(top).toHaveAttribute("data-hidden", "false"));
+    const rail = await screen.findByRole("navigation", {
+      name: /user message history/i,
+    });
+
+    fireEvent.wheel(top, { deltaY: 90 });
+    expect(wheelCalls.at(-1)).toEqual({ top: 90 });
+    fireEvent.wheel(bottom, { deltaY: -45 });
+    expect(wheelCalls.at(-1)).toEqual({ top: -45 });
+    fireEvent.wheel(rail, { deltaY: 120 });
+    expect(wheelCalls.at(-1)).toEqual({ top: 120 });
+    fireEvent.wheel(top, { deltaY: 2, deltaMode: 1 });
+    expect(wheelCalls.at(-1)).toEqual({ top: 32 });
+  });
+
   it("routes scroll controls through the virtualizer without direct scrollTop writes", () => {
     expect(sources.timeline).toContain("TimelineScrollButtons");
     expect(sources.subagent).toContain("TimelineScrollButtons");

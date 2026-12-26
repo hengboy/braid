@@ -1,6 +1,7 @@
 import type { Turn } from "@braid/protocol-ts";
 import { Paperclip } from "lucide-react";
 import {
+  type WheelEvent as ReactWheelEvent,
   type RefObject,
   useCallback,
   useEffect,
@@ -10,6 +11,7 @@ import {
 } from "react";
 import { PreviewCard } from "@/components/ui/preview-card";
 import { useT } from "@/lib/i18n";
+import { forwardVerticalWheel } from "./wheelScroll";
 
 export type UserInputHistoryRailProps = {
   /** Committed turns of the selected thread, in conversation order. */
@@ -303,6 +305,20 @@ export function UserInputHistoryRail({
     }
   }, [lastVisibleIndex]);
 
+  const handleWheel = (event: ReactWheelEvent<HTMLElement>) => {
+    const nav = navRef.current;
+    if (!nav || event.ctrlKey || event.deltaY === 0) {
+      return;
+    }
+    const canScrollRail =
+      (event.deltaY < 0 && nav.scrollTop > 0) ||
+      (event.deltaY > 0 &&
+        nav.scrollTop + nav.clientHeight < nav.scrollHeight - 1);
+    if (!canScrollRail) {
+      forwardVerticalWheel(event, scrollRef.current);
+    }
+  };
+
   if (messages.length === 0) {
     return null;
   }
@@ -320,6 +336,7 @@ export function UserInputHistoryRail({
       aria-label={t("User message history")}
       data-testid="user-input-history-rail"
       className="history-rail flex w-8 shrink-0 flex-col overflow-y-auto py-4"
+      onWheel={handleWheel}
     >
       <div className="history-rail-inner">
         {messages.map((turn, index) => {
