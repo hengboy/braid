@@ -1,6 +1,5 @@
 import type {
   PluginActionResponse,
-  PluginExecutionProfile,
   PluginInstallRequest,
   PluginListResponse,
   PluginPanelContribution,
@@ -14,34 +13,39 @@ import type {
 import {
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
-  Download,
-  FolderInput,
-  RefreshCw,
-  RotateCcw,
+  Info,
   Search,
   ShieldAlert,
-  Trash2,
-  XCircle,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Badge, type BadgeTone } from "@/components/ui/badge";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { failureOr } from "@/lib/errors";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { PluginSettingsForm } from "./PluginSettingsForm";
+import { DetailView } from "./plugin-marketplace-detail";
 import {
-  countAvailablePluginUpdates,
-  countInstalledPlugins,
-  isPluginUpdateAvailable,
-  pluginHasSettingsPage,
-} from "./plugin-registry";
+  GrowthDialog,
+  LocalInstallDialog,
+  UninstallDialog,
+} from "./plugin-marketplace-dialogs";
+import { InstalledView } from "./plugin-marketplace-installed";
+import { MarketView } from "./plugin-marketplace-market";
+import {
+  type PluginCategoryGroup,
+  type PluginContentSection,
+  type PluginDetailAnchor,
+  type PluginGrowthMode,
+  type PluginGrowthSubject,
+  type PluginInstalledFilter,
+  type PluginInstalledMode,
+  type PluginSourceFilter,
+  pluginInstallSource,
+} from "./plugin-marketplace-model";
+import { type Feedback, FeedbackBanner } from "./plugin-marketplace-shared";
 
-/** Marketplace filter tabs. */
+/** Legacy marketplace filter union retained for import compatibility. */
 export type PluginMarketplaceFilter =
   | "all"
   | "installed"
@@ -89,7 +93,7 @@ export type PluginMarketplacePageProps = {
   readOnly?: boolean;
   /** Configured marketplace catalog sources; defaults to the fetched list. */
   catalogSources?: readonly string[];
-  /** Re-read request used by Refresh / Retry. */
+  /** Re-read request used by Retry. */
   onReload?: () => void;
   /** Receives every refreshed or mutated plugin list snapshot. */
   onPluginsChanged?: (response: PluginListResponse) => void;
@@ -102,15 +106,49 @@ export type PluginMarketplacePageProps = {
   className?: string;
 };
 
-type Feedback = {
-  tone: "success" | "warning" | "danger";
-  message: string;
+type MarketplaceView = "market" | "installed";
+
+type DetailState = {
+  key: string;
+  anchor: PluginDetailAnchor | null;
+  nonce: number;
+};
+
+type PendingLocalInstall = {
+  path: string;
+  validation: PluginValidationReport;
 };
 
 type PendingGrowth = {
-  mode: "install" | "update";
+  mode: PluginGrowthMode;
   pluginKey: string;
+  local?: PendingLocalInstall;
+  candidate?: PluginGrowthSubject;
 };
+
+function localGrowthSubject(
+  path: string,
+  validation: PluginValidationReport,
+  existing: PluginSummary | undefined,
+): PluginGrowthSubject {
+  const validatedExecution = validation.execution ?? null;
+  const fallbackExecution =
+    existing?.execution ?? validatedExecution ?? "unknown";
+  const version = validation.version ?? existing?.version ?? "";
+  return {
+    name: existing?.name ?? validation.qualified_key ?? path,
+    version,
+    latest_version: version,
+    execution: existing?.execution ?? fallbackExecution,
+    latest_execution:
+      validatedExecution ?? existing?.latest_execution ?? fallbackExecution,
+    capabilities: [],
+    latest_capabilities:
+      (existing?.latest_capabilities?.length ?? 0) > 0
+        ? (existing?.latest_capabilities ?? [])
+        : (existing?.capabilities ?? []),
+  };
+}
 
 type ActionFallback = {
   key: string;
@@ -118,280 +156,89 @@ type ActionFallback = {
   mutate?: (plugin: PluginSummary) => PluginSummary;
 };
 
-const TABS: readonly { id: PluginMarketplaceFilter; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "installed", label: "Installed" },
-  { id: "not-installed", label: "Not installed" },
-  { id: "updates", label: "Updates" },
-];
+const ACCESS_GROWTH_PATTERN = /access.?growth|permission|consent/i;
 
-function executionTone(execution: PluginExecutionProfile): BadgeTone {
-  switch (execution) {
-    case "data":
-      return "neutral";
-    case "declarative":
-      return "info";
-    case "sandboxed-ui":
-      return "info";
-    case "sidecar":
-      return "warning";
-    default:
-      return "neutral";
-  }
-}
-
-function executionLabel(execution: PluginExecutionProfile): string {
-  switch (execution) {
-    case "data":
-      return "data";
-    case "declarative":
-      return "declarative";
-    case "sandboxed-ui":
-      return "sandboxed-ui";
-    case "sidecar":
-      return "sidecar";
-    default:
-      return "unknown";
-  }
-}
-
-function statusTone(plugin: PluginSummary): BadgeTone {
-  if (plugin.status === "error") return "danger";
-  if (plugin.status === "active") return "success";
-  if (plugin.status === "disabled") return "neutral";
-  if (plugin.status === "installed") return "info";
-  return "neutral";
-}
-
-function statusLabel(plugin: PluginSummary): string {
-  switch (plugin.status) {
-    case "available":
-      return "Available";
-    case "installed":
-      return "Installed";
-    case "active":
-      return "Active";
-    case "disabled":
-      return "Disabled";
-    case "error":
-      return "Error";
-    default:
-      return "Unknown";
-  }
-}
-
-function matchesFilter(
-  plugin: PluginSummary,
-  filter: PluginMarketplaceFilter,
-): boolean {
-  switch (filter) {
-    case "installed":
-      return plugin.installed;
-    case "not-installed":
-      return !plugin.installed;
-    case "updates":
-      return isPluginUpdateAvailable(plugin);
-    default:
-      return true;
-  }
-}
-
-function matchesQuery(plugin: PluginSummary, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return true;
-  }
-  return [
-    plugin.name,
-    plugin.qualified_key,
-    plugin.description,
-    plugin.publisher,
-    plugin.categories.join(" "),
-  ]
-    .join(" ")
-    .toLowerCase()
-    .includes(needle);
-}
-
-function FeedbackBanner({ feedback }: { feedback: Feedback }) {
-  const danger = feedback.tone === "danger";
-  const warning = feedback.tone === "warning";
-  return (
-    <div
-      role={danger ? "alert" : "status"}
-      className={cn(
-        "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed",
-        danger
-          ? "border-danger/35 bg-danger-surface text-danger"
-          : warning
-            ? "border-warning/35 bg-warning-surface text-warning"
-            : "border-success/35 bg-success-surface text-success",
-      )}
-    >
-      {danger || warning ? (
-        <AlertTriangle
-          aria-hidden="true"
-          className="mt-0.5 size-3.5 shrink-0"
-        />
-      ) : (
-        <CheckCircle2 aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-      )}
-      <span className="min-w-0 [overflow-wrap:anywhere]">
-        {feedback.message}
-      </span>
-    </div>
-  );
-}
-
-function PluginCard({
-  plugin,
-  selected,
-  readOnly,
-  busy,
-  onSelect,
-  onToggle,
-  onInstall,
-  onUpdate,
+function ListHeader({
+  view,
+  query,
+  onViewChange,
+  onQueryChange,
+  onBack,
 }: {
-  plugin: PluginSummary;
-  selected: boolean;
-  readOnly: boolean;
-  busy: boolean;
-  onSelect: () => void;
-  onToggle: () => void;
-  onInstall: () => void;
-  onUpdate: () => void;
+  view: MarketplaceView;
+  query: string;
+  onViewChange: (view: MarketplaceView) => void;
+  onQueryChange: (query: string) => void;
+  onBack?: () => void;
 }) {
-  const updateAvailable = isPluginUpdateAvailable(plugin);
+  const t = useT();
+  const searchLabel = t("Search plugins, capabilities, Skills, categories");
+  const segments: readonly { id: MarketplaceView; label: string }[] = [
+    { id: "market", label: t("Market") },
+    { id: "installed", label: t("Installed") },
+  ];
   return (
-    <article
-      aria-label={plugin.name}
-      data-selected={selected || undefined}
-      onClick={onSelect}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onSelect();
-        }
-      }}
-      className={cn(
-        "flex min-w-0 cursor-pointer flex-col gap-2 rounded-card border bg-surface-raised p-3 transition-colors",
-        selected
-          ? "border-accent ring-1 ring-accent/30"
-          : "border-border hover:border-border-strong",
-      )}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <button
-            type="button"
-            className="truncate text-left text-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-            onClick={(event) => {
-              event.stopPropagation();
-              onSelect();
-            }}
-          >
-            {plugin.name}
-          </button>
-          <span className="truncate font-mono text-2xs text-muted-foreground">
-            {plugin.qualified_key}
-          </span>
-        </div>
-        {plugin.installed ? (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={plugin.enabled}
-            aria-label={`Toggle ${plugin.name}`}
-            disabled={readOnly || busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggle();
-            }}
-            className={cn(
-              "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45",
-              plugin.enabled
-                ? "border-accent bg-accent"
-                : "border-border-strong bg-surface-muted",
-            )}
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "block size-3.5 rounded-full bg-background transition-transform",
-                plugin.enabled ? "translate-x-[18px]" : "translate-x-[3px]",
-              )}
-            />
-          </button>
-        ) : null}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Badge tone={plugin.official ? "info" : "neutral"}>
-          {plugin.official ? "Official" : "Community"}
-        </Badge>
-        <Badge tone={executionTone(plugin.execution)}>
-          {executionLabel(plugin.execution)}
-        </Badge>
-        <Badge tone="neutral">Version {plugin.version}</Badge>
-        {updateAvailable ? (
-          <Badge tone="warning">
-            Update available · {plugin.latest_version}
-          </Badge>
-        ) : null}
-        {plugin.installed ? (
-          <Badge tone={statusTone(plugin)}>{statusLabel(plugin)}</Badge>
-        ) : null}
-      </div>
-
-      {plugin.description ? (
-        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-          {plugin.description}
-        </p>
-      ) : null}
-
-      {plugin.categories.length > 0 ? (
-        <div className="flex flex-wrap gap-1">
-          {plugin.categories.map((category) => (
-            <span
-              key={category}
-              className="rounded-full bg-surface-muted px-2 py-0.5 text-2xs text-muted-foreground"
-            >
-              {category}
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="mt-auto flex items-center justify-end gap-2 pt-1">
-        {!plugin.installed ? (
+    <header className="flex flex-col gap-2 border-b border-border bg-surface px-4 py-3">
+      <div className="flex flex-wrap items-center gap-3">
+        {onBack ? (
           <Button
             size="sm"
-            disabled={readOnly || busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              onInstall();
-            }}
+            variant="ghost"
+            aria-label={t("Back to workspace")}
+            onClick={onBack}
+            className="h-7 px-1.5"
           >
-            <Download aria-hidden="true" className="size-3.5" />
-            Install
-          </Button>
-        ) : updateAvailable ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={readOnly || busy}
-            onClick={(event) => {
-              event.stopPropagation();
-              onUpdate();
-            }}
-          >
-            <RefreshCw aria-hidden="true" className="size-3.5" />
-            Update
+            <ArrowLeft aria-hidden="true" className="size-4" />
           </Button>
         ) : null}
+        <h1 className="text-base font-semibold text-foreground">
+          {t("Plugins")}
+        </h1>
+        <div
+          role="tablist"
+          aria-label={t("Plugin views")}
+          className="inline-flex rounded-md border border-border bg-surface-muted p-0.5"
+        >
+          {segments.map((segment) => {
+            const active = view === segment.id;
+            return (
+              <button
+                key={segment.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onViewChange(segment.id)}
+                className={cn(
+                  "inline-flex cursor-pointer items-center rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  active
+                    ? "bg-surface-raised text-foreground shadow-sm"
+                    : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                )}
+              >
+                {segment.label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="relative ml-auto min-w-[220px] flex-1 sm:max-w-md">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            aria-label={searchLabel}
+            placeholder={searchLabel}
+            value={query}
+            onChange={(event) => onQueryChange(event.currentTarget.value)}
+            className="h-8 pl-8 text-xs"
+          />
+        </div>
       </div>
-    </article>
+      <p className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+        <Info aria-hidden="true" className="size-3.5 shrink-0" />
+        {t("Changes apply to this host immediately; no restart needed.")}
+      </p>
+    </header>
   );
 }
 
@@ -410,8 +257,8 @@ export function PluginMarketplacePage({
   onConfigurePlugin,
   className,
 }: PluginMarketplacePageProps) {
-  const pathInputId = useId();
-  const purgeCheckboxId = useId();
+  const t = useT();
+  const scrollRef = useRef<HTMLDivElement>(null);
   const controlled =
     plugins !== undefined || loading !== undefined || error !== undefined;
 
@@ -423,24 +270,26 @@ export function PluginMarketplacePage({
   const [internalError, setInternalError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const [filter, setFilter] = useState<PluginMarketplaceFilter>("all");
+  const [view, setView] = useState<MarketplaceView>("market");
   const [query, setQuery] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [marketCategory, setMarketCategory] = useState<
+    "all" | PluginCategoryGroup
+  >("all");
+  const [marketSource, setMarketSource] = useState<PluginSourceFilter>("all");
+  const [installedMode, setInstalledMode] =
+    useState<PluginInstalledMode>("plugin");
+  const [installedFilter, setInstalledFilter] =
+    useState<PluginInstalledFilter>("all");
+  const [detail, setDetail] = useState<DetailState | null>(null);
+  const detailNonceRef = useRef(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
-  const [pendingGrowth, setPendingGrowth] = useState<PendingGrowth | null>(
+  const [growth, setGrowth] = useState<PendingGrowth | null>(null);
+  const [uninstallTargetKey, setUninstallTargetKey] = useState<string | null>(
     null,
   );
-  const [purgeData, setPurgeData] = useState(false);
-
-  const [validateOpen, setValidateOpen] = useState(false);
-  const [validatePath, setValidatePath] = useState("");
-  const [validating, setValidating] = useState(false);
-  const [validation, setValidation] = useState<PluginValidationReport | null>(
-    null,
-  );
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [installingValidated, setInstallingValidated] = useState(false);
+  const [uninstallPurgeData, setUninstallPurgeData] = useState(false);
+  const [localInstallOpen, setLocalInstallOpen] = useState(false);
 
   const onPluginsChangedRef = useRef(onPluginsChanged);
   onPluginsChangedRef.current = onPluginsChanged;
@@ -484,57 +333,28 @@ export function PluginMarketplacePage({
         if (cancelled) {
           return;
         }
-        setInternalError(failureOr(caught, "Could not load plugins."));
+        setInternalError(failureOr(caught, t("Could not load plugins.")));
         setLoadState("error");
       });
     return () => {
       cancelled = true;
     };
-  }, [client, controlled, reloadTick, revision]);
+  }, [client, controlled, reloadTick, revision, t]);
 
-  useEffect(() => {
-    if (
-      selectedKey &&
-      items.some((item) => item.qualified_key === selectedKey)
-    ) {
-      return;
-    }
-    setSelectedKey(items[0]?.qualified_key ?? null);
-  }, [items, selectedKey]);
-
-  const counts = useMemo(
-    () => ({
-      all: items.length,
-      installed: countInstalledPlugins(items),
-      "not-installed": items.filter((item) => !item.installed).length,
-      updates: countAvailablePluginUpdates(items),
-    }),
-    [items],
-  );
-
-  const filtered = useMemo(
-    () =>
-      items.filter(
-        (plugin) =>
-          matchesFilter(plugin, filter) && matchesQuery(plugin, query),
-      ),
-    [filter, items, query],
-  );
-
-  const selectedPlugin = useMemo(
-    () =>
-      (selectedKey
-        ? items.find((plugin) => plugin.qualified_key === selectedKey)
-        : undefined) ??
-      items[0] ??
-      null,
-    [items, selectedKey],
-  );
-
-  useEffect(() => {
-    setPurgeData(false);
-    setPendingGrowth(null);
-  }, [selectedKey]);
+  const detailPlugin = detail
+    ? (items.find((plugin) => plugin.qualified_key === detail.key) ?? null)
+    : null;
+  const growthPlugin = growth
+    ? (items.find((plugin) => plugin.qualified_key === growth.pluginKey) ??
+      null)
+    : null;
+  const growthSubject: PluginGrowthSubject | null = growth
+    ? (growth.candidate ?? growthPlugin)
+    : null;
+  const uninstallTarget = uninstallTargetKey
+    ? (items.find((plugin) => plugin.qualified_key === uninstallTargetKey) ??
+      null)
+    : null;
 
   const refresh = () => {
     if (onReload) {
@@ -596,7 +416,7 @@ export function PluginMarketplacePage({
     } catch (caught: unknown) {
       setFeedback({
         tone: "danger",
-        message: failureOr(caught, "Plugin action failed."),
+        message: failureOr(caught, t("Plugin action failed.")),
       });
       return null;
     } finally {
@@ -621,7 +441,7 @@ export function PluginMarketplacePage({
             status: "disabled",
           }),
         },
-        "Plugin disabled.",
+        t("Plugin disabled."),
       );
     } else {
       await runSimpleAction(
@@ -635,42 +455,38 @@ export function PluginMarketplacePage({
             status: "active",
           }),
         },
-        "Plugin enabled.",
+        t("Plugin enabled."),
       );
     }
   };
 
-  const handleInstall = async (
+  const executeInstall = async (
     plugin: PluginSummary,
-    approveAccessGrowth = false,
+    approveAccessGrowth: boolean,
   ) => {
     if (readOnly || busy) {
       return;
     }
     const key = plugin.qualified_key;
-    if (!approveAccessGrowth && plugin.access_growth) {
-      setPendingGrowth({ mode: "install", pluginKey: key });
-      return;
-    }
     setBusy(`install:${key}`);
     setFeedback(null);
     try {
       const response = await client.installPlugin({
-        source: plugin.source ?? { kind: "catalog", location: key },
+        source: pluginInstallSource(plugin),
         approve_access_growth: approveAccessGrowth,
       });
       if (!approveAccessGrowth && response.plugin?.access_growth) {
         applyActionResponse(response);
-        setPendingGrowth({ mode: "install", pluginKey: key });
+        setGrowth({ mode: "install", pluginKey: key });
         setFeedback({
           tone: "warning",
           message:
             response.message ||
-            "Permission growth requires explicit confirmation before install.",
+            t("Permission review is required before enabling this plugin."),
         });
         return;
       }
-      setPendingGrowth(null);
+      setGrowth(null);
       applyActionResponse(response, {
         key,
         mutate: (current) => ({
@@ -682,15 +498,12 @@ export function PluginMarketplacePage({
       });
       setFeedback({
         tone: "success",
-        message: response.message || "Plugin installed.",
+        message: response.message || t("Plugin installed."),
       });
     } catch (caught: unknown) {
-      const message = failureOr(caught, "Could not install plugin.");
-      if (
-        !approveAccessGrowth &&
-        /access.?growth|permission|consent/i.test(message)
-      ) {
-        setPendingGrowth({ mode: "install", pluginKey: key });
+      const message = failureOr(caught, t("Could not install plugin."));
+      if (!approveAccessGrowth && ACCESS_GROWTH_PATTERN.test(message)) {
+        setGrowth({ mode: "install", pluginKey: key });
         setFeedback({ tone: "warning", message });
       } else {
         setFeedback({ tone: "danger", message });
@@ -700,18 +513,25 @@ export function PluginMarketplacePage({
     }
   };
 
-  const handleUpdate = async (
+  const requestInstall = (plugin: PluginSummary) => {
+    if (readOnly || busy || plugin.installed) {
+      return;
+    }
+    if (plugin.access_growth) {
+      setGrowth({ mode: "install", pluginKey: plugin.qualified_key });
+      return;
+    }
+    void executeInstall(plugin, false);
+  };
+
+  const executeUpdate = async (
     plugin: PluginSummary,
-    approveAccessGrowth = false,
+    approveAccessGrowth: boolean,
   ) => {
-    if (readOnly || busy) {
+    if (readOnly || busy || !plugin.installed) {
       return;
     }
     const key = plugin.qualified_key;
-    if (!approveAccessGrowth && plugin.access_growth) {
-      setPendingGrowth({ mode: "update", pluginKey: key });
-      return;
-    }
     setBusy(`update:${key}`);
     setFeedback(null);
     try {
@@ -720,16 +540,16 @@ export function PluginMarketplacePage({
       });
       if (!approveAccessGrowth && response.plugin?.access_growth) {
         applyActionResponse(response);
-        setPendingGrowth({ mode: "update", pluginKey: key });
+        setGrowth({ mode: "update", pluginKey: key });
         setFeedback({
           tone: "warning",
           message:
             response.message ||
-            "Permission growth requires explicit confirmation before update.",
+            t("Permission review is required before updating this plugin."),
         });
         return;
       }
-      setPendingGrowth(null);
+      setGrowth(null);
       applyActionResponse(response, {
         key,
         mutate: (current) => ({
@@ -741,15 +561,12 @@ export function PluginMarketplacePage({
       });
       setFeedback({
         tone: "success",
-        message: response.message || "Plugin updated.",
+        message: response.message || t("Plugin updated."),
       });
     } catch (caught: unknown) {
-      const message = failureOr(caught, "Could not update plugin.");
-      if (
-        !approveAccessGrowth &&
-        /access.?growth|permission|consent/i.test(message)
-      ) {
-        setPendingGrowth({ mode: "update", pluginKey: key });
+      const message = failureOr(caught, t("Could not update plugin."));
+      if (!approveAccessGrowth && ACCESS_GROWTH_PATTERN.test(message)) {
+        setGrowth({ mode: "update", pluginKey: key });
         setFeedback({ tone: "warning", message });
       } else {
         setFeedback({ tone: "danger", message });
@@ -759,7 +576,21 @@ export function PluginMarketplacePage({
     }
   };
 
+  const requestUpdate = (plugin: PluginSummary) => {
+    if (readOnly || busy || !plugin.installed) {
+      return;
+    }
+    if (plugin.access_growth) {
+      setGrowth({ mode: "update", pluginKey: plugin.qualified_key });
+      return;
+    }
+    void executeUpdate(plugin, false);
+  };
+
   const handleRollback = async (plugin: PluginSummary) => {
+    if (readOnly || busy || !plugin.installed) {
+      return;
+    }
     const key = plugin.qualified_key;
     await runSimpleAction(
       `rollback:${key}`,
@@ -772,84 +603,179 @@ export function PluginMarketplacePage({
           previous_version: null,
         }),
       },
-      "Plugin rolled back.",
+      t("Plugin rolled back."),
     );
   };
 
-  const handleUninstall = async (plugin: PluginSummary) => {
-    const key = plugin.qualified_key;
+  const openUninstall = (plugin: PluginSummary) => {
+    if (readOnly || !plugin.installed) {
+      return;
+    }
+    setUninstallTargetKey(plugin.qualified_key);
+    setUninstallPurgeData(false);
+  };
+
+  const confirmUninstall = async () => {
+    if (!uninstallTarget || readOnly || busy) {
+      return;
+    }
+    const key = uninstallTarget.qualified_key;
     const response = await runSimpleAction(
       `uninstall:${key}`,
-      () => client.uninstallPlugin(key, { purgeData }),
+      () => client.uninstallPlugin(key, { purgeData: uninstallPurgeData }),
       { key, remove: true },
-      "Plugin uninstalled.",
+      t("Plugin uninstalled."),
     );
     if (response) {
-      setPurgeData(false);
+      setUninstallTargetKey(null);
+      setUninstallPurgeData(false);
+      if (detail?.key === key) {
+        setDetail(null);
+      }
     }
   };
 
-  const handleValidate = async () => {
-    const path = validatePath.trim();
-    if (!path || validating || readOnly) {
+  const openDetail = (
+    key: string,
+    anchor: PluginDetailAnchor | null = null,
+  ) => {
+    detailNonceRef.current += 1;
+    setDetail({ key, anchor, nonce: detailNonceRef.current });
+  };
+
+  const openDetailSection = (
+    pluginKey: string,
+    anchor: PluginContentSection,
+  ) => {
+    openDetail(pluginKey, anchor);
+  };
+
+  const reviewGrowth = (plugin: PluginSummary, mode: PluginGrowthMode) => {
+    if (busy) {
       return;
     }
-    setValidating(true);
-    setValidation(null);
-    setValidationError(null);
-    try {
-      const report = await client.validatePlugin({ path });
-      setValidation(report);
-    } catch (caught: unknown) {
-      setValidationError(
-        failureOr(caught, "Could not validate plugin package."),
+    setGrowth({ mode, pluginKey: plugin.qualified_key });
+  };
+
+  const confirmGrowth = () => {
+    if (!growth || readOnly || busy) {
+      return;
+    }
+    if (growth.local) {
+      void executeLocalInstall(
+        growth.local.path,
+        growth.local.validation,
+        true,
       );
-    } finally {
-      setValidating(false);
+      return;
+    }
+    if (!growthPlugin) {
+      return;
+    }
+    if (growth.mode === "update") {
+      void executeUpdate(growthPlugin, true);
+    } else {
+      void executeInstall(growthPlugin, true);
     }
   };
 
-  const handleInstallValidated = async () => {
-    const path = validatePath.trim();
-    if (!path || !validation?.valid || installingValidated || readOnly) {
-      return;
+  const executeLocalInstall = async (
+    path: string,
+    validation: PluginValidationReport,
+    approveAccessGrowth: boolean,
+  ): Promise<string | null> => {
+    if (readOnly || busy) {
+      return null;
     }
-    setInstallingValidated(true);
-    setValidationError(null);
+    const key = validation.qualified_key ?? path;
+    setBusy(`install:${key}`);
+    setFeedback(null);
     try {
       const response = await client.installPlugin({
         source: { kind: "local-path", location: path },
-        approve_access_growth: false,
+        approve_access_growth: approveAccessGrowth,
       });
-      applyActionResponse(response);
-      if (response.plugin) {
-        setSelectedKey(response.plugin.qualified_key);
+      if (!approveAccessGrowth && response.plugin?.access_growth) {
+        applyActionResponse(response);
+        setGrowth({
+          mode: "install",
+          pluginKey: response.plugin.qualified_key,
+          local: { path, validation },
+          candidate: response.plugin,
+        });
+        setFeedback({
+          tone: "warning",
+          message:
+            response.message ||
+            t("Permission review is required before enabling this plugin."),
+        });
+        return null;
+      }
+      setGrowth(null);
+      applyActionResponse(response, {
+        key,
+        mutate: (current) => ({
+          ...current,
+          installed: true,
+          enabled: true,
+          status: "active",
+        }),
+      });
+      const detailKey =
+        response.plugin?.qualified_key ??
+        (items.some((plugin) => plugin.qualified_key === key) ? key : null);
+      if (detailKey) {
+        openDetail(detailKey);
       }
       setFeedback({
         tone: "success",
-        message: response.message || "Plugin installed.",
+        message: response.message || t("Plugin installed."),
       });
-      setValidateOpen(false);
+      setLocalInstallOpen(false);
+      return null;
     } catch (caught: unknown) {
-      setValidationError(failureOr(caught, "Could not install plugin."));
+      const message = failureOr(caught, t("Could not install plugin."));
+      if (!approveAccessGrowth && ACCESS_GROWTH_PATTERN.test(message)) {
+        const existing = validation.qualified_key
+          ? items.find(
+              (plugin) => plugin.qualified_key === validation.qualified_key,
+            )
+          : undefined;
+        setGrowth({
+          mode: "install",
+          pluginKey:
+            validation.qualified_key ?? existing?.qualified_key ?? path,
+          local: { path, validation },
+          candidate: localGrowthSubject(path, validation, existing),
+        });
+        setFeedback({ tone: "warning", message });
+        return null;
+      }
+      if (approveAccessGrowth) {
+        setFeedback({ tone: "danger", message });
+        return null;
+      }
+      return message;
     } finally {
-      setInstallingValidated(false);
+      setBusy(null);
     }
   };
 
-  const openValidateDialog = () => {
-    setValidateOpen(true);
-    setValidatePath("");
-    setValidation(null);
-    setValidationError(null);
+  const switchView = (next: MarketplaceView) => {
+    setDetail(null);
+    setView(next);
   };
 
-  const growthForSelected =
-    selectedPlugin &&
-    pendingGrowth &&
-    pendingGrowth.pluginKey === selectedPlugin.qualified_key
-      ? pendingGrowth
-      : null;
+  const clearMarketFilters = () => {
+    setQuery("");
+    setMarketCategory("all");
+    setMarketSource("all");
+  };
+
+  const clearInstalledFilters = () => {
+    setQuery("");
+    setInstalledFilter("all");
+  };
 
   return (
     <section
@@ -857,748 +783,172 @@ export function PluginMarketplacePage({
         "flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground",
         className,
       )}
-      aria-label="Plugin marketplace"
+      aria-label={t("Plugin marketplace")}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2">
-          {onBack ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Back to workspace"
-              onClick={onBack}
-            >
-              <ArrowLeft aria-hidden="true" className="size-4" />
-            </Button>
-          ) : null}
-          <div className="min-w-0">
-            <h1 className="text-sm font-semibold text-foreground">
-              Plugin Marketplace
-            </h1>
-            <p className="text-2xs text-muted-foreground">
-              {countInstalledPlugins(items)} installed ·{" "}
-              {countAvailablePluginUpdates(items)} updates available
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={readOnly}
-            onClick={openValidateDialog}
-          >
-            <FolderInput aria-hidden="true" className="size-3.5" />
-            Install / Validate Local Path
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={isLoading}
-            onClick={refresh}
-          >
-            <RefreshCw aria-hidden="true" className="size-3.5" />
-            Refresh
-          </Button>
-        </div>
-      </header>
-
-      {readOnly ? (
-        <div
-          role="status"
-          className="mx-4 mt-3 flex items-center gap-2 rounded-lg border border-warning/35 bg-warning-surface px-3 py-2 text-xs text-warning"
-        >
-          <ShieldAlert aria-hidden="true" className="size-4 shrink-0" />
-          Read-only: plugin changes are disabled on this host.
-        </div>
-      ) : null}
-
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
-        <div
-          role="tablist"
-          aria-label="Plugin filters"
-          className="flex flex-wrap items-center gap-1"
-        >
-          {TABS.map((tab) => {
-            const active = filter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setFilter(tab.id)}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                  active
-                    ? "bg-accent/15 text-accent"
-                    : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                )}
-              >
-                {tab.label}
-                <span className="rounded-full bg-surface-muted px-1.5 text-2xs text-muted-foreground">
-                  {counts[tab.id]}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
-          <Search
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
-          />
-          <Input
-            aria-label="Search plugins"
-            placeholder="Search plugins…"
-            value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
-            className="h-8 pl-7 text-xs"
-          />
-        </div>
-      </div>
-
-      {feedback ? (
-        <div className="px-4 pt-3">
-          <FeedbackBanner feedback={feedback} />
-        </div>
-      ) : null}
-
-      {loadError ? (
-        <div
-          role="alert"
-          className="mx-4 mt-3 flex items-center justify-between gap-2 rounded-lg border border-danger/35 bg-danger-surface px-3 py-2 text-xs text-danger"
-        >
-          <span className="min-w-0 [overflow-wrap:anywhere]">{loadError}</span>
-          <Button size="sm" variant="secondary" onClick={refresh}>
-            Retry
-          </Button>
-        </div>
-      ) : null}
-
-      {isLoading ? (
-        <div
-          role="status"
-          aria-label="Loading plugins"
-          className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3"
-        >
-          {[0, 1, 2, 3, 4, 5].map((index) => (
-            <div
-              key={index}
-              className="flex flex-col gap-2 rounded-card border border-border bg-surface-raised p-3"
-            >
-              <Skeleton className="h-4 w-1/2 rounded-md" />
-              <Skeleton className="h-3 w-3/4 rounded-md" />
-              <Skeleton className="h-12 w-full rounded-md" />
-              <Skeleton className="h-7 w-20 self-end rounded-md" />
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(320px,420px)]">
-          <div className="min-w-0">
-            {filtered.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2 rounded-card border border-dashed border-border bg-surface p-8 text-center">
-                <p className="text-sm font-medium text-foreground">
-                  {query.trim()
-                    ? "No plugins match your search."
-                    : filter === "updates"
-                      ? "No plugin updates available."
-                      : filter === "installed"
-                        ? "No plugins installed yet."
-                        : filter === "not-installed"
-                          ? "Every available plugin is installed."
-                          : "No plugins available."}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  Install a local package or adjust the filters to browse
-                  plugins.
-                </p>
-                {query.trim() || filter !== "all" ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setQuery("");
-                      setFilter("all");
-                    }}
-                  >
-                    Clear filters
-                  </Button>
-                ) : null}
-              </div>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                {filtered.map((plugin) => (
-                  <PluginCard
-                    key={plugin.qualified_key}
-                    plugin={plugin}
-                    selected={
-                      plugin.qualified_key === selectedPlugin?.qualified_key
-                    }
-                    readOnly={readOnly}
-                    busy={busy !== null}
-                    onSelect={() => setSelectedKey(plugin.qualified_key)}
-                    onToggle={() => void handleToggle(plugin)}
-                    onInstall={() => void handleInstall(plugin)}
-                    onUpdate={() => void handleUpdate(plugin)}
-                  />
-                ))}
-              </div>
-            )}
-            {effectiveSources.length > 0 ? (
-              <p className="mt-3 text-2xs text-muted-foreground">
-                Catalog sources: {effectiveSources.join(", ")}
-              </p>
-            ) : null}
-          </div>
-
-          <aside className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-3">
-            {selectedPlugin ? (
-              <>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 flex-col gap-1">
-                    <h2 className="truncate text-base font-semibold text-foreground">
-                      {selectedPlugin.name}
-                    </h2>
-                    <code className="font-mono text-2xs text-muted-foreground [overflow-wrap:anywhere]">
-                      {selectedPlugin.qualified_key}
-                    </code>
-                  </div>
-                  <Badge tone={selectedPlugin.official ? "info" : "neutral"}>
-                    {selectedPlugin.official ? "Official" : "Community"}
-                  </Badge>
-                </div>
-
-                {selectedPlugin.description ? (
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {selectedPlugin.description}
-                  </p>
-                ) : null}
-
-                {selectedPlugin.error_message ? (
-                  <div
-                    role="alert"
-                    className="rounded-lg border border-danger/35 bg-danger-surface px-3 py-2 text-xs text-danger"
-                  >
-                    {selectedPlugin.error_message}
-                  </div>
-                ) : null}
-
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-lg border border-border bg-surface-raised p-3 text-xs">
-                  <dt className="text-muted-foreground">Execution</dt>
-                  <dd>
-                    <Badge tone={executionTone(selectedPlugin.execution)}>
-                      {executionLabel(selectedPlugin.execution)}
-                    </Badge>
-                  </dd>
-                  <dt className="text-muted-foreground">Version</dt>
-                  <dd className="text-foreground">
-                    {selectedPlugin.version}
-                    {selectedPlugin.latest_version &&
-                    isPluginUpdateAvailable(selectedPlugin) ? (
-                      <span className="ml-1 text-warning">
-                        → {selectedPlugin.latest_version}
-                      </span>
-                    ) : null}
-                  </dd>
-                  <dt className="text-muted-foreground">Status</dt>
-                  <dd>
-                    <Badge tone={statusTone(selectedPlugin)}>
-                      {statusLabel(selectedPlugin)}
-                    </Badge>
-                  </dd>
-                  <dt className="text-muted-foreground">Content hash</dt>
-                  <dd className="min-w-0 font-mono text-2xs text-foreground [overflow-wrap:anywhere]">
-                    {selectedPlugin.content_hash ?? "Not installed"}
-                  </dd>
-                  <dt className="text-muted-foreground">Engine</dt>
-                  <dd className="font-mono text-2xs text-foreground">
-                    {selectedPlugin.manifest?.engines.braid ?? "Not declared"}
-                  </dd>
-                  <dt className="text-muted-foreground">Source</dt>
-                  <dd className="min-w-0 text-foreground [overflow-wrap:anywhere]">
-                    {selectedPlugin.source
-                      ? `${selectedPlugin.source.kind}: ${selectedPlugin.source.location}`
-                      : "Catalog"}
-                  </dd>
-                </dl>
-
-                {selectedPlugin.access_growth ? (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-lg border border-warning/35 bg-warning-surface px-3 py-2 text-xs text-warning"
-                  >
-                    <AlertTriangle
-                      aria-hidden="true"
-                      className="mt-0.5 size-3.5 shrink-0"
-                    />
-                    <span>
-                      Access growth: this plugin's next version expands its
-                      execution profile or capabilities and needs explicit
-                      confirmation.
-                    </span>
-                  </div>
-                ) : null}
-
-                {growthForSelected ? (
-                  <div
-                    role="alert"
-                    className="flex flex-col gap-2 rounded-lg border border-warning/35 bg-warning-surface p-3 text-xs text-warning"
-                  >
-                    <span className="font-semibold">
-                      Permission growth requires confirmation
-                    </span>
-                    <span>
-                      {growthForSelected.mode === "update"
-                        ? "Confirm the expanded capabilities or execution tier before hot-updating this plugin."
-                        : "Confirm the requested host capabilities before installing this plugin."}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        disabled={readOnly || busy !== null}
-                        onClick={() => {
-                          if (growthForSelected.mode === "update") {
-                            void handleUpdate(selectedPlugin, true);
-                          } else {
-                            void handleInstall(selectedPlugin, true);
-                          }
-                        }}
-                      >
-                        Confirm {growthForSelected.mode}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy !== null}
-                        onClick={() => setPendingGrowth(null)}
-                      >
-                        Cancel
-                      </Button>
-                    </div>
-                  </div>
-                ) : null}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {!selectedPlugin.installed ? (
-                    <Button
-                      size="sm"
-                      disabled={readOnly || busy !== null}
-                      onClick={() => void handleInstall(selectedPlugin)}
-                    >
-                      <Download aria-hidden="true" className="size-3.5" />
-                      Install
-                    </Button>
-                  ) : (
-                    <>
-                      {selectedPlugin.enabled &&
-                      pluginHasSettingsPage(selectedPlugin) ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={!onConfigurePlugin}
-                          onClick={() => onConfigurePlugin?.(selectedPlugin)}
-                        >
-                          Configure
-                        </Button>
-                      ) : null}
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={readOnly || busy !== null}
-                        onClick={() => void handleToggle(selectedPlugin)}
-                      >
-                        {selectedPlugin.enabled ? "Disable" : "Enable"}
-                      </Button>
-                      {isPluginUpdateAvailable(selectedPlugin) ? (
-                        <Button
-                          size="sm"
-                          disabled={readOnly || busy !== null}
-                          onClick={() => void handleUpdate(selectedPlugin)}
-                        >
-                          <RefreshCw aria-hidden="true" className="size-3.5" />
-                          Update
-                        </Button>
-                      ) : null}
-                      {selectedPlugin.previous_version ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={readOnly || busy !== null}
-                          onClick={() => void handleRollback(selectedPlugin)}
-                        >
-                          <RotateCcw aria-hidden="true" className="size-3.5" />
-                          Rollback
-                        </Button>
-                      ) : null}
-                    </>
-                  )}
-                </div>
-
-                {selectedPlugin.installed ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-raised px-3 py-2">
-                    <label
-                      htmlFor={purgeCheckboxId}
-                      className="flex items-center gap-2 text-xs text-muted-foreground"
-                    >
-                      <Checkbox
-                        id={purgeCheckboxId}
-                        checked={purgeData}
-                        disabled={readOnly || busy !== null}
-                        aria-label="Purge plugin data on uninstall"
-                        onCheckedChange={(checked) => setPurgeData(checked)}
-                      />
-                      Purge plugin data
-                    </label>
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      disabled={readOnly || busy !== null}
-                      onClick={() => void handleUninstall(selectedPlugin)}
-                    >
-                      <Trash2 aria-hidden="true" className="size-3.5" />
-                      Uninstall
-                    </Button>
-                  </div>
-                ) : null}
-
-                {selectedPlugin.changelog ? (
-                  <div className="flex flex-col gap-1">
-                    <h3 className="text-xs font-semibold text-foreground">
-                      Changelog
-                    </h3>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      {selectedPlugin.changelog}
-                    </p>
-                  </div>
-                ) : null}
-
-                <div className="flex flex-col gap-2 border-t border-border pt-3">
-                  <h3 className="text-xs font-semibold text-foreground">
-                    Capabilities
-                  </h3>
-                  {selectedPlugin.capabilities.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedPlugin.capabilities.map((capability) => (
-                        <Badge key={capability} tone="neutral">
-                          {capability}
-                        </Badge>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      No host capabilities requested.
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex flex-col gap-2 border-t border-border pt-3">
-                  <h3 className="text-xs font-semibold text-foreground">
-                    Mounted extension points
-                  </h3>
-                  {selectedPlugin.contributes.panels.length > 0 ? (
-                    <div className="flex flex-col gap-1.5">
-                      {selectedPlugin.contributes.panels.map((panel) => (
-                        <div
-                          key={panel.id}
-                          className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-raised px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-col">
-                            <span className="truncate font-medium text-foreground">
-                              {panel.title}
-                            </span>
-                            <span className="truncate font-mono text-2xs text-muted-foreground">
-                              {panel.id} · {panel.ui}
-                            </span>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={readOnly || !onOpenPanel}
-                            onClick={() => onOpenPanel?.(selectedPlugin, panel)}
-                          >
-                            Open panel
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                  {selectedPlugin.contributes.composer_mentions.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedPlugin.contributes.composer_mentions.map(
-                        (mention) => (
-                          <code
-                            key={mention}
-                            className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-2xs text-foreground"
-                          >
-                            {mention}
-                          </code>
-                        ),
-                      )}
-                    </div>
-                  ) : null}
-                  {selectedPlugin.contributes.commands.length > 0 ? (
-                    <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-                      {selectedPlugin.contributes.commands.map((command) => (
-                        <li key={command.id}>
-                          <span className="text-foreground">
-                            {command.title}
-                          </span>{" "}
-                          · <code>{command.id}</code>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {selectedPlugin.contributes.mcp_servers.length > 0 ? (
-                    <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-                      {selectedPlugin.contributes.mcp_servers.map((server) => (
-                        <li key={server.name}>
-                          <span className="text-foreground">{server.name}</span>{" "}
-                          · {server.transport}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {selectedPlugin.contributes.roles.length > 0 ? (
-                    <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-                      {selectedPlugin.contributes.roles.map((role) => (
-                        <li key={role.role_id}>
-                          <span className="text-foreground">
-                            {role.display_name}
-                          </span>{" "}
-                          · <code>{role.role_id}</code>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {selectedPlugin.contributes.panels.length === 0 &&
-                  selectedPlugin.contributes.composer_mentions.length === 0 &&
-                  selectedPlugin.contributes.commands.length === 0 &&
-                  selectedPlugin.contributes.mcp_servers.length === 0 &&
-                  selectedPlugin.contributes.roles.length === 0 &&
-                  selectedPlugin.contributes.settings.length === 0 &&
-                  (selectedPlugin.contributes.settings_sections?.length ??
-                    0) === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      No extension points declared.
-                    </p>
-                  ) : null}
-                </div>
-
-                {selectedPlugin.installed &&
-                selectedPlugin.contributes.settings.length > 0 ? (
-                  <div className="flex flex-col gap-2 border-t border-border pt-3">
-                    <h3 className="text-xs font-semibold text-foreground">
-                      Declarative settings
-                    </h3>
-                    <PluginSettingsForm
-                      client={client}
-                      pluginKey={selectedPlugin.qualified_key}
-                      settings={selectedPlugin.contributes.settings}
-                      readOnly={readOnly}
-                    />
-                  </div>
-                ) : null}
-
-                <details className="rounded-lg border border-border bg-surface-raised p-2 text-xs">
-                  <summary className="cursor-pointer font-medium text-foreground">
-                    Manifest JSON
-                  </summary>
-                  <pre className="mt-2 max-h-64 overflow-auto rounded-md bg-surface-muted p-2 font-mono text-2xs text-foreground">
-                    <code>
-                      {JSON.stringify(
-                        selectedPlugin.manifest ?? {
-                          schema: "braid-plugin",
-                          id: selectedPlugin.id,
-                          publisher: selectedPlugin.publisher,
-                          name: selectedPlugin.name,
-                          version: selectedPlugin.version,
-                          execution: selectedPlugin.execution,
-                          capabilities: selectedPlugin.capabilities,
-                          contributes: selectedPlugin.contributes,
-                        },
-                        null,
-                        2,
-                      )}
-                    </code>
-                  </pre>
-                </details>
-              </>
-            ) : (
-              <p className="p-4 text-center text-xs text-muted-foreground">
-                Select a plugin to inspect its capabilities and settings.
-              </p>
-            )}
-          </aside>
-        </div>
+      {detailPlugin ? null : (
+        <ListHeader
+          view={view}
+          query={query}
+          onViewChange={switchView}
+          onQueryChange={setQuery}
+          onBack={onBack}
+        />
       )}
 
-      <Dialog
-        open={validateOpen}
-        onOpenChange={setValidateOpen}
-        title="Install / Validate Local Path"
-        description="Validate a local plugin directory against the Braid plugin standard before hot-installing it."
-        className="w-[min(600px,calc(100vw-2rem))]"
-      >
-        <div className="flex flex-col gap-3">
-          <label
-            htmlFor={pathInputId}
-            className="flex flex-col gap-1 text-xs text-muted-foreground"
-          >
-            <span>Local plugin directory path</span>
-            <Input
-              id={pathInputId}
-              placeholder="/path/to/my-plugin"
-              value={validatePath}
-              disabled={installingValidated}
-              onChange={(event) => {
-                setValidatePath(event.currentTarget.value);
-                setValidation(null);
-                setValidationError(null);
-              }}
-            />
-          </label>
-
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={installingValidated}
-              onClick={() => setValidateOpen(false)}
-            >
-              Close
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={
-                readOnly ||
-                validating ||
-                installingValidated ||
-                validatePath.trim().length === 0
-              }
-              onClick={() => void handleValidate()}
-            >
-              {validating ? "Validating…" : "Validate"}
-            </Button>
-          </div>
-
-          {validationError ? (
+      {readOnly || feedback ? (
+        <div className="flex flex-col gap-2 px-4 pt-3">
+          {readOnly ? (
             <div
-              role="alert"
-              className="rounded-lg border border-danger/35 bg-danger-surface px-3 py-2 text-xs text-danger"
+              role="status"
+              className="flex items-center gap-2 rounded-lg border border-warning/35 bg-warning-surface px-3 py-2 text-xs text-warning"
             >
-              {validationError}
+              <ShieldAlert aria-hidden="true" className="size-4 shrink-0" />
+              <span>
+                {t("Read-only: plugin changes are disabled on this host.")}
+              </span>
             </div>
           ) : null}
+          {feedback ? <FeedbackBanner feedback={feedback} /> : null}
+        </div>
+      ) : null}
 
-          {validation ? (
-            <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-raised p-3">
+      <div
+        ref={scrollRef}
+        data-plugin-page-scroll
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      >
+        {detailPlugin ? (
+          <DetailView
+            key={detailPlugin.qualified_key}
+            plugin={detailPlugin}
+            initialAnchor={detail?.anchor ?? null}
+            anchorNonce={detail?.nonce ?? 0}
+            scrollRootRef={scrollRef}
+            busy={busy}
+            readOnly={readOnly}
+            onBack={() => setDetail(null)}
+            onConfigurePlugin={onConfigurePlugin}
+            onOpenPanel={onOpenPanel}
+            onReviewGrowth={reviewGrowth}
+            onInstall={requestInstall}
+            onUpdate={requestUpdate}
+            onToggle={(plugin) => void handleToggle(plugin)}
+            onRollback={(plugin) => void handleRollback(plugin)}
+            onUninstall={openUninstall}
+          />
+        ) : isLoading ? (
+          <div
+            role="status"
+            aria-label={t("Loading plugins")}
+            className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3"
+          >
+            {[0, 1, 2, 3, 4, 5].map((index) => (
               <div
-                className={cn(
-                  "flex items-center gap-2 text-xs font-semibold",
-                  validation.valid ? "text-success" : "text-danger",
-                )}
+                key={index}
+                className="flex flex-col gap-2 rounded-card border border-border bg-surface-raised p-3"
               >
-                {validation.valid ? (
-                  <CheckCircle2 aria-hidden="true" className="size-4" />
-                ) : (
-                  <XCircle aria-hidden="true" className="size-4" />
-                )}
-                <span>
-                  {validation.valid
-                    ? "Validation passed"
-                    : "Validation failed — install blocked"}
+                <Skeleton className="h-4 w-1/2 rounded-md" />
+                <Skeleton className="h-3 w-3/4 rounded-md" />
+                <Skeleton className="h-10 w-full rounded-md" />
+              </div>
+            ))}
+          </div>
+        ) : loadError ? (
+          <div role="alert" className="p-4">
+            <div className="flex flex-col items-start gap-3 rounded-card border border-danger/35 bg-danger-surface p-4 text-xs text-danger">
+              <div className="flex items-start gap-2">
+                <AlertTriangle
+                  aria-hidden="true"
+                  className="mt-0.5 size-4 shrink-0"
+                />
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {loadError}
                 </span>
               </div>
-              {validation.qualified_key ||
-              validation.version ||
-              validation.content_hash ||
-              validation.execution ? (
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-2xs">
-                  {validation.qualified_key ? (
-                    <>
-                      <dt className="text-muted-foreground">Qualified key</dt>
-                      <dd className="font-mono text-foreground">
-                        {validation.qualified_key}
-                      </dd>
-                    </>
-                  ) : null}
-                  {validation.version ? (
-                    <>
-                      <dt className="text-muted-foreground">Version</dt>
-                      <dd className="text-foreground">{validation.version}</dd>
-                    </>
-                  ) : null}
-                  {validation.execution ? (
-                    <>
-                      <dt className="text-muted-foreground">Execution</dt>
-                      <dd className="text-foreground">
-                        {executionLabel(validation.execution)}
-                      </dd>
-                    </>
-                  ) : null}
-                  {validation.content_hash ? (
-                    <>
-                      <dt className="text-muted-foreground">Content hash</dt>
-                      <dd className="font-mono text-foreground [overflow-wrap:anywhere]">
-                        {validation.content_hash}
-                      </dd>
-                    </>
-                  ) : null}
-                </dl>
-              ) : null}
-              <ul className="flex flex-col gap-1.5">
-                {validation.checks.map((check, index) => (
-                  <li
-                    key={`${check.code}-${index}`}
-                    className={cn(
-                      "flex items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs",
-                      check.passed
-                        ? "border-success/30 bg-success-surface/40 text-foreground"
-                        : "border-danger/35 bg-danger-surface text-danger",
-                    )}
-                  >
-                    {check.passed ? (
-                      <CheckCircle2
-                        aria-label="Passed"
-                        className="mt-0.5 size-3.5 shrink-0 text-success"
-                      />
-                    ) : (
-                      <XCircle
-                        aria-label="Failed"
-                        className="mt-0.5 size-3.5 shrink-0 text-danger"
-                      />
-                    )}
-                    <div className="min-w-0">
-                      <code className="font-mono text-2xs">{check.code}</code>
-                      <p className="text-xs [overflow-wrap:anywhere]">
-                        {check.message}
-                      </p>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <Button size="sm" variant="secondary" onClick={refresh}>
+                {t("Retry")}
+              </Button>
             </div>
-          ) : null}
-
-          <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
-            <Button
-              size="sm"
-              disabled={
-                readOnly ||
-                installingValidated ||
-                !validation?.valid ||
-                validatePath.trim().length === 0
-              }
-              onClick={() => void handleInstallValidated()}
-            >
-              {installingValidated ? "Installing…" : "Install"}
-            </Button>
           </div>
-        </div>
-      </Dialog>
+        ) : view === "market" ? (
+          <MarketView
+            items={items}
+            query={query}
+            category={marketCategory}
+            source={marketSource}
+            busy={busy}
+            readOnly={readOnly}
+            onCategoryChange={setMarketCategory}
+            onSourceChange={setMarketSource}
+            onClearFilters={clearMarketFilters}
+            onOpenPlugin={(key) => openDetail(key)}
+            onInstall={requestInstall}
+            onUpdate={requestUpdate}
+            onToggle={(plugin) => void handleToggle(plugin)}
+            onRollback={(plugin) => void handleRollback(plugin)}
+            onUninstall={openUninstall}
+          />
+        ) : (
+          <InstalledView
+            items={items}
+            query={query}
+            mode={installedMode}
+            filter={installedFilter}
+            busy={busy}
+            readOnly={readOnly}
+            onModeChange={setInstalledMode}
+            onFilterChange={setInstalledFilter}
+            onClearFilters={clearInstalledFilters}
+            onClearQuery={() => setQuery("")}
+            onOpenPlugin={(key) => openDetail(key)}
+            onOpenPluginSection={openDetailSection}
+            onOpenLocalInstall={() => setLocalInstallOpen(true)}
+            onConfigurePlugin={onConfigurePlugin}
+            onInstall={requestInstall}
+            onUpdate={requestUpdate}
+            onToggle={(plugin) => void handleToggle(plugin)}
+            onRollback={(plugin) => void handleRollback(plugin)}
+            onUninstall={openUninstall}
+          />
+        )}
+      </div>
+
+      <LocalInstallDialog
+        open={localInstallOpen}
+        onOpenChange={setLocalInstallOpen}
+        client={client}
+        readOnly={readOnly}
+        onInstall={(path, validation) =>
+          executeLocalInstall(path, validation, false)
+        }
+      />
+      <GrowthDialog
+        open={growth !== null}
+        plugin={growthSubject}
+        mode={growth?.mode ?? null}
+        busy={busy !== null}
+        readOnly={readOnly}
+        onOpenChange={(next) => {
+          if (!next) {
+            setGrowth(null);
+          }
+        }}
+        onConfirm={confirmGrowth}
+      />
+      <UninstallDialog
+        target={uninstallTarget}
+        busy={busy === `uninstall:${uninstallTargetKey ?? ""}`}
+        readOnly={readOnly}
+        purgeData={uninstallPurgeData}
+        onPurgeDataChange={setUninstallPurgeData}
+        onOpenChange={(next) => {
+          if (!next) {
+            setUninstallTargetKey(null);
+            setUninstallPurgeData(false);
+          }
+        }}
+        onConfirm={() => void confirmUninstall()}
+      />
     </section>
   );
 }

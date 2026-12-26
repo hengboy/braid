@@ -8,6 +8,11 @@ A declarative Braid plugin that contributes reusable prompt presets, palette com
 - Composer mentions: `@prompt:explain`, `@prompt:review`, `@prompt:verify`.
 - Settings: `default_tone` and `include_verification`.
 
+## Skills
+
+- `/prompt-review` — Review a draft prompt for clarity, ambiguity and missing constraints.
+- `/prompt-verify` — Attach a reproducible verification step to a prompt preset.
+
 ## Runtime
 
 The package declares the `declarative` execution profile. It has no `main` entrypoint and no panels.

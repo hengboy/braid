@@ -41,6 +41,7 @@ function contributions(
     commands: [],
     mcp_servers: [],
     roles: [],
+    skills: [],
     ...overrides,
   };
 }
@@ -130,6 +131,8 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
       ],
     }),
     source: { kind: "catalog", location: "braid.collaboration" },
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }
@@ -493,6 +496,9 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
+    await user.click(
+      within(marketplace).getByRole("tab", { name: "Installed" }),
+    );
 
     const toggle = await within(marketplace).findByRole("switch", {
       name: "Toggle Collaboration",
@@ -623,6 +629,9 @@ describe("plugin hot-plug workbench wiring", () => {
     const marketplaceFinal = await screen.findByRole("region", {
       name: "Plugin marketplace",
     });
+    await user.click(
+      within(marketplaceFinal).getByRole("tab", { name: "Installed" }),
+    );
     const toggleAgain = await within(marketplaceFinal).findByRole("switch", {
       name: "Toggle Collaboration",
     });
@@ -1081,6 +1090,9 @@ describe("plugin hot-plug workbench wiring", () => {
     const marketplaceAgain = await screen.findByRole("region", {
       name: "Plugin marketplace",
     });
+    await user.click(
+      within(marketplaceAgain).getByRole("tab", { name: "Installed" }),
+    );
     const toggle = await within(marketplaceAgain).findByRole("switch", {
       name: "Toggle Workspace Notes",
     });

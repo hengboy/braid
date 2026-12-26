@@ -12,9 +12,9 @@ Every plugin declares one `execution` profile representing the highest privilege
 
 | Profile | Allows | Forbids / guarantees | Runtime Location |
 | --- | --- | --- | --- |
-| `data` | Static data packs (themes, icon sets, locales, prompt presets) and non-executable manifest contributions allowed by the validator. | `main`, `panels`, and privileged capabilities. No plugin code runs. | Read by the Rust host and projected to the workbench |
-| `declarative` | Declarative settings and `settingsSections`, declarative commands, `composerMentions`, role presets, and host-managed `mcpServers`. | `main`, `panels` (panels require `sandboxed-ui` or `sidecar`), and privileged capabilities. No custom process and no sidecar host bridge. | Evaluated directly by the Rust host |
-| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`panels[].ui = "components"` and static `ui/*.json` entry files), declarative settings and `settingsSections` (`form`, `panel`, `hybrid`), declarative commands, `composerMentions`, roles, and `mcpServers`. | `main`, privileged capabilities, plugin HTML/JS injection, and direct filesystem or network access. No sidecar process or host bridge exists. | Rendered by the React host component renderer under strict CSP `script-src 'self'` |
+| `data` | Static data packs (themes, icon sets, locales, prompt presets), `contributes.skills`, and other non-executable manifest contributions allowed by the validator. | `main`, `panels`, and privileged capabilities. No plugin code runs. | Read by the Rust host and projected to the workbench |
+| `declarative` | Declarative settings and `settingsSections`, declarative commands, `composerMentions`, `contributes.skills`, role presets, and host-managed `mcpServers`. | `main`, `panels` (panels require `sandboxed-ui` or `sidecar`), and privileged capabilities. No custom process and no sidecar host bridge. | Evaluated directly by the Rust host |
+| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`panels[].ui = "components"` and static `ui/*.json` entry files), declarative settings and `settingsSections` (`form`, `panel`, `hybrid`), declarative commands, `composerMentions`, `contributes.skills`, roles, and `mcpServers`. | `main`, privileged capabilities, plugin HTML/JS injection, and direct filesystem or network access. No sidecar process or host bridge exists. | Rendered by the React host component renderer under strict CSP `script-src 'self'` |
 | `sidecar` | Everything above plus an independent child process that serves dynamic panels, commands, and settings panels, and can call the capability-gated `host.*` bridge. Requires `main`. | Nothing is implicitly granted: every host bridge method is authorized per call against the acknowledged capability subset. | Independent process managed by the Rust host with an allowlisted environment and process-group cleanup |
 
 Enforcement details:
@@ -23,6 +23,7 @@ Enforcement details:
 - **Panels**: `contributes.panels` require `sandboxed-ui` or `sidecar`. `panels[].ui` accepts only `"components"`; `"html"` is explicitly rejected by strict validation, so plugins never inject HTML or JS and the workbench CSP stays `script-src 'self'`.
 - **Privileged capabilities**: `agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, and `approval:request` require `execution = "sidecar"`. The validator enforces exactly this privileged set.
 - **Non-privileged capabilities**: `thread:read`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, and `providers:read` may be declared by other profiles where the validator permits. They are recorded for consent and `access_growth`, but the runtime capability gate only protects the sidecar `host.*` bridge: a non-sidecar plugin has no process and therefore no `host.*` surface to call.
+- **Skills**: `contributes.skills` are declarative assets allowed in every execution profile (`data`, `declarative`, `sandboxed-ui`, and `sidecar`). They have no execution guard restriction, add no capability and start no process; they are validated only by the contribution rules in 2.2/2.5.
 
 ---
 
@@ -33,7 +34,7 @@ A plugin package is a directory or archive whose root contains `braid-plugin.jso
 ```text
 my-plugin/
 ├── braid-plugin.json      # Required strict manifest at package root
-├── README.md              # Optional marketplace detail documentation
+├── README.md              # Optional marketplace detail documentation (regular UTF-8 file, <= 64 KiB)
 ├── assets/icon.png        # Optional icon asset (relative path, bounded size)
 ├── ui/panel.json          # Panel entry file (required for every declared panel)
 ├── ui/settings.json       # Optional second panel entry (for example a settings panel)
@@ -53,6 +54,7 @@ Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugi
 | `main` | `string` | Conditionally | Required for `sidecar`; forbidden for every other profile. |
 | `capabilities` | `string[]` | No | Closed capability enum; privileged entries require `sidecar`. |
 | `contributes` | `object` | No | Strict contributions object (defaults to empty). |
+| `contributes.skills` | `object[]` | No | Strict `{ name, description }` skill declarations; allowed in every execution profile (2.5). |
 
 ### 2.2 Mandatory Validation Rules
 
@@ -70,7 +72,7 @@ Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugi
 7. **Settings Validation**: setting keys are non-empty and unique per plugin; titles are non-empty; `type` is one of `string`, `number`, `integer`, `boolean`; a `default` must match the declared type; `enum` is allowed only for `string` settings, entries are non-empty, and a present default must be an enum member; form enhancement fields follow 3.2 (`control` in the closed control enum, placeholder ≤ 120 characters, finite `min`/`max`/`step` with `min <= max` and `step > 0`, `dependsOn.key` references another declared setting without cycles, `group` and `secret` are free-form/masked hints).
 8. **Settings Sections Validation**: validated by the field table and rules in 3.1.
 9. **Command Contributions Validation**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the 24-token controlled whitelist, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]` without duplicates, and an optional declarative `action` whose `sectionId`/`panelId` reference a declared settings section or `components` panel of the same plugin. Unknown icons, unknown surfaces, unknown action kinds, and foreign references are rejected (see 2.3).
-10. **Other Contributions**: panel `id` is unique and plugin-local; MCP server `name` and `transport` are non-empty; role `roleId`/`displayName` are non-empty and `maxChildDepth <= 8`; `composerMentions` entries are non-empty.
+10. **Other Contributions**: panel `id` is unique and plugin-local; MCP server `name` and `transport` are non-empty; role `roleId`/`displayName` are non-empty and `maxChildDepth <= 8`; `composerMentions` entries are non-empty. `contributes.skills` allows at most 32 entries; every `name` must match `^/[a-z0-9][a-z0-9-]{1,47}$` and be unique per plugin; every `description` must be non-empty and at most 240 characters; skill objects are strict-parsed with `deny_unknown_fields`. Manifest validation reports these failures in the `contributions` check, and skills are accepted by every execution profile.
 11. **Consent Fingerprint & Access Growth**: `consent_fingerprint` hashes the sorted declared capabilities, `execution` profile, `main` presence, and `contentHash` (5.1). An upgrade or reinstall that adds any capability—including `providers:read` or any other capability that gates new `host.*` bridge access in 6.2—or escalates `execution` is flagged as `access_growth` and rejected with HTTP `409` (`access_growth`) until the operator explicitly approves (`approve_access_growth: true`). Adding `settingsSections`, form fields/enhancements, or other non-capability manifest changes does not trigger `access_growth` (5.2).
 
 ### 2.3 Full Manifest Example: `braid.collaboration`
@@ -204,6 +206,20 @@ The bundled `braid.collaboration` package is a complete `sidecar` example using 
         "maxChildDepth": 0,
         "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
       }
+    ],
+    "skills": [
+      {
+        "name": "/orchestrate-task",
+        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+      },
+      {
+        "name": "/review-gate",
+        "description": "Require an independent Reviewer pass over the current changes before completion."
+      },
+      {
+        "name": "/summarize-runs",
+        "description": "Merge child-agent results into one lead-session summary."
+      }
     ]
   }
 }
@@ -225,6 +241,34 @@ The bundled `braid.collaboration` package is a complete `sidecar` example using 
 Manifest keys are `camelCase`; the `snake_case` spellings (`section_id`, `panel_id`, …) remain accepted as parse aliases. Validation rejects unknown icon tokens, unknown surface spellings, and `action` references to undeclared or foreign-plugin sections or panels.
 
 Commands with a declarative `action` resolve entirely in the host: invoking the command returns a `PluginUiNavigation` directly without a sidecar round-trip, and the navigation is re-sanitized against the plugin manifest. A command without an `action` on a `sidecar` plugin forwards to its `command.invoke` handler; a command without an `action` on any other execution profile fails invocation with `invalid_state`.
+
+### 2.5 Skills Manifest (`contributes.skills`)
+
+`contributes.skills` declares reusable invocation skills as declarative assets. Skills are accepted in every execution profile (`data`, `declarative`, `sandboxed-ui`, `sidecar`), add no capability, and never require or start a process. The manifest key is `skills`; the protocol wire equivalent is `skills` (`PluginContributions.skills` of `PluginSkillContribution { name, description }`).
+
+```json
+{
+  "contributes": {
+    "skills": [
+      {
+        "name": "/orchestrate-task",
+        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+      },
+      {
+        "name": "/review-gate",
+        "description": "Require an independent Reviewer pass over the current changes before completion."
+      }
+    ]
+  }
+}
+```
+
+| Field | Type | Required | Constraints and semantics |
+| --- | --- | --- | --- |
+| `name` | `string` | Yes | Invocation name matching `^/[a-z0-9][a-z0-9-]{1,47}$` (leading `/` plus a 2–48 character slug) and unique per plugin. |
+| `description` | `string` | Yes | Non-empty, at most `240` characters, shown beside the skill in the marketplace detail page. |
+
+Strict parsing rejects unknown fields in skill objects; validation allows at most **32** skills per plugin and reports problems in the `contributions` check. Historical manifests without `skills` default to an empty list. The bundled `braid.collaboration` package declares `/orchestrate-task`, `/review-gate`, and `/summarize-runs`, `braid.quick-prompts` declares `/prompt-review` and `/prompt-verify`, and `braid.workspace-notes` declares `/notes-capture`.
 
 ---
 
@@ -312,6 +356,9 @@ Declaring settings sections or form enhancements adds no capability and does not
 - Entries follow live plugin state: enabling, installing, disabling, or uninstalling a plugin immediately adds or removes its Settings entry; if the currently selected category disappears (or a plugin is disabled while its page is open), Settings falls back to the `appearance` category.
 - Sections render according to `mode`: `form` renders the declarative form, `panel` renders the panel's native component tree through `panel.render`, and `hybrid` renders the filtered form above the panel.
 - The Marketplace page shows `Configure` for an enabled plugin with a settings page, opening Settings at that plugin's primary section (`getPluginPrimarySettingsCategory`), which for `braid.collaboration` is `plugin:braid.collaboration:collaboration`.
+- `PluginSummary` carries additive marketplace detail fields: `readme?`, `release_notes`, `latest_execution?`, and `latest_capabilities`. `readme` projects a package-root `README.md` only when it is a regular non-symlink UTF-8 file of at most **64 KiB (65536 bytes)**, with CRLF normalized to LF and the result trimmed; missing, oversized, non-regular, symlinked, empty or invalid files project no README. Installed summaries read from the active immutable version directory; available `local-path` catalog summaries enrich `contributes` and `readme` from the resolved catalog package only when it is a real (non-symlink) directory whose strict manifest qualified key equals the catalog entry id and whose `version` equals the latest release version (available summaries never populate `manifest`).
+- `release_notes` lists release history newest-first by descending SemVer, including only releases with non-empty changelogs. Installed entries with a catalog match merge catalog notes with the installed changelog (replacing the note for the installed version when present, falling back to a single installed note when the catalog has no notes); available catalog entries list their release notes. `latest_execution` and `latest_capabilities` project the candidate update's latest catalog release for installed entries with an available update and the latest release for available entries; otherwise they are `null` / empty. The legacy `changelog` projection is unchanged.
+- The detail page renders the README Markdown, groups contributed commands, skills (`contributes.skills`), MCP servers and extensions, shows declared permissions, and renders version/changelog history from `release_notes` plus candidate execution/capabilities from `latest_execution` / `latest_capabilities`.
 - Validation of the manifest and settings fields runs through `braid plugin validate <path>` and the plugin crate tests (`cargo test -p braid-plugins`); the fast gate (`pnpm verify:fast`) enforces formatting, lint, typecheck, docs/registry checks and test-inventory baselines, not plugin package validation.
 
 ### 3.4 Native UI Component Tree (`PluginUiTreeNode`)
@@ -394,7 +441,7 @@ Responses outside these limits are rejected with a validation error before the t
 
 ## 4. Marketplace Catalog Standard (`braid-catalog.json`)
 
-Marketplaces are distributed as lightweight catalog files (local directory, bundled official catalog, or remote Git/JSON feed) with zero mandatory central server. Catalogs are also parsed strictly: `schema` must be `braid-catalog`, `name` and `owner` must be non-empty, every entry needs a non-empty `id`, `source.kind` is one of `catalog`, `local-path`, or `archive` with a `path`/`location`, every entry declares at least one release, and release `execution` and `capabilities` use the closed spellings.
+Marketplaces are distributed as lightweight catalog files (local directory, bundled official catalog, or remote Git/JSON feed) with zero mandatory central server. Catalogs are also parsed strictly: `schema` must be `braid-catalog`, `name` and `owner` must be non-empty, every entry needs a non-empty `id`, `source.kind` is one of `catalog`, `local-path`, or `archive` with a `path`/`location`, every entry declares at least one release (multiple releases form the release history), and release `execution` and `capabilities` use the closed spellings.
 
 ```json
 {
@@ -433,6 +480,26 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
             "mcp:register",
             "notifications:show"
           ]
+        },
+        {
+          "version": "1.0.0",
+          "execution": "sidecar",
+          "minimumBraid": "0.1.0",
+          "changelog": "Add orchestrator roles, automatic lead feedback and runtime policy settings.",
+          "capabilities": [
+            "thread:read",
+            "thread:wakeup",
+            "agent:spawn",
+            "role:orchestrate",
+            "worktree:manage",
+            "approval:request",
+            "workspace:read",
+            "providers:read",
+            "storage:own",
+            "settings:own",
+            "mcp:register",
+            "notifications:show"
+          ]
         }
       ]
     }
@@ -444,14 +511,14 @@ Release fields:
 
 | Field | Meaning |
 | --- | --- |
-| `version` | SemVer release version. |
-| `contentHash` | Deterministic package tree hash (5.1); must match the installed/verified tree. |
-| `execution` | Closed execution profile spelling; used with `capabilities` for marketplace `access_growth` preview. |
+| `version` | SemVer release version; multiple releases form the catalog history and newest-first `release_notes`. |
+| `contentHash` | Deterministic package tree hash (5.1); required and matched for the release that matches the package manifest (the bundled 1.1.0 releases), optional on historical releases that are not installed. |
+| `execution` | Closed execution profile spelling; used with `capabilities` for marketplace `access_growth` preview and the candidate `latest_execution`. |
 | `minimumBraid` | Minimum host version required, aligned with the running host version reported by `CARGO_PKG_VERSION` (`0.1.0` for this standard). |
-| `changelog` | Optional human-readable release notes. |
-| `capabilities` | Closed capability token list matching the release manifest (including privileged and newly gated capabilities such as `providers:read`). |
+| `changelog` | Optional human-readable release notes; non-empty entries are projected newest-first into `PluginSummary.release_notes`. |
+| `capabilities` | Closed capability token list matching the release manifest (including privileged and newly gated capabilities such as `providers:read`); the latest release is projected as `latest_capabilities`. |
 
-The bundled official catalog also lists `braid.quick-prompts` (`declarative`, `minimumBraid: "0.1.0"`, capabilities `["settings:own"]`) and `braid.workspace-notes` (`sandboxed-ui`, `minimumBraid: "0.1.0"`, capabilities `["settings:own", "storage:own"]`). Catalog files are parsed strictly; `minimumBraid` is release metadata aligned with the running host's `CARGO_PKG_VERSION`, while the manifest `engines.braid` range is the enforced compatibility check during validation and activation.
+The bundled official catalog carries release history (1.1.0 plus historical 1.0.0 and 0.9.0 changelog releases, with `contentHash` only on the 1.1.0 release) for `braid.collaboration` (`sidecar`, capabilities as above), plus `braid.quick-prompts` (`declarative`, `minimumBraid: "0.1.0"`, capabilities `["settings:own"]`) and `braid.workspace-notes` (`sandboxed-ui`, `minimumBraid: "0.1.0"`, capabilities `["settings:own", "storage:own"]`). Each official plugin therefore surfaces 2–3 release notes, and the 1.1.0 `contentHash` remains the authoritative deterministic tree hash. Catalog files are parsed strictly; `minimumBraid` is release metadata aligned with the running host's `CARGO_PKG_VERSION`, while the manifest `engines.braid` range is the enforced compatibility check during validation and activation.
 
 ---
 
@@ -598,7 +665,7 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 
 ### 6.4 CLI Authoring & Management (`braid plugin ...`)
 
-- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`.
+- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`; the `contributions` check covers commands, MCP servers, roles, composer mentions and `contributes.skills`.
 - `braid plugin list` — Show installed plugins and statuses
 - `braid plugin install <path-or-id>` (`--approve-access-growth`) / `enable` / `disable` / `update` (`--approve-access-growth`) / `rollback` / `remove` (`--purge-data`)
 
@@ -647,6 +714,7 @@ There is no generic `timeline.items` plugin-contribution slot in the protocol. T
    - `collab-overview` (`entry: "ui/panel.json"`) is the overview panel and reads real host roles and settings through the capability-gated bridge (`host.collab.roles.list`, `host.settings.get`) from the authoritative host bridge instead of static plugin data.
    - `contributes.commands` declares `collaboration.open_roles` with `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "collaboration", "scope": "thread" }`. The palette, thread actions, and session context entries show this declarative command, and invoking it opens `plugin:braid.collaboration:collaboration` at thread scope without a sidecar round-trip. Marketplace `Configure` opens the same section. The host carries no Collaboration-specific settings/entry special case; disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
    - Declared capabilities include `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `providers:read`, `storage:own`, `settings:own`, `mcp:register`, and `notifications:show`. In `activate`, the sidecar acknowledges only the bridge capabilities it consumes (`role:orchestrate`, `settings:own`, `providers:read`); the host treats that acknowledgement as the runtime grant for `host.*` calls.
+   - `contributes.skills` declares `/orchestrate-task`, `/review-gate`, and `/summarize-runs`, and the package `README.md` documents the same skills so the marketplace detail page projects both `contributes.skills` and `readme`.
 
 ---
 
@@ -681,6 +749,9 @@ Minimal shape:
     ],
     "settingsSections": [
       { "id": "general", "title": "Example", "icon": "sparkles", "mode": "form" }
+    ],
+    "skills": [
+      { "name": "/prompt-review", "description": "Review a draft prompt for clarity and missing constraints." }
     ]
   }
 }
@@ -741,12 +812,14 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 ### 9.5 Publishing Self-Check Checklist
 
 - [ ] `braid plugin validate <path>` exits 0 with `valid: true` and no failing checks (`manifest_strict`, `identity`, `version_semver`, `engine_host`, `execution_guards`, `main_entry`, `panel_entries`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`).
+- [ ] `contributes.skills` has at most 32 unique entries; each `name` matches `^/[a-z0-9][a-z0-9-]{1,47}$`; each `description` is non-empty and ≤ 240 characters; skill objects contain no unknown fields.
+- [ ] Optional package `README.md` at the package root is a regular non-symlink UTF-8 file of at most 64 KiB (65536 bytes) so the detail page can project `readme` (CRLF normalized to LF, trimmed).
 - [ ] `engines.braid` is `>=0.1.0` (satisfied by the running host `CARGO_PKG_VERSION`); `version` is valid SemVer.
 - [ ] Manifest keys use `camelCase` (`settingsSections`, `panelId`, `sectionId`, `dependsOn`, …) and unknown keys are not present; `schema` is `"braid-plugin"`; identity matches `^[a-z0-9][a-z0-9-]{1,47}$`.
 - [ ] Package contains at most 2,000 files and 50 MiB uncompressed, has no symlinks or traversal, `main` exists only for `sidecar` as an executable or `.mjs`/`.js`/`.sh` inside the package, and every panel `ui` is `"components"` with an existing relative `entry`.
 - [ ] Capabilities are minimal and use only the 12-token closed enum; privileged capabilities are declared only on `sidecar`; the sidecar's `capabilities_ack` is a subset of manifest capabilities.
 - [ ] Settings sections use valid fields (unique `id`, title ≤ 48, description ≤ 200, `order` 0–1000, `parentId` at most 2 levels, valid mode/`panelId`/`settingKeys`, `scopes` subset, ≤ 16 keywords of 1–32 chars) and icons/commands use only the 24 controlled icon tokens.
-- [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256), `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest.
+- [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256) on the release matching the package, `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest; historical releases may omit `contentHash` and carry their own `changelog` so release notes show newest-first.
 - [ ] Consent expectations are clear: sorted capabilities + execution + `main` presence + contentHash form `consent_fingerprint`; adding any capability (including `providers:read`) or raising execution triggers `access_growth` (HTTP 409 unless `approve_access_growth: true`), while adding settings sections/form fields does not.
 - [ ] Every returned UI tree respects `sanitize_ui_tree`: depth ≤ 32 (renderer fallback 64), ≤ 500 nodes, ≤ 64 KiB per rendered string field (node `text`/`value`/`label`/`description`/`error`/`placeholder`/`custom_placeholder`/`icon`/`tone`, option `label`/`description`, table column `key`/`label`, table row cells, suggestions entries, dialog `title`/`description`, toast `message`/`tone`, confirm `title`/`message`/`confirm_label`/`cancel_label`), ≤ 32 table columns, ≤ 200 table rows, ≤ 100 suggestions, ≤ 200 selector options, action ids matching `^[a-z0-9][a-z0-9._:-]{1,63}$`, and navigation targets only same-plugin declared sections/panels.
 - [ ] No plugin HTML/JS is injected anywhere (strict CSP `script-src 'self'`); dialogs use native `PluginUiDialog` nodes; static panels use only the component DSL.

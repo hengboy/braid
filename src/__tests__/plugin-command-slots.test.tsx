@@ -44,6 +44,7 @@ function contributions(
     commands: [],
     mcp_servers: [],
     roles: [],
+    skills: [],
     ...overrides,
   };
 }
@@ -85,6 +86,8 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
     capabilities: [],
     contributes: contributions(),
     source: { kind: "catalog", location: "acme.quick" },
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }

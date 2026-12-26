@@ -45,6 +45,12 @@
         "type": "boolean",
         "default": true
       }
+    ],
+    "skills": [
+      {
+        "name": "/notes-capture",
+        "description": "Capture the current findings as a structured workspace note."
+      }
     ]
   }
 }

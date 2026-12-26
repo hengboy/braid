@@ -44,6 +44,20 @@ import {
   PluginSettingsForm,
   pluginHasSettingsPage,
 } from "../features/plugins";
+import {
+  formatPluginDate,
+  installedStateCounts,
+  marketCategoryCounts,
+  pickRecommendedPlugin,
+  pluginCapabilityDescription,
+  pluginCategoryGroup,
+  pluginContentGroups,
+  pluginGrowthDetails,
+  pluginOrigin,
+  pluginReleaseNotes,
+  pluginUpdateEligibility,
+} from "../features/plugins/plugin-marketplace-model";
+import { I18nProvider } from "../lib/i18n";
 
 function contributions(
   overrides: Partial<PluginContributions> = {},
@@ -56,6 +70,7 @@ function contributions(
     commands: [],
     mcp_servers: [],
     roles: [],
+    skills: [],
     ...overrides,
   };
 }
@@ -82,6 +97,10 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     capabilities: ["thread:read", "thread:wakeup"],
     contributes: contributions(),
     source: { kind: "catalog", location: "braid.collaboration" },
+    readme: null,
+    release_notes: [],
+    latest_execution: null,
+    latest_capabilities: [],
     ...overrides,
   };
   return merged;
@@ -615,42 +634,180 @@ describe("plugin settings section registry", () => {
   });
 });
 
+describe("plugin marketplace model helpers", () => {
+  it("derives origin, categories, featured pick, release notes and growth details", () => {
+    const official = plugin({
+      qualified_key: "braid.workspace-notes",
+      categories: ["notes", "ui"],
+    });
+    const local = plugin({
+      qualified_key: "me.local",
+      official: true,
+      source: { kind: "local-path", location: "/tmp/local" },
+      categories: ["prompts"],
+    });
+    const community = plugin({
+      qualified_key: "acme.tool",
+      official: false,
+      source: { kind: "archive", location: "tool.zip" },
+      categories: ["mystery"],
+    });
+    expect(pluginOrigin(official)).toBe("official");
+    expect(pluginOrigin(local)).toBe("self-developed");
+    expect(pluginOrigin(community)).toBe("community");
+    expect(pluginCategoryGroup(official)).toBe("workspace");
+    expect(pluginCategoryGroup(local)).toBe("productivity");
+    expect(pluginCategoryGroup(community)).toBe("other");
+    expect(pluginCategoryGroup(plugin({ categories: [] }))).toBe("other");
+
+    const installedOfficial = plugin({
+      qualified_key: "braid.a",
+      installed: true,
+    });
+    const uninstalledOfficial = plugin({
+      qualified_key: "braid.b",
+      installed: false,
+      enabled: false,
+      status: "available",
+    });
+    expect(
+      pickRecommendedPlugin([installedOfficial, uninstalledOfficial])
+        ?.qualified_key,
+    ).toBe("braid.b");
+    expect(pickRecommendedPlugin([installedOfficial])?.qualified_key).toBe(
+      "braid.a",
+    );
+    expect(
+      pickRecommendedPlugin([community, installedOfficial])?.qualified_key,
+    ).toBe("braid.a");
+    expect(pickRecommendedPlugin([community])?.qualified_key).toBe("acme.tool");
+    expect(pickRecommendedPlugin([])).toBeNull();
+
+    expect(pluginReleaseNotes(plugin({ changelog: "Fixed things" }))).toEqual([
+      { version: "1.0.0", changelog: "Fixed things" },
+    ]);
+    expect(
+      pluginReleaseNotes(
+        plugin({
+          release_notes: [
+            { version: "1.1.0", changelog: "New" },
+            { version: "1.0.0", changelog: "Old" },
+          ],
+        }),
+      ),
+    ).toHaveLength(2);
+    expect(pluginReleaseNotes(plugin())).toEqual([]);
+
+    const growth = plugin({
+      execution: "declarative",
+      capabilities: ["thread:read"],
+      latest_version: "2.0.0",
+      latest_execution: "sidecar",
+      latest_capabilities: ["thread:read", "agent:spawn"],
+      access_growth: true,
+    });
+    const details = pluginGrowthDetails(growth, "update");
+    expect(details.executionChanged).toBe(true);
+    expect(details.nextExecution).toBe("sidecar");
+    expect(details.addedCapabilities).toEqual(["agent:spawn"]);
+    expect(details.previousCapabilityCount).toBe(1);
+    expect(details.nextCapabilityCount).toBe(2);
+    expect(pluginUpdateEligibility(growth)).toEqual({
+      updateAvailable: true,
+      requiresGrowthReview: true,
+      targetVersion: "2.0.0",
+    });
+    expect(pluginCapabilityDescription("agent:spawn")).toContain("Spawn");
+    expect(pluginCapabilityDescription("bogus")).toBe(
+      "Unrecognized capability",
+    );
+    expect(formatPluginDate(0)).toBeNull();
+
+    expect(marketCategoryCounts([official, local, community])).toEqual({
+      collaboration: 0,
+      productivity: 1,
+      workspace: 1,
+      development: 0,
+      other: 1,
+    });
+    const disabled = plugin({
+      qualified_key: "acme.off",
+      enabled: false,
+      status: "disabled",
+    });
+    const error = plugin({
+      qualified_key: "acme.err",
+      status: "error",
+      error_message: "boom",
+    });
+    const updatable = plugin({
+      qualified_key: "acme.up",
+      latest_version: "1.1.0",
+    });
+    const available = plugin({
+      qualified_key: "acme.avail",
+      installed: false,
+      enabled: false,
+      status: "available",
+    });
+    expect(
+      installedStateCounts([disabled, error, updatable, available]),
+    ).toEqual({
+      all: 3,
+      enabled: 2,
+      disabled: 1,
+      updates: 1,
+      errors: 1,
+    });
+
+    const contentPlugin = plugin({
+      contributes: contributions({
+        skills: [{ name: "/one", description: "Skill one" }],
+        commands: [
+          {
+            id: "cmd.one",
+            title: "Command one",
+            surfaces: ["palette"],
+          },
+        ],
+        composer_mentions: ["@mention"],
+        roles: [
+          {
+            role_id: "lead",
+            display_name: "Lead",
+            can_delegate: true,
+            max_child_depth: 1,
+          },
+        ],
+        mcp_servers: [{ name: "server", transport: "host-bridge", args: [] }],
+      }),
+    });
+    const groups = pluginContentGroups([contentPlugin], "");
+    expect(groups.map((group) => group.id)).toEqual([
+      "skills",
+      "commands",
+      "roles",
+      "mcp",
+    ]);
+    expect(groups[1]?.items).toHaveLength(2);
+    expect(
+      pluginContentGroups([contentPlugin], "skill one")[0]?.items,
+    ).toHaveLength(1);
+  });
+});
+
 describe("PluginMarketplacePage", () => {
-  it("filters with the four tabs, searches, selects details and opens panels", async () => {
+  it("renders the market rail, recommended plugin, origin tags, card actions and detail navigation", async () => {
     const user = userEvent.setup();
-    const collabPanels = [
-      {
-        id: "collab-overview",
-        title: "Collaboration",
-        ui: "components" as const,
-        entry: "ui/panel.json",
-      },
-    ];
     const collab = plugin({
       qualified_key: "braid.collaboration",
-      contributes: contributions({ panels: collabPanels }),
-      manifest: {
-        schema: "braid-plugin",
-        id: "collaboration",
-        publisher: "braid",
-        name: "Collaboration",
-        version: "1.0.0",
-        description: "Multi-agent collaboration.",
-        execution: "sidecar",
-        engines: { braid: ">=0.9.0" },
-        main: "bin/collab-sidecar.mjs",
-        capabilities: ["thread:read"],
-        contributes: contributions({ panels: collabPanels }),
-      },
-    });
-    const prompts = plugin({
-      qualified_key: "braid.quick-prompts",
-      id: "quick-prompts",
-      name: "Quick Prompts",
-      description: "Reusable prompt presets.",
-      official: false,
-      latest_version: "1.1.0",
-      categories: ["productivity"],
+      id: "collaboration",
+      name: "Collaboration",
+      description: "Multi-agent thread collaboration.",
+      categories: ["collaboration"],
+      readme: "# Working together\n\nCoordinate agents.",
+      release_notes: [{ version: "1.0.0", changelog: "Initial" }],
+      source: { kind: "catalog", location: "braid.collaboration" },
     });
     const notes = plugin({
       qualified_key: "braid.workspace-notes",
@@ -661,139 +818,909 @@ describe("PluginMarketplacePage", () => {
       enabled: false,
       status: "available",
       categories: ["notes"],
+      source: { kind: "catalog", location: "braid.workspace-notes" },
     });
+    const community = plugin({
+      qualified_key: "acme.tool",
+      id: "tool",
+      publisher: "acme",
+      name: "Community Tool",
+      description: "Community helper.",
+      official: false,
+      installed: false,
+      enabled: false,
+      status: "available",
+      categories: ["developer"],
+      source: { kind: "archive", location: "tool.zip" },
+    });
+    const local = plugin({
+      qualified_key: "local.craft",
+      id: "craft",
+      publisher: "local",
+      name: "Local Craft",
+      description: "Self-developed helper.",
+      official: true,
+      installed: true,
+      enabled: true,
+      categories: ["ui"],
+      source: { kind: "local-path", location: "/Users/me/craft" },
+    });
+    const installPlugin = vi.fn(async (request: PluginInstallRequest) =>
+      actionResponse({
+        plugin: {
+          ...notes,
+          installed: true,
+          enabled: true,
+          status: "active",
+          source: request.source,
+        },
+        message: "Plugin installed.",
+      }),
+    );
     const { client } = makeClient({
       listPlugins: vi.fn(
         async (): Promise<PluginListResponse> => ({
           revision: 1,
-          plugins: [collab, prompts, notes],
+          plugins: [collab, notes, community, local],
           catalog_sources: ["bundled"],
         }),
       ),
+      installPlugin,
     });
+    const onBack = vi.fn();
+    render(<PluginMarketplacePage client={client} onBack={onBack} />);
+
+    await screen.findByRole("heading", { level: 1, name: "Plugins" });
+    expect(
+      screen.getByText(
+        "Changes apply to this host immediately; no restart needed.",
+      ),
+    ).toBeInTheDocument();
+    const search = screen.getByRole("textbox", {
+      name: "Search plugins, capabilities, Skills, categories",
+    });
+    expect(search).toHaveAttribute(
+      "placeholder",
+      "Search plugins, capabilities, Skills, categories",
+    );
+
+    const featured = document.querySelector(
+      "[data-featured-plugin]",
+    ) as HTMLElement | null;
+    expect(featured).not.toBeNull();
+    expect(
+      within(featured as HTMLElement).getByText("Recommended"),
+    ).toBeInTheDocument();
+    expect(
+      within(featured as HTMLElement).getByRole("heading", {
+        name: "Workspace Notes",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(featured as HTMLElement).getByText("Official"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(screen.getByRole("article", { name: "Community Tool" })).getByText(
+        "Community",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("article", { name: "Local Craft" })).getByText(
+        "Self-developed",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /All plugins/ }),
+    ).toHaveTextContent("4");
+
+    await user.click(
+      screen.getByRole("button", { name: /Workspace & knowledge/ }),
+    );
+    expect(
+      screen.queryByRole("article", { name: "Community Tool" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("article", { name: "Workspace Notes" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /All plugins/ }));
+
+    await user.click(screen.getByRole("button", { name: "Community only" }));
+    expect(
+      screen.getByRole("article", { name: "Community Tool" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Local Craft" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "All sources" }));
+
+    await user.type(search, "workspace");
+    expect(
+      screen.getByRole("article", { name: "Workspace Notes" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Collaboration" })).toBeNull();
+    await user.clear(search);
+
+    await user.click(
+      within(
+        screen.getByRole("article", { name: "Workspace Notes" }),
+      ).getByRole("button", { name: "Add" }),
+    );
+    await waitFor(() =>
+      expect(installPlugin).toHaveBeenCalledWith({
+        source: { kind: "catalog", location: "braid.workspace-notes" },
+        approve_access_growth: false,
+      }),
+    );
+    expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Collaboration" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Working together" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Official")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Plugins" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Back to workspace" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders a documentation-style detail page with anchors, contents, callbacks and actions", async () => {
+    const user = userEvent.setup();
+    const rich = plugin({
+      qualified_key: "braid.collaboration",
+      id: "collaboration",
+      name: "Collaboration",
+      description: "Multi-agent thread collaboration.",
+      previous_version: "0.9.0",
+      readme: "# Working together\n\nCoordinate **agents**.",
+      capabilities: [
+        "thread:read",
+        "thread:wakeup",
+        "agent:spawn",
+        "role:orchestrate",
+        "workspace:read",
+      ],
+      release_notes: [
+        { version: "1.0.0", changelog: "Initial release." },
+        { version: "0.9.0", changelog: "Beta." },
+      ],
+      contributes: contributions({
+        panels: [
+          {
+            id: "collab-overview",
+            title: "Collaboration",
+            ui: "components",
+            entry: "ui/panel.json",
+          },
+        ],
+        settings: [
+          setting({
+            key: "auto_feedback",
+            title: "Auto feedback",
+            type: "boolean",
+          }),
+        ],
+        settings_sections: [
+          settingsSection({
+            id: "collaboration",
+            title: "Collaboration",
+            description: "Manage roles.",
+            order: 10,
+            mode: "panel",
+            panel_id: "collab-overview",
+            scopes: ["global"],
+          }),
+        ],
+        composer_mentions: ["@agent", "@role:scout"],
+        commands: [
+          {
+            id: "collaboration.open_roles",
+            title: "Collaboration roles...",
+            description: "Open roles.",
+            surfaces: ["palette"],
+          },
+        ],
+        roles: [
+          {
+            role_id: "orchestrator",
+            display_name: "Orchestrator",
+            can_delegate: true,
+            max_child_depth: 1,
+          },
+        ],
+        mcp_servers: [
+          {
+            name: "braid-collab",
+            transport: "host-bridge",
+            command: "node",
+            args: ["server.mjs"],
+          },
+        ],
+        skills: [{ name: "/orchestrate", description: "Delegate work." }],
+      }),
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [rich],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      rich,
+    );
+    const onConfigurePlugin = vi.fn();
     const onOpenPanel = vi.fn();
     render(
       <PluginMarketplacePage
         client={client}
+        onConfigurePlugin={onConfigurePlugin}
         onOpenPanel={onOpenPanel}
-        onBack={vi.fn()}
       />,
     );
+    await screen.findByRole("article", { name: "Collaboration" });
+    await user.click(screen.getByRole("article", { name: "Collaboration" }));
 
-    await screen.findByRole("article", { name: "Quick Prompts" });
-    const cardNames = () =>
-      screen
-        .getAllByRole("article")
-        .map((card) => card.getAttribute("aria-label"));
-    expect(cardNames()).toEqual([
-      "Collaboration",
-      "Quick Prompts",
-      "Workspace Notes",
-    ]);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Collaboration" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Working together" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("agents")).toBeInTheDocument();
+    expect(
+      screen.getByText(/braid\.collaboration · braid · Sidecar · v1\.0\.0/),
+    ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: /Installed/ }));
-    expect(cardNames()).toEqual(["Collaboration", "Quick Prompts"]);
-    await user.click(screen.getByRole("tab", { name: /Not installed/ }));
-    expect(cardNames()).toEqual(["Workspace Notes"]);
-    await user.click(screen.getByRole("tab", { name: /Updates/ }));
-    expect(cardNames()).toEqual(["Quick Prompts"]);
-    await user.click(screen.getByRole("tab", { name: /All/ }));
+    for (const id of [
+      "overview",
+      "contents",
+      "commands",
+      "skills",
+      "mcp",
+      "extensions",
+      "permissions",
+      "changelog",
+    ]) {
+      expect(document.getElementById(`plugin-detail-${id}`)).not.toBeNull();
+    }
 
-    const search = screen.getByRole("textbox", { name: "Search plugins" });
-    await user.type(search, "workspace");
-    expect(cardNames()).toEqual(["Workspace Notes"]);
-    await user.clear(search);
-
-    // Detail metadata and callback for a contributed panel.
-    const detail = screen.getByRole("complementary");
-    expect(within(detail).getByText("braid.collaboration")).toBeInTheDocument();
-    expect(within(detail).getByText("hash-collaboration")).toBeInTheDocument();
-    expect(within(detail).getByText(">=0.9.0")).toBeInTheDocument();
+    const contentsNav = screen.getByRole("button", { name: "Contents" });
+    await user.click(contentsNav);
+    expect(contentsNav).toHaveAttribute("aria-current", "location");
+    expect(
+      screen.getByRole("button", { name: "Permissions & execution" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Changelog" }),
+    ).toBeInTheDocument();
     await user.click(
-      within(detail).getByRole("button", { name: "Open panel" }),
+      screen.getByRole("button", { name: /Commands & mentions/ }),
+    );
+    expect(contentsNav).toHaveAttribute("aria-current", "location");
+
+    const commandsSection = document.getElementById(
+      "plugin-detail-commands",
+    ) as HTMLElement;
+    expect(
+      within(commandsSection).getByText("Collaboration roles..."),
+    ).toBeInTheDocument();
+    expect(
+      within(commandsSection).getByText("@role:scout"),
+    ).toBeInTheDocument();
+    const skillsSection = document.getElementById(
+      "plugin-detail-skills",
+    ) as HTMLElement;
+    expect(within(skillsSection).getByText("/orchestrate")).toBeInTheDocument();
+    expect(
+      within(skillsSection).getByText("Delegate work."),
+    ).toBeInTheDocument();
+    expect(
+      within(skillsSection).getByRole("button", { name: "Copy /orchestrate" }),
+    ).toBeInTheDocument();
+    const mcpSection = document.getElementById(
+      "plugin-detail-mcp",
+    ) as HTMLElement;
+    expect(within(mcpSection).getByText("braid-collab")).toBeInTheDocument();
+    expect(within(mcpSection).getByText("host-bridge")).toBeInTheDocument();
+    expect(within(mcpSection).getByText("node server.mjs")).toBeInTheDocument();
+    const extensionsSection = document.getElementById(
+      "plugin-detail-extensions",
+    ) as HTMLElement;
+    expect(
+      within(extensionsSection).getByText("Orchestrator"),
+    ).toBeInTheDocument();
+    expect(
+      within(extensionsSection).getByText("orchestrator"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(extensionsSection).getByRole("button", { name: "Open panel" }),
     );
     expect(onOpenPanel).toHaveBeenCalledWith(
       expect.objectContaining({ qualified_key: "braid.collaboration" }),
       expect.objectContaining({ id: "collab-overview" }),
     );
-  });
-
-  it("renders loading, empty, error with retry and read-only states", async () => {
-    const user = userEvent.setup();
-    const { client, list } = makeClient();
-    const plugins = list.plugins;
-
-    const loadingView = render(
-      <PluginMarketplacePage
-        client={client}
-        plugins={plugins}
-        loading
-        error={null}
-      />,
-    );
-    expect(
-      screen.getByRole("status", { name: "Loading plugins" }),
-    ).toBeInTheDocument();
-    loadingView.unmount();
-
-    const emptyView = render(
-      <PluginMarketplacePage
-        client={client}
-        plugins={[]}
-        loading={false}
-        error={null}
-      />,
-    );
-    expect(screen.getByText("No plugins available.")).toBeInTheDocument();
-    emptyView.unmount();
-
-    let fail = true;
-    const retryClient = makeClient({
-      listPlugins: vi.fn(async (): Promise<PluginListResponse> => {
-        if (fail) {
-          fail = false;
-          throw new Error("Host unavailable");
-        }
-        return list;
+    await user.click(
+      within(extensionsSection).getByRole("button", {
+        name: "Configure Collaboration",
       }),
-    }).client;
-    const errorView = render(<PluginMarketplacePage client={retryClient} />);
-    expect(await screen.findByText("Host unavailable")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(
-      await screen.findByRole("article", { name: "Collaboration" }),
-    ).toBeInTheDocument();
-    expect(retryClient.listPlugins).toHaveBeenCalledTimes(2);
-    errorView.unmount();
+    );
+    expect(onConfigurePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "braid.collaboration" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Configure" }));
+    expect(onConfigurePlugin).toHaveBeenCalledTimes(2);
 
-    render(
-      <PluginMarketplacePage
-        client={client}
-        plugins={[plugin({ contributes: contributions() })]}
-        loading={false}
-        error={null}
-        readOnly
-      />,
+    const changelogSection = document.getElementById(
+      "plugin-detail-changelog",
+    ) as HTMLElement;
+    expect(
+      within(changelogSection).getByText("Initial release."),
+    ).toBeInTheDocument();
+    expect(within(changelogSection).getByText("Current")).toBeInTheDocument();
+    expect(
+      within(changelogSection).getByText("braid.collaboration"),
+    ).toBeInTheDocument();
+
+    const toggle = screen.getByRole("switch", {
+      name: "Toggle Collaboration",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(client.disablePlugin).toHaveBeenCalledWith("braid.collaboration"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Toggle Collaboration" }),
+      ).toHaveAttribute("aria-checked", "false"),
+    );
+    await user.click(
+      screen.getByRole("switch", { name: "Toggle Collaboration" }),
+    );
+    await waitFor(() =>
+      expect(client.enablePlugin).toHaveBeenCalledWith("braid.collaboration"),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "More actions for Collaboration" }),
     );
     expect(
-      screen.getByText(/Read-only: plugin changes are disabled/),
+      screen.getByRole("menuitem", { name: "Rollback" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Install / Validate Local Path" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("switch", { name: "Toggle Collaboration" }),
-    ).toBeDisabled();
-    const detail = screen.getByRole("complementary");
-    expect(
-      within(detail).getByRole("button", { name: "Disable" }),
-    ).toBeDisabled();
-    expect(
-      within(detail).getByRole("button", { name: "Uninstall" }),
-    ).toBeDisabled();
+      screen.getByRole("menuitem", { name: "Uninstall…" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Rollback" }));
+    await waitFor(() =>
+      expect(client.rollbackPlugin).toHaveBeenCalledWith("braid.collaboration"),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText("v0.9.0").length).toBeGreaterThan(0),
+    );
   });
 
-  it("blocks invalid local packages and hot-installs validated packages", async () => {
+  it("falls back to the description and a muted note when a plugin has no README", async () => {
+    const user = userEvent.setup();
+    const bare = plugin({
+      qualified_key: "acme.bare",
+      id: "bare",
+      publisher: "acme",
+      name: "Bare Plugin",
+      description: "Only a description is available.",
+      official: false,
+      readme: null,
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [bare],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      bare,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await user.click(
+      await screen.findByRole("article", { name: "Bare Plugin" }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Bare Plugin" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText("Only a description is available.").length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText("No README provided.")).toBeInTheDocument();
+    expect(screen.queryByText("Examples")).toBeNull();
+  });
+
+  it("lists installed plugins flat, updates in place, filters, and opens detail from a row", async () => {
+    const user = userEvent.setup();
+    const active = plugin({
+      qualified_key: "acme.active",
+      id: "active",
+      publisher: "acme",
+      name: "Collab Active",
+      description: "Team collaboration.",
+      official: false,
+      categories: ["collaboration"],
+      release_notes: [{ version: "1.0.0", changelog: "Initial" }],
+      contributes: contributions({
+        skills: [{ name: "/active-skill", description: "Active skill" }],
+        commands: [
+          {
+            id: "active.cmd",
+            title: "Active command",
+            surfaces: ["palette"],
+          },
+        ],
+      }),
+      source: { kind: "catalog", location: "acme.active" },
+    });
+    const disabled = plugin({
+      qualified_key: "acme.disabled",
+      id: "disabled",
+      publisher: "acme",
+      name: "Disabled Tool",
+      description: "Turned off.",
+      official: false,
+      enabled: false,
+      status: "disabled",
+      categories: ["developer"],
+      source: { kind: "catalog", location: "acme.disabled" },
+    });
+    const updatable = plugin({
+      qualified_key: "acme.updatable",
+      id: "updatable",
+      publisher: "acme",
+      name: "Updatable",
+      description: "Has a newer version.",
+      official: false,
+      version: "1.0.0",
+      latest_version: "2.0.0",
+      categories: ["productivity"],
+      source: { kind: "catalog", location: "acme.updatable" },
+    });
+    const errored = plugin({
+      qualified_key: "acme.errored",
+      id: "errored",
+      publisher: "acme",
+      name: "Broken",
+      description: "Load error.",
+      official: false,
+      status: "error",
+      error_message: "Load failed badly",
+      categories: ["notes"],
+      source: { kind: "catalog", location: "acme.errored" },
+    });
+    const available = plugin({
+      qualified_key: "acme.available",
+      id: "available",
+      publisher: "acme",
+      name: "Available Plugin",
+      description: "Not installed.",
+      official: false,
+      installed: false,
+      enabled: false,
+      status: "available",
+      categories: ["productivity"],
+    });
+    const updatePlugin = vi.fn(async (key: string) =>
+      actionResponse({
+        plugin: {
+          ...updatable,
+          qualified_key: key,
+          version: "2.0.0",
+          latest_version: null,
+        },
+        message: "Plugin updated.",
+      }),
+    );
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [active, disabled, updatable, errored, available],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+        updatePlugin,
+      },
+      updatable,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Updatable" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+
+    const panel = await screen.findByTestId("installed-panel");
+    expect(panel).toBeInTheDocument();
+    for (const name of [
+      "Collab Active",
+      "Disabled Tool",
+      "Updatable",
+      "Broken",
+    ]) {
+      expect(within(panel).getByRole("article", { name })).toBeInTheDocument();
+    }
+    expect(
+      within(panel).queryByRole("article", { name: "Available Plugin" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: /^All/ })).toHaveTextContent("4");
+    expect(screen.getByRole("button", { name: /^Enabled/ })).toHaveTextContent(
+      "3",
+    );
+    expect(screen.getByRole("button", { name: /^Disabled/ })).toHaveTextContent(
+      "1",
+    );
+    expect(screen.getByRole("button", { name: /^Updates/ })).toHaveTextContent(
+      "1",
+    );
+    expect(screen.getByRole("button", { name: /^Errors/ })).toHaveTextContent(
+      "1",
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Disabled/ }));
+    expect(
+      within(panel).getByRole("article", { name: "Disabled Tool" }),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).queryByRole("article", { name: "Collab Active" }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^Updates/ }));
+    expect(
+      within(panel).getByRole("article", { name: "Updatable" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Errors/ }));
+    expect(
+      within(panel).getByRole("article", { name: "Broken" }),
+    ).toBeInTheDocument();
+    expect(within(panel).getByText("Load error")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^All/ }));
+
+    const search = screen.getByRole("textbox", {
+      name: "Search plugins, capabilities, Skills, categories",
+    });
+    await user.type(search, "active-skill");
+    expect(
+      within(panel).getByRole("article", { name: "Collab Active" }),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).queryByRole("article", { name: "Disabled Tool" }),
+    ).toBeNull();
+    await user.clear(search);
+    await user.type(search, "missing-z");
+    expect(
+      await screen.findByText("No installed plugins match your search."),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(search).toHaveValue("");
+    const clearedPanel = await screen.findByTestId("installed-panel");
+    expect(
+      within(clearedPanel).getByRole("article", { name: "Collab Active" }),
+    ).toBeInTheDocument();
+
+    const updatableRow = within(clearedPanel).getByRole("article", {
+      name: "Updatable",
+    });
+    await user.click(
+      within(updatableRow).getByRole("button", { name: "Update" }),
+    );
+    await waitFor(() =>
+      expect(updatePlugin).toHaveBeenCalledWith("acme.updatable", {
+        approve_access_growth: false,
+      }),
+    );
+    expect(await screen.findByText("Plugin updated.")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Back to Plugins" }),
+    ).toBeNull();
+    expect(screen.getByTestId("installed-panel")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(
+          within(screen.getByTestId("installed-panel")).getByRole("article", {
+            name: "Updatable",
+          }),
+        ).queryByRole("button", { name: "Update" }),
+      ).toBeNull(),
+    );
+
+    await user.click(
+      within(screen.getByTestId("installed-panel")).getByRole("button", {
+        name: "View details for Collab Active",
+      }),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Collab Active" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Plugins" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Installed" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("installed-panel")).toBeInTheDocument();
+  });
+
+  it("opens a scrollable versioned changelog popover on hover or click and dismisses with Escape", async () => {
+    const user = userEvent.setup();
+    const prompts = plugin({
+      qualified_key: "braid.quick-prompts",
+      id: "quick-prompts",
+      name: "Quick Prompts",
+      description: "Prompt presets.",
+      version: "1.0.0",
+      latest_version: "1.1.0",
+      release_notes: [
+        { version: "1.1.0", changelog: "Adds prompt presets." },
+        { version: "1.0.0", changelog: "Initial release." },
+      ],
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [prompts],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      prompts,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Quick Prompts" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    const row = await screen.findByRole("article", { name: "Quick Prompts" });
+    const trigger = within(row).getByRole("button", {
+      name: "Changelog for Quick Prompts",
+    });
+    expect(
+      screen.queryByRole("dialog", { name: "Changelog for Quick Prompts" }),
+    ).toBeNull();
+
+    await user.hover(trigger);
+    const hoverDialog = await screen.findByRole("dialog", {
+      name: "Changelog for Quick Prompts",
+    });
+    expect(within(hoverDialog).getByText("v1.1.0")).toBeInTheDocument();
+    expect(within(hoverDialog).getByText("v1.0.0")).toBeInTheDocument();
+    expect(
+      within(hoverDialog).getByText("Adds prompt presets."),
+    ).toBeInTheDocument();
+    expect(
+      within(hoverDialog).getByText("Initial release."),
+    ).toBeInTheDocument();
+    expect(within(hoverDialog).getByText("Current")).toBeInTheDocument();
+    expect(
+      within(hoverDialog).getByText("Update available"),
+    ).toBeInTheDocument();
+    const body = screen.getByTestId("changelog-popover-body");
+    expect(body).toHaveClass("overflow-y-auto");
+    expect(body).toHaveClass("max-h-60");
+
+    await user.unhover(trigger);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Changelog for Quick Prompts" }),
+      ).toBeNull(),
+    );
+
+    await user.click(trigger);
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Changelog for Quick Prompts",
+      }),
+    ).toBeInTheDocument();
+    await user.unhover(trigger);
+    expect(
+      screen.getByRole("dialog", { name: "Changelog for Quick Prompts" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Changelog for Quick Prompts" }),
+      ).toBeNull(),
+    );
+
+    await user.click(trigger);
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Changelog for Quick Prompts",
+      }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("heading", { level: 1, name: "Plugins" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Changelog for Quick Prompts" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("requires confirmation for access growth before updating from an installed row", async () => {
+    const user = userEvent.setup();
+    const grown = plugin({
+      qualified_key: "braid.quick-prompts",
+      id: "quick-prompts",
+      name: "Quick Prompts",
+      version: "1.0.0",
+      latest_version: "1.1.0",
+      access_growth: true,
+      execution: "declarative",
+      latest_execution: "sidecar",
+      capabilities: ["thread:read"],
+      latest_capabilities: ["thread:read", "agent:spawn"],
+    });
+    const updatePlugin = vi.fn(async (key: string) =>
+      actionResponse({
+        plugin: {
+          ...grown,
+          qualified_key: key,
+          version: "1.1.0",
+          latest_version: null,
+          access_growth: false,
+        },
+        message: "Plugin updated.",
+      }),
+    );
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [grown],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+        updatePlugin,
+      },
+      grown,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Quick Prompts" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    const row = await screen.findByRole("article", { name: "Quick Prompts" });
+    await user.click(within(row).getByRole("button", { name: "Update" }));
+
+    expect(updatePlugin).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    expect(within(dialog).getByText("v1.0.0 → v1.1.0")).toBeInTheDocument();
+    expect(within(dialog).getByText("Declarative")).toBeInTheDocument();
+    expect(within(dialog).getByText("Sidecar")).toBeInTheDocument();
+    expect(within(dialog).getByText("1 → 2")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("Spawn child agents in threads"),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText("agent:spawn")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/This update expands access/),
+    ).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm permission and execution tier changes",
+        }),
+      ).toBeNull(),
+    );
+    expect(updatePlugin).not.toHaveBeenCalled();
+
+    await user.click(
+      within(screen.getByRole("article", { name: "Quick Prompts" })).getByRole(
+        "button",
+        { name: "Update" },
+      ),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "Confirm and update" }),
+    );
+    await waitFor(() =>
+      expect(updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
+        approve_access_growth: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm permission and execution tier changes",
+        }),
+      ).toBeNull(),
+    );
+    expect(await screen.findByText("Plugin updated.")).toBeInTheDocument();
+  });
+
+  it("confirms again when an update response reports access growth", async () => {
+    const user = userEvent.setup();
+    const base = plugin({
+      qualified_key: "braid.quick-prompts",
+      id: "quick-prompts",
+      name: "Quick Prompts",
+      version: "1.0.0",
+      latest_version: "1.1.0",
+      access_growth: false,
+    });
+    const updatePlugin = vi
+      .fn()
+      .mockResolvedValueOnce(
+        actionResponse({
+          plugin: { ...base, access_growth: true },
+          message: "Permission review required.",
+        }),
+      )
+      .mockResolvedValueOnce(
+        actionResponse({
+          plugin: {
+            ...base,
+            version: "1.1.0",
+            latest_version: null,
+            access_growth: false,
+          },
+          message: "Plugin updated.",
+        }),
+      );
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [base],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+        updatePlugin,
+      },
+      base,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Quick Prompts" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    const row = await screen.findByRole("article", { name: "Quick Prompts" });
+    await user.click(within(row).getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
+        approve_access_growth: false,
+      }),
+    );
+    expect(
+      await screen.findByText("Permission review required."),
+    ).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Confirm and update" }),
+    );
+    await waitFor(() =>
+      expect(updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
+        approve_access_growth: true,
+      }),
+    );
+    expect(updatePlugin).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("Plugin updated.")).toBeInTheDocument();
+  });
+
+  it("validates local packages, blocks invalid installs and opens the installed plugin detail", async () => {
     const user = userEvent.setup();
     const invalidReport: PluginValidationReport = {
       valid: false,
@@ -827,20 +1754,24 @@ describe("PluginMarketplacePage", () => {
       .mockResolvedValueOnce(validReport);
     const { client } = makeClient({ validatePlugin });
     render(<PluginMarketplacePage client={client} />);
-
     await screen.findByRole("article", { name: "Collaboration" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
     await user.click(
-      screen.getByRole("button", { name: "Install / Validate Local Path" }),
+      await screen.findByRole("button", { name: "Local install" }),
     );
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: "Local install" });
     const pathInput = within(dialog).getByLabelText(
       "Local plugin directory path",
     );
+    expect(
+      within(dialog).getByRole("button", { name: "Validate" }),
+    ).toBeDisabled();
     await user.type(pathInput, "/plugins/local");
     await user.click(within(dialog).getByRole("button", { name: "Validate" }));
 
+    expect(await within(dialog).findByText("Invalid")).toBeInTheDocument();
     expect(
-      await within(dialog).findByText("Validation failed — install blocked"),
+      within(dialog).getByText("Fix the failing checks before installing."),
     ).toBeInTheDocument();
     expect(
       within(dialog).getByText("Engine range is incompatible with this host."),
@@ -848,16 +1779,14 @@ describe("PluginMarketplacePage", () => {
     expect(within(dialog).getByLabelText("Passed")).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Failed")).toBeInTheDocument();
     expect(
-      within(dialog).getByRole("button", { name: "Install" }),
+      within(dialog).getByRole("button", { name: "Install and enable" }),
     ).toBeDisabled();
     expect(client.installPlugin).not.toHaveBeenCalled();
 
     await user.click(within(dialog).getByRole("button", { name: "Validate" }));
-    expect(
-      await within(dialog).findByText("Validation passed"),
-    ).toBeInTheDocument();
+    expect(await within(dialog).findByText("Valid")).toBeInTheDocument();
     const installButton = within(dialog).getByRole("button", {
-      name: "Install",
+      name: "Install and enable",
     });
     expect(installButton).not.toBeDisabled();
     await user.click(installButton);
@@ -870,203 +1799,926 @@ describe("PluginMarketplacePage", () => {
     );
     expect(validatePlugin).toHaveBeenCalledWith({ path: "/plugins/local" });
     expect(
-      await screen.findByRole("article", { name: "Local Plugin" }),
+      await screen.findByRole("heading", { level: 1, name: "Local Plugin" }),
     ).toBeInTheDocument();
+    expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Local install" })).toBeNull();
   });
 
-  it("hot-toggles, rolls back, uninstalls with purge and reflects updates", async () => {
+  it("routes a rejected access-growth local install through confirmation and retries with approval", async () => {
     const user = userEvent.setup();
-    const quick = plugin({
-      qualified_key: "braid.quick-prompts",
-      id: "quick-prompts",
-      name: "Quick Prompts",
-      latest_version: "1.1.0",
-      previous_version: "0.9.0",
-      contributes: contributions({
-        panels: [
-          {
-            id: "quick-panel",
-            title: "Quick Prompts",
-            ui: "components",
-            entry: "ui/panel.json",
-          },
-        ],
-      }),
+    const installedPlugin = plugin({
+      qualified_key: "braid.local",
+      id: "local",
+      name: "Local Plugin",
+      installed: true,
+      enabled: true,
+      status: "active",
+      source: { kind: "local-path", location: "/plugins/local" },
     });
-    const { client } = makeClient(
-      {
-        listPlugins: vi.fn(
-          async (): Promise<PluginListResponse> => ({
-            revision: 1,
-            plugins: [quick],
-            catalog_sources: ["bundled"],
-          }),
-        ),
-      },
-      quick,
-    );
-    const onOpenPanel = vi.fn();
-    render(<PluginMarketplacePage client={client} onOpenPanel={onOpenPanel} />);
-    await screen.findByRole("article", { name: "Quick Prompts" });
-
-    const toggle = screen.getByRole("switch", {
-      name: "Toggle Quick Prompts",
-    });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    await user.click(toggle);
-    await waitFor(() =>
-      expect(client.disablePlugin).toHaveBeenCalledWith("braid.quick-prompts"),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("switch", { name: "Toggle Quick Prompts" }),
-      ).toHaveAttribute("aria-checked", "false"),
-    );
-    await user.click(
-      screen.getByRole("switch", { name: "Toggle Quick Prompts" }),
-    );
-    await waitFor(() =>
-      expect(client.enablePlugin).toHaveBeenCalledWith("braid.quick-prompts"),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("switch", { name: "Toggle Quick Prompts" }),
-      ).toHaveAttribute("aria-checked", "true"),
-    );
-
-    const detail = screen.getByRole("complementary");
-    await user.click(
-      within(detail).getByRole("button", { name: "Open panel" }),
-    );
-    expect(onOpenPanel).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "braid.quick-prompts" }),
-      expect.objectContaining({ id: "quick-panel" }),
-    );
-
-    await user.click(within(detail).getByRole("button", { name: "Rollback" }));
-    await waitFor(() =>
-      expect(client.rollbackPlugin).toHaveBeenCalledWith("braid.quick-prompts"),
-    );
-
-    await user.click(
-      screen.getByRole("checkbox", {
-        name: "Purge plugin data on uninstall",
-      }),
-    );
-    await user.click(within(detail).getByRole("button", { name: "Uninstall" }));
-    await waitFor(() =>
-      expect(client.uninstallPlugin).toHaveBeenCalledWith(
-        "braid.quick-prompts",
-        { purgeData: true },
-      ),
-    );
-    expect(
-      await screen.findByText("No plugins available."),
-    ).toBeInTheDocument();
-  });
-
-  it("requires confirmation for access growth before updating", async () => {
-    const user = userEvent.setup();
-    const grown = plugin({
-      qualified_key: "braid.quick-prompts",
-      id: "quick-prompts",
-      name: "Quick Prompts",
-      latest_version: "1.1.0",
-      access_growth: true,
-    });
-    const { client } = makeClient(
-      {
-        listPlugins: vi.fn(
-          async (): Promise<PluginListResponse> => ({
-            revision: 1,
-            plugins: [grown],
-            catalog_sources: ["bundled"],
-          }),
-        ),
-      },
-      grown,
-    );
+    const installPlugin = vi
+      .fn<(request: PluginInstallRequest) => Promise<PluginActionResponse>>()
+      .mockRejectedValueOnce(
+        new Error("access_growth: added capabilities: agent:spawn"),
+      )
+      .mockRejectedValueOnce(
+        new Error("access_growth: added capabilities: agent:spawn"),
+      )
+      .mockResolvedValueOnce(
+        actionResponse({
+          plugin: installedPlugin,
+          message: "Plugin installed.",
+        }),
+      );
+    const { client } = makeClient({ installPlugin });
     render(<PluginMarketplacePage client={client} />);
-    await screen.findByRole("article", { name: "Quick Prompts" });
-    const detail = screen.getByRole("complementary");
-    await user.click(within(detail).getByRole("button", { name: "Update" }));
-    expect(client.updatePlugin).not.toHaveBeenCalled();
-    expect(
-      await within(detail).findByText(
-        "Permission growth requires confirmation",
-      ),
-    ).toBeInTheDocument();
+    await screen.findByRole("article", { name: "Collaboration" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
     await user.click(
-      within(detail).getByRole("button", { name: "Confirm update" }),
+      await screen.findByRole("button", { name: "Local install" }),
+    );
+    const localDialog = await screen.findByRole("dialog", {
+      name: "Local install",
+    });
+    await user.type(
+      within(localDialog).getByLabelText("Local plugin directory path"),
+      "/plugins/local",
+    );
+    await user.click(
+      within(localDialog).getByRole("button", { name: "Validate" }),
+    );
+    expect(await within(localDialog).findByText("Valid")).toBeInTheDocument();
+    await user.click(
+      within(localDialog).getByRole("button", { name: "Install and enable" }),
     );
     await waitFor(() =>
-      expect(client.updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
+      expect(installPlugin).toHaveBeenCalledWith({
+        source: { kind: "local-path", location: "/plugins/local" },
+        approve_access_growth: false,
+      }),
+    );
+    const growthDialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    expect(within(growthDialog).getByText("braid.local")).toBeInTheDocument();
+    expect(within(growthDialog).getByText("v1.0.0")).toBeInTheDocument();
+    expect(
+      within(growthDialog).getByText(/This plugin requests access/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: "Local Plugin" }),
+    ).toBeNull();
+    expect(screen.queryByText("Plugin installed.")).toBeNull();
+
+    await user.click(
+      within(growthDialog).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm permission and execution tier changes",
+        }),
+      ).toBeNull(),
+    );
+    expect(installPlugin).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole("dialog", { name: "Local install" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: "Local Plugin" }),
+    ).toBeNull();
+
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Local install" })).getByRole(
+        "button",
+        { name: "Install and enable" },
+      ),
+    );
+    const retryDialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    await user.click(
+      within(retryDialog).getByRole("button", { name: "Confirm and install" }),
+    );
+    await waitFor(() =>
+      expect(installPlugin).toHaveBeenLastCalledWith({
+        source: { kind: "local-path", location: "/plugins/local" },
         approve_access_growth: true,
       }),
     );
+    expect(installPlugin).toHaveBeenCalledTimes(3);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm permission and execution tier changes",
+        }),
+      ).toBeNull(),
+    );
+    expect(screen.queryByRole("dialog", { name: "Local install" })).toBeNull();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Local Plugin" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
   });
 
-  it("confirms again when an update response reports access growth", async () => {
+  it("routes a local install response reporting access growth into confirmation", async () => {
     const user = userEvent.setup();
-    const base = plugin({
-      qualified_key: "braid.quick-prompts",
-      id: "quick-prompts",
-      name: "Quick Prompts",
-      latest_version: "1.1.0",
-      access_growth: false,
+    const localPlugin = plugin({
+      qualified_key: "braid.local",
+      id: "local",
+      name: "Local Plugin",
+      installed: true,
+      enabled: true,
+      status: "active",
+      execution: "declarative",
+      capabilities: ["thread:read"],
+      latest_capabilities: [],
+      access_growth: true,
+      source: { kind: "local-path", location: "/plugins/local" },
     });
-    const updatePlugin = vi
-      .fn()
+    const installPlugin = vi
+      .fn<(request: PluginInstallRequest) => Promise<PluginActionResponse>>()
       .mockResolvedValueOnce(
         actionResponse({
-          plugin: plugin({ ...base, access_growth: true }),
+          plugin: localPlugin,
           message: "Permission review required.",
         }),
       )
       .mockResolvedValueOnce(
         actionResponse({
-          plugin: plugin({
-            ...base,
-            version: "1.1.0",
-            latest_version: null,
-            access_growth: false,
-          }),
-          message: "Plugin updated.",
+          plugin: { ...localPlugin, access_growth: false },
+          message: "Plugin installed.",
         }),
       );
+    const { client } = makeClient({ installPlugin });
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Collaboration" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Local install" }),
+    );
+    const localDialog = await screen.findByRole("dialog", {
+      name: "Local install",
+    });
+    await user.type(
+      within(localDialog).getByLabelText("Local plugin directory path"),
+      "/plugins/local",
+    );
+    await user.click(
+      within(localDialog).getByRole("button", { name: "Validate" }),
+    );
+    expect(await within(localDialog).findByText("Valid")).toBeInTheDocument();
+    await user.click(
+      within(localDialog).getByRole("button", { name: "Install and enable" }),
+    );
+    await waitFor(() =>
+      expect(installPlugin).toHaveBeenCalledWith({
+        source: { kind: "local-path", location: "/plugins/local" },
+        approve_access_growth: false,
+      }),
+    );
+    const growthDialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    expect(within(growthDialog).getByText("0 → 1")).toBeInTheDocument();
+    expect(within(growthDialog).getByText("thread:read")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: "Local Plugin" }),
+    ).toBeNull();
+    expect(screen.queryByText("Plugin installed.")).toBeNull();
+
+    await user.click(
+      within(growthDialog).getByRole("button", { name: "Confirm and install" }),
+    );
+    await waitFor(() =>
+      expect(installPlugin).toHaveBeenLastCalledWith({
+        source: { kind: "local-path", location: "/plugins/local" },
+        approve_access_growth: true,
+      }),
+    );
+    expect(installPlugin).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm permission and execution tier changes",
+        }),
+      ).toBeNull(),
+    );
+    expect(screen.queryByRole("dialog", { name: "Local install" })).toBeNull();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Local Plugin" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
+  });
+
+  it("uninstalls through a confirmation dialog with an opt-in local data purge", async () => {
+    const user = userEvent.setup();
+    const quick = plugin({
+      qualified_key: "braid.quick-prompts",
+      id: "quick-prompts",
+      name: "Quick Prompts",
+      description: "Prompt presets.",
+    });
+    const other = plugin({
+      qualified_key: "braid.other",
+      id: "other",
+      name: "Other Plugin",
+      description: "Another plugin.",
+      contributes: contributions(),
+    });
     const { client } = makeClient({
       listPlugins: vi.fn(
         async (): Promise<PluginListResponse> => ({
           revision: 1,
-          plugins: [base],
+          plugins: [quick, other],
           catalog_sources: ["bundled"],
         }),
       ),
-      updatePlugin,
     });
     render(<PluginMarketplacePage client={client} />);
     await screen.findByRole("article", { name: "Quick Prompts" });
-    const detail = screen.getByRole("complementary");
-    await user.click(within(detail).getByRole("button", { name: "Update" }));
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    await user.click(
+      screen.getByRole("button", { name: "View details for Quick Prompts" }),
+    );
+    await screen.findByRole("heading", { level: 1, name: "Quick Prompts" });
+    await user.click(
+      screen.getByRole("button", { name: "More actions for Quick Prompts" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Uninstall…" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Uninstall Quick Prompts?",
+    });
+    const checkbox = within(dialog).getByRole("checkbox", {
+      name: "Also delete this plugin's local data",
+    });
+    expect(checkbox).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Uninstall" }));
     await waitFor(() =>
-      expect(updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
-        approve_access_growth: false,
+      expect(client.uninstallPlugin).toHaveBeenCalledWith(
+        "braid.quick-prompts",
+        { purgeData: false },
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Uninstall Quick Prompts?" }),
+      ).toBeNull(),
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Plugins" }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "More actions for Other Plugin" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Uninstall…" }));
+    const purgeDialog = await screen.findByRole("dialog", {
+      name: "Uninstall Other Plugin?",
+    });
+    await user.click(
+      within(purgeDialog).getByRole("checkbox", {
+        name: "Also delete this plugin's local data",
+      }),
+    );
+    await user.click(
+      within(purgeDialog).getByRole("button", { name: "Uninstall" }),
+    );
+    await waitFor(() =>
+      expect(client.uninstallPlugin).toHaveBeenCalledWith("braid.other", {
+        purgeData: true,
+      }),
+    );
+  });
+
+  it("shows a grouped, collapsible inventory in By content mode with truncation, search and anchor navigation", async () => {
+    const user = userEvent.setup();
+    const active = plugin({
+      qualified_key: "acme.content-pack",
+      id: "content-pack",
+      publisher: "acme",
+      name: "Content Pack",
+      description: "Bundles content.",
+      official: false,
+      categories: ["productivity"],
+      source: { kind: "catalog", location: "acme.content-pack" },
+      contributes: contributions({
+        skills: Array.from({ length: 7 }, (_, index) => ({
+          name: `/skill-${index + 1}`,
+          description: `Skill ${index + 1} description`,
+        })),
+        commands: Array.from({ length: 7 }, (_, index) => ({
+          id: `command.${index + 1}`,
+          title: `Command ${index + 1}`,
+          surfaces: ["palette"] as const,
+        })),
+        composer_mentions: ["@mention-one", "@mention-two"],
+        roles: [
+          {
+            role_id: "lead",
+            display_name: "Lead",
+            can_delegate: true,
+            max_child_depth: 1,
+          },
+        ],
+        mcp_servers: [
+          { name: "pack-server", transport: "host-bridge", args: [] },
+        ],
+      }),
+    });
+    const disabled = plugin({
+      qualified_key: "acme.hidden",
+      id: "hidden",
+      publisher: "acme",
+      name: "Hidden Pack",
+      description: "Disabled content.",
+      official: false,
+      enabled: false,
+      status: "disabled",
+      contributes: contributions({
+        skills: [{ name: "/hidden-skill", description: "Hidden" }],
+      }),
+    });
+    const available = plugin({
+      qualified_key: "acme.available",
+      id: "available",
+      publisher: "acme",
+      name: "Available Pack",
+      description: "Not installed.",
+      official: false,
+      installed: false,
+      enabled: false,
+      status: "available",
+      contributes: contributions({
+        skills: [{ name: "/available-skill", description: "Available" }],
+      }),
+    });
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [active, disabled, available],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+    });
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Content Pack" });
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    await user.click(screen.getByRole("tab", { name: "By content" }));
+
+    const skillsGroup = await screen.findByTestId("content-group-skills");
+    expect(within(skillsGroup).getByText("/skill-1")).toBeInTheDocument();
+    expect(within(skillsGroup).getByText("/skill-6")).toBeInTheDocument();
+    expect(within(skillsGroup).queryByText("/skill-7")).toBeNull();
+    expect(
+      within(skillsGroup).getByRole("button", { name: "Show 1 more" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("/hidden-skill")).toBeNull();
+    expect(screen.queryByText("/available-skill")).toBeNull();
+    await user.click(
+      within(skillsGroup).getByRole("button", { name: "Show 1 more" }),
+    );
+    expect(within(skillsGroup).getByText("/skill-7")).toBeInTheDocument();
+
+    const commandsGroup = screen.getByTestId("content-group-commands");
+    expect(within(commandsGroup).getByText("Command 6")).toBeInTheDocument();
+    expect(within(commandsGroup).queryByText("Command 7")).toBeNull();
+    await user.click(
+      within(commandsGroup).getByRole("button", { name: "Show 3 more" }),
+    );
+    expect(within(commandsGroup).getByText("Command 7")).toBeInTheDocument();
+    expect(within(commandsGroup).getByText("@mention-one")).toBeInTheDocument();
+    expect(screen.getByTestId("content-group-roles")).toHaveTextContent("Lead");
+    expect(screen.getByTestId("content-group-mcp")).toHaveTextContent(
+      "pack-server",
+    );
+
+    const skillsHeader = within(skillsGroup).getByRole("button", {
+      name: /Skills & rules/,
+    });
+    await user.click(skillsHeader);
+    expect(skillsHeader).toHaveAttribute("aria-expanded", "false");
+    expect(within(skillsGroup).queryByText("/skill-1")).toBeNull();
+    await user.click(skillsHeader);
+    expect(skillsHeader).toHaveAttribute("aria-expanded", "true");
+    expect(within(skillsGroup).getByText("/skill-1")).toBeInTheDocument();
+
+    const search = screen.getByRole("textbox", {
+      name: "Search plugins, capabilities, Skills, categories",
+    });
+    await user.type(search, "skill-7");
+    expect(screen.getByText("/skill-7")).toBeInTheDocument();
+    expect(screen.queryByText("/skill-1")).toBeNull();
+    expect(screen.queryByText("Command 1")).toBeNull();
+    await user.clear(search);
+    await user.type(search, "does-not-exist");
+    expect(
+      await screen.findByText("No content matches your search."),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+
+    const scrollIntoView = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      await user.click(
+        within(screen.getByTestId("content-group-skills")).getByRole("button", {
+          name: /skill-2/,
+        }),
+      );
+      expect(
+        await screen.findByRole("heading", { level: 1, name: "Content Pack" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Contents" })).toHaveAttribute(
+        "aria-current",
+        "location",
+      );
+      expect(document.getElementById("plugin-detail-skills")).not.toBeNull();
+      expect(scrollIntoView).toHaveBeenCalled();
+    } finally {
+      if (original) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", {
+          configurable: true,
+          value: original,
+        });
+      } else {
+        delete (Element.prototype as { scrollIntoView?: unknown })
+          .scrollIntoView;
+      }
+    }
+  });
+
+  it("renders loading, empty, error with retry and read-only states", async () => {
+    const user = userEvent.setup();
+    const { client, list } = makeClient();
+    const plugins = list.plugins;
+
+    const loadingView = render(
+      <PluginMarketplacePage
+        client={client}
+        plugins={plugins}
+        loading
+        error={null}
+      />,
+    );
+    expect(
+      screen.getByRole("status", { name: "Loading plugins" }),
+    ).toBeInTheDocument();
+    loadingView.unmount();
+
+    const emptyView = render(
+      <PluginMarketplacePage
+        client={client}
+        plugins={[]}
+        loading={false}
+        error={null}
+      />,
+    );
+    expect(screen.getByText("No plugins available.")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    expect(screen.getByText("No plugins installed yet.")).toBeInTheDocument();
+    emptyView.unmount();
+
+    let fail = true;
+    const retryClient = makeClient({
+      listPlugins: vi.fn(async (): Promise<PluginListResponse> => {
+        if (fail) {
+          fail = false;
+          throw new Error("Host unavailable");
+        }
+        return list;
+      }),
+    }).client;
+    const errorView = render(<PluginMarketplacePage client={retryClient} />);
+    expect(await screen.findByText("Host unavailable")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("article", { name: "Collaboration" }),
+    ).toBeInTheDocument();
+    expect(retryClient.listPlugins).toHaveBeenCalledTimes(2);
+    errorView.unmount();
+
+    const readOnlyPlugin = plugin({
+      qualified_key: "acme.readonly",
+      id: "readonly",
+      publisher: "acme",
+      name: "Read Only Plugin",
+      description: "Cannot be changed.",
+      official: false,
+      latest_version: "1.1.0",
+      release_notes: [{ version: "1.0.0", changelog: "Initial" }],
+      categories: ["notes"],
+      source: { kind: "catalog", location: "acme.readonly" },
+    });
+    const readOnlyAvailable = plugin({
+      qualified_key: "acme.available",
+      id: "available",
+      publisher: "acme",
+      name: "Workspace Notes",
+      description: "Available but disabled in read-only.",
+      installed: false,
+      enabled: false,
+      status: "available",
+      official: true,
+      categories: ["notes"],
+      source: { kind: "catalog", location: "acme.available" },
+    });
+    render(
+      <PluginMarketplacePage
+        client={client}
+        plugins={[readOnlyPlugin, readOnlyAvailable]}
+        loading={false}
+        error={null}
+        readOnly
+      />,
+    );
+    expect(
+      screen.getByText(/Read-only: plugin changes are disabled/),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("article", { name: "Workspace Notes" }),
+      ).getByRole("button", { name: "Add" }),
+    ).toBeDisabled();
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    expect(
+      screen.getByRole("button", { name: "Local install" }),
+    ).toBeDisabled();
+    const row = await screen.findByRole("article", {
+      name: "Read Only Plugin",
+    });
+    expect(
+      within(row).getByRole("switch", { name: "Toggle Read Only Plugin" }),
+    ).toBeDisabled();
+    expect(within(row).getByRole("button", { name: "Update" })).toBeDisabled();
+    const changelogButton = within(row).getByRole("button", {
+      name: "Changelog for Read Only Plugin",
+    });
+    await user.hover(changelogButton);
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Changelog for Read Only Plugin",
+      }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Changelog for Read Only Plugin",
+        }),
+      ).toBeNull(),
+    );
+    await user.click(
+      within(row).getByRole("button", {
+        name: "View details for Read Only Plugin",
       }),
     );
     expect(
-      await within(detail).findByText(
-        "Permission growth requires confirmation",
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Read Only Plugin",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Update to v1.1.0" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("switch", { name: "Toggle Read Only Plugin" }),
+    ).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Plugins" }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders key Chinese labels under the zh catalog", async () => {
+    const user = userEvent.setup();
+    const zh = plugin({
+      qualified_key: "braid.collaboration",
+      id: "collaboration",
+      name: "Collaboration",
+      description: "Multi-agent collaboration.",
+      latest_version: "1.1.0",
+      categories: ["collaboration"],
+      release_notes: [{ version: "1.0.0", changelog: "Initial" }],
+      contributes: contributions({
+        skills: [{ name: "/orchestrate", description: "Delegate." }],
+      }),
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [zh],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      zh,
+    );
+    render(
+      <I18nProvider language="zh">
+        <PluginMarketplacePage client={client} />
+      </I18nProvider>,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "插件" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "市场" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "已安装" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("textbox", {
+        name: "搜索插件、能力、Skills、分类",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("更改会立即应用到当前主机，无需重启。"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("article", { name: "Collaboration" })).getByText(
+        "官方",
       ),
     ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "已安装" }));
+    expect(
+      await screen.findByRole("button", { name: "本地安装" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "按插件" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "按内容" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^全部/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "市场" }));
+    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    expect(
+      await screen.findByRole("button", { name: "概览" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "内容" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "权限与执行" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "更新日志" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "更新到 v1.1.0" }),
+    ).toBeInTheDocument();
     await user.click(
-      within(detail).getByRole("button", { name: "Confirm update" }),
+      screen.getByRole("button", { name: "Collaboration 的更多操作" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "卸载…" }));
+    expect(
+      await screen.findByRole("dialog", { name: "卸载 Collaboration？" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+  });
+
+  it("shows Permission review required only for updates with access growth and confirms install growth", async () => {
+    const user = userEvent.setup();
+    const growthUpdate = plugin({
+      qualified_key: "acme.updating",
+      id: "updating",
+      publisher: "acme",
+      name: "Growth Update",
+      official: false,
+      latest_version: "1.1.0",
+      access_growth: true,
+      source: { kind: "catalog", location: "acme.updating" },
+    });
+    const plainUpdate = plugin({
+      qualified_key: "acme.plain",
+      id: "plain",
+      publisher: "acme",
+      name: "Plain Update",
+      official: false,
+      latest_version: "1.1.0",
+      access_growth: false,
+      source: { kind: "catalog", location: "acme.plain" },
+    });
+    const growthInstall = plugin({
+      qualified_key: "acme.installing",
+      id: "installing",
+      publisher: "acme",
+      name: "Growth Install",
+      official: false,
+      installed: false,
+      enabled: false,
+      status: "available",
+      access_growth: true,
+      capabilities: ["thread:read"],
+      latest_capabilities: ["thread:read"],
+      source: { kind: "catalog", location: "acme.installing" },
+    });
+    const installPlugin = vi.fn(async (request: PluginInstallRequest) =>
+      actionResponse({
+        plugin: {
+          ...growthInstall,
+          installed: true,
+          enabled: true,
+          status: "active",
+          source: request.source,
+        },
+        message: "Plugin installed.",
+      }),
+    );
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [growthUpdate, plainUpdate, growthInstall],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+      installPlugin,
+    });
+    render(<PluginMarketplacePage client={client} />);
+    await screen.findByRole("article", { name: "Growth Install" });
+
+    const growthUpdateCard = screen.getByRole("article", {
+      name: "Growth Update",
+    });
+    expect(
+      within(growthUpdateCard).getByText("Permission review required"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("article", { name: "Plain Update" })).queryByText(
+        "Permission review required",
+      ),
+    ).toBeNull();
+    const installCard = screen.getByRole("article", {
+      name: "Growth Install",
+    });
+    expect(
+      within(installCard).queryByText("Permission review required"),
+    ).toBeNull();
+    await user.click(within(installCard).getByRole("button", { name: "Add" }));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Confirm permission and execution tier changes",
+    });
+    expect(within(dialog).getByText("0 → 1")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("Read thread metadata and messages"),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText("thread:read")).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Confirm and install" }),
     );
     await waitFor(() =>
-      expect(updatePlugin).toHaveBeenCalledWith("braid.quick-prompts", {
+      expect(installPlugin).toHaveBeenCalledWith({
+        source: { kind: "catalog", location: "acme.installing" },
         approve_access_growth: true,
       }),
     );
-    expect(updatePlugin).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
+  });
+});
+
+describe("PluginMarketplacePage Configure", () => {
+  it("shows Configure only for enabled plugins with a settings page", async () => {
+    const user = userEvent.setup();
+    const configurable = plugin({
+      qualified_key: "acme.notes",
+      id: "notes",
+      publisher: "acme",
+      name: "Notes",
+      official: false,
+      contributes: contributions({
+        settings: [setting({ key: "style", title: "Style", type: "string" })],
+      }),
+      source: { kind: "catalog", location: "acme.notes" },
+    });
+    const bare = plugin({
+      qualified_key: "acme.bare",
+      id: "bare",
+      publisher: "acme",
+      name: "Bare",
+      official: false,
+      source: { kind: "catalog", location: "acme.bare" },
+    });
+    const disabled = plugin({
+      qualified_key: "acme.off",
+      id: "off",
+      publisher: "acme",
+      name: "Off",
+      official: false,
+      enabled: false,
+      status: "disabled",
+      contributes: contributions({
+        settings_sections: [settingsSection({ id: "main", title: "Main" })],
+      }),
+      source: { kind: "catalog", location: "acme.off" },
+    });
+    const sectioned = plugin({
+      qualified_key: "braid.collaboration",
+      id: "collaboration",
+      publisher: "braid",
+      name: "Collaboration",
+      official: true,
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({
+            id: "collaboration",
+            title: "Collaboration",
+            order: 10,
+            mode: "panel",
+            panel_id: "collab-settings",
+            scopes: ["global", "project", "thread"],
+          }),
+        ],
+      }),
+      source: { kind: "catalog", location: "braid.collaboration" },
+    });
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [configurable, bare, disabled, sectioned],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+    });
+    const onConfigurePlugin = vi.fn();
+    render(
+      <PluginMarketplacePage
+        client={client}
+        onConfigurePlugin={onConfigurePlugin}
+        onBack={vi.fn()}
+      />,
+    );
+    await screen.findByRole("article", { name: "Notes" });
+
+    await user.click(screen.getByRole("article", { name: "Notes" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Notes" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Configure" }));
+    expect(onConfigurePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "acme.notes" }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    await user.click(screen.getByRole("article", { name: "Bare" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Bare" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    await user.click(screen.getByRole("article", { name: "Off" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Off" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
+    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Collaboration",
+      }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Configure" }));
+    expect(onConfigurePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "braid.collaboration" }),
+    );
+  });
+
+  it("keeps Configure disabled without an onConfigurePlugin callback", async () => {
+    const user = userEvent.setup();
+    const configurable = plugin({
+      qualified_key: "acme.notes",
+      id: "notes",
+      publisher: "acme",
+      name: "Notes",
+      official: false,
+      contributes: contributions({
+        settings: [setting({ key: "style", title: "Style", type: "string" })],
+      }),
+      source: { kind: "catalog", location: "acme.notes" },
+    });
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [configurable],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+    });
+    render(<PluginMarketplacePage client={client} />);
+    await user.click(await screen.findByRole("article", { name: "Notes" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Notes" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Configure" })).toBeDisabled();
   });
 });
 
@@ -1575,114 +3227,6 @@ describe("PluginPanelView surface forwarding", () => {
           scope: "project",
         },
       ),
-    );
-  });
-});
-
-describe("PluginMarketplacePage Configure", () => {
-  it("shows Configure only for enabled plugins with a settings page", async () => {
-    const user = userEvent.setup();
-    const configurable = plugin({
-      qualified_key: "acme.notes",
-      id: "notes",
-      publisher: "acme",
-      name: "Notes",
-      official: false,
-      contributes: contributions({
-        settings: [setting({ key: "style", title: "Style", type: "string" })],
-      }),
-    });
-    const bare = plugin({
-      qualified_key: "acme.bare",
-      id: "bare",
-      publisher: "acme",
-      name: "Bare",
-      official: false,
-    });
-    const sectioned = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
-      publisher: "braid",
-      name: "Collaboration",
-      official: true,
-      contributes: contributions({
-        settings_sections: [
-          settingsSection({
-            id: "collaboration",
-            title: "Collaboration",
-            order: 10,
-            mode: "panel",
-            panel_id: "collab-settings",
-            scopes: ["global", "project", "thread"],
-          }),
-        ],
-      }),
-    });
-    const disabled = plugin({
-      qualified_key: "acme.off",
-      id: "off",
-      publisher: "acme",
-      name: "Off",
-      official: false,
-      enabled: false,
-      status: "disabled",
-      contributes: contributions({
-        settings_sections: [settingsSection({ id: "main", title: "Main" })],
-      }),
-    });
-    const { client } = makeClient({
-      listPlugins: vi.fn(
-        async (): Promise<PluginListResponse> => ({
-          revision: 1,
-          plugins: [configurable, bare, disabled, sectioned],
-          catalog_sources: ["bundled"],
-        }),
-      ),
-    });
-    const onConfigurePlugin = vi.fn();
-    render(
-      <PluginMarketplacePage
-        client={client}
-        onConfigurePlugin={onConfigurePlugin}
-        onBack={vi.fn()}
-      />,
-    );
-    await screen.findByRole("article", { name: "Notes" });
-    expect(
-      within(screen.getByRole("complementary")).getByRole("button", {
-        name: "Configure",
-      }),
-    ).toBeInTheDocument();
-    await user.click(
-      within(screen.getByRole("complementary")).getByRole("button", {
-        name: "Configure",
-      }),
-    );
-    expect(onConfigurePlugin).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "acme.notes" }),
-    );
-
-    await user.click(screen.getByRole("article", { name: "Bare" }));
-    expect(
-      within(screen.getByRole("complementary")).queryByRole("button", {
-        name: "Configure",
-      }),
-    ).toBeNull();
-
-    await user.click(screen.getByRole("article", { name: "Off" }));
-    expect(
-      within(screen.getByRole("complementary")).queryByRole("button", {
-        name: "Configure",
-      }),
-    ).toBeNull();
-
-    await user.click(screen.getByRole("article", { name: "Collaboration" }));
-    const sectionConfigure = within(
-      screen.getByRole("complementary"),
-    ).getByRole("button", { name: "Configure" });
-    await user.click(sectionConfigure);
-    expect(onConfigurePlugin).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "braid.collaboration" }),
     );
   });
 });

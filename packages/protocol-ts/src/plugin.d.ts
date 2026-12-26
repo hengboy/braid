@@ -63,7 +63,7 @@ export type PluginCommandSurface = "palette" | "thread_actions" | "session_conte
 /**
  * Every UI, command, MCP and role surface a plugin contributes.
  */
-export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, };
+export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, skills: Array<PluginSkillContribution>, };
 
 /**
  * Host engine ranges a plugin manifest declares compatibility with.
@@ -136,6 +136,11 @@ export type PluginPanelRenderResponse = { title: string, nodes: Array<PluginUiTr
 export type PluginPanelUiKind = "components" | "html" | "unknown";
 
 /**
+ * One projected release note shown on the plugin detail page.
+ */
+export type PluginReleaseNote = { version: string, changelog: string, };
+
+/**
  * One collaborative role a plugin contributes.
  */
 export type PluginRoleContribution = { role_id: string, display_name: string, can_delegate: boolean, max_child_depth: number, system_prompt?: string | null, };
@@ -186,6 +191,11 @@ export type PluginSettingsSectionMode = "form" | "panel" | "hybrid" | "unknown";
 export type PluginSettingsUpdateRequest = { values: unknown, };
 
 /**
+ * One invocation skill a plugin declares as a declarative asset.
+ */
+export type PluginSkillContribution = { name: string, description: string, };
+
+/**
  * Lifecycle state of a plugin on a host.
  */
 export type PluginStatus = "available" | "installed" | "active" | "disabled" | "error" | "unknown";
@@ -193,7 +203,7 @@ export type PluginStatus = "available" | "installed" | "active" | "disabled" | "
 /**
  * One installed or catalog-available plugin projected for the marketplace UI.
  */
-export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, latest_content_hash?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, };
+export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, latest_content_hash?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, };
 
 /**
  * Native confirmation dialog a button may require before firing its action.

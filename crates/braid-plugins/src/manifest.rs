@@ -14,7 +14,8 @@ use braid_protocol::plugin::{
     PluginMcpServerContribution, PluginPanelContribution, PluginPanelUiKind,
     PluginRoleContribution, PluginSettingContribution, PluginSettingControl,
     PluginSettingDependency, PluginSettingType, PluginSettingsScope,
-    PluginSettingsSectionContribution, PluginSettingsSectionMode, PluginUiNavigationKind,
+    PluginSettingsSectionContribution, PluginSettingsSectionMode, PluginSkillContribution,
+    PluginUiNavigationKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,6 +68,16 @@ pub struct StrictPluginContributions {
     pub mcp_servers: Vec<StrictPluginMcpServer>,
     #[serde(default)]
     pub roles: Vec<StrictPluginRole>,
+    #[serde(default)]
+    pub skills: Vec<StrictPluginSkill>,
+}
+
+/// Strict skill contribution.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictPluginSkill {
+    pub name: String,
+    pub description: String,
 }
 
 /// Strict panel contribution.
@@ -478,6 +489,15 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
         })
         .collect();
 
+    let skills = contributions
+        .skills
+        .iter()
+        .map(|skill| PluginSkillContribution {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+        })
+        .collect();
+
     Ok(PluginManifest {
         schema: strict.schema.clone(),
         id: strict.id.clone(),
@@ -499,6 +519,7 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
             commands,
             mcp_servers,
             roles,
+            skills,
         },
     })
 }

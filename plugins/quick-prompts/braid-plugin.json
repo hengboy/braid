@@ -52,6 +52,16 @@
         "id": "quick-prompts.verify",
         "title": "Quick Prompt: Verify"
       }
+    ],
+    "skills": [
+      {
+        "name": "/prompt-review",
+        "description": "Review a draft prompt for clarity, ambiguity and missing constraints."
+      },
+      {
+        "name": "/prompt-verify",
+        "description": "Attach a reproducible verification step to a prompt preset."
+      }
     ]
   }
 }

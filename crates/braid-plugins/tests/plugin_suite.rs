@@ -8,6 +8,8 @@ mod lifecycle_tests;
 mod performance_tests;
 #[path = "plugin_suite/sidecar_tests.rs"]
 mod sidecar_tests;
+#[path = "plugin_suite/summary_tests.rs"]
+mod summary_tests;
 #[path = "plugin_suite/ui_sanitize_tests.rs"]
 mod ui_sanitize_tests;
 #[path = "plugin_suite/validation_tests.rs"]

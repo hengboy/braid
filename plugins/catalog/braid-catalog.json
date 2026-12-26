@@ -16,10 +16,50 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "707a75fa08a7a68c55b1be71720277d5668daa6518b12e3f34df3376e06497ec",
+          "contentHash": "73a050e5b402378e49db97d95db3ed6be781045af2c595aae3133814a9d68d17",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
           "changelog": "Add Collaboration settings panel, provider catalog access and declarative roles command.",
+          "capabilities": [
+            "thread:read",
+            "thread:wakeup",
+            "agent:spawn",
+            "role:orchestrate",
+            "worktree:manage",
+            "approval:request",
+            "workspace:read",
+            "providers:read",
+            "storage:own",
+            "settings:own",
+            "mcp:register",
+            "notifications:show"
+          ]
+        },
+        {
+          "version": "1.0.0",
+          "execution": "sidecar",
+          "minimumBraid": "0.1.0",
+          "changelog": "Add orchestrator roles, automatic lead feedback and runtime policy settings.",
+          "capabilities": [
+            "thread:read",
+            "thread:wakeup",
+            "agent:spawn",
+            "role:orchestrate",
+            "worktree:manage",
+            "approval:request",
+            "workspace:read",
+            "providers:read",
+            "storage:own",
+            "settings:own",
+            "mcp:register",
+            "notifications:show"
+          ]
+        },
+        {
+          "version": "0.9.0",
+          "execution": "sidecar",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial collaboration sidecar with role mentions and host bridge.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
@@ -50,10 +90,24 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "8f743a2d2d67ccfc67cdcf19b58b39d16e81afdc8274a268fc3b583984523b06",
+          "contentHash": "2bc59ade9b0f1904078a6b2c7d5c3a5b87f7b505ed113f76839af0ef33fee1fc",
           "execution": "declarative",
           "minimumBraid": "0.1.0",
           "changelog": "Add declarative settings section and prompt preset commands.",
+          "capabilities": ["settings:own"]
+        },
+        {
+          "version": "1.0.0",
+          "execution": "declarative",
+          "minimumBraid": "0.1.0",
+          "changelog": "Add composer mentions and default tone settings.",
+          "capabilities": ["settings:own"]
+        },
+        {
+          "version": "0.9.0",
+          "execution": "declarative",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial declarative prompt presets and palette commands.",
           "capabilities": ["settings:own"]
         }
       ]
@@ -71,10 +125,24 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "8a1f706a92fc46204d19f9d281d532cdf9db698cb3ed74214bee9a248d8c90a9",
+          "contentHash": "28ef03dc5ffaa23e09ddd346c8d6fb0776760b077d5967a5e3751fd9fd7863eb",
           "execution": "sandboxed-ui",
           "minimumBraid": "0.1.0",
           "changelog": "Add sandboxed notes panel and declarative settings section.",
+          "capabilities": ["settings:own", "storage:own"]
+        },
+        {
+          "version": "1.0.0",
+          "execution": "sandboxed-ui",
+          "minimumBraid": "0.1.0",
+          "changelog": "Add component-tree notes panel and note settings.",
+          "capabilities": ["settings:own", "storage:own"]
+        },
+        {
+          "version": "0.9.0",
+          "execution": "sandboxed-ui",
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial sandboxed workspace notes panel.",
           "capabilities": ["settings:own", "storage:own"]
         }
       ]

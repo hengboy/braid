@@ -14,8 +14,8 @@ use braid_protocol::plugin::{
     PluginCommandInvokeResponse, PluginContributions, PluginExecutionProfile, PluginInstallRequest,
     PluginInstallSource, PluginInstallSourceKind, PluginListResponse, PluginManifest,
     PluginPanelActionRequest, PluginPanelActionResponse, PluginPanelRenderRequest,
-    PluginPanelRenderResponse, PluginSettingsResponse, PluginStatus, PluginSummary,
-    PluginUiNavigation, PluginUiTreeNode, PluginValidationReport,
+    PluginPanelRenderResponse, PluginReleaseNote, PluginSettingsResponse, PluginStatus,
+    PluginSummary, PluginUiNavigation, PluginUiTreeNode, PluginValidationReport,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -42,8 +42,8 @@ use crate::store::{
     version_dir, write_current_pointer, write_provenance, write_settings_overrides,
 };
 use crate::validate::{
-    execution_privilege_rank, extract_archive_to, load_validated_manifest, resolve_extracted_root,
-    validate_plugin_directory, validate_plugin_path,
+    execution_privilege_rank, extract_archive_to, load_validated_manifest, read_package_readme,
+    resolve_extracted_root, validate_plugin_directory, validate_plugin_path,
 };
 
 /// Callback invoked after a successful reconcile.
@@ -2235,6 +2235,29 @@ impl PluginService {
                 }
                 None => entry.changelog.clone(),
             };
+            let readme = read_package_readme(&version_dir(
+                &self.config.data_dir,
+                &entry.qualified_key,
+                &entry.content_hash,
+            ));
+            let release_notes = installed_release_notes(
+                entry,
+                catalog_match
+                    .as_ref()
+                    .map(|(_, catalog_entry)| catalog_entry),
+            );
+            let latest_execution = if has_update {
+                latest_release.map(|release| release.execution)
+            } else {
+                None
+            };
+            let latest_capabilities = if has_update {
+                latest_release
+                    .map(|release| release.capabilities.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             summaries.push(PluginSummary {
                 qualified_key: entry.qualified_key.clone(),
                 id: entry.id.clone(),
@@ -2263,10 +2286,14 @@ impl PluginService {
                 manifest: Some(manifest),
                 installed_at: Some(entry.installed_at),
                 updated_at: Some(entry.updated_at),
+                readme,
+                release_notes,
+                latest_execution,
+                latest_capabilities,
             });
         }
 
-        for (_, catalog) in catalogs {
+        for (catalog_path, catalog) in catalogs {
             for catalog_entry in &catalog.plugins {
                 if seen.contains(&catalog_entry.id) {
                     continue;
@@ -2293,6 +2320,25 @@ impl PluginService {
                         None,
                     ),
                 };
+                let mut contributes = PluginContributions::default();
+                let mut readme = None;
+                if catalog_entry.source.kind == PluginInstallSourceKind::LocalPath {
+                    let root =
+                        resolve_catalog_location(catalog_path, &catalog_entry.source.location);
+                    if is_real_directory(&root)
+                        && let Ok(manifest) = load_validated_manifest(&root)
+                        && format!("{}.{}", manifest.publisher, manifest.id) == catalog_entry.id
+                        && latest.is_some_and(|release| manifest.version == release.version)
+                    {
+                        contributes = manifest.contributes;
+                        readme = read_package_readme(&root);
+                    }
+                }
+                let release_notes = sorted_catalog_release_notes(catalog_entry);
+                let latest_execution = latest.map(|release| release.execution);
+                let latest_capabilities = latest
+                    .map(|release| release.capabilities.clone())
+                    .unwrap_or_default();
                 summaries.push(PluginSummary {
                     qualified_key: catalog_entry.id.clone(),
                     id,
@@ -2313,7 +2359,7 @@ impl PluginService {
                     consent_fingerprint: None,
                     access_growth: false,
                     capabilities,
-                    contributes: PluginContributions::default(),
+                    contributes,
                     source: Some(PluginInstallSource {
                         kind: PluginInstallSourceKind::Catalog,
                         location: catalog_entry.id.clone(),
@@ -2323,6 +2369,10 @@ impl PluginService {
                     manifest: None,
                     installed_at: None,
                     updated_at: None,
+                    readme,
+                    release_notes,
+                    latest_execution,
+                    latest_capabilities,
                 });
             }
         }
@@ -2870,16 +2920,74 @@ fn find_catalog_entry(
     None
 }
 
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    match (
+        crate::validate::parse_version(left),
+        crate::validate::parse_version(right),
+    ) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        _ => left.cmp(right),
+    }
+}
+
 fn latest_catalog_release(entry: &PluginCatalogEntry) -> Option<&PluginCatalogRelease> {
-    entry.releases.iter().max_by(|left, right| {
-        match (
-            crate::validate::parse_version(&left.version),
-            crate::validate::parse_version(&right.version),
-        ) {
-            (Ok(left_version), Ok(right_version)) => left_version.cmp(&right_version),
-            _ => left.version.cmp(&right.version),
-        }
-    })
+    entry
+        .releases
+        .iter()
+        .max_by(|left, right| compare_versions(&left.version, &right.version))
+}
+
+fn sorted_catalog_release_notes(entry: &PluginCatalogEntry) -> Vec<PluginReleaseNote> {
+    let mut notes: Vec<PluginReleaseNote> = entry
+        .releases
+        .iter()
+        .filter(|release| {
+            release
+                .changelog
+                .as_deref()
+                .is_some_and(|changelog| !changelog.trim().is_empty())
+        })
+        .map(|release| PluginReleaseNote {
+            version: release.version.clone(),
+            changelog: release.changelog.clone().unwrap_or_default(),
+        })
+        .collect();
+    notes.sort_by(|left, right| compare_versions(&right.version, &left.version));
+    notes
+}
+
+fn installed_release_notes(
+    entry: &LockedPlugin,
+    catalog_entry: Option<&PluginCatalogEntry>,
+) -> Vec<PluginReleaseNote> {
+    let mut notes = catalog_entry
+        .map(sorted_catalog_release_notes)
+        .unwrap_or_default();
+    if let Some(changelog) = &entry.changelog
+        && !changelog.trim().is_empty()
+    {
+        notes.retain(|note| note.version != entry.version);
+        notes.push(PluginReleaseNote {
+            version: entry.version.clone(),
+            changelog: changelog.clone(),
+        });
+        notes.sort_by(|left, right| compare_versions(&right.version, &left.version));
+    }
+    if notes.is_empty()
+        && let Some(changelog) = &entry.changelog
+    {
+        notes.push(PluginReleaseNote {
+            version: entry.version.clone(),
+            changelog: changelog.clone(),
+        });
+    }
+    notes
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn catalog_release_for_version<'a>(

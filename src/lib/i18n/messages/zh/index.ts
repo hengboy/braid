@@ -4,6 +4,7 @@ import { zhComponents } from "./components";
 import { zhFoundation } from "./foundation";
 import { zhHooksNotifications } from "./hooks-notifications";
 import { zhHosts } from "./hosts";
+import { zhPlugins } from "./plugins";
 import { zhProjectsTools } from "./projects-tools";
 import { zhProviderQuota } from "./provider-quota";
 import { zhReview } from "./review";
@@ -24,4 +25,5 @@ export const ZH_MESSAGES: Record<string, string> = {
   ...zhAgentSetup,
   ...zhProviderQuota,
   ...zhHooksNotifications,
+  ...zhPlugins,
 };

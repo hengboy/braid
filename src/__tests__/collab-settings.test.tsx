@@ -38,6 +38,7 @@ function contributions(
     commands: [],
     mcp_servers: [],
     roles: [],
+    skills: [],
     ...overrides,
   };
 }
@@ -124,6 +125,8 @@ function collaborationPlugin(
       ],
     }),
     source: { kind: "catalog", location: "braid.collaboration" },
+    release_notes: [],
+    latest_capabilities: [],
     ...overrides,
   };
 }
