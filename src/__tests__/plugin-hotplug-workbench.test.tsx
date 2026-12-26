@@ -2,6 +2,7 @@ import type {
   CollabRoleProfile,
   CollabRunSummary,
   PluginListResponse,
+  PluginPanelRenderRequest,
   PluginSummary,
   PluginUiTreeNode,
 } from "@braid/protocol-ts";
@@ -70,6 +71,12 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
           ui: "components",
           entry: "ui/panel.json",
         },
+        {
+          id: "collab-settings",
+          title: "Collaboration settings",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
       ],
       settings: [
         {
@@ -79,6 +86,36 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
           enum: [],
           default: null,
           secret: false,
+        },
+      ],
+      settings_sections: [
+        {
+          id: "collaboration",
+          title: "Collaboration",
+          description:
+            "Manage agent roles, model overrides and thread orchestration policies.",
+          icon: "users",
+          order: 10,
+          parent_id: null,
+          mode: "panel",
+          panel_id: "collab-settings",
+          setting_keys: [],
+          scopes: ["global", "project", "thread"],
+          keywords: [],
+        },
+      ],
+      commands: [
+        {
+          id: "collaboration.open_roles",
+          title: "Collaboration roles...",
+          description: "Open the Collaboration settings section.",
+          icon: "users",
+          surfaces: ["palette", "thread_actions", "session_context"],
+          action: {
+            kind: "open_settings_section",
+            section_id: "collaboration",
+            scope: "thread",
+          },
         },
       ],
       roles: [
@@ -290,27 +327,41 @@ function installPluginHarness(initialPlugins?: PluginSummary[]) {
     async (
       _key: string,
       _panelId: string,
+      _request?: PluginPanelRenderRequest,
     ): Promise<{
       title: string;
       nodes: PluginUiTreeNode[];
       updated_at: number;
-    }> => ({
-      title: "Workspace Notes",
-      nodes: [
-        {
-          kind: "card",
-          label: "Notes",
-          children: [
-            {
-              kind: "text",
-              text: "Rendered from plugin tree",
-              children: [],
-            },
-          ],
-        },
-      ],
-      updated_at: 1,
-    }),
+    }> =>
+      _panelId === "collab-settings"
+        ? {
+            title: "Collaboration settings",
+            nodes: [
+              {
+                kind: "text",
+                text: "Collaboration settings panel",
+                children: [],
+              },
+            ],
+            updated_at: 1,
+          }
+        : {
+            title: "Workspace Notes",
+            nodes: [
+              {
+                kind: "card",
+                label: "Notes",
+                children: [
+                  {
+                    kind: "text",
+                    text: "Rendered from plugin tree",
+                    children: [],
+                  },
+                ],
+              },
+            ],
+            updated_at: 1,
+          },
   );
   const invokePluginPanelAction = vi.fn(async () => ({
     ok: true,
@@ -403,6 +454,11 @@ describe("plugin hot-plug workbench wiring", () => {
     await waitFor(() =>
       expect(sidebar.querySelector("[data-collab-agent-lines]")).not.toBeNull(),
     );
+    expect(
+      within(screen.getByTestId("session-context-panel")).getByRole("button", {
+        name: "Collaboration roles...",
+      }),
+    ).toBeInTheDocument();
 
     const collabContextButton = document.querySelector(
       '[data-session-context-collab-run="run-1"]',
@@ -423,7 +479,7 @@ describe("plugin hot-plug workbench wiring", () => {
       within(workspace).getByRole("button", { name: "Thread actions" }),
     );
     expect(
-      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
+      await screen.findByRole("menuitem", { name: "Collaboration roles..." }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
@@ -469,7 +525,9 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(
       document.querySelector('[data-session-context-collab-run="run-1"]'),
     ).toBeNull();
-    expect(screen.queryByTestId("session-context-roles")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Collaboration roles..." }),
+    ).toBeNull();
     expect(screen.queryByTestId("session-context-collab-slots")).toBeNull();
 
     const composer = await screen.findByLabelText("Message");
@@ -496,7 +554,7 @@ describe("plugin hot-plug workbench wiring", () => {
       await screen.findByRole("menuitem", { name: "Rename" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("menuitem", { name: "Collaboration roles…" }),
+      screen.queryByRole("menuitem", { name: "Collaboration roles..." }),
     ).toBeNull();
     await user.keyboard("{Escape}");
 
@@ -581,7 +639,11 @@ describe("plugin hot-plug workbench wiring", () => {
     await waitFor(() =>
       expect(sidebar.querySelector("[data-collab-agent-lines]")).not.toBeNull(),
     );
-    expect(screen.getByTestId("session-context-roles")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("session-context-panel")).getByRole("button", {
+        name: "Collaboration roles...",
+      }),
+    ).toBeInTheDocument();
 
     const restoredComposer = await screen.findByLabelText("Message");
     await user.click(restoredComposer);
@@ -615,7 +677,7 @@ describe("plugin hot-plug workbench wiring", () => {
       }),
     );
     expect(
-      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
+      await screen.findByRole("menuitem", { name: "Collaboration roles..." }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
@@ -630,53 +692,51 @@ describe("plugin hot-plug workbench wiring", () => {
       within(restoredNav).getByRole("button", { name: "Collaboration" }),
     );
     expect(
-      await within(restoredSettings).findByTestId("collab-role-orchestrator"),
-    ).toBeInTheDocument();
-    expect(
-      within(restoredSettings).getByTestId("collab-role-delegate-orchestrator"),
-    ).toHaveTextContent("Can delegate");
-    expect(
-      within(restoredSettings).getByTestId("collab-role-depth-orchestrator"),
-    ).toHaveTextContent("Max depth 1");
-    expect(
-      within(restoredSettings).getByTestId("collab-role-orchestrator-note"),
-    ).toHaveTextContent(/workflow orchestrator/i);
-
-    await user.click(
-      within(restoredSettings).getByRole("button", {
-        name: "Current Thread",
+      await within(restoredSettings).findByRole("heading", {
+        level: 2,
+        name: "Collaboration",
       }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(harness.renderPluginPanel).toHaveBeenLastCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "global",
+        },
+      ),
     );
-    const policySection = await within(restoredSettings).findByTestId(
-      "collab-policy-section",
-    );
-    const autoFeedbackSwitch = within(policySection).getByRole("switch", {
-      name: "auto_feedback_to_lead",
-    });
-    expect(autoFeedbackSwitch).toHaveAttribute("aria-checked", "true");
-    await user.click(autoFeedbackSwitch);
-    expect(autoFeedbackSwitch).toHaveAttribute("aria-checked", "false");
+    expect(
+      await within(restoredSettings).findByText("Collaboration settings panel"),
+    ).toBeInTheDocument();
     await user.click(
-      within(policySection).getByRole("button", { name: "Save policy" }),
+      within(restoredSettings).getByRole("button", { name: "Thread" }),
     );
     await waitFor(() =>
-      expect(dispatched(client, "collab_policy_update")).toHaveLength(1),
+      expect(harness.renderPluginPanel).toHaveBeenLastCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "thread",
+        },
+      ),
     );
-    expect(dispatched(client, "collab_policy_update")[0]).toMatchObject({
-      thread_id: "thread-1",
-      auto_feedback_to_lead: false,
-    });
   });
 
-  it("switches away from the Collaboration settings category when the plugin deactivates", async () => {
-    const base = hostDescriptor();
+  it("switches away from the Collaboration settings section when the plugin deactivates", async () => {
     const view = render(
       <I18nProvider language="en">
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          initialCategory="collaboration"
-          collabPluginActive
+          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[pluginSummary()]}
           availableProviders={[providerSummary("claude")]}
         />
       </I18nProvider>,
@@ -689,9 +749,9 @@ describe("plugin hot-plug workbench wiring", () => {
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          initialCategory="collaboration"
-          collabPluginActive={false}
-          descriptor={base}
+          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[]}
+          descriptor={hostDescriptor()}
         />
       </I18nProvider>,
     );
@@ -841,7 +901,7 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeNull();
   });
 
-  it("opens the native Collaboration category from marketplace Configure for the bundled plugin", async () => {
+  it("opens the Collaboration plugin settings section from marketplace Configure for the bundled plugin", async () => {
     const user = userEvent.setup();
     const harness = installPluginHarness();
     const { client } = harness;
@@ -881,8 +941,20 @@ describe("plugin hot-plug workbench wiring", () => {
         name: "Collaboration",
       }),
     ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(harness.renderPluginPanel).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "global",
+        },
+      ),
+    );
     expect(
-      await within(dialog).findByTestId("collab-role-scout"),
+      await within(dialog).findByText("Collaboration settings panel"),
     ).toBeInTheDocument();
   });
 });

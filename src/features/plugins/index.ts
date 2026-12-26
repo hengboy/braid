@@ -29,7 +29,6 @@ export {
 export {
   type ActivePluginCommand,
   type ActivePluginPanel,
-  COLLAB_PLUGIN_KEY,
   comparePluginSettingsEntries,
   countAvailablePluginUpdates,
   countInstalledPlugins,

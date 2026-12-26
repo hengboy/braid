@@ -345,6 +345,11 @@ function SelectNode({ node, path, shared }: NodeViewProps) {
   const [customSelected, setCustomSelected] = useState(
     allowCustom && value !== "" && !matchesOption,
   );
+  useEffect(() => {
+    if (allowCustom && matchesOption) {
+      setCustomSelected(false);
+    }
+  }, [allowCustom, matchesOption]);
   const selectId = `plugin-select-${generatedId}`;
   const customId = `plugin-select-custom-${generatedId}`;
   const label = node.label ?? fieldKey;
@@ -983,6 +988,7 @@ export function PluginComponentsRenderer({
     collectInitialFormValues(nodes),
   );
   const formValuesRef = useRef<FormValues>(formValues);
+  const previousDefaultsRef = useRef<FormValues>({});
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map(),
   );
@@ -990,14 +996,22 @@ export function PluginComponentsRenderer({
 
   useEffect(() => {
     const defaults = collectInitialFormValues(nodes);
+    const previousDefaults = previousDefaultsRef.current;
     const next = { ...formValuesRef.current };
     let changed = false;
     for (const [key, value] of Object.entries(defaults)) {
       if (!(key in next)) {
         next[key] = value;
         changed = true;
+      } else if (
+        Object.hasOwn(previousDefaults, key) &&
+        previousDefaults[key] !== value
+      ) {
+        next[key] = value;
+        changed = true;
       }
     }
+    previousDefaultsRef.current = defaults;
     if (changed) {
       formValuesRef.current = next;
       setFormValues(next);

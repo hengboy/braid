@@ -18,6 +18,7 @@
     "worktree:manage",
     "approval:request",
     "workspace:read",
+    "providers:read",
     "storage:own",
     "settings:own",
     "mcp:register",
@@ -30,6 +31,25 @@
         "title": "Collaboration",
         "ui": "components",
         "entry": "ui/panel.json"
+      },
+      {
+        "id": "collab-settings",
+        "title": "Collaboration",
+        "ui": "components",
+        "entry": "ui/settings.json"
+      }
+    ],
+    "settingsSections": [
+      {
+        "id": "collaboration",
+        "title": "Collaboration",
+        "description": "Manage agent roles, model overrides, and thread orchestration policies.",
+        "icon": "users",
+        "order": 10,
+        "mode": "panel",
+        "panelId": "collab-settings",
+        "scopes": ["global", "project", "thread"],
+        "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
       }
     ],
     "settings": [
@@ -59,7 +79,14 @@
     "commands": [
       {
         "id": "collaboration.open_roles",
-        "title": "Open Collaboration Roles"
+        "title": "Collaboration roles...",
+        "icon": "users",
+        "surfaces": ["palette", "thread_actions", "session_context"],
+        "action": {
+          "kind": "open_settings_section",
+          "sectionId": "collaboration",
+          "scope": "thread"
+        }
       }
     ],
     "mcpServers": [

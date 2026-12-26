@@ -167,7 +167,6 @@ const BUILTIN_LABELS = [
   "Network",
   "Projects",
   "Providers",
-  "Collaboration",
   "Hosts",
   "CLI & Skills",
   "Devices",
@@ -291,6 +290,7 @@ describe("HostSettingsDialog plugin settings navigation", () => {
       .map((button) => button.textContent?.trim());
     expect(labels.slice(0, BUILTIN_LABELS.length)).toEqual(BUILTIN_LABELS);
     expect(labels.slice(BUILTIN_LABELS.length)).toEqual([
+      "Collab Dynamic",
       "Alpha First",
       "Beta Top",
       "Alpha General",
@@ -308,11 +308,12 @@ describe("HostSettingsDialog plugin settings navigation", () => {
     expect(firstButton.className).not.toContain("pl-6");
     expect(advancedButton).toHaveAttribute("data-plugin-depth", "1");
     expect(advancedButton.className).toContain("pl-6");
-    // Collaboration stays a native system category; its plugin sections stay
-    // filtered out in Phase 1, and disabled plugins never render.
-    expect(
-      within(nav).queryByRole("button", { name: "Collab Dynamic" }),
-    ).toBeNull();
+    // Every enabled plugin section, including the Collaboration plugin's,
+    // renders generically under Plugins; disabled plugins never render.
+    const collabButton = within(nav).getByRole("button", {
+      name: "Collab Dynamic",
+    });
+    expect(collabButton).toHaveAttribute("data-plugin-depth", "0");
     expect(
       within(nav).queryByRole("button", { name: "Disabled Plugin" }),
     ).toBeNull();
@@ -521,7 +522,7 @@ describe("HostSettingsDialog plugin panel sections", () => {
     );
   });
 
-  it("renders hybrid sections with filtered settings and falls back to collab context", async () => {
+  it("renders hybrid sections with filtered settings and falls back to settings context", async () => {
     const user = userEvent.setup();
     const hybridPlugin = plugin({
       qualified_key: "acme.hybrid",
@@ -570,8 +571,10 @@ describe("HostSettingsDialog plugin panel sections", () => {
       pluginSettingsClient: formClient,
       pluginPanelClient: embedClient,
       initialCategory: "plugin:acme.hybrid:hybrid",
-      collabProjectId: "proj-c",
-      collabThreadId: "thread-c",
+      initialSettingsContext: {
+        projectId: "proj-c",
+        threadId: "thread-c",
+      },
     });
 
     expect(

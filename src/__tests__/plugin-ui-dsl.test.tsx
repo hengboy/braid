@@ -383,6 +383,79 @@ describe("plugin UI DSL form primitives", () => {
   });
 });
 
+describe("plugin UI DSL server default updates", () => {
+  it("overwrites changed server defaults while preserving unchanged local edits", async () => {
+    const user = userEvent.setup();
+    const selectNode = (value: string) =>
+      node("select", {
+        id: "mode",
+        label: "Mode",
+        value,
+        options: [
+          { value: "a", label: "Alpha" },
+          { value: "b", label: "Beta" },
+        ],
+      });
+    const inputNode = (value: string) =>
+      node("input", { id: "name", label: "Name", value });
+    const view = render(
+      <PluginComponentsRenderer
+        nodes={[selectNode("a"), inputNode("Server")]}
+      />,
+    );
+
+    expect(screen.getByRole("combobox", { name: "Mode" })).toHaveValue("a");
+    const name = screen.getByLabelText("Name");
+    expect(name).toHaveValue("Server");
+    await user.clear(name);
+    await user.type(name, "Local edit");
+    expect(name).toHaveValue("Local edit");
+
+    view.rerender(
+      <PluginComponentsRenderer
+        nodes={[selectNode("b"), inputNode("Server")]}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: "Mode" })).toHaveValue("b");
+    expect(screen.getByLabelText("Name")).toHaveValue("Local edit");
+
+    view.rerender(
+      <PluginComponentsRenderer
+        nodes={[selectNode("b"), inputNode("Remote")]}
+      />,
+    );
+    expect(screen.getByLabelText("Name")).toHaveValue("Remote");
+  });
+
+  it("leaves custom selection mode when a server update selects a listed option", async () => {
+    const user = userEvent.setup();
+    const modelNode = (value: string, label: string) =>
+      node("select", {
+        id: "model",
+        label: "Model",
+        value,
+        allow_custom: true,
+        options: [{ value, label }],
+        on_change_action_id: "model.changed",
+      });
+    const view = render(
+      <PluginComponentsRenderer nodes={[modelNode("a", "Alpha")]} />,
+    );
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Model" }),
+      screen.getByRole("option", { name: "Custom" }),
+    );
+    expect(screen.getByRole("textbox", { name: "Model" })).toBeInTheDocument();
+    view.rerender(
+      <PluginComponentsRenderer nodes={[modelNode("b", "Beta")]} />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Model" })).toHaveValue("b"),
+    );
+    expect(screen.queryByRole("textbox", { name: "Model" })).toBeNull();
+  });
+});
+
 describe("plugin UI DSL action button", () => {
   it("renders a whitelisted icon and confirms before firing the action", async () => {
     const user = userEvent.setup();

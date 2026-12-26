@@ -1,468 +1,487 @@
 import type {
-  CollabPermissionPolicy,
-  CollabPolicy,
-  CollabPolicyUpdateParams,
-  CollabRoleListParams,
-  CollabRolePreviewPromptParams,
-  CollabRoleProfile,
-  CollabRoleResetParams,
-  CollabRoleUpsertParams,
+  PluginCommandInvokeRequest,
+  PluginCommandInvokeResponse,
+  PluginContributions,
+  PluginListResponse,
+  PluginPanelActionRequest,
+  PluginPanelActionResponse,
+  PluginPanelRenderRequest,
+  PluginPanelRenderResponse,
+  PluginSummary,
 } from "@braid/protocol-ts";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostSettingsDialog } from "../features/hosts/HostSettingsDialog";
 import { I18nProvider } from "../lib/i18n";
+import { makeHostDescriptor } from "./host-fixtures";
 import {
   createFakeClient,
+  HOST_ID,
   thread as harnessThread,
   hostDescriptor,
   openThread,
   project,
-  providerSummary,
   renderApp,
   seedThread,
   workspaceFixture,
 } from "./support/app-flow-harness";
 
-function makeRole(
-  overrides: Partial<CollabRoleProfile> = {},
-): CollabRoleProfile {
+function contributions(
+  overrides: Partial<PluginContributions> = {},
+): PluginContributions {
   return {
-    role_id: "scout",
-    display_name: "Scout",
-    builtin: true,
-    provider: "claude",
-    model: "claude-model-1",
-    reasoning_effort: "high",
-    permission_policy: "read_only",
-    prefer_heterogeneous: false,
-    system_prompt: "Scout the codebase.",
-    prompt_source: "builtin",
-    inherited_from: "builtin",
-    updated_at: 1,
-    can_delegate: false,
-    max_child_depth: 0,
+    panels: [],
+    settings: [],
+    settings_sections: [],
+    composer_mentions: [],
+    commands: [],
+    mcp_servers: [],
+    roles: [],
     ...overrides,
   };
 }
 
-function builtinRoles(): CollabRoleProfile[] {
-  return [
-    makeRole(),
-    makeRole({
-      role_id: "implementer",
-      display_name: "Implementer",
-      permission_policy: "auto_write",
-      system_prompt: "Implement the change.",
-    }),
-    makeRole({
-      role_id: "reviewer",
-      display_name: "Reviewer",
-      permission_policy: "read_only",
-      prefer_heterogeneous: true,
-      system_prompt: "Review the change.",
-    }),
-  ];
-}
-
-function scopedRoles(layer: string): CollabRoleProfile[] {
-  return builtinRoles().map((role) => ({
-    ...role,
-    prompt_source: layer,
-    inherited_from: layer,
-    updated_at: layer === "builtin" ? 1 : 2,
-  }));
-}
-
-function providerList() {
-  return [providerSummary("codex"), providerSummary("claude")];
-}
-
-function makeRpc() {
-  const rpc = {
-    collabRoleList: vi.fn(async (params: CollabRoleListParams = {}) => {
-      if (params.thread_id) {
-        return { roles: scopedRoles("thread") };
-      }
-      if (params.project_id) {
-        return { roles: scopedRoles("project") };
-      }
-      return { roles: scopedRoles("builtin") };
-    }),
-    collabRoleUpsert: vi.fn(async ({ input }: CollabRoleUpsertParams) => ({
-      role: makeRole({
-        role_id: input.role_id,
-        display_name: input.display_name ?? input.role_id,
-        builtin: ["scout", "implementer", "reviewer"].includes(input.role_id),
-        provider: input.provider ?? "codex",
-        model: input.model ?? "codex-model-1",
-        reasoning_effort: input.reasoning_effort ?? null,
-        permission_policy:
-          (input.permission_policy as CollabPermissionPolicy | null) ??
-          "read_only",
-        prefer_heterogeneous: input.prefer_heterogeneous ?? false,
-        system_prompt: input.system_prompt ?? "",
-        prompt_source: input.scope_kind,
-        inherited_from: input.scope_kind,
-        updated_at: 3,
-      }),
-    })),
-    collabRoleReset: vi.fn(async (_params: CollabRoleResetParams) => ({
-      roles: scopedRoles("builtin"),
-    })),
-    collabRoleDelete: vi.fn(async () => ({
-      role_id: "docs",
-      deleted: true,
-      deleted_count: 1,
-    })),
-    collabRolePreviewPrompt: vi.fn(
-      async ({ role_id }: CollabRolePreviewPromptParams) => ({
-        role_id,
-        prompt_source: "builtin",
-        effective_role_prompt: "Scout the codebase.",
-        host_guardrails: "Immutable host guardrails.",
-        composed_prompt:
-          "[Braid Host Guardrails]\nImmutable host guardrails.\n\n[Role System Prompt]\nScout the codebase.\n\n[Task Packet]\nGoal: preview",
-      }),
-    ),
-    collabPolicyUpdate: vi.fn(
-      async ({
-        thread_id,
-        max_concurrency,
-        auto_merge_if_clean,
-        review_rounds_limit,
-        auto_feedback_to_lead,
-      }: CollabPolicyUpdateParams) => ({
-        thread_id,
-        policy: {
-          max_concurrency: max_concurrency ?? 4,
-          auto_merge_if_clean: auto_merge_if_clean ?? false,
-          review_rounds_used: 1,
-          review_rounds_limit: review_rounds_limit ?? 2,
-          auto_feedback_to_lead: auto_feedback_to_lead ?? true,
-        } satisfies CollabPolicy,
-      }),
-    ),
-  };
-  return rpc;
-}
-
-function threadPolicy(): CollabPolicy {
+function collaborationPlugin(
+  overrides: Partial<PluginSummary> = {},
+): PluginSummary {
   return {
-    max_concurrency: 4,
-    auto_merge_if_clean: false,
-    review_rounds_used: 1,
-    review_rounds_limit: 2,
-    auto_feedback_to_lead: true,
+    qualified_key: "braid.collaboration",
+    id: "collaboration",
+    publisher: "braid",
+    name: "Collaboration",
+    description: "Multi-agent thread collaboration.",
+    version: "1.0.0",
+    latest_version: null,
+    previous_version: null,
+    execution: "sidecar",
+    status: "active",
+    installed: true,
+    enabled: true,
+    official: true,
+    categories: ["collaboration"],
+    content_hash: "collab-hash",
+    consent_fingerprint: "collab-fingerprint",
+    access_growth: false,
+    capabilities: [
+      "thread:read",
+      "agent:spawn",
+      "role:orchestrate",
+      "settings:own",
+    ],
+    contributes: contributions({
+      panels: [
+        {
+          id: "collab-overview",
+          title: "Collaboration overview",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
+        {
+          id: "collab-settings",
+          title: "Collaboration settings",
+          ui: "components",
+          entry: "ui/panel.json",
+        },
+      ],
+      settings_sections: [
+        {
+          id: "collaboration",
+          title: "Collaboration",
+          description:
+            "Manage agent roles, model overrides and thread orchestration policies.",
+          icon: "users",
+          order: 10,
+          parent_id: null,
+          mode: "panel",
+          panel_id: "collab-settings",
+          setting_keys: [],
+          scopes: ["global", "project", "thread"],
+          keywords: [],
+        },
+      ],
+      commands: [
+        {
+          id: "collaboration.open_roles",
+          title: "Collaboration roles...",
+          description: "Open the Collaboration settings section.",
+          icon: "users",
+          surfaces: ["palette", "thread_actions", "session_context"],
+          action: {
+            kind: "open_settings_section",
+            section_id: "collaboration",
+            scope: "thread",
+          },
+        },
+      ],
+      roles: [
+        {
+          role_id: "orchestrator",
+          display_name: "Orchestrator",
+          can_delegate: true,
+          max_child_depth: 1,
+        },
+      ],
+    }),
+    source: { kind: "catalog", location: "braid.collaboration" },
+    ...overrides,
   };
 }
 
-function renderSettings(
-  props: Partial<Parameters<typeof HostSettingsDialog>[0]> = {},
+function disabledCollaborationPlugin(): PluginSummary {
+  return collaborationPlugin({
+    enabled: false,
+    status: "disabled",
+  });
+}
+
+function panelClient(
+  renderPluginPanel = vi.fn(
+    async (
+      _key: string,
+      _panelId: string,
+      request?: PluginPanelRenderRequest,
+    ): Promise<PluginPanelRenderResponse> => ({
+      title: "Collaboration settings",
+      nodes: [
+        {
+          kind: "text",
+          text: `scope:${request?.scope ?? ""}`,
+          children: [],
+        },
+      ],
+      updated_at: 1,
+    }),
+  ),
 ) {
-  const rpc = props.collabRpc ?? makeRpc();
-  const view = render(
-    <I18nProvider language="en">
-      <HostSettingsDialog
-        open
-        onClose={vi.fn()}
-        initialCategory="collaboration"
-        initialCollabScope="global"
-        availableProviders={providerList()}
-        collabProjectId="proj-1"
-        collabThreadId="thread-1"
-        collabPolicy={threadPolicy()}
-        {...props}
-        collabRpc={rpc}
-      />
-    </I18nProvider>,
+  const invokePluginPanelAction = vi.fn(
+    async (
+      _key: string,
+      _panelId: string,
+      _request: PluginPanelActionRequest,
+    ): Promise<PluginPanelActionResponse> => ({
+      ok: true,
+      message: null,
+      nodes: null,
+      close_dialog: false,
+    }),
   );
-  return { ...view, rpc };
+  return {
+    client: { renderPluginPanel, invokePluginPanelAction },
+    renderPluginPanel,
+    invokePluginPanelAction,
+  };
+}
+
+function pluginDescriptor() {
+  const base = hostDescriptor();
+  return makeHostDescriptor({
+    host_id: HOST_ID,
+    available_providers: base.available_providers,
+    capabilities: { supports_plugins: true },
+  });
+}
+
+function commandResponse(
+  overrides: Partial<PluginCommandInvokeResponse> = {},
+): PluginCommandInvokeResponse {
+  return {
+    ok: true,
+    message: null,
+    result: null,
+    dialog: null,
+    close_dialog: false,
+    toast: null,
+    navigation: null,
+    ...overrides,
+  };
+}
+
+function installCollaborationHarness(plugins: PluginSummary[]) {
+  const client = createFakeClient();
+  const listPlugins = vi.fn(
+    async (): Promise<PluginListResponse> => ({
+      revision: 1,
+      plugins: plugins.map((plugin) => ({ ...plugin })),
+      catalog_sources: ["bundled"],
+    }),
+  );
+  const invokePluginCommand = vi.fn(
+    async (
+      _key: string,
+      _commandId: string,
+      _request?: PluginCommandInvokeRequest,
+    ): Promise<PluginCommandInvokeResponse> => commandResponse(),
+  );
+  const renderPluginPanel = vi.fn(
+    async (
+      _key: string,
+      _panelId: string,
+      request?: PluginPanelRenderRequest,
+    ): Promise<PluginPanelRenderResponse> => ({
+      title: "Collaboration settings",
+      nodes: [
+        {
+          kind: "text",
+          text: `scope:${request?.scope ?? ""}`,
+          children: [],
+        },
+        {
+          kind: "text",
+          text: "Collab settings panel",
+          children: [],
+        },
+      ],
+      updated_at: 1,
+    }),
+  );
+  const invokePluginPanelAction = vi.fn(
+    async (
+      _key: string,
+      _panelId: string,
+      _request: PluginPanelActionRequest,
+    ): Promise<PluginPanelActionResponse> => ({
+      ok: true,
+      message: null,
+      nodes: null,
+      close_dialog: false,
+    }),
+  );
+  const getPluginSettings = vi.fn(async (key: string) => ({
+    qualified_key: key,
+    values: {},
+  }));
+  const updatePluginSettings = vi.fn(
+    async (key: string, request: { values: unknown }) => ({
+      qualified_key: key,
+      values: request.values,
+    }),
+  );
+  Object.assign(client.http, {
+    listPlugins,
+    invokePluginCommand,
+    renderPluginPanel,
+    invokePluginPanelAction,
+    getPluginSettings,
+    updatePluginSettings,
+    validatePlugin: vi.fn(),
+    installPlugin: vi.fn(),
+    updatePlugin: vi.fn(),
+    rollbackPlugin: vi.fn(),
+    uninstallPlugin: vi.fn(),
+    disablePlugin: vi.fn(),
+    enablePlugin: vi.fn(),
+  });
+  client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
+  client.http.listProjects.mockResolvedValue([project()]);
+  client.http.listThreads.mockResolvedValue([harnessThread()]);
+  client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+  seedThread(client);
+  return {
+    client,
+    listPlugins,
+    invokePluginCommand,
+    renderPluginPanel,
+    invokePluginPanelAction,
+  };
 }
 
 beforeEach(() => {
   window.localStorage.clear();
 });
 
-describe("Settings Collaboration panel", () => {
-  it("loads and renders the three built-in roles with inheritance metadata", async () => {
-    renderSettings();
+describe("Collaboration plugin settings section", () => {
+  it("renders Collaboration under the Plugins group and forwards scope and context", async () => {
+    const user = userEvent.setup();
+    const panel = panelClient();
+    render(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          plugins={[collaborationPlugin()]}
+          pluginPanelClient={panel.client}
+          initialSettingsContext={{
+            projectId: "proj-1",
+            threadId: "thread-1",
+            scope: "global",
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    const nav = screen.getByRole("navigation", {
+      name: "Settings categories",
+    });
+    expect(
+      within(nav).getByRole("heading", { level: 3, name: "Plugins" }),
+    ).toBeInTheDocument();
+    expect(
+      within(nav).queryByRole("button", { name: "Collaboration" }),
+    ).not.toBeNull();
+    const collaborationButton = within(nav).getByRole("button", {
+      name: "Collaboration",
+    });
+    expect(collaborationButton).toHaveAttribute("data-plugin-depth", "0");
+
+    await user.click(collaborationButton);
 
     expect(
       await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
     ).toBeInTheDocument();
-    expect(await screen.findByTestId("collab-role-scout")).toBeInTheDocument();
-    expect(screen.getByTestId("collab-role-implementer")).toBeInTheDocument();
-    expect(screen.getByTestId("collab-role-reviewer")).toBeInTheDocument();
-    expect(screen.getByTestId("collab-inheritance-chain")).toHaveTextContent(
-      "builtin <- global <- project <- thread",
+    expect(collaborationButton).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Global" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
-    const scout = screen.getByTestId("collab-role-scout");
-    expect(
-      within(scout).getByTestId("collab-role-inherited-from-scout"),
-    ).toHaveTextContent("inherited_from: builtin");
-    expect(
-      within(scout).getByTestId("collab-role-prompt-source-scout"),
-    ).toHaveTextContent("prompt_source: builtin");
-    expect(within(scout).queryByRole("button", { name: "Delete" })).toBeNull();
+    await waitFor(() =>
+      expect(panel.renderPluginPanel).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "global",
+        },
+      ),
+    );
+    expect(await screen.findByText("scope:global")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Project" }));
+    await waitFor(() =>
+      expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "project",
+        },
+      ),
+    );
+    expect(await screen.findByText("scope:project")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Thread" }));
+    await waitFor(() =>
+      expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "thread",
+        },
+      ),
+    );
+    expect(await screen.findByText("scope:thread")).toBeInTheDocument();
   });
+});
 
-  it("switches between global, project and thread scopes", async () => {
+describe("Collaboration plugin hot-plug navigation", () => {
+  it("hides and restores the Collaboration settings entry and falls back to Appearance", async () => {
     const user = userEvent.setup();
-    const { rpc } = renderSettings();
-    await screen.findByTestId("collab-role-scout");
-
-    const globalButton = screen.getByRole("button", {
-      name: "Global Defaults",
+    const view = render(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          plugins={[collaborationPlugin()]}
+          initialCategory="plugin:braid.collaboration:collaboration"
+        />
+      </I18nProvider>,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+    ).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", {
+      name: "Settings categories",
     });
-    const projectButton = screen.getByRole("button", { name: "Project" });
-    const threadButton = screen.getByRole("button", {
-      name: "Current Thread",
-    });
-    expect(globalButton).toHaveAttribute("aria-pressed", "true");
-    expect(rpc.collabRoleList).toHaveBeenCalledWith({});
-
-    await user.click(projectButton);
-    await waitFor(() =>
-      expect(rpc.collabRoleList).toHaveBeenLastCalledWith({
-        project_id: "proj-1",
-      }),
-    );
-    expect(projectButton).toHaveAttribute("aria-pressed", "true");
-    const projectScout = await screen.findByTestId("collab-role-scout");
     expect(
-      within(projectScout).getByTestId("collab-role-inherited-from-scout"),
-    ).toHaveTextContent("inherited_from: project");
-    expect(screen.queryByTestId("collab-policy-section")).toBeNull();
+      within(nav).getByRole("button", { name: "Collaboration" }),
+    ).toBeInTheDocument();
 
-    await user.click(threadButton);
-    await waitFor(() =>
-      expect(rpc.collabRoleList).toHaveBeenLastCalledWith({
-        project_id: "proj-1",
-        thread_id: "thread-1",
-      }),
-    );
-    expect(await screen.findByTestId("collab-policy-section")).toBeVisible();
-
-    await user.click(globalButton);
-    await waitFor(() =>
-      expect(rpc.collabRoleList).toHaveBeenLastCalledWith({}),
-    );
-    expect(screen.queryByTestId("collab-policy-section")).toBeNull();
-  });
-
-  it("edits provider, model, reasoning effort and prompt through collabRoleUpsert", async () => {
-    const user = userEvent.setup();
-    const { rpc } = renderSettings();
-    const scout = await screen.findByTestId("collab-role-scout");
-
-    await user.selectOptions(within(scout).getByLabelText("Provider"), "codex");
-    const model = within(scout).getByLabelText("Model");
-    expect(model).toHaveValue("codex-model-1");
-    await user.selectOptions(model, "codex-model-1");
-    await user.selectOptions(
-      within(scout).getByLabelText("Reasoning effort"),
-      "xhigh",
-    );
-    await user.selectOptions(
-      within(scout).getByLabelText("Permission policy"),
-      "isolated_write",
-    );
-    await user.click(
-      within(scout).getByRole("switch", { name: "prefer_heterogeneous" }),
-    );
-    const prompt = within(scout).getByLabelText("System prompt");
-    await user.clear(prompt);
-    await user.type(prompt, "Inspect the auth flow.");
-    await user.click(within(scout).getByRole("button", { name: "Save" }));
-
-    await waitFor(() =>
-      expect(rpc.collabRoleUpsert).toHaveBeenCalledWith({
-        input: expect.objectContaining({
-          scope_kind: "global",
-          scope_id: null,
-          role_id: "scout",
-          provider: "codex",
-          model: "codex-model-1",
-          reasoning_effort: "xhigh",
-          permission_policy: "isolated_write",
-          prefer_heterogeneous: true,
-          system_prompt: "Inspect the auth flow.",
-        }),
-      }),
-    );
-    expect(await within(scout).findByText("Role saved.")).toBeInTheDocument();
-  });
-
-  it("previews the three-section composed prompt in a Dialog", async () => {
-    const user = userEvent.setup();
-    const { rpc } = renderSettings();
-    const scout = await screen.findByTestId("collab-role-scout");
-
-    await user.click(
-      within(scout).getByRole("button", {
-        name: "Preview effective prompt",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(rpc.collabRolePreviewPrompt).toHaveBeenCalledWith({
-        project_id: null,
-        thread_id: null,
-        role_id: "scout",
-        system_prompt_override: "Scout the codebase.",
-        permission_policy_override: "read_only",
-      }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "Effective prompt preview",
-    });
-    const composed = within(dialog).getByTestId("collab-composed-prompt");
-    expect(composed).toHaveTextContent("[Braid Host Guardrails]");
-    expect(composed).toHaveTextContent("[Role System Prompt]");
-    expect(composed).toHaveTextContent("[Task Packet]");
-    expect(composed).toHaveTextContent("Scout the codebase.");
-  });
-
-  it("resets a built-in role through collabRoleReset", async () => {
-    const user = userEvent.setup();
-    const { rpc } = renderSettings();
-    const scout = await screen.findByTestId("collab-role-scout");
-
-    await user.click(within(scout).getByRole("button", { name: "Reset" }));
-
-    await waitFor(() =>
-      expect(rpc.collabRoleReset).toHaveBeenCalledWith({
-        scope_kind: "global",
-        scope_id: null,
-        role_id: "scout",
-      }),
+    view.rerender(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          plugins={[disabledCollaborationPlugin()]}
+          initialCategory="plugin:braid.collaboration:collaboration"
+        />
+      </I18nProvider>,
     );
     expect(
-      await within(scout).findByText("Role reset to default."),
+      await screen.findByRole("heading", { level: 2, name: "Appearance" }),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("navigation", { name: "Settings categories" }),
+      ).queryByRole("button", { name: "Collaboration" }),
+    ).toBeNull();
+
+    view.rerender(
+      <I18nProvider language="en">
+        <HostSettingsDialog
+          open
+          onClose={vi.fn()}
+          plugins={[collaborationPlugin()]}
+          initialCategory="plugin:braid.collaboration:collaboration"
+        />
+      </I18nProvider>,
+    );
+    const restoredNav = screen.getByRole("navigation", {
+      name: "Settings categories",
+    });
+    const restoredButton = within(restoredNav).getByRole("button", {
+      name: "Collaboration",
+    });
+    await user.click(restoredButton);
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
     ).toBeInTheDocument();
   });
+});
 
-  it("creates a custom role and deletes it afterwards", async () => {
+describe("Collaboration plugin command slots", () => {
+  it("renders Collaboration roles... on thread actions, session context and palette and invokes the plugin command with thread context", async () => {
     const user = userEvent.setup();
-    const { rpc } = renderSettings();
-    await screen.findByTestId("collab-role-scout");
-
-    await user.click(screen.getByRole("button", { name: "+ Custom role" }));
-    const dialog = await screen.findByRole("dialog", {
-      name: "New custom role",
-    });
-    await user.type(within(dialog).getByLabelText("role_id"), "docs");
-    await user.type(within(dialog).getByLabelText("display_name"), "Docs");
-    await user.selectOptions(
-      within(dialog).getByLabelText("provider"),
-      "claude",
-    );
-    await user.selectOptions(
-      within(dialog).getByLabelText("reasoning_effort"),
-      "high",
-    );
-    await user.type(
-      within(dialog).getByLabelText("system_prompt"),
-      "Write the docs.",
-    );
-    await user.click(
-      within(dialog).getByRole("button", { name: "Create role" }),
-    );
-
-    await waitFor(() =>
-      expect(rpc.collabRoleUpsert).toHaveBeenCalledWith({
-        input: expect.objectContaining({
-          scope_kind: "global",
-          scope_id: null,
-          role_id: "docs",
-          display_name: "Docs",
-          provider: "claude",
-          model: "claude-model-1",
-          reasoning_effort: "high",
-          permission_policy: "read_only",
-          system_prompt: "Write the docs.",
-        }),
-      }),
-    );
-    const customCard = await screen.findByTestId("collab-role-docs");
-    await user.click(
-      within(customCard).getByRole("button", { name: "Delete" }),
-    );
-    await waitFor(() =>
-      expect(rpc.collabRoleDelete).toHaveBeenCalledWith({
-        scope_kind: "global",
-        scope_id: null,
-        role_id: "docs",
-      }),
-    );
-    await waitFor(() =>
-      expect(screen.queryByTestId("collab-role-docs")).toBeNull(),
-    );
-  });
-
-  it("updates the current thread collaboration policy from thread scope", async () => {
-    const user = userEvent.setup();
-    const { rpc } = renderSettings({ initialCollabScope: "thread" });
-    const policySection = await screen.findByTestId("collab-policy-section");
-
-    const maxConcurrency =
-      within(policySection).getByLabelText("max_concurrency");
-    await user.clear(maxConcurrency);
-    await user.type(maxConcurrency, "8");
-    const roundsLimit = within(policySection).getByLabelText(
-      "review_rounds_limit",
-    );
-    await user.clear(roundsLimit);
-    await user.type(roundsLimit, "5");
-    await user.click(
-      within(policySection).getByRole("switch", {
-        name: "auto_merge_if_clean",
-      }),
-    );
-    await user.click(
-      within(policySection).getByRole("button", { name: "Save policy" }),
-    );
-
-    await waitFor(() =>
-      expect(rpc.collabPolicyUpdate).toHaveBeenCalledWith({
-        thread_id: "thread-1",
-        max_concurrency: 8,
-        auto_merge_if_clean: true,
-        review_rounds_limit: 5,
-        auto_feedback_to_lead: true,
-      }),
-    );
-    expect(
-      await within(policySection).findByText("Collaboration policy saved."),
-    ).toBeInTheDocument();
-  });
-
-  it("opens Settings → Collaboration on thread scope from the thread actions menu", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([harnessThread()]);
-    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
-    const listRoles = vi.fn(async (params: CollabRoleListParams = {}) => {
-      if (params.thread_id) {
-        return { roles: scopedRoles("thread") };
-      }
-      return { roles: scopedRoles("builtin") };
-    });
-    (
-      client as unknown as {
-        collabRoleList: (params?: CollabRoleListParams) => Promise<{
-          roles: CollabRoleProfile[];
-        }>;
-      }
-    ).collabRoleList = listRoles;
-    seedThread(client, {}, { turns: [] });
+    const { client, invokePluginCommand } = installCollaborationHarness([
+      collaborationPlugin(),
+    ]);
     renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("1"),
+    );
     await openThread("Auth refactor");
 
+    const contextPanel = screen.getByTestId("session-context-panel");
+    const commandButton = await within(
+      screen.getByTestId("session-context-plugin-commands"),
+    ).findByRole("button", { name: "Collaboration roles..." });
+    expect(commandButton).toBeInTheDocument();
+    expect(within(contextPanel).getByText("Plugin actions")).toBeVisible();
+    await user.click(commandButton);
+    await waitFor(() =>
+      expect(invokePluginCommand).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collaboration.open_roles",
+        {
+          project_id: "proj-1",
+          thread_id: "thread-1",
+          scope: null,
+        },
+      ),
+    );
+
+    invokePluginCommand.mockClear();
     const workspace = await screen.findByRole("region", {
       name: "Thread workspace",
     });
@@ -470,20 +489,167 @@ describe("Settings Collaboration panel", () => {
       within(workspace).getByRole("button", { name: "Thread actions" }),
     );
     await user.click(
-      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
+      await screen.findByRole("menuitem", { name: "Collaboration roles..." }),
+    );
+    await waitFor(() =>
+      expect(invokePluginCommand).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collaboration.open_roles",
+        {
+          project_id: "proj-1",
+          thread_id: "thread-1",
+          scope: null,
+        },
+      ),
     );
 
+    invokePluginCommand.mockClear();
+    await user.keyboard("{Meta>}k{/Meta}");
+    const palette = await screen.findByRole("dialog", {
+      name: "Command palette",
+    });
+    await user.type(
+      within(palette).getByRole("combobox", { name: "Search commands" }),
+      "Collaboration roles",
+    );
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(invokePluginCommand).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collaboration.open_roles",
+        {
+          project_id: "proj-1",
+          thread_id: "thread-1",
+          scope: null,
+        },
+      ),
+    );
+  });
+
+  it("opens plugin:braid.collaboration:collaboration on Thread scope from declarative navigation", async () => {
+    const user = userEvent.setup();
+    const { client, invokePluginCommand, renderPluginPanel } =
+      installCollaborationHarness([collaborationPlugin()]);
+    invokePluginCommand.mockResolvedValue(
+      commandResponse({
+        navigation: {
+          kind: "open_settings_section",
+          section_id: "collaboration",
+          scope: "thread",
+        },
+      }),
+    );
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("1"),
+    );
+    await openThread("Auth refactor");
+
+    const commandButton = await within(
+      screen.getByTestId("session-context-plugin-commands"),
+    ).findByRole("button", { name: "Collaboration roles..." });
+    await user.click(commandButton);
+
+    await waitFor(() =>
+      expect(invokePluginCommand).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collaboration.open_roles",
+        {
+          project_id: "proj-1",
+          thread_id: "thread-1",
+          scope: null,
+        },
+      ),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
     expect(
-      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+      await within(dialog).findByRole("heading", {
+        level: 2,
+        name: "Collaboration",
+      }),
     ).toBeInTheDocument();
+    const nav = within(dialog).getByRole("navigation", {
+      name: "Settings categories",
+    });
     expect(
-      screen.getByRole("button", { name: "Current Thread" }),
+      within(nav).getByRole("button", { name: "Collaboration" }),
+    ).toHaveAttribute("aria-current", "page");
+    expect(
+      within(dialog).getByRole("button", { name: "Thread" }),
     ).toHaveAttribute("aria-pressed", "true");
     await waitFor(() =>
-      expect(listRoles).toHaveBeenCalledWith({
-        project_id: "proj-1",
-        thread_id: "thread-1",
+      expect(renderPluginPanel).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "thread",
+        },
+      ),
+    );
+  });
+});
+
+describe("Collaboration plugin marketplace Configure", () => {
+  it("opens the plugin's primary settings section from Configure", async () => {
+    const user = userEvent.setup();
+    const { client, renderPluginPanel } = installCollaborationHarness([
+      collaborationPlugin(),
+    ]);
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByTestId("plugins-installed-count"),
+      ).toHaveTextContent("1"),
+    );
+    await openThread("Auth refactor");
+
+    await user.click(within(sidebar).getByRole("button", { name: "Plugins" }));
+    const marketplace = await screen.findByRole("region", {
+      name: "Plugin marketplace",
+    });
+    const card = await within(marketplace).findByRole("article", {
+      name: "Collaboration",
+    });
+    await user.click(card);
+    await user.click(
+      await within(marketplace).findByRole("button", { name: "Configure" }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(
+      await within(dialog).findByRole("heading", {
+        level: 2,
+        name: "Collaboration",
       }),
+    ).toBeInTheDocument();
+    const nav = within(dialog).getByRole("navigation", {
+      name: "Settings categories",
+    });
+    expect(
+      within(nav).getByRole("button", { name: "Collaboration" }),
+    ).toHaveAttribute("aria-current", "page");
+    await waitFor(() =>
+      expect(renderPluginPanel).toHaveBeenCalledWith(
+        "braid.collaboration",
+        "collab-settings",
+        {
+          thread_id: "thread-1",
+          project_id: "proj-1",
+          surface: "settings_section",
+          scope: "global",
+        },
+      ),
     );
   });
 });

@@ -16,6 +16,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ActivePluginCommand } from "../features/plugins";
 import { collabTabId, upsertTab } from "../features/review/tabs";
 import {
   CollabDiffPanel,
@@ -886,10 +887,20 @@ describe("collaborative workbench UI", () => {
     );
   });
 
-  it("merges collab runs into SessionContextPanel with slots and a roles entry", async () => {
+  it("merges collab runs into SessionContextPanel with slots and plugin commands", async () => {
     const user = userEvent.setup();
     const onOpenCollabRun = vi.fn();
-    const onOpenCollaborationRoles = vi.fn();
+    const onPluginCommand = vi.fn();
+    const collabCommand: ActivePluginCommand = {
+      plugin: {
+        qualified_key: "braid.collaboration",
+      } as ActivePluginCommand["plugin"],
+      command: {
+        id: "collaboration.open_roles",
+        title: "Collaboration roles...",
+        surfaces: ["thread_actions", "session_context"],
+      },
+    };
     render(
       <SessionContextPanel
         hostName="Local Host"
@@ -911,22 +922,35 @@ describe("collaborative workbench UI", () => {
           review_rounds_limit: 2,
         }}
         onOpenCollabRun={onOpenCollabRun}
-        onOpenCollaborationRoles={onOpenCollaborationRoles}
+        pluginCommands={[collabCommand]}
+        onPluginCommand={onPluginCommand}
       />,
     );
     expect(screen.getByText("Subagents")).toBeVisible();
     expect(
       screen.getByTestId("session-context-collab-slots"),
     ).toHaveTextContent("1/4");
-    await user.click(screen.getByRole("button", { name: "Roles" }));
-    expect(onOpenCollaborationRoles).toHaveBeenCalledTimes(1);
+    await user.click(
+      screen.getByRole("button", { name: "Collaboration roles..." }),
+    );
+    expect(onPluginCommand).toHaveBeenCalledWith(collabCommand);
     await user.click(screen.getByRole("button", { name: /Review auth flow/ }));
     expect(onOpenCollabRun).toHaveBeenCalledWith("run-1", "Review auth flow");
   });
 
-  it("offers the Roles entry for an ordinary thread with no child runs", async () => {
+  it("offers plugin commands for an ordinary thread with no child runs", async () => {
     const user = userEvent.setup();
-    const onOpenCollaborationRoles = vi.fn();
+    const onPluginCommand = vi.fn();
+    const collabCommand: ActivePluginCommand = {
+      plugin: {
+        qualified_key: "braid.collaboration",
+      } as ActivePluginCommand["plugin"],
+      command: {
+        id: "collaboration.open_roles",
+        title: "Collaboration roles...",
+        surfaces: ["thread_actions", "session_context"],
+      },
+    };
     render(
       <SessionContextPanel
         hostName="Local Host"
@@ -934,18 +958,32 @@ describe("collaborative workbench UI", () => {
         subagents={[]}
         onOpenSubagent={vi.fn()}
         collabRuns={[]}
-        onOpenCollaborationRoles={onOpenCollaborationRoles}
+        pluginCommands={[collabCommand]}
+        onPluginCommand={onPluginCommand}
       />,
     );
-    expect(screen.getByText("Subagents")).toBeVisible();
+    expect(screen.queryByText("Subagents")).toBeNull();
     expect(screen.queryByText("No subagents")).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Roles" }));
-    expect(onOpenCollaborationRoles).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Plugin actions")).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Collaboration roles..." }),
+    );
+    expect(onPluginCommand).toHaveBeenCalledWith(collabCommand);
   });
 
-  it("adds only Collaboration roles to the top-bar overflow menu", async () => {
+  it("renders collaboration commands from pluginCommands in the top-bar overflow menu", async () => {
     const user = userEvent.setup();
-    const onOpenCollaborationRoles = vi.fn();
+    const onPluginThreadAction = vi.fn();
+    const collabCommand: ActivePluginCommand = {
+      plugin: {
+        qualified_key: "braid.collaboration",
+      } as ActivePluginCommand["plugin"],
+      command: {
+        id: "collaboration.open_roles",
+        title: "Collaboration roles...",
+        surfaces: ["thread_actions"],
+      },
+    };
     render(
       <ThreadWorkspace
         thread={composerThread()}
@@ -957,15 +995,19 @@ describe("collaborative workbench UI", () => {
         onGetBlob={async () => new Blob()}
         reviewOpen={false}
         onToggleReview={() => undefined}
-        onOpenCollaborationRoles={onOpenCollaborationRoles}
+        pluginThreadActionCommands={[collabCommand]}
+        onPluginThreadAction={onPluginThreadAction}
       />,
     );
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     const item = await screen.findByRole("menuitem", {
-      name: "Collaboration roles…",
+      name: "Collaboration roles...",
     });
     await user.click(item);
-    expect(onOpenCollaborationRoles).toHaveBeenCalledTimes(1);
+    expect(onPluginThreadAction).toHaveBeenCalledWith(
+      "braid.collaboration",
+      "collaboration.open_roles",
+    );
   });
 
   it("deduplicates collab tabs by deterministic id", () => {

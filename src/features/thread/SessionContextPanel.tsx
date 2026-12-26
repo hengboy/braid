@@ -120,8 +120,6 @@ export type SessionContextPanelProps = {
   collabEnabled?: boolean;
   /** Opens or focuses one collaborative child run trace tab. */
   onOpenCollabRun?: (runId: string, title?: string) => void;
-  /** Opens the collaboration roles settings entry. */
-  onOpenCollaborationRoles?: () => void;
   /** Plugin commands contributed to the session context surface. */
   pluginCommands?: readonly ActivePluginCommand[];
   /** Invoked with the selected plugin command entry. */
@@ -346,7 +344,6 @@ export function SessionContextPanel({
   collabPolicy = null,
   collabEnabled = true,
   onOpenCollabRun,
-  onOpenCollaborationRoles,
   pluginCommands,
   onPluginCommand,
   backgroundTasks = [],
@@ -553,9 +550,7 @@ export function SessionContextPanel({
   const artifactRows = artifacts ?? [];
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
   const showsSubagentsSection =
-    subagents.length > 0 ||
-    (collabEnabled && collabRuns.length > 0) ||
-    (collabEnabled && Boolean(onOpenCollaborationRoles));
+    subagents.length > 0 || (collabEnabled && collabRuns.length > 0);
   useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
   useEffect(() => {
     if (!customizeOpen) {
@@ -1061,16 +1056,6 @@ export function SessionContextPanel({
                 <span className="text-2xs text-muted-foreground">
                   {t("{count} running", { count: running.length })}
                 </span>
-              ) : null}
-              {collabEnabled && onOpenCollaborationRoles ? (
-                <button
-                  type="button"
-                  data-testid="session-context-roles"
-                  onClick={onOpenCollaborationRoles}
-                  className="ml-auto shrink-0 cursor-pointer rounded-sm px-1 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                >
-                  {t("Roles")}
-                </button>
               ) : null}
             </div>
             {collabEnabled && collabRuns.length > 0 ? (

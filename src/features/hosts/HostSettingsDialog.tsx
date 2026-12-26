@@ -9,7 +9,6 @@ import type {
 import type {
   AuthTokenInfo,
   CliControlStatus,
-  CollabPolicy,
   HostDescriptor,
   NetworkProxyStatus,
   PluginSettingContribution,
@@ -40,7 +39,6 @@ import {
   Snowflake,
   Sun,
   Terminal,
-  Users,
   X,
 } from "lucide-react";
 import {
@@ -58,12 +56,6 @@ import { useT } from "@/lib/i18n";
 import type { ThemePreference } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import {
-  type CollaborationRpc,
-  CollaborationSettingsPanel,
-  type CollabScope,
-} from "../collab";
-import {
-  COLLAB_PLUGIN_KEY,
   flattenPluginSettingsEntries,
   getActivePluginSettingsEntries,
   getPluginSectionIcon,
@@ -95,7 +87,6 @@ export type SettingsCategory =
   | "network"
   | "projects"
   | "providers"
-  | "collaboration"
   | "hosts"
   | "cli"
   | "devices"
@@ -191,20 +182,6 @@ export type HostSettingsDialogProps = {
   onSeasonalEffectsChange?: (enabled: boolean) => void;
   /** Category shown when the dialog first mounts. */
   initialCategory?: SettingsCategory;
-  /** Initial scope shown in the Collaboration category. */
-  initialCollabScope?: CollabScope;
-  /** RPC bindings consumed by the Collaboration panel. */
-  collabRpc?: Partial<CollaborationRpc> | null;
-  /** Project whose collaboration role overrides can be edited. */
-  collabProjectId?: string | null;
-  /** Current thread whose role overrides and collaboration policy can be edited. */
-  collabThreadId?: string | null;
-  /** Effective collaboration policy of the current thread. */
-  collabPolicy?: CollabPolicy | null;
-  /** Whether the Collaboration plugin is active; false hides its category. */
-  collabPluginActive?: boolean;
-  /** Persists the effective collaboration policy after a successful update. */
-  onCollabPolicyUpdated?: (threadId: string, policy: CollabPolicy) => void;
   /** Active plugin summaries used to mount declarative plugin settings. */
   plugins?: readonly PluginSummary[];
   /** Client for declarative plugin settings; omitted disables plugin forms. */
@@ -318,13 +295,6 @@ const SETTINGS_CATEGORIES: readonly BuiltinSettingsCategoryDefinition[] = [
     label: "Providers",
     description: "Agent providers installed on this host.",
     icon: Package,
-  },
-  {
-    id: "collaboration",
-    label: "Collaboration",
-    description:
-      "Role profiles, prompt composition and per-thread collaboration policy.",
-    icon: Users,
   },
   {
     id: "hosts",
@@ -476,13 +446,6 @@ export function HostSettingsDialog({
   seasonalEffects = true,
   onSeasonalEffectsChange,
   initialCategory,
-  initialCollabScope,
-  collabRpc,
-  collabProjectId,
-  collabThreadId,
-  collabPolicy,
-  collabPluginActive = true,
-  onCollabPolicyUpdated,
   plugins = [],
   pluginSettingsClient = null,
   pluginPanelClient = null,
@@ -513,10 +476,7 @@ export function HostSettingsDialog({
     }
   }, [initialCategory]);
   const pluginEntries = useMemo(
-    () =>
-      getActivePluginSettingsEntries(plugins).filter(
-        (entry) => entry.qualifiedKey !== COLLAB_PLUGIN_KEY,
-      ),
+    () => getActivePluginSettingsEntries(plugins),
     [plugins],
   );
   const flatPluginEntries = useMemo(
@@ -524,9 +484,6 @@ export function HostSettingsDialog({
     [pluginEntries],
   );
   const settingsCategories = useMemo<SettingsCategoryDefinition[]>(() => {
-    const builtin = SETTINGS_CATEGORIES.filter(
-      (entry) => entry.id !== "collaboration" || collabPluginActive,
-    );
     const pluginCategories: SettingsCategoryDefinition[] =
       flatPluginEntries.map(({ entry, depth }) => ({
         id: entry.category,
@@ -537,21 +494,15 @@ export function HostSettingsDialog({
         pluginEntry: entry,
         depth,
       }));
-    return [...builtin, ...pluginCategories];
-  }, [collabPluginActive, flatPluginEntries]);
+    return [...SETTINGS_CATEGORIES, ...pluginCategories];
+  }, [flatPluginEntries]);
   useEffect(() => {
-    if (category === "collaboration" && !collabPluginActive) {
-      setCategory("appearance");
-      return;
-    }
     if (!settingsCategories.some((entry) => entry.id === category)) {
       setCategory("appearance");
     }
-  }, [category, collabPluginActive, settingsCategories]);
-  const contextProjectId =
-    initialSettingsContext?.projectId ?? collabProjectId ?? null;
-  const contextThreadId =
-    initialSettingsContext?.threadId ?? collabThreadId ?? null;
+  }, [category, settingsCategories]);
+  const contextProjectId = initialSettingsContext?.projectId ?? null;
+  const contextThreadId = initialSettingsContext?.threadId ?? null;
   const activePluginEntry = useMemo(
     () =>
       category.startsWith("plugin:")
@@ -573,9 +524,7 @@ export function HostSettingsDialog({
     );
   }, [activePluginEntry]);
   const preferredScope =
-    normalizeSettingsScope(
-      initialSettingsContext?.scope ?? initialCollabScope,
-    ) ?? "global";
+    normalizeSettingsScope(initialSettingsContext?.scope) ?? "global";
   const [pluginScope, setPluginScope] =
     useState<HostSettingsScope>(preferredScope);
   useEffect(() => {
@@ -1117,21 +1066,6 @@ export function HostSettingsDialog({
           <p className="text-xs text-muted-foreground">
             {t("Provider updates are not available for this host.")}
           </p>
-        );
-      case "collaboration":
-        if (!collabPluginActive) {
-          return null;
-        }
-        return (
-          <CollaborationSettingsPanel
-            rpc={collabRpc}
-            availableProviders={availableProviders}
-            projectId={collabProjectId}
-            threadId={collabThreadId}
-            policy={collabPolicy}
-            initialScope={initialCollabScope}
-            onPolicyUpdated={onCollabPolicyUpdated}
-          />
         );
       case "hosts":
         return (

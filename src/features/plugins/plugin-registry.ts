@@ -7,9 +7,6 @@ import type {
   PluginSummary,
 } from "@braid/protocol-ts";
 
-/** Qualified key of the flagship hot-pluggable Collaboration plugin. */
-export const COLLAB_PLUGIN_KEY = "braid.collaboration";
-
 /** One active plugin panel ready to be mounted in a workbench slot. */
 export type ActivePluginPanel = {
   plugin: PluginSummary;

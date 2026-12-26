@@ -31,7 +31,9 @@ use braid_protocol::rpc::{
     CollabRoleListParams, CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget,
     Command, CommandEnvelope, CommandStatus, EventEnvelope, ThreadCreateParams,
 };
-use braid_server::assembly::{PluginServiceGate, build_plugin_service};
+use braid_server::assembly::{
+    PluginServiceGate, build_plugin_service_with_bridge, plugin_host_bridge,
+};
 use braid_server::mcp::BrowserGateway;
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
 use serde_json::{Value, json};
@@ -153,9 +155,6 @@ impl Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("data dir");
-        let plugins = build_plugin_service(&data_dir, Some(repo_plugins_dir()))
-            .await
-            .expect("plugin service boots");
         let storage = Storage::open(StorageConfig {
             data_dir: data_dir.clone(),
             read_timeout: Duration::from_secs(5),
@@ -167,6 +166,11 @@ impl Rig {
         let provider = Arc::new(MockProvider::new("alpha", ProviderCapabilities::default()));
         let providers: Arc<dyn ProviderRegistry> =
             Arc::new(MockRegistry::new(vec![provider.clone()]));
+        let bridge_slots = plugin_host_bridge(storage.clone(), None);
+        let bridge: Arc<dyn braid_plugins::HostBridge> = bridge_slots.bridge.clone();
+        let plugins = build_plugin_service_with_bridge(&data_dir, Some(repo_plugins_dir()), bridge)
+            .await
+            .expect("plugin service boots");
         let ports = RuntimePorts {
             git: Arc::new(FakeGit),
             ..RuntimePorts::default()
@@ -186,6 +190,8 @@ impl Rig {
         )
         .await
         .expect("runtime spawns");
+        let _ = bridge_slots.runtime.set(runtime.clone());
+        let _ = bridge_slots.providers.set(Arc::clone(&providers));
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).expect("project root");
         let project = storage
@@ -1353,7 +1359,7 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
         .expect("router responds");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    // Sidecar commands return their result payload through the same route.
+    // Declarative commands resolve in the host and return navigation without a sidecar round-trip.
     let (status, collab) = rig
         .http(
             "POST",
@@ -1364,10 +1370,17 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
     assert_eq!(status, StatusCode::OK, "{collab}");
     assert_eq!(collab["ok"], json!(true), "{collab}");
     assert_eq!(collab["close_dialog"], json!(false), "{collab}");
-    let roles = collab["result"]["roles"]
-        .as_array()
-        .expect("sidecar command result roles");
-    assert_eq!(roles.len(), 4, "{collab}");
+    assert_eq!(collab["result"], json!(null), "{collab}");
+    assert_eq!(
+        collab["navigation"],
+        json!({
+            "kind": "open_settings_section",
+            "section_id": "collaboration",
+            "panel_id": null,
+            "scope": "thread"
+        }),
+        "{collab}"
+    );
 
     rig.runtime.shutdown().await;
 }

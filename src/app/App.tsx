@@ -147,7 +147,6 @@ import {
   providerDisplayName,
 } from "../features/agent-setup";
 import type { BrowserOpenUrlRequest } from "../features/browser";
-import type { CollaborationRpc } from "../features/collab";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { BrandMark } from "../features/host-status/BrandMark";
 import { HostHeader } from "../features/host-status/HostHeader";
@@ -165,7 +164,6 @@ import { HostSwitcher } from "../features/hosts/HostSwitcher";
 import { RemoteHostDialog } from "../features/hosts/RemoteHostDialog";
 import { PairDialog } from "../features/pairing/PairDialog";
 import {
-  COLLAB_PLUGIN_KEY,
   countAvailablePluginUpdates,
   countInstalledPlugins,
   getActiveComposerMentions,
@@ -927,6 +925,8 @@ function preloadLazyPanels(): void {
 preloadLazyPanels();
 
 /** Stable empty references so missing slices never jitter memoized children. */
+/** Qualified key of the hot-pluggable Collaboration plugin used for runtime gating. */
+const COLLAB_PLUGIN_KEY = "braid.collaboration";
 /** Host-wide tool pages the workspace pane can replace itself with. */
 type AppToolPage = SidebarTool | "plugins";
 
@@ -2085,113 +2085,6 @@ function AppContent({
   const collabRoles = collabPluginActive
     ? (collabRolesQuery.data ?? EMPTY_COLLAB_ROLES)
     : EMPTY_COLLAB_ROLES;
-  const collabRpc = useMemo<Partial<CollaborationRpc>>(() => {
-    const submitCollab = (command: Record<string, unknown>) =>
-      client.submit({ ...command, command_id: nextCommandId() });
-    return {
-      collabRoleList: async (params = {}) => {
-        if (client.collabRoleList) {
-          return await client.collabRoleList(params);
-        }
-        const result = await submitCollab({
-          method: "collab_role_list",
-          project_id: params.project_id ?? null,
-          thread_id: params.thread_id ?? null,
-        });
-        const record = asRecord(result);
-        const roles = Array.isArray(record?.roles)
-          ? (record.roles as CollabRoleProfile[])
-          : [];
-        return { roles };
-      },
-      collabRoleUpsert: async (params) => {
-        if (client.collabRoleUpsert) {
-          return await client.collabRoleUpsert(params);
-        }
-        const result = await submitCollab({
-          method: "collab_role_upsert",
-          input: params.input,
-        });
-        const record = asRecord(result);
-        const role = record?.role;
-        return role && typeof role === "object"
-          ? { role: role as CollabRoleProfile }
-          : null;
-      },
-      collabRoleReset: async (params) => {
-        if (client.collabRoleReset) {
-          return await client.collabRoleReset(params);
-        }
-        const result = await submitCollab({
-          method: "collab_role_reset",
-          scope_kind: params.scope_kind,
-          scope_id: params.scope_id ?? null,
-          role_id: params.role_id ?? null,
-        });
-        const record = asRecord(result);
-        return Array.isArray(record?.roles)
-          ? { roles: record.roles as CollabRoleProfile[] }
-          : null;
-      },
-      collabRoleDelete: async (params) => {
-        if (client.collabRoleDelete) {
-          return await client.collabRoleDelete(params);
-        }
-        const result = await submitCollab({
-          method: "collab_role_delete",
-          scope_kind: params.scope_kind,
-          scope_id: params.scope_id ?? null,
-          role_id: params.role_id,
-        });
-        const record = asRecord(result);
-        return record && typeof record.role_id === "string"
-          ? (record as unknown as {
-              role_id: string;
-              deleted: boolean;
-              deleted_count: number;
-            })
-          : null;
-      },
-      collabRolePreviewPrompt: async (params) => {
-        if (client.collabRolePreviewPrompt) {
-          return await client.collabRolePreviewPrompt(params);
-        }
-        const result = await submitCollab({
-          method: "collab_role_preview_prompt",
-          project_id: params.project_id ?? null,
-          thread_id: params.thread_id ?? null,
-          role_id: params.role_id,
-          system_prompt_override: params.system_prompt_override ?? null,
-          permission_policy_override: params.permission_policy_override ?? null,
-        });
-        const record = asRecord(result);
-        return record && typeof record.composed_prompt === "string"
-          ? (record as unknown as CollabRolePreviewPromptResult)
-          : null;
-      },
-      collabPolicyUpdate: async (params) => {
-        if (client.collabPolicyUpdate) {
-          return await client.collabPolicyUpdate(params);
-        }
-        const result = await submitCollab({
-          method: "collab_policy_update",
-          thread_id: params.thread_id,
-          max_concurrency: params.max_concurrency ?? null,
-          auto_merge_if_clean: params.auto_merge_if_clean ?? null,
-          review_rounds_limit: params.review_rounds_limit ?? null,
-          auto_feedback_to_lead: params.auto_feedback_to_lead ?? null,
-        });
-        const record = asRecord(result);
-        const policy = asRecord(record?.policy);
-        return record && policy && typeof record.thread_id === "string"
-          ? {
-              thread_id: record.thread_id,
-              policy: policy as unknown as CollabPolicy,
-            }
-          : null;
-      },
-    };
-  }, [client]);
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -4387,10 +4280,6 @@ function AppContent({
     [],
   );
 
-  const openCollaborationRoles = useCallback(() => {
-    openSettingsCategory("collaboration", { scope: "thread" });
-  }, [openSettingsCategory]);
-
   const dispatchPluginNavigation = useCallback(
     (
       pluginKey: string,
@@ -5320,10 +5209,7 @@ function AppContent({
           );
         }}
         onConfigurePlugin={(plugin) => {
-          const category =
-            plugin.qualified_key === COLLAB_PLUGIN_KEY
-              ? "collaboration"
-              : getPluginPrimarySettingsCategory(plugin);
+          const category = getPluginPrimarySettingsCategory(plugin);
           if (!category) {
             return;
           }
@@ -5459,9 +5345,6 @@ function AppContent({
           collabPluginActive
             ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
             : undefined
-        }
-        onOpenCollaborationRoles={
-          collabPluginActive ? openCollaborationRoles : undefined
         }
         pluginThreadActionCommands={pluginThreadActionCommands}
         onPluginThreadAction={(pluginKey, commandId) => {
@@ -6158,12 +6041,6 @@ function AppContent({
             open
             hostId={client.hostId}
             initialCategory={settingsCategory}
-            initialCollabScope={
-              settingsContext.scope === "project" ||
-              settingsContext.scope === "thread"
-                ? settingsContext.scope
-                : "global"
-            }
             initialSettingsContext={{
               projectId:
                 settingsContext.projectId ??
@@ -6176,17 +6053,6 @@ function AppContent({
                 settingsContext.threadId ?? selectedThread?.thread_id ?? null,
               scope: settingsContext.scope ?? "global",
             }}
-            collabRpc={collabRpc}
-            collabProjectId={
-              selectedThread && selectedThread.project_id !== NO_PROJECT_ID
-                ? selectedThread.project_id
-                : selectedProjectId && selectedProjectId !== NO_PROJECT_ID
-                  ? selectedProjectId
-                  : null
-            }
-            collabThreadId={selectedThread?.thread_id ?? null}
-            collabPolicy={collabPolicy}
-            collabPluginActive={collabPluginActive}
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}
             pluginPanelClient={pluginPanelClient}

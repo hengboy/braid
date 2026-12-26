@@ -5,10 +5,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use braid_plugins::{PluginService, PluginServiceConfig};
+use braid_plugins::{HostBridge, HostBridgeError, PluginService, PluginServiceConfig};
 use braid_protocol::plugin::{
-    PluginCommandInvokeRequest, PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind,
-    PluginPanelActionRequest, PluginPanelRenderRequest, PluginStatus, PluginUiTreeNode,
+    PluginCapability, PluginCommandInvokeRequest, PluginInstallRequest, PluginInstallSource,
+    PluginInstallSourceKind, PluginPanelActionRequest, PluginPanelRenderRequest, PluginStatus,
+    PluginUiNavigationKind, PluginUiTreeNode,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -38,11 +39,359 @@ fn collect_texts(nodes: &[PluginUiTreeNode], texts: &mut Vec<String>) {
     }
 }
 
+fn collect_ids(nodes: &[PluginUiTreeNode], ids: &mut Vec<String>) {
+    for node in nodes {
+        if let Some(id) = &node.id {
+            ids.push(id.clone());
+        }
+        collect_ids(&node.children, ids);
+    }
+}
+
+fn find_node<'a>(nodes: &'a [PluginUiTreeNode], id: &str) -> Option<&'a PluginUiTreeNode> {
+    for node in nodes {
+        if node.id.as_deref() == Some(id) {
+            return Some(node);
+        }
+        if let Some(found) = find_node(&node.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn builtin_role(
+    role_id: &str,
+    display_name: &str,
+    can_delegate: bool,
+    max_child_depth: u32,
+    system_prompt: &str,
+) -> Value {
+    json!({
+        "role_id": role_id,
+        "display_name": display_name,
+        "builtin": true,
+        "provider": "alpha",
+        "model": "alpha-1",
+        "reasoning_effort": null,
+        "permission_policy": "isolated_write",
+        "prefer_heterogeneous": false,
+        "system_prompt": system_prompt,
+        "prompt_source": "builtin",
+        "inherited_from": "builtin",
+        "updated_at": 0,
+        "can_delegate": can_delegate,
+        "max_child_depth": max_child_depth
+    })
+}
+
+struct CollabMockBridge {
+    roles: Mutex<Vec<Value>>,
+    policy: Mutex<Value>,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl CollabMockBridge {
+    fn new() -> Self {
+        Self {
+            roles: Mutex::new(vec![
+                builtin_role(
+                    "orchestrator",
+                    "Orchestrator",
+                    true,
+                    1,
+                    "Coordinates delegation across child roles.",
+                ),
+                builtin_role(
+                    "scout",
+                    "Scout",
+                    false,
+                    0,
+                    "Gathers bounded, evidence-backed context.",
+                ),
+                builtin_role(
+                    "implementer",
+                    "Implementer",
+                    false,
+                    0,
+                    "Implements the requested change within the declared write scope.",
+                ),
+                builtin_role(
+                    "reviewer",
+                    "Reviewer",
+                    false,
+                    0,
+                    "Independently reviews changes for correctness and regressions.",
+                ),
+            ]),
+            policy: Mutex::new(json!({
+                "max_concurrency": 4,
+                "auto_merge_if_clean": false,
+                "review_rounds_used": 1,
+                "review_rounds_limit": 2,
+                "auto_feedback_to_lead": true
+            })),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, method: &str, params: Value) {
+        self.calls.lock().unwrap().push((method.to_owned(), params));
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn roles(&self) -> Vec<Value> {
+        self.roles.lock().unwrap().clone()
+    }
+
+    fn policy(&self) -> Value {
+        self.policy.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl HostBridge for CollabMockBridge {
+    async fn providers_list(&self) -> Result<Value, HostBridgeError> {
+        self.record("providers.list", Value::Null);
+        Ok(json!({
+            "providers": [
+                {
+                    "provider_id": "alpha",
+                    "display_name": "Alpha Provider",
+                    "version": "1.0.0",
+                    "health": "ready",
+                    "models": [
+                        {
+                            "model_id": "alpha-1",
+                            "display_name": "Alpha One",
+                            "reasoning_efforts": ["low", "medium", "high"],
+                            "default_reasoning_effort": "high"
+                        },
+                        {
+                            "model_id": "alpha-2",
+                            "display_name": "Alpha Two",
+                            "reasoning_efforts": ["low", "high"],
+                            "default_reasoning_effort": "low"
+                        }
+                    ]
+                },
+                {
+                    "provider_id": "beta",
+                    "display_name": "Beta Provider",
+                    "version": "1.0.0",
+                    "health": "ready",
+                    "models": [
+                        {
+                            "model_id": "beta-1",
+                            "display_name": "Beta One",
+                            "reasoning_efforts": ["medium", "xhigh"],
+                            "default_reasoning_effort": "xhigh"
+                        }
+                    ]
+                }
+            ]
+        }))
+    }
+
+    async fn workspace_read_info(
+        &self,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Result<Value, HostBridgeError> {
+        self.record(
+            "workspace.read_info",
+            json!({ "project_id": project_id, "thread_id": thread_id }),
+        );
+        Ok(json!({
+            "project_id": project_id,
+            "project_name": "Mock Project",
+            "default_branch": "main",
+            "thread_id": thread_id,
+            "thread_title": "Mock Thread",
+            "workspace_id": "ws-mock",
+            "branch": "main",
+            "working_directory": "/tmp/mock-worktree"
+        }))
+    }
+
+    async fn collab_roles_list(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.roles.list", params);
+        Ok(json!({ "roles": self.roles.lock().unwrap().clone() }))
+    }
+
+    async fn collab_roles_upsert(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.roles.upsert", params.clone());
+        let input = params.get("input").cloned().unwrap_or(Value::Null);
+        let role_id = input
+            .get("role_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if role_id.is_empty() {
+            return Err(HostBridgeError::invalid_params("role_id is required"));
+        }
+        let scope_kind = input
+            .get("scope_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .to_owned();
+        let mut roles = self.roles.lock().unwrap();
+        let existing_index = roles
+            .iter()
+            .position(|role| role.get("role_id").and_then(Value::as_str) == Some(role_id.as_str()));
+        let updated = if let Some(index) = existing_index {
+            let mut role = roles[index].clone();
+            for key in [
+                "provider",
+                "model",
+                "reasoning_effort",
+                "system_prompt",
+                "display_name",
+                "permission_policy",
+            ] {
+                if let Some(value) = input.get(key) {
+                    if value.is_string() || value.is_null() {
+                        role[key] = value.clone();
+                    }
+                }
+            }
+            if let Some(prefer) = input.get("prefer_heterogeneous").and_then(Value::as_bool) {
+                role["prefer_heterogeneous"] = json!(prefer);
+            }
+            role["prompt_source"] = json!("custom");
+            role["inherited_from"] = json!(scope_kind);
+            roles[index] = role.clone();
+            role
+        } else {
+            let display_name = input
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(role_id.as_str())
+                .to_owned();
+            let role = json!({
+                "role_id": role_id,
+                "display_name": display_name,
+                "builtin": false,
+                "provider": input.get("provider").cloned().unwrap_or(json!("")),
+                "model": input.get("model").cloned().unwrap_or(json!("")),
+                "reasoning_effort": input.get("reasoning_effort").cloned().unwrap_or(Value::Null),
+                "permission_policy": input
+                    .get("permission_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read_only"),
+                "prefer_heterogeneous": input
+                    .get("prefer_heterogeneous")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "system_prompt": input
+                    .get("system_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "prompt_source": "custom",
+                "inherited_from": scope_kind,
+                "updated_at": 0,
+                "can_delegate": false,
+                "max_child_depth": 0
+            });
+            roles.push(role.clone());
+            role
+        };
+        Ok(json!({ "role": updated }))
+    }
+
+    async fn collab_roles_reset(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.roles.reset", params);
+        Ok(json!({ "roles": self.roles.lock().unwrap().clone() }))
+    }
+
+    async fn collab_roles_delete(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.roles.delete", params.clone());
+        let role_id = params
+            .get("role_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut roles = self.roles.lock().unwrap();
+        let before = roles.len();
+        roles.retain(|role| role.get("role_id").and_then(Value::as_str) != Some(role_id.as_str()));
+        let deleted_count = before - roles.len();
+        Ok(json!({
+            "role_id": role_id,
+            "deleted": deleted_count > 0,
+            "deleted_count": deleted_count
+        }))
+    }
+
+    async fn collab_roles_preview_prompt(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.roles.preview_prompt", params.clone());
+        let role_id = params
+            .get("role_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let prompt = params
+            .get("system_prompt_override")
+            .and_then(Value::as_str)
+            .unwrap_or("effective role prompt")
+            .to_owned();
+        let policy = params
+            .get("permission_policy_override")
+            .and_then(Value::as_str)
+            .unwrap_or("read_only");
+        Ok(json!({
+            "role_id": role_id,
+            "prompt_source": "custom",
+            "effective_role_prompt": prompt,
+            "host_guardrails": format!("Host guardrails for {policy}"),
+            "composed_prompt": format!("Host guardrails for {policy}\n---\n{prompt}")
+        }))
+    }
+
+    async fn collab_policy_get(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
+        self.record("collab.policy.get", json!({ "thread_id": thread_id }));
+        Ok(json!({
+            "thread_id": thread_id,
+            "policy": self.policy.lock().unwrap().clone()
+        }))
+    }
+
+    async fn collab_policy_update(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("collab.policy.update", params.clone());
+        let thread_id = params
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if thread_id.is_empty() {
+            return Err(HostBridgeError::invalid_params("thread_id is required"));
+        }
+        let mut policy = self.policy.lock().unwrap();
+        if let Some(value) = params.get("max_concurrency").and_then(Value::as_u64) {
+            policy["max_concurrency"] = json!(value);
+        }
+        if let Some(value) = params.get("auto_merge_if_clean").and_then(Value::as_bool) {
+            policy["auto_merge_if_clean"] = json!(value);
+        }
+        if let Some(value) = params.get("review_rounds_limit").and_then(Value::as_u64) {
+            policy["review_rounds_limit"] = json!(value);
+        }
+        if let Some(value) = params.get("auto_feedback_to_lead").and_then(Value::as_bool) {
+            policy["auto_feedback_to_lead"] = json!(value);
+        }
+        Ok(json!({ "thread_id": thread_id, "policy": policy.clone() }))
+    }
+}
+
 #[tokio::test]
 async fn official_collaboration_sidecar_activate_render_action_command_deactivate() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let service = PluginService::new(PluginServiceConfig::new(&data_dir))
+    let bridge_impl = Arc::new(CollabMockBridge::new());
+    let bridge: Arc<dyn HostBridge> = bridge_impl.clone();
+    let service = PluginService::new(PluginServiceConfig::new(&data_dir).with_host_bridge(bridge))
         .await
         .expect("official collaboration bootstrap must start");
     let key = "braid.collaboration";
@@ -57,6 +406,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(collaboration.status, PluginStatus::Active);
     assert!(collaboration.installed && collaboration.enabled);
     assert_eq!(collaboration.error_message, None);
+    assert!(
+        collaboration
+            .capabilities
+            .contains(&PluginCapability::ProvidersRead),
+        "collaboration must declare providers:read: {:?}",
+        collaboration.capabilities
+    );
     assert!(service.is_plugin_active(key));
     assert!(
         listed
@@ -178,16 +534,851 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert!(command_response.ok);
     assert!(!command_response.close_dialog);
-    let command_result = command_response.result.expect("command result payload");
-    let roles = command_result["roles"].as_array().unwrap();
-    assert_eq!(roles.len(), 4);
-    let role_ids: HashSet<&str> = roles
-        .iter()
-        .filter_map(|role| role["roleId"].as_str())
-        .collect();
-    for expected in ["orchestrator", "scout", "implementer", "reviewer"] {
-        assert!(role_ids.contains(expected));
+    assert!(
+        command_response.result.is_none(),
+        "declarative command must not round-trip through the sidecar"
+    );
+    let navigation = command_response
+        .navigation
+        .expect("declarative navigation intent");
+    assert_eq!(navigation.kind, PluginUiNavigationKind::OpenSettingsSection);
+    assert_eq!(navigation.section_id.as_deref(), Some("collaboration"));
+    assert_eq!(navigation.scope.as_deref(), Some("thread"));
+    assert_eq!(navigation.panel_id, None);
+
+    // Settings panel render resolves roles, providers and thread policy through the host bridge.
+    let settings_rendered = service
+        .render_panel(
+            key,
+            "collab-settings",
+            PluginPanelRenderRequest {
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings_rendered.title, "Collaboration");
+    let mut settings_texts = Vec::new();
+    collect_texts(&settings_rendered.nodes, &mut settings_texts);
+    for expected in [
+        "Collaboration roles",
+        "Role models, prompts and permissions resolved across precedence layers.",
+        "builtin <- global <- project <- thread",
+        "Current thread policy",
+        "Used 1 of 2 rounds.",
+        "1 to 16 concurrent child runs.",
+    ] {
+        assert!(
+            settings_texts.iter().any(|text| text.contains(expected)),
+            "collab-settings render must include `{expected}`: {settings_texts:?}"
+        );
     }
+    let mut settings_ids = Vec::new();
+    collect_ids(&settings_rendered.nodes, &mut settings_ids);
+    for expected in [
+        "collab-settings-root",
+        "collab-settings-heading",
+        "collab-settings-description",
+        "collab-role-create-open",
+        "collab-inheritance-chain",
+        "collab-role-orchestrator",
+        "collab-role-orchestrator-provider",
+        "collab-role-orchestrator-model",
+        "collab-role-orchestrator-reasoning",
+        "collab-role-orchestrator-permission",
+        "collab-role-orchestrator-heterogeneous",
+        "collab-role-orchestrator-prompt",
+        "collab-role-save-orchestrator",
+        "collab-role-reset-orchestrator",
+        "collab-role-preview-orchestrator",
+        "collab-policy-section",
+        "collab-policy-max-concurrency",
+        "collab-policy-review-rounds",
+        "collab-policy-review-rounds-hint",
+        "collab-policy-auto-merge",
+        "collab-policy-auto-feedback",
+        "collab-policy-save",
+    ] {
+        assert!(
+            settings_ids.iter().any(|id| id == expected),
+            "collab-settings render must contain node id `{expected}`: {settings_ids:?}"
+        );
+    }
+    assert!(
+        find_node(&settings_rendered.nodes, "collab-role-delete-orchestrator").is_none(),
+        "builtin roles must not expose a delete button"
+    );
+    assert!(
+        find_node(
+            &settings_rendered.nodes,
+            "collab-role-orchestrator-display-name"
+        )
+        .is_none(),
+        "builtin roles must not expose a display name input"
+    );
+    let provider_node = find_node(
+        &settings_rendered.nodes,
+        "collab-role-orchestrator-provider",
+    )
+    .expect("provider select");
+    let provider_options: Vec<&str> = provider_node
+        .options
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|option| option.value.as_str())
+        .collect();
+    assert_eq!(provider_options, vec!["alpha", "beta"]);
+    let model_node = find_node(&settings_rendered.nodes, "collab-role-orchestrator-model")
+        .expect("model select");
+    assert_eq!(model_node.value.as_deref(), Some("alpha-1"));
+    assert_eq!(model_node.allow_custom, Some(true));
+    let model_options: Vec<&str> = model_node
+        .options
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|option| option.value.as_str())
+        .collect();
+    assert_eq!(model_options, vec!["alpha-1", "alpha-2"]);
+    let meta_node =
+        find_node(&settings_rendered.nodes, "collab-role-meta-orchestrator").expect("role meta");
+    assert_eq!(meta_node.text.as_deref(), Some("orchestrator · Built-in"));
+    let inherited_node = find_node(
+        &settings_rendered.nodes,
+        "collab-role-inherited-orchestrator",
+    )
+    .expect("inherited badge");
+    assert_eq!(inherited_node.tone.as_deref(), Some("neutral"));
+    assert_eq!(
+        inherited_node.label.as_deref(),
+        Some("inherited_from: builtin")
+    );
+    let delegate_node = find_node(
+        &settings_rendered.nodes,
+        "collab-role-delegate-orchestrator",
+    )
+    .expect("delegate badge");
+    assert_eq!(delegate_node.tone.as_deref(), Some("info"));
+    let depth_node =
+        find_node(&settings_rendered.nodes, "collab-role-depth-orchestrator").expect("depth badge");
+    assert_eq!(depth_node.label.as_deref(), Some("Max depth 1"));
+    let prompt_source_node = find_node(
+        &settings_rendered.nodes,
+        "collab-role-prompt-source-orchestrator",
+    )
+    .expect("prompt source");
+    assert_eq!(
+        prompt_source_node.text.as_deref(),
+        Some("prompt_source: builtin")
+    );
+
+    // Provider -> Model -> Reasoning linkage keeps per-context drafts.
+    let provider_changed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.provider_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-role-orchestrator-provider",
+                    "value": "beta",
+                    "form_values": { "collab-role-orchestrator-provider": "beta" }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(provider_changed.ok);
+    let provider_changed_nodes = provider_changed.nodes.expect("provider changed nodes");
+    let model_after_provider = find_node(&provider_changed_nodes, "collab-role-orchestrator-model")
+        .expect("model select after provider change");
+    assert_eq!(model_after_provider.value.as_deref(), Some("beta-1"));
+    let model_options_after_provider: Vec<&str> = model_after_provider
+        .options
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|option| option.value.as_str())
+        .collect();
+    assert_eq!(model_options_after_provider, vec!["beta-1"]);
+    let reasoning_after_provider = find_node(
+        &provider_changed_nodes,
+        "collab-role-orchestrator-reasoning",
+    )
+    .expect("reasoning select after provider change");
+    assert_eq!(reasoning_after_provider.value.as_deref(), Some("xhigh"));
+
+    let provider_back = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.provider_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-role-orchestrator-provider",
+                    "value": "alpha",
+                    "form_values": { "collab-role-orchestrator-provider": "alpha" }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(provider_back.ok);
+    let provider_back_nodes = provider_back.nodes.expect("provider back nodes");
+    assert_eq!(
+        find_node(&provider_back_nodes, "collab-role-orchestrator-model")
+            .expect("model select")
+            .value
+            .as_deref(),
+        Some("alpha-1")
+    );
+    assert_eq!(
+        find_node(&provider_back_nodes, "collab-role-orchestrator-reasoning")
+            .expect("reasoning select")
+            .value
+            .as_deref(),
+        Some("high")
+    );
+
+    let model_changed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.model_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-role-orchestrator-model",
+                    "value": "alpha-2",
+                    "form_values": {
+                        "collab-role-orchestrator-provider": "alpha",
+                        "collab-role-orchestrator-model": "alpha-2"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(model_changed.ok);
+    let model_changed_nodes = model_changed.nodes.expect("model changed nodes");
+    assert_eq!(
+        find_node(&model_changed_nodes, "collab-role-orchestrator-model")
+            .expect("model select")
+            .value
+            .as_deref(),
+        Some("alpha-2")
+    );
+    assert_eq!(
+        find_node(&model_changed_nodes, "collab-role-orchestrator-reasoning")
+            .expect("reasoning select")
+            .value
+            .as_deref(),
+        Some("low")
+    );
+
+    let reasoning_changed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.reasoning_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-role-orchestrator-reasoning",
+                    "value": "medium",
+                    "form_values": {
+                        "collab-role-orchestrator-provider": "alpha",
+                        "collab-role-orchestrator-model": "alpha-2",
+                        "collab-role-orchestrator-reasoning": "medium"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reasoning_changed.ok);
+    let reasoning_changed_nodes = reasoning_changed.nodes.expect("reasoning changed nodes");
+    assert_eq!(
+        find_node(
+            &reasoning_changed_nodes,
+            "collab-role-orchestrator-reasoning"
+        )
+        .expect("reasoning select")
+        .value
+        .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        find_node(&reasoning_changed_nodes, "collab-role-orchestrator-model")
+            .expect("model select")
+            .value
+            .as_deref(),
+        Some("alpha-2")
+    );
+
+    // Save a builtin role override through the host bridge.
+    let save_response = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.save.orchestrator".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "collab-role-orchestrator-provider": "alpha",
+                        "collab-role-orchestrator-model": "alpha-2",
+                        "collab-role-orchestrator-reasoning": "medium",
+                        "collab-role-orchestrator-permission": "auto_write",
+                        "collab-role-orchestrator-heterogeneous": true,
+                        "collab-role-orchestrator-prompt": "Updated orchestrator prompt"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(save_response.ok);
+    assert_eq!(save_response.message.as_deref(), Some("Role saved."));
+    let save_toast = save_response.toast.expect("save toast");
+    assert_eq!(save_toast.tone, "success");
+    assert_eq!(save_toast.message, "Role saved.");
+    let save_nodes = save_response.nodes.expect("save nodes");
+    let saved_prompt_node =
+        find_node(&save_nodes, "collab-role-orchestrator-prompt").expect("saved prompt");
+    assert_eq!(
+        saved_prompt_node.value.as_deref(),
+        Some("Updated orchestrator prompt")
+    );
+    let calls_snapshot = bridge_impl.calls();
+    let last_upsert = calls_snapshot
+        .iter()
+        .rev()
+        .find(|(method, _)| method == "collab.roles.upsert")
+        .expect("role upsert call");
+    let upsert_input = last_upsert.1.get("input").expect("upsert input");
+    assert_eq!(upsert_input["scope_kind"], json!("thread"));
+    assert_eq!(upsert_input["scope_id"], json!("thread-1"));
+    assert_eq!(upsert_input["role_id"], json!("orchestrator"));
+    assert_eq!(upsert_input["provider"], json!("alpha"));
+    assert_eq!(upsert_input["model"], json!("alpha-2"));
+    assert_eq!(upsert_input["reasoning_effort"], json!("medium"));
+    assert_eq!(upsert_input["permission_policy"], json!("auto_write"));
+    assert_eq!(upsert_input["prefer_heterogeneous"], json!(true));
+    assert_eq!(
+        upsert_input["system_prompt"],
+        json!("Updated orchestrator prompt")
+    );
+    assert!(
+        upsert_input.get("display_name").is_none(),
+        "builtin role save must not send display_name: {upsert_input}"
+    );
+
+    let reset_response = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.reset.orchestrator".into(),
+                payload: Some(json!({})),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reset_response.ok);
+    assert_eq!(
+        reset_response.message.as_deref(),
+        Some("Role reset to default.")
+    );
+    let reset_toast = reset_response.toast.expect("reset toast");
+    assert_eq!(reset_toast.tone, "success");
+    assert_eq!(reset_toast.message, "Role reset to default.");
+    assert!(
+        bridge_impl
+            .calls()
+            .iter()
+            .any(|(method, params)| method == "collab.roles.reset"
+                && params["role_id"] == json!("orchestrator")
+                && params["scope_kind"] == json!("thread"))
+    );
+
+    // Preview effective prompt returns the three-section dialog.
+    let preview_response = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.preview.orchestrator".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "collab-role-orchestrator-prompt": "Preview prompt override",
+                        "collab-role-orchestrator-permission": "read_only"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(preview_response.ok);
+    let preview_dialog = preview_response.dialog.expect("preview dialog");
+    assert_eq!(preview_dialog.id, "collab-preview-orchestrator");
+    assert_eq!(preview_dialog.title, "Effective prompt preview");
+    assert_eq!(preview_dialog.size.as_deref(), Some("lg"));
+    assert_eq!(
+        preview_dialog.description.as_deref(),
+        Some("orchestrator · custom")
+    );
+    let mut preview_texts = Vec::new();
+    collect_texts(&preview_dialog.nodes, &mut preview_texts);
+    for expected in [
+        "Host guardrails",
+        "Effective role prompt",
+        "Composed prompt",
+    ] {
+        assert!(
+            preview_texts.iter().any(|text| text == expected),
+            "preview dialog must include section `{expected}`: {preview_texts:?}"
+        );
+    }
+    let composed_node = find_node(&preview_dialog.nodes, "collab-composed-prompt")
+        .expect("composed prompt code node");
+    assert_eq!(
+        composed_node.text.as_deref(),
+        Some("Host guardrails for read_only\n---\nPreview prompt override")
+    );
+    let calls_snapshot = bridge_impl.calls();
+    let preview_call = calls_snapshot
+        .iter()
+        .rev()
+        .find(|(method, _)| method == "collab.roles.preview_prompt")
+        .expect("preview call");
+    assert_eq!(preview_call.1["thread_id"], json!("thread-1"));
+    assert_eq!(preview_call.1["project_id"], json!("project-1"));
+    assert_eq!(preview_call.1["role_id"], json!("orchestrator"));
+    assert_eq!(
+        preview_call.1["system_prompt_override"],
+        json!("Preview prompt override")
+    );
+    assert_eq!(
+        preview_call.1["permission_policy_override"],
+        json!("read_only")
+    );
+
+    let closed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.dialog.close".into(),
+                payload: None,
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(closed.ok);
+    assert!(closed.close_dialog);
+
+    // Thread policy save clamps values and persists through the host bridge.
+    let policy_save = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.policy.save".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "collab-policy-max-concurrency": "8",
+                        "collab-policy-review-rounds": "3",
+                        "collab-policy-auto-merge": true,
+                        "collab-policy-auto-feedback": false
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(policy_save.ok);
+    assert_eq!(
+        policy_save.message.as_deref(),
+        Some("Collaboration policy saved.")
+    );
+    let policy_toast = policy_save.toast.expect("policy toast");
+    assert_eq!(policy_toast.tone, "success");
+    assert_eq!(policy_toast.message, "Collaboration policy saved.");
+    let policy_nodes = policy_save.nodes.expect("policy nodes");
+    let mut policy_texts = Vec::new();
+    collect_texts(&policy_nodes, &mut policy_texts);
+    assert!(
+        policy_texts
+            .iter()
+            .any(|text| text.contains("Used 1 of 3 rounds.")),
+        "policy hint must reflect the new limit: {policy_texts:?}"
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "collab-policy-max-concurrency")
+            .expect("max concurrency input")
+            .value
+            .as_deref(),
+        Some("8")
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "collab-policy-auto-merge")
+            .expect("auto merge switch")
+            .checked,
+        Some(true)
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "collab-policy-auto-feedback")
+            .expect("auto feedback switch")
+            .checked,
+        Some(false)
+    );
+    let saved_policy = bridge_impl.policy();
+    assert_eq!(saved_policy["max_concurrency"], json!(8));
+    assert_eq!(saved_policy["review_rounds_limit"], json!(3));
+    assert_eq!(saved_policy["auto_merge_if_clean"], json!(true));
+    assert_eq!(saved_policy["auto_feedback_to_lead"], json!(false));
+
+    // Create dialog provider/model linkage, validation and submission.
+    let create_open = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.create_open".into(),
+                payload: None,
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(create_open.ok);
+    let create_dialog = create_open.dialog.expect("create dialog");
+    assert_eq!(create_dialog.id, "collab-create-role");
+    assert_eq!(create_dialog.title, "New custom role");
+    assert_eq!(create_dialog.size.as_deref(), Some("lg"));
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-role-id")
+            .expect("role id input")
+            .required,
+        Some(true)
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-provider")
+            .expect("provider select")
+            .value
+            .as_deref(),
+        Some("alpha")
+    );
+    let create_model_node =
+        find_node(&create_dialog.nodes, "collab-create-model").expect("model select");
+    assert_eq!(create_model_node.value.as_deref(), Some("alpha-1"));
+    assert_eq!(create_model_node.allow_custom, Some(true));
+    assert_eq!(
+        create_model_node.custom_placeholder.as_deref(),
+        Some("Enter a model id")
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-effort")
+            .expect("effort select")
+            .value
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-policy")
+            .expect("policy select")
+            .value
+            .as_deref(),
+        Some("read_only")
+    );
+
+    let create_provider_changed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.create.provider_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-create-provider",
+                    "value": "beta",
+                    "form_values": {
+                        "collab-create-role-id": "researcher",
+                        "collab-create-display-name": "Researcher",
+                        "collab-create-provider": "alpha",
+                        "collab-create-model": "alpha-1",
+                        "collab-create-effort": "high",
+                        "collab-create-policy": "read_only",
+                        "collab-create-system-prompt": "Gather things"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(create_provider_changed.ok);
+    let create_dialog = create_provider_changed.dialog.expect("create dialog");
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-model")
+            .expect("model select")
+            .value
+            .as_deref(),
+        Some("beta-1")
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-effort")
+            .expect("effort select")
+            .value
+            .as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-role-id")
+            .expect("role id input")
+            .value
+            .as_deref(),
+        Some("researcher")
+    );
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-system-prompt")
+            .expect("prompt textarea")
+            .value
+            .as_deref(),
+        Some("Gather things")
+    );
+
+    let create_model_changed = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.create.model_changed".into(),
+                payload: Some(json!({
+                    "field_id": "collab-create-model",
+                    "value": "beta-1",
+                    "form_values": {
+                        "collab-create-role-id": "researcher",
+                        "collab-create-display-name": "Researcher",
+                        "collab-create-provider": "beta",
+                        "collab-create-model": "beta-1",
+                        "collab-create-effort": "xhigh",
+                        "collab-create-policy": "read_only",
+                        "collab-create-system-prompt": "Gather things"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(create_model_changed.ok);
+    let create_dialog = create_model_changed.dialog.expect("create dialog");
+    assert_eq!(
+        find_node(&create_dialog.nodes, "collab-create-effort")
+            .expect("effort select")
+            .value
+            .as_deref(),
+        Some("xhigh")
+    );
+
+    let invalid_create = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.create_submit".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "collab-create-role-id": "Bad ID!",
+                        "collab-create-display-name": "Bad",
+                        "collab-create-provider": "beta",
+                        "collab-create-model": "beta-1",
+                        "collab-create-effort": "xhigh",
+                        "collab-create-policy": "auto_write",
+                        "collab-create-system-prompt": "Nope"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!invalid_create.ok);
+    assert_eq!(
+        invalid_create.message.as_deref(),
+        Some("role_id must be 2 to 32 characters matching [a-z0-9_-].")
+    );
+    let invalid_dialog = invalid_create.dialog.expect("invalid dialog");
+    assert_eq!(
+        find_node(&invalid_dialog.nodes, "collab-create-role-id")
+            .expect("role id input")
+            .error
+            .as_deref(),
+        Some("role_id must be 2 to 32 characters matching [a-z0-9_-].")
+    );
+    assert!(
+        find_node(&invalid_dialog.nodes, "collab-create-error").is_some(),
+        "invalid create dialog must include an error callout"
+    );
+
+    let created = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.create_submit".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "collab-create-role-id": "researcher",
+                        "collab-create-display-name": "Researcher",
+                        "collab-create-provider": "beta",
+                        "collab-create-model": "beta-1",
+                        "collab-create-effort": "xhigh",
+                        "collab-create-policy": "auto_write",
+                        "collab-create-system-prompt": "Gather things"
+                    }
+                })),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(created.ok);
+    assert!(created.close_dialog);
+    let created_toast = created.toast.expect("create toast");
+    assert_eq!(created_toast.tone, "success");
+    assert_eq!(created_toast.message, "Role created.");
+    let created_nodes = created.nodes.expect("created nodes");
+    assert!(
+        find_node(&created_nodes, "collab-role-researcher").is_some(),
+        "created role card must be rendered"
+    );
+    let custom_display_name = find_node(&created_nodes, "collab-role-researcher-display-name")
+        .expect("custom display name input");
+    assert_eq!(custom_display_name.value.as_deref(), Some("Researcher"));
+    let delete_button = find_node(&created_nodes, "collab-role-delete-researcher")
+        .expect("custom role delete button");
+    let confirm = delete_button.confirm.as_ref().expect("delete confirm");
+    assert_eq!(confirm.title.as_deref(), Some("Delete this role?"));
+    assert_eq!(
+        confirm.message.as_deref(),
+        Some("Delete custom role \"Researcher\"? This cannot be undone.")
+    );
+    assert_eq!(confirm.confirm_label.as_deref(), Some("Delete"));
+    assert_eq!(confirm.cancel_label.as_deref(), Some("Cancel"));
+    let created_roles = bridge_impl.roles();
+    let researcher = created_roles
+        .iter()
+        .find(|role| role["role_id"] == json!("researcher"))
+        .expect("custom role persisted");
+    assert_eq!(researcher["builtin"], json!(false));
+    assert_eq!(researcher["display_name"], json!("Researcher"));
+    assert_eq!(researcher["provider"], json!("beta"));
+    assert_eq!(researcher["model"], json!("beta-1"));
+    assert_eq!(researcher["reasoning_effort"], json!("xhigh"));
+    assert_eq!(researcher["permission_policy"], json!("auto_write"));
+    assert_eq!(researcher["system_prompt"], json!("Gather things"));
+    assert_eq!(researcher["inherited_from"], json!("thread"));
+
+    let deleted = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.delete.researcher".into(),
+                payload: Some(json!({})),
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.ok);
+    assert_eq!(deleted.message.as_deref(), Some("Role deleted."));
+    let deleted_toast = deleted.toast.expect("delete toast");
+    assert_eq!(deleted_toast.tone, "success");
+    assert_eq!(deleted_toast.message, "Role deleted.");
+    let deleted_nodes = deleted.nodes.expect("deleted nodes");
+    assert!(find_node(&deleted_nodes, "collab-role-researcher").is_none());
+    assert!(
+        bridge_impl
+            .roles()
+            .iter()
+            .all(|role| role["role_id"] != json!("researcher"))
+    );
+
+    let canceled = service
+        .invoke_panel_action(
+            key,
+            "collab-settings",
+            PluginPanelActionRequest {
+                action_id: "collab.role.create_cancel".into(),
+                payload: None,
+                thread_id: Some("thread-1".into()),
+                project_id: Some("project-1".into()),
+                surface: Some("settings_section".into()),
+                scope: Some("thread".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(canceled.ok);
+    assert!(canceled.close_dialog);
 
     // Settings updates persist and hot-restart the sidecar with new effective values.
     let settings = service

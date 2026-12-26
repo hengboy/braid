@@ -16,10 +16,10 @@
       "releases": [
         {
           "version": "1.0.0",
-          "contentHash": "a6591e0d6bc20ff753bda757cf3015656e75c5f87225a56b16d4fe9f4b191d72",
+          "contentHash": "1230cf7940fe5e527c899e42ac46c1b0c410cb2350992eaf34134135c74e6771",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial standalone Collaboration plugin with auto-feedback, orchestrator workflow and sidecar panel.",
+          "changelog": "Add Collaboration settings panel, provider catalog access and declarative roles command.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
@@ -28,6 +28,7 @@
             "worktree:manage",
             "approval:request",
             "workspace:read",
+            "providers:read",
             "storage:own",
             "settings:own",
             "mcp:register",

@@ -20,7 +20,6 @@ import userEvent from "@testing-library/user-event";
 import { Blocks, Users } from "lucide-react";
 import { describe, expect, it, vi } from "vitest";
 import {
-  COLLAB_PLUGIN_KEY,
   countAvailablePluginUpdates,
   countInstalledPlugins,
   flattenPluginSettingsEntries,
@@ -242,7 +241,7 @@ function makeClient(
 describe("plugin registry helpers", () => {
   it("derives active plugins, panels, settings plugins and counts", () => {
     const active = plugin({
-      qualified_key: COLLAB_PLUGIN_KEY,
+      qualified_key: "braid.collaboration",
       contributes: contributions({
         panels: [
           {
@@ -299,7 +298,7 @@ describe("plugin registry helpers", () => {
     });
     const plugins = [active, disabled, available, updatable];
 
-    expect(isPluginActive(plugins, COLLAB_PLUGIN_KEY)).toBe(true);
+    expect(isPluginActive(plugins, "braid.collaboration")).toBe(true);
     expect(isPluginActive(plugins, "braid.disabled")).toBe(false);
     expect(isPluginActive(plugins, "braid.available")).toBe(false);
     expect(isPluginActive(plugins, "braid.missing", false)).toBe(true);
@@ -310,13 +309,13 @@ describe("plugin registry helpers", () => {
 
     const panels = getActivePluginPanels(plugins);
     expect(panels).toHaveLength(1);
-    expect(panels[0]?.plugin.qualified_key).toBe(COLLAB_PLUGIN_KEY);
+    expect(panels[0]?.plugin.qualified_key).toBe("braid.collaboration");
     expect(panels[0]?.panel.id).toBe("collab-overview");
     expect(
       getActiveDeclarativeSettingsPlugins(plugins).map(
         (item) => item.qualified_key,
       ),
-    ).toEqual([COLLAB_PLUGIN_KEY]);
+    ).toEqual(["braid.collaboration"]);
     expect(isPluginUpdateAvailable(updatable)).toBe(true);
     expect(countAvailablePluginUpdates(plugins)).toBe(1);
     expect(countInstalledPlugins(plugins)).toBe(3);
@@ -555,7 +554,7 @@ describe("PluginMarketplacePage", () => {
       },
     ];
     const collab = plugin({
-      qualified_key: COLLAB_PLUGIN_KEY,
+      qualified_key: "braid.collaboration",
       contributes: contributions({ panels: collabPanels }),
       manifest: {
         schema: "braid-plugin",
@@ -641,7 +640,7 @@ describe("PluginMarketplacePage", () => {
       within(detail).getByRole("button", { name: "Open panel" }),
     );
     expect(onOpenPanel).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: COLLAB_PLUGIN_KEY }),
+      expect.objectContaining({ qualified_key: "braid.collaboration" }),
       expect.objectContaining({ id: "collab-overview" }),
     );
   });
@@ -1129,21 +1128,21 @@ describe("PluginPanelView", () => {
     render(
       <PluginPanelView
         client={{ renderPluginPanel, invokePluginPanelAction }}
-        pluginKey={COLLAB_PLUGIN_KEY}
+        pluginKey="braid.collaboration"
         panelId="collab-overview"
       />,
     );
 
     expect(await screen.findByText("Panel body")).toBeInTheDocument();
     expect(renderPluginPanel).toHaveBeenCalledWith(
-      COLLAB_PLUGIN_KEY,
+      "braid.collaboration",
       "collab-overview",
       { thread_id: null, project_id: null, surface: null, scope: null },
     );
     await user.click(screen.getByRole("button", { name: "Ping" }));
     await waitFor(() =>
       expect(invokePluginPanelAction).toHaveBeenCalledWith(
-        COLLAB_PLUGIN_KEY,
+        "braid.collaboration",
         "collab-overview",
         {
           action_id: "ping",
@@ -1216,7 +1215,7 @@ describe("PluginSettingsForm", () => {
     render(
       <PluginSettingsForm
         client={client}
-        pluginKey={COLLAB_PLUGIN_KEY}
+        pluginKey="braid.collaboration"
         settings={settings}
       />,
     );
@@ -1237,7 +1236,7 @@ describe("PluginSettingsForm", () => {
     await user.click(screen.getByRole("button", { name: "Save settings" }));
 
     await waitFor(() =>
-      expect(updatePluginSettings).toHaveBeenCalledWith(COLLAB_PLUGIN_KEY, {
+      expect(updatePluginSettings).toHaveBeenCalledWith("braid.collaboration", {
         values: {
           auto_feedback_to_lead: false,
           mode: "slow",
@@ -1343,6 +1342,25 @@ describe("PluginMarketplacePage Configure", () => {
       name: "Bare",
       official: false,
     });
+    const sectioned = plugin({
+      qualified_key: "braid.collaboration",
+      id: "collaboration",
+      publisher: "braid",
+      name: "Collaboration",
+      official: true,
+      contributes: contributions({
+        settings_sections: [
+          settingsSection({
+            id: "collaboration",
+            title: "Collaboration",
+            order: 10,
+            mode: "panel",
+            panel_id: "collab-settings",
+            scopes: ["global", "project", "thread"],
+          }),
+        ],
+      }),
+    });
     const disabled = plugin({
       qualified_key: "acme.off",
       id: "off",
@@ -1359,7 +1377,7 @@ describe("PluginMarketplacePage Configure", () => {
       listPlugins: vi.fn(
         async (): Promise<PluginListResponse> => ({
           revision: 1,
-          plugins: [configurable, bare, disabled],
+          plugins: [configurable, bare, disabled, sectioned],
           catalog_sources: ["bundled"],
         }),
       ),
@@ -1400,6 +1418,15 @@ describe("PluginMarketplacePage Configure", () => {
         name: "Configure",
       }),
     ).toBeNull();
+
+    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    const sectionConfigure = within(
+      screen.getByRole("complementary"),
+    ).getByRole("button", { name: "Configure" });
+    await user.click(sectionConfigure);
+    expect(onConfigurePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "braid.collaboration" }),
+    );
   });
 });
 

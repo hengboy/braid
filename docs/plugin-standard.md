@@ -2,20 +2,27 @@
 
 Braid provides a standalone, hot-pluggable plugin system with one authoritative Rust host runtime shared by both the desktop app and the headless `braid serve` web workbench. Every plugin—whether bundled, installed from a catalog, or loaded from a local development directory—must follow this standard to pass validation, install, activate, update, and run.
 
-> Naming rule: standard identifiers, schemas, filenames, API routes, and protocol types use clean semantic names without numeric version suffixes. Compatibility is governed exclusively by SemVer plugin `version`, `engines.braid`, and additive wire compatibility.
+> Naming rule: standard identifiers, schemas, filenames, API routes, and protocol types use clean semantic names without numeric version suffixes. Compatibility is governed exclusively by SemVer plugin `version`, `engines.braid`, strict manifest validation, and additive wire compatibility.
 
 ---
 
 ## 1. Execution Profiles (Least Privilege)
 
-Every plugin declares one `execution` profile representing the highest privilege tier it requires. Declaring contributions or capabilities beyond the declared profile fails validation.
+Every plugin declares one `execution` profile representing the highest privilege tier it requires. The validator rejects contributions and capabilities that do not match the declared profile.
 
-| Profile | Description | Runtime Location |
-| --- | --- | --- |
-| `data` | Static data packs (themes, icon sets, locales, prompt presets). No executable code. | Read by Rust host, projected to workbench |
-| `declarative` | Commands, keybindings, role/workflow presets, declarative settings, and host-managed MCP server declarations. No custom code process. | Evaluated directly by Rust host |
-| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`components`). No plugin HTML/JS injection and no filesystem or direct network access. | Rendered by React host component renderer (strict CSP `script-src 'self'`) |
-| `sidecar` | Full-stack plugins carrying an independent child process communicating over NDJSON JSON-RPC on `stdio`, optionally combined with `sandboxed-ui`, `declarative` settings, and MCP tools. | Independent process managed by Rust host with allowlisted env and process-group cleanup |
+| Profile | Allows | Forbids / guarantees | Runtime Location |
+| --- | --- | --- | --- |
+| `data` | Static data packs (themes, icon sets, locales, prompt presets) and non-executable manifest contributions allowed by the validator. | `main`, `panels`, and privileged capabilities. No plugin code runs. | Read by the Rust host and projected to the workbench |
+| `declarative` | Declarative settings and `settingsSections`, declarative commands, `composerMentions`, role presets, and host-managed `mcpServers`. | `main`, `panels` (panels require `sandboxed-ui` or `sidecar`), and privileged capabilities. No custom process and no sidecar host bridge. | Evaluated directly by the Rust host |
+| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`panels[].ui = "components"` and static `ui/*.json` entry files), declarative settings and `settingsSections` (`form`, `panel`, `hybrid`), declarative commands, `composerMentions`, roles, and `mcpServers`. | `main`, privileged capabilities, plugin HTML/JS injection, and direct filesystem or network access. No sidecar process or host bridge exists. | Rendered by the React host component renderer under strict CSP `script-src 'self'` |
+| `sidecar` | Everything above plus an independent child process that serves dynamic panels, commands, and settings panels, and can call the capability-gated `host.*` bridge. Requires `main`. | Nothing is implicitly granted: every host bridge method is authorized per call against the acknowledged capability subset. | Independent process managed by the Rust host with an allowlisted environment and process-group cleanup |
+
+Enforcement details:
+
+- **`main` entrypoint**: required **only** for `execution = "sidecar"`; forbidden for `data`, `declarative`, and `sandboxed-ui`. A sidecar `main` must be a safe package-relative regular file inside the package (no symlinks, no traversal) and either an executable file or a `.mjs`, `.js`, or `.sh` script. `.mjs`/`.js` entries run under `node`, `.sh` entries run under `sh`, and every other entry executes directly.
+- **Panels**: `contributes.panels` require `sandboxed-ui` or `sidecar`. `panels[].ui` accepts only `"components"`; `"html"` is explicitly rejected by strict validation, so plugins never inject HTML or JS and the workbench CSP stays `script-src 'self'`.
+- **Privileged capabilities**: `agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, and `approval:request` require `execution = "sidecar"`. The validator enforces exactly this privileged set.
+- **Non-privileged capabilities**: `thread:read`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, and `providers:read` may be declared by other profiles where the validator permits. They are recorded for consent and `access_growth`, but the runtime capability gate only protects the sidecar `host.*` bridge: a non-sidecar plugin has no process and therefore no `host.*` surface to call.
 
 ---
 
@@ -27,15 +34,48 @@ A plugin package is a directory or archive whose root contains `braid-plugin.jso
 my-plugin/
 ├── braid-plugin.json      # Required strict manifest at package root
 ├── README.md              # Optional marketplace detail documentation
-├── assets/icon.png        # Optional icon (relative path, bounded size)
-├── ui/panel.json          # Optional declarative/sandboxed-ui definition
-├── bin/plugin-sidecar     # Required for execution = "sidecar" (relative executable or script)
+├── assets/icon.png        # Optional icon asset (relative path, bounded size)
+├── ui/panel.json          # Panel entry file (required for every declared panel)
+├── ui/settings.json       # Optional second panel entry (for example a settings panel)
+├── bin/plugin-sidecar     # Required for execution = "sidecar" (executable or .mjs/.js/.sh)
 └── roles/                 # Optional declarative role/workflow prompt assets
 ```
 
 ### 2.1 Manifest Schema (`braid-plugin.json`)
 
-Installation and CLI validation parse `braid-plugin.json` in **strict mode** (unknown keys at any level are rejected so older hosts never silently ignore requirements). Manifest keys are recommended in `camelCase` (`composerMentions`, `mcpServers`, `settingsSections`, …); historical `snake_case` spellings remain accepted as parse aliases for compatibility, while protocol wire structures use `snake_case` (`composer_mentions`, `settings_sections`, …).
+Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugin.json` in **strict mode**: unknown keys at every level and unknown enum spellings are rejected so older hosts never silently ignore requirements. Manifest keys are recommended in `camelCase` (`composerMentions`, `mcpServers`, `settingsSections`, `parentId`, `panelId`, `settingKeys`, `sectionId`, `dependsOn`, `roleId`, `displayName`, `canDelegate`, `maxChildDepth`, `systemPrompt`, …); historical `snake_case` spellings remain accepted as parse aliases for compatibility. Protocol wire structures remain `snake_case` (`composer_mentions`, `settings_sections`, …) and additive, with unknown enum values degrading safely on the wire.
+
+| Manifest key | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `schema`, `id`, `publisher`, `name`, `version`, `execution` | `string` | Yes | Identity, SemVer, and profile rules in 2.2. |
+| `description` | `string` | No | Marketplace summary. |
+| `engines.braid` | `string` | Yes | `>=<major>.<minor>.<patch>` range satisfied by the running host. |
+| `main` | `string` | Conditionally | Required for `sidecar`; forbidden for every other profile. |
+| `capabilities` | `string[]` | No | Closed capability enum; privileged entries require `sidecar`. |
+| `contributes` | `object` | No | Strict contributions object (defaults to empty). |
+
+### 2.2 Mandatory Validation Rules
+
+1. **Identity**: `id` and `publisher` must each match `^[a-z0-9][a-z0-9-]{1,47}$`. The qualified plugin key is `<publisher>.<id>` (for example `braid.collaboration`).
+2. **Schema**: `schema` must equal `"braid-plugin"`. Unknown fields are rejected at every level.
+3. **SemVer & Engine Compatibility**: `version` must be valid SemVer (`major.minor.patch`, three numeric components with no leading zeros); `engines.braid` must match `>=<major>.<minor>.<patch>` and be satisfied by the running Braid host. The host compares against its own package version (`CARGO_PKG_VERSION`, currently **`0.1.0`**), so a package declaring `"engines": { "braid": ">=0.1.0" }` validates against the current host.
+4. **Execution Escalation Guards**:
+   - `main` is required for `sidecar` and forbidden for `data`, `declarative`, and `sandboxed-ui`.
+   - `panels` require `sandboxed-ui` or `sidecar`; each panel needs a non-empty unique plugin-local `id` (not a URL or path), a non-empty `title`, a `ui` value of `"components"`, and an `entry` file that exists as a safe regular file inside the package. Optional `panel.icon` is a bounded relative package file path, not an icon token.
+   - `panels[].ui` only accepts `"components"`; the legacy `"html"` value is explicitly rejected by strict validation.
+   - Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged capabilities are not restricted by the validator beyond the closed enum.
+5. **Filesystem Safety**: package trees must contain no symlinks, no absolute paths, no `..` traversal, no backslashes, and only regular files/directories; maximum **2,000 files** and **50 MiB** total uncompressed size per package. Archive extraction accepts only regular files and directories and rejects traversal, absolute entries, and size abuse.
+6. **Closed Capability Enum**: only these 12 host-declared tokens are accepted:
+   - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, `providers:read`.
+7. **Settings Validation**: setting keys are non-empty and unique per plugin; titles are non-empty; `type` is one of `string`, `number`, `integer`, `boolean`; a `default` must match the declared type; `enum` is allowed only for `string` settings, entries are non-empty, and a present default must be an enum member; form enhancement fields follow 3.2 (`control` in the closed control enum, placeholder ≤ 120 characters, finite `min`/`max`/`step` with `min <= max` and `step > 0`, `dependsOn.key` references another declared setting without cycles, `group` and `secret` are free-form/masked hints).
+8. **Settings Sections Validation**: validated by the field table and rules in 3.1.
+9. **Command Contributions Validation**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the 24-token controlled whitelist, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]` without duplicates, and an optional declarative `action` whose `sectionId`/`panelId` reference a declared settings section or `components` panel of the same plugin. Unknown icons, unknown surfaces, unknown action kinds, and foreign references are rejected (see 2.3).
+10. **Other Contributions**: panel `id` is unique and plugin-local; MCP server `name` and `transport` are non-empty; role `roleId`/`displayName` are non-empty and `maxChildDepth <= 8`; `composerMentions` entries are non-empty.
+11. **Consent Fingerprint & Access Growth**: `consent_fingerprint` hashes the sorted declared capabilities, `execution` profile, `main` presence, and `contentHash` (5.1). An upgrade or reinstall that adds any capability—including `providers:read` or any other capability that gates new `host.*` bridge access in 6.2—or escalates `execution` is flagged as `access_growth` and rejected with HTTP `409` (`access_growth`) until the operator explicitly approves (`approve_access_growth: true`). Adding `settingsSections`, form fields/enhancements, or other non-capability manifest changes does not trigger `access_growth` (5.2).
+
+### 2.3 Full Manifest Example: `braid.collaboration`
+
+The bundled `braid.collaboration` package is a complete `sidecar` example using settings sections, two component-tree panels, a declarative command, composer mentions, MCP declaration, and role presets:
 
 ```json
 {
@@ -47,7 +87,7 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
   "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
   "execution": "sidecar",
   "engines": {
-    "braid": ">=0.9.0"
+    "braid": ">=0.1.0"
   },
   "main": "bin/collab-sidecar.mjs",
   "capabilities": [
@@ -57,9 +97,12 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
     "role:orchestrate",
     "worktree:manage",
     "approval:request",
+    "workspace:read",
+    "providers:read",
     "storage:own",
     "settings:own",
-    "mcp:register"
+    "mcp:register",
+    "notifications:show"
   ],
   "contributes": {
     "panels": [
@@ -68,6 +111,12 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
         "title": "Collaboration",
         "ui": "components",
         "entry": "ui/panel.json"
+      },
+      {
+        "id": "collab-settings",
+        "title": "Collaboration",
+        "ui": "components",
+        "entry": "ui/settings.json"
       }
     ],
     "settings": [
@@ -77,14 +126,40 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
         "description": "Automatically return completed @agent / @role outputs to the main thread and wake the lead agent.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "default_permission_policy",
+        "title": "Default child-run permission policy",
+        "description": "Permission policy applied to delegated child runs unless a role overrides it.",
+        "type": "string",
+        "default": "isolated_write",
+        "enum": ["read_only", "auto_write", "isolated_write"]
       }
     ],
-    "composerMentions": ["@agent", "@role:orchestrator", "@role:scout", "@role:implementer", "@role:reviewer"],
+    "settingsSections": [
+      {
+        "id": "collaboration",
+        "title": "Collaboration",
+        "description": "Manage agent roles, model overrides, and thread orchestration policies.",
+        "icon": "users",
+        "order": 10,
+        "mode": "panel",
+        "panelId": "collab-settings",
+        "scopes": ["global", "project", "thread"],
+        "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
+      }
+    ],
+    "composerMentions": [
+      "@agent",
+      "@role:orchestrator",
+      "@role:scout",
+      "@role:implementer",
+      "@role:reviewer"
+    ],
     "commands": [
       {
         "id": "collaboration.open_roles",
-        "title": "Open Collaboration Roles",
-        "description": "Open the Collaboration settings section at thread scope.",
+        "title": "Collaboration roles...",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
@@ -105,32 +180,36 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
         "roleId": "orchestrator",
         "displayName": "Orchestrator",
         "canDelegate": true,
-        "maxChildDepth": 1
+        "maxChildDepth": 1,
+        "systemPrompt": "You coordinate cross-agent work in one thread. Decompose the goal, delegate to scout, implementer and reviewer roles within your child subtree, wait for their results and synthesize one final answer for the lead session."
+      },
+      {
+        "roleId": "scout",
+        "displayName": "Scout",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You gather bounded, evidence-backed context before implementation. Report concrete file paths and findings."
+      },
+      {
+        "roleId": "implementer",
+        "displayName": "Implementer",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You implement the requested change within the declared write scope and verify it with reproducible commands."
+      },
+      {
+        "roleId": "reviewer",
+        "displayName": "Reviewer",
+        "canDelegate": false,
+        "maxChildDepth": 0,
+        "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
       }
     ]
   }
 }
 ```
 
-> The manifest above illustrates the full command contribution shape. The bundled `braid.collaboration` package in this phase still declares `collaboration.open_roles` without a declarative `action` or `settingsSections` and serves it through its sidecar `command.invoke` handler; Phase 4 migrates it to the declarative form.
-
-### 2.2 Mandatory Validation Rules
-
-1. **Identity**: `id` and `publisher` must match `^[a-z0-9][a-z0-9-]{1,47}$`. Qualified plugin key is `<publisher>.<id>`.
-2. **Schema**: `schema` must equal `"braid-plugin"`. Unknown fields are rejected.
-3. **SemVer & Engine Compatibility**: `version` must be valid SemVer (`major.minor.patch`); `engines.braid` must match `>=<major>.<minor>.<patch>` and be satisfied by the running Braid host.
-4. **Execution Escalation Guard**:
-   - `main` is required for `sidecar` and forbidden for `data`, `declarative` and `sandboxed-ui`.
-   - `panels` require `sandboxed-ui` or `sidecar`.
-   - `panels[].ui` only accepts `"components"` (native declarative component tree); the legacy `"html"` value is explicitly rejected by strict validation, so plugins never inject HTML or JS and the workbench CSP stays `script-src 'self'`.
-   - Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar` (or host-mediated `declarative` where explicitly allowed).
-5. **Filesystem Safety**: No symlinks, no `..` traversal, no absolute paths, maximum 2,000 files and 50 MiB total uncompressed size per package.
-6. **Closed Capability Enum**: Only host-declared capabilities are accepted:
-   - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, `providers:read`.
-7. **Command Contributions**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the same 24-token controlled whitelist as settings sections, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]`, and an optional declarative `action` whose `sectionId`/`panelId` reference a settings section or panel declared by the same plugin. Unknown icons, unknown surfaces, and foreign references are rejected (see 2.3).
-8. **Consent Fingerprint & Access Growth**: `consent_fingerprint` hashes the sorted declared capabilities, `execution` profile, `main` presence, and `contentHash` (5.2). An upgrade or reinstall that adds any capability — including `providers:read` or any other capability that gates new `host.*` bridge access in 6.2 — or escalates `execution` is flagged as `access_growth` and rejected with HTTP `409` (`access_growth`) until the operator explicitly approves (`approve_access_growth: true`). Adding `settingsSections`, form fields/enhancements, or other non-capability manifest changes does not trigger `access_growth`.
-
-### 2.3 Commands Manifest (`contributes.commands`)
+### 2.4 Commands Manifest (`contributes.commands`)
 
 `contributes.commands` exposes host-surfaced actions without plugin UI code. Entries are strict-parsed (unknown fields rejected) and contribute to one or more host surfaces.
 
@@ -140,36 +219,12 @@ Installation and CLI validation parse `braid-plugin.json` in **strict mode** (un
 | `title` | `string` | Yes | Non-empty label shown on the host command surfaces. |
 | `description` | `string` | No | Optional helper text shown beside the title. |
 | `icon` | `string` | No | One of the controlled 24-token icon whitelist in 3.1; URLs, SVG markup, and file paths are rejected. |
-| `surfaces` | `enum[]` | No | Subset of `["palette", "thread_actions", "session_context"]`; defaults to empty. Duplicate surfaces are rejected. |
-| `action` | `object` | No | Declarative navigation intent: `{ kind: "open_settings_section" or "open_panel", sectionId / panelId, scope? }`. `sectionId` must reference a declared `contributes.settingsSections` entry of the same plugin, `panelId` must reference a declared `contributes.panels` entry of the same plugin, and `scope` is one of `global`, `project`, or `thread`. |
+| `surfaces` | `enum[]` | No | Subset of `["palette", "thread_actions", "session_context"]`; defaults to empty and duplicate spellings are rejected. |
+| `action` | `object` | No | Declarative navigation intent: `{ kind: "open_settings_section" or "open_panel", sectionId? / panelId?, scope? }`. `sectionId` must reference a declared `contributes.settingsSections` entry of the same plugin and is required for `open_settings_section` (which forbids `panelId`); `panelId` must reference a declared `components` panel of the same plugin and is required for `open_panel` (which forbids `sectionId`); `scope` is one of `global`, `project`, or `thread`. |
 
 Manifest keys are `camelCase`; the `snake_case` spellings (`section_id`, `panel_id`, …) remain accepted as parse aliases. Validation rejects unknown icon tokens, unknown surface spellings, and `action` references to undeclared or foreign-plugin sections or panels.
 
-Commands with a declarative `action` resolve entirely in the host: invoking the command returns a `PluginUiNavigation` directly without a sidecar round-trip. A command without an `action` on a `sidecar` plugin forwards to its `command.invoke` handler; a command without an `action` on any other execution profile fails invocation with `invalid_state`.
-
-```json
-{
-  "contributes": {
-    "settingsSections": [
-      { "id": "general", "title": "General", "mode": "form" }
-    ],
-    "commands": [
-      {
-        "id": "example.open_settings",
-        "title": "Open Example Settings",
-        "description": "Open the Example settings section at thread scope.",
-        "icon": "users",
-        "surfaces": ["palette", "thread_actions", "session_context"],
-        "action": {
-          "kind": "open_settings_section",
-          "sectionId": "general",
-          "scope": "thread"
-        }
-      }
-    ]
-  }
-}
-```
+Commands with a declarative `action` resolve entirely in the host: invoking the command returns a `PluginUiNavigation` directly without a sidecar round-trip, and the navigation is re-sanitized against the plugin manifest. A command without an `action` on a `sidecar` plugin forwards to its `command.invoke` handler; a command without an `action` on any other execution profile fails invocation with `invalid_state`.
 
 ---
 
@@ -177,9 +232,9 @@ Commands with a declarative `action` resolve entirely in the host: invoking the 
 
 ### 3.1 Settings Sections (`contributes.settingsSections`)
 
-A plugin that declares only `contributes.settings` needs no manifest change: the host automatically publishes a default settings entry in the Settings `Plugins` group, titled with `plugin.name`, using the `blocks` icon and rendering the declarative form (`mode: "form"`). Its category id is `plugin:<qualified_key>`.
+A plugin that declares only `contributes.settings` needs no manifest change: the host automatically publishes a default settings entry in the Settings `Plugins` group, titled with `plugin.name` (falling back to the qualified key), described by `plugin.description` or the host default description, using the `blocks` icon and rendering the declarative form (`mode: "form"`). Its category id is `plugin:<qualified_key>`. If a plugin declares no `settingsSections` and no `settings`, it has no settings page.
 
-`contributes.settingsSections` explicitly controls custom titles, descriptions, icons, ordering, nested submenus, scopes and panel rendering. The manifest key is `settingsSections` (camelCase); the protocol wire equivalent is `settings_sections` (snake_case).
+`contributes.settingsSections` explicitly controls custom titles, descriptions, icons, ordering, nested submenus, scopes, and panel rendering. The manifest key is `settingsSections` (camelCase); the protocol wire equivalent is `settings_sections` (snake_case).
 
 ```json
 {
@@ -189,7 +244,7 @@ A plugin that declares only `contributes.settings` needs no manifest change: the
         "id": "collab-settings",
         "title": "Collaboration",
         "ui": "components",
-        "entry": "ui/panel.json"
+        "entry": "ui/settings.json"
       }
     ],
     "settings": [
@@ -220,18 +275,18 @@ A plugin that declares only `contributes.settings` needs no manifest change: the
 | Field | Type | Required | Constraints and semantics |
 | --- | --- | --- | --- |
 | `id` | `string` | Yes | Matches `^[a-z0-9][a-z0-9-]{1,47}$` and is unique per plugin. Full Settings category id is `plugin:<qualified_key>:<section_id>`; the implicit default entry is `plugin:<qualified_key>`. |
-| `title` | `string` | Yes | Non-empty, length `1..=48`. |
-| `description` | `string` | No | Length up to `200`, shown under the section title. |
-| `icon` | `string` | No | One of the controlled icon tokens below; defaults to `blocks`. URLs, SVG markup, and file paths are forbidden. |
+| `title` | `string` | Yes | Non-empty, length `1..=48` characters after trimming. |
+| `description` | `string` | No | Length up to `200` characters, shown under the section title; the host falls back to `plugin.description` when omitted. |
+| `icon` | `string` | No | One of the controlled 24-token icon tokens below; defaults to `blocks`. URLs, SVG markup, and file paths are forbidden. |
 | `order` | `integer` | No | `0..=1000`, default `500`. Siblings sort deterministically by `(order ASC, official DESC, qualified_key ASC, id ASC)`. |
-| `parentId` | `string` | No | References another section of the same plugin. At most 2 levels total (a parent plus children); cycles and deeper nesting are rejected. |
+| `parentId` | `string` | No | References another section of the same plugin. The parent must be a top-level section: at most 2 levels total (a parent plus children); self-parenting, cycles, and deeper nesting are rejected. Unknown/orphan references degrade to top-level in the frontend. |
 | `mode` | `enum` | Yes | `"form"` (declarative settings form), `"panel"` (native component-tree panel), or `"hybrid"` (declarative form above a native component-tree panel). |
 | `panelId` | `string` | Conditionally | Required for `"panel"` and `"hybrid"`; must reference a panel declared in the same plugin's `contributes.panels` with `ui: "components"`. Forbidden for `"form"`. |
-| `settingKeys` | `string[]` | No | Only for `"form"` or `"hybrid"` (forbidden for `"panel"`); each key must reference a setting declared in `contributes.settings`. Omit to show all plugin settings. |
-| `scopes` | `enum[]` | No | Subset of `["global", "project", "thread"]`, default `["global"]`. With multiple scopes the host renders a native scope switcher and passes the selected scope in the panel context. |
-| `keywords` | `string[]` | No | At most 16 entries, each up to 32 characters, used by Settings search. |
+| `settingKeys` | `string[]` | No | Only for `"form"` or `"hybrid"` (forbidden for `"panel"`); each key must reference a setting declared in `contributes.settings`, and empty entries are rejected. Omit to show all plugin settings. |
+| `scopes` | `enum[]` | No | Subset of `["global", "project", "thread"]` without duplicates, default `["global"]` (empty defaults to global). With multiple scopes the host renders a native scope switcher and passes the selected scope in the panel context (`context.scope`, `context.surface: "settings_section"`, plus `project_id`/`thread_id`). |
+| `keywords` | `string[]` | No | At most 16 entries, each `1..=32` characters; stored as section metadata on normalized settings entries (no Settings search UI consumes them yet). |
 
-Supported icon tokens (rendered through a fixed `lucide-react` whitelist): `blocks`, `users`, `sparkles`, `notebook`, `wrench`, `terminal`, `bot`, `git-branch`, `database`, `globe`, `shield`, `bell`, `code`, `file-text`, `folder`, `layers`, `layout-grid`, `message-square`, `search`, `sliders`, `zap`, `cpu`, `key`, `workflow`.
+Supported icon tokens (24 controlled tokens rendered through a fixed `lucide-react` whitelist; unknown tokens are rejected by validation and fall back to `Blocks` at render time): `blocks`, `users`, `sparkles`, `notebook`, `wrench`, `terminal`, `bot`, `git-branch`, `database`, `globe`, `shield`, `bell`, `code`, `file-text`, `folder`, `layers`, `layout-grid`, `message-square`, `search`, `sliders`, `zap`, `cpu`, `key`, `workflow`.
 
 ### 3.2 Declarative Settings Form Enhancements (`contributes.settings`)
 
@@ -239,33 +294,33 @@ Existing `contributes.settings` fields (`key`, `title`, `description`, `type`, `
 
 | Field | Type | Semantics |
 | --- | --- | --- |
-| `control` | `enum` | Optional render hint: `"text"`, `"textarea"`, `"password"`, `"number"`, `"select"`, `"switch"`, or `"checkbox"`. Defaults by inferring from `type`. |
+| `control` | `enum` | Optional render hint: `"text"`, `"textarea"`, `"password"`, `"number"`, `"select"`, `"switch"`, or `"checkbox"`. Defaults by inferring from `type` (and `enum`); `secret` always masks non-boolean values behind a password input. |
 | `placeholder` | `string` | Input placeholder, up to 120 characters. |
-| `min` / `max` / `step` | `number` | Finite numeric bounds with `min <= max` and `step > 0`. Manifest validation checks all three; settings updates enforce `min`/`max` server-side, and the frontend passes them to the number input. |
+| `min` / `max` / `step` | `number` | Finite numeric bounds with `min <= max` and `step > 0`. Manifest validation checks all three; settings updates enforce `min`/`max` server-side, and the frontend passes them to the number input (`step` defaults to `1` for integer settings). |
 | `group` | `string` | Logical grouping title within one settings page. |
-| `dependsOn` | `{ key, equals }` | Conditional visibility: `key` must reference another setting declared by the same plugin, and dependency cycles are rejected. The setting is shown only while the referenced value equals `equals`. |
-| `secret` | `boolean` | When `true`, the input is masked and secret values are excluded from audit logs. |
+| `dependsOn` | `{ key, equals }` | Conditional visibility: `key` must reference another setting declared by the same plugin, and dependency cycles are rejected. The setting is shown only while the referenced value equals `equals`; a missing/unresolved dependency keeps the field visible. |
+| `secret` | `boolean` | When `true`, the input is masked and secret values are excluded from audit logs, including validation error messages. |
 
-Enum validation rules: `enum` is only valid for `string` settings, and when a `default` is present it must belong to the declared `enum` values.
+Enum validation rules: `enum` is only valid for `string` settings; `enum` entries must not be empty; and when a `default` is present it must be a string belonging to the declared `enum` values. Server-side settings updates enforce declared keys, types, `min`/`max`, and `enum` membership.
 
-Declaring settings sections or form enhancements adds no capability and does not raise `execution`; only new capabilities or a higher execution profile trigger `access_growth` and explicit operator confirmation (see Consent Fingerprint & Permission Growth).
+Declaring settings sections or form enhancements adds no capability and does not raise `execution`; only new capabilities or a higher execution profile trigger `access_growth` and explicit operator confirmation (see 5.2).
 
 ### 3.3 Settings Navigation & Marketplace Behavior
 
-- The Settings left navigation shows a `System` group and a `Plugins` group. `Plugins` appears only when at least one enabled plugin exposes a settings page.
-- Plugin entries use the whitelisted icon tokens and support up to 2-level submenus via `parentId`.
-- Entries follow live plugin state: enabling, installing, disabling, or uninstalling a plugin immediately adds or removes its Settings entry.
-- Sections render according to `mode`: `form` renders the declarative form, `panel` renders the panel's native component tree through `panel.render`, and `hybrid` renders the form above the panel.
-- In the Marketplace, an enabled plugin with a settings page shows `Configure`, which opens Settings at that plugin's primary section.
-- In this phase the bundled `braid.collaboration` plugin keeps its native `System` category; its Marketplace `Configure` action opens that existing Collaboration page, while other enabled plugins appear under `Plugins`.
-
-Validation of the manifest and settings fields runs through `braid plugin validate <path>` and the fast verification gate (`pnpm verify:fast`).
+- The Settings left navigation shows a `System` group and a `Plugins` group. `Plugins` appears only when at least one active (installed and enabled) plugin exposes a settings page.
+- Plugin entries use the whitelisted icon tokens, sort deterministically across all active plugins, and support up to 2-level submenus via `parentId` (rendered as one indentation level under a top-level parent).
+- Entries follow live plugin state: enabling, installing, disabling, or uninstalling a plugin immediately adds or removes its Settings entry; if the currently selected category disappears (or a plugin is disabled while its page is open), Settings falls back to the `appearance` category.
+- Sections render according to `mode`: `form` renders the declarative form, `panel` renders the panel's native component tree through `panel.render`, and `hybrid` renders the filtered form above the panel.
+- The Marketplace page shows `Configure` for an enabled plugin with a settings page, opening Settings at that plugin's primary section (`getPluginPrimarySettingsCategory`), which for `braid.collaboration` is `plugin:braid.collaboration:collaboration`.
+- Validation of the manifest and settings fields runs through `braid plugin validate <path>` and the plugin crate tests (`cargo test -p braid-plugins`); the fast gate (`pnpm verify:fast`) enforces formatting, lint, typecheck, docs/registry checks and test-inventory baselines, not plugin package validation.
 
 ### 3.4 Native UI Component Tree (`PluginUiTreeNode`)
 
-`sandboxed-ui` panels and sidecar panels return declarative `PluginUiTreeNode` trees from `panel.render`; `panel.action` may return a refreshed tree. Every primitive maps to a native Braid React component over OKLCH theme tokens, so plugins never inject HTML, scripts, or remote assets (strict CSP `script-src 'self'`).
+`sandboxed-ui` panels return declarative `PluginUiTreeNode` trees from their static `ui/*.json` entry files; `sidecar` panels return dynamic trees from `panel.render`, and `panel.action` may return a refreshed tree. Every primitive maps to a native Braid React component over OKLCH theme tokens, so plugins never inject HTML, scripts, or remote assets (strict CSP `script-src 'self'`).
 
 Wire structures remain `snake_case` and additive: optional fields use `#[serde(default)]`, and unknown `kind` values degrade safely (an unknown primitive renders as a neutral container when children are present, or its text when present, without failing the panel).
+
+Every node may carry optional `id`, `label`, `text`, `value`, `description`, `placeholder`, `icon`, `tone`, `disabled`, `error`, `action_id`, `on_change_action_id`, and `children`; the table below lists the fields that matter per primitive.
 
 | Category | Primitive | Fields and semantics |
 | --- | --- | --- |
@@ -288,7 +343,7 @@ Wire structures remain `snake_case` and additive: optional fields use `#[serde(d
 | Forms | `textarea` | Multi-line field; `rows?`, `monospace?`, `placeholder?`, `value`, `disabled?`, `error?`, `on_change_action_id?`. |
 | Forms | `select` | Option picker; `options: { value, label, description? }[]`, `value`, `allow_custom?`, `custom_placeholder?`, `on_change_action_id?`, `disabled?`, `error?`. |
 | Forms | `switch` / `checkbox` | Boolean toggle; `checked`, `label`, `description?`, `on_change_action_id?`, `disabled?`. |
-| Interaction | `button` | Action button; `label`, `action_id`, `icon?` (whitelisted 24-token token), `tone?`, `disabled?`, `confirm?` (`PluginUiConfirmSpec` native second confirmation). |
+| Interaction | `button` | Action button; `label`, `action_id` (falls back to node `id`), `icon?` (whitelisted 24-token token), `tone?`, `disabled?`, `confirm?` (`PluginUiConfirmSpec` native second confirmation). |
 
 `PluginUiConfirmSpec` fields are `title?`, `message?`, `confirm_label?`, and `cancel_label?`. A button with `confirm` renders a native confirmation modal before firing `panel.action`.
 
@@ -302,7 +357,7 @@ Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may d
 
 `field_id` is the control node's `id` (or the host-generated field key when `id` is absent), `value` is the current control value, and `form_values` maps every current field in the rendered form to its value. Text-entry controls (`input`, `textarea`) debounce change dispatch by 250 ms; discrete controls dispatch immediately. No plugin JavaScript is executed in the workbench—every form change, button click, and confirmation is a host-mediated HTTP call to the plugin.
 
-`button` nodes fire `panel.action` with their `action_id` and the current `form_values` as payload after optional `confirm` approval.
+`button` nodes fire `panel.action` with their `action_id` and the current `form_values` as payload after optional `confirm` approval. Table row actions fire `panel.action` with the row's `action_id`.
 
 ### 3.6 Native Response Extensions
 
@@ -310,12 +365,12 @@ Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may d
 
 | Field | Type | Semantics |
 | --- | --- | --- |
-| `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }`. Its `nodes` reuse the same component renderer and sanitization limits as panels. |
+| `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }` where `size` is `sm`, `md`, or `lg` (default `md`). Its `nodes` reuse the same component renderer and sanitization limits as panels. |
 | `close_dialog` | `boolean` | When `true`, closes the currently open native plugin dialog (defaults to `false`). |
-| `toast` | `PluginUiToast` (optional) | Lightweight toast `{ tone, message }`. |
+| `toast` | `PluginUiToast` (optional) | Lightweight toast `{ tone, message }` with `tone` such as `info`, `success`, `warning`, or `error`. |
 | `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope? }` where `kind` is `open_settings_section` or `open_panel`. |
 
-Dialog nodes join the host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` must name a declared settings section of the same plugin, `open_panel` must name a declared panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
+Dialog nodes join the shared host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` must name a declared settings section of the same plugin, `open_panel` must name a declared `components` panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
 
 ### 3.7 Server-Side Sanitization Limits (`sanitize_ui_tree`)
 
@@ -323,12 +378,12 @@ Before any tree reaches the workbench, server-side `sanitize_ui_tree` enforces v
 
 | Limit | Bound | Applies to |
 | --- | --- | --- |
-| Maximum depth | `32` in server validation (`64` renderer hard fallback) | Node nesting in render, action, and dialog trees. |
+| Maximum depth | `32` in server validation (`64` renderer hard fallback) | Node nesting in render, action, and dialog trees (root nodes count as depth 1). |
 | Maximum nodes | `500` | Per render response, per action response, and per dialog. |
 | Maximum text/value size | `64 KiB` per field | Each node `text` and `value` string. |
 | Maximum selector options | `200` | `options` per `select` or `tabs` node. |
-| Action identifier format | `^[a-z0-9][a-z0-9._:-]{1,63}$` | Every `action_id`, `on_change_action_id`, and table row `action_id`. |
-| Navigation target | Same-plugin declared section or panel | `PluginUiNavigation` in action and command responses must target only declared `settingsSections` or `panels` of the same plugin. |
+| Action identifier format | `^[a-z0-9][a-z0-9._:-]{1,63}$` | Every `action_id`, `on_change_action_id`, table row `action_id`, and button fallback `id` (2–64 characters, lowercase alphanumeric start). |
+| Navigation target | Same-plugin declared section or panel | `PluginUiNavigation` in action and command responses must target only declared `settingsSections` or `components` panels of the same plugin; values containing URLs, paths, or traversal are rejected. |
 
 Responses outside these limits are rejected with a validation error before the tree reaches the renderer; the frontend depth fallback (`64`) independently stops rendering beyond the server cap.
 
@@ -336,7 +391,7 @@ Responses outside these limits are rejected with a validation error before the t
 
 ## 4. Marketplace Catalog Standard (`braid-catalog.json`)
 
-Marketplaces are distributed as lightweight catalog files (local directory, bundled official catalog, or remote Git/JSON feed) with zero mandatory central server:
+Marketplaces are distributed as lightweight catalog files (local directory, bundled official catalog, or remote Git/JSON feed) with zero mandatory central server. Catalogs are also parsed strictly: `schema` must be `braid-catalog`, `name` and `owner` must be non-empty, every entry needs a non-empty `id`, `source.kind` is one of `catalog`, `local-path`, or `archive` with a `path`/`location`, every entry declares at least one release, and release `execution` and `capabilities` use the closed spellings.
 
 ```json
 {
@@ -347,7 +402,7 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
     {
       "id": "braid.collaboration",
       "name": "Collaboration",
-      "description": "Multi-agent thread collaboration with auto lead feedback and orchestrator delegation.",
+      "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
       "categories": ["collaboration", "agents"],
       "official": true,
       "source": {
@@ -357,16 +412,43 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
       "releases": [
         {
           "version": "1.0.0",
-          "contentHash": "<sha256>",
+          "contentHash": "<sha256 of the package tree>",
           "execution": "sidecar",
-          "minimumBraid": "0.9.0",
-          "changelog": "Initial standalone Collaboration plugin with auto-feedback and Orchestrator role."
+          "minimumBraid": "0.1.0",
+          "changelog": "Initial standalone Collaboration plugin with auto-feedback, orchestrator workflow and sidecar panel.",
+          "capabilities": [
+            "thread:read",
+            "thread:wakeup",
+            "agent:spawn",
+            "role:orchestrate",
+            "worktree:manage",
+            "approval:request",
+            "workspace:read",
+            "providers:read",
+            "storage:own",
+            "settings:own",
+            "mcp:register",
+            "notifications:show"
+          ]
         }
       ]
     }
   ]
 }
 ```
+
+Release fields:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | SemVer release version. |
+| `contentHash` | Deterministic package tree hash (5.1); must match the installed/verified tree. |
+| `execution` | Closed execution profile spelling; used with `capabilities` for marketplace `access_growth` preview. |
+| `minimumBraid` | Minimum host version required, aligned with the running host version reported by `CARGO_PKG_VERSION` (`0.1.0` for this standard). |
+| `changelog` | Optional human-readable release notes. |
+| `capabilities` | Closed capability token list matching the release manifest (including privileged and newly gated capabilities such as `providers:read`). |
+
+The bundled official catalog also lists `braid.quick-prompts` (`declarative`, `minimumBraid: "0.1.0"`, capabilities `["settings:own"]`) and `braid.workspace-notes` (`sandboxed-ui`, `minimumBraid: "0.1.0"`, capabilities `["settings:own", "storage:own"]`). Catalog files are parsed strictly; `minimumBraid` is release metadata aligned with the running host's `CARGO_PKG_VERSION`, while the manifest `engines.braid` range is the enforced compatibility check during validation and activation.
 
 ---
 
@@ -387,17 +469,17 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 <data_dir>/plugins-data/
 ├── audit.log                        # Append-only structured plugin lifecycle & RPC audit trail
 └── <publisher>.<id>/
-    ├── settings.json                # Declarative plugin settings values
+    ├── settings.json                # Declarative plugin settings overrides
     └── kv/<key>.json                # Isolated key-value storage files (storage:own), see 6.2
 ```
 
 ### 5.1 Deterministic Content Hash
 
-`hash_plugin_tree(root)` sorts all relative file paths lexicographically (excluding `.git`), feeds domain prefix `"braid-plugin-tree\0"`, then for each file frames `<path_len>\0<utf8_path>\0<byte_len>\0<file_bytes>` into SHA-256 hex. Any byte mutation invalidates the hash.
+`hash_plugin_tree(root)` sorts all relative file paths lexicographically (excluding `.git`), feeds domain prefix `"braid-plugin-tree\0"`, then for each file frames `<path_len>\0<utf8_path>\0<byte_len>\0<file_bytes>` into SHA-256 hex. Symlinks, unsupported file types, path traversal, more than 2,000 files, or more than 50 MiB uncompressed bytes fail hashing. Any byte mutation invalidates the hash.
 
 ### 5.2 Consent Fingerprint & Permission Growth
 
-`consent_fingerprint` hashes the sorted `capabilities`, `execution` profile, `main` entrypoint presence, and `contentHash`. Updates or reinstalls that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and rejected with HTTP `409` (`PluginError::AccessGrowth`) until the operator explicitly confirms with `approve_access_growth: true`. Adding `providers:read` (or any capability that grants new `host.*` bridge access such as `settings:own`, `storage:own`, `workspace:read`, `role:orchestrate`, or `notifications:show`) is an access growth. Adding `settingsSections`, form fields/enhancements (`control`, `min`/`max`, `dependsOn`, `secret`, …), or other non-capability manifest changes is not an access growth and activates without extra confirmation.
+`consent_fingerprint` hashes (with domain prefix `"braid-plugin-consent\0"`, sorted/deduplicated capabilities) the `execution` profile, `main` entrypoint presence, sorted `capabilities`, and `contentHash`. Updates or reinstalls that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and rejected with HTTP `409` (`PluginError::AccessGrowth`) until the operator explicitly confirms with `approve_access_growth: true`. Adding `providers:read` (or any capability that grants new `host.*` bridge access such as `settings:own`, `storage:own`, `workspace:read`, `role:orchestrate`, or `notifications:show`) is an access growth. Adding `settingsSections`, form fields/enhancements (`control`, `min`/`max`, `dependsOn`, `secret`, …), or other non-capability manifest changes is not an access growth and activates without extra confirmation. Rollback verifies the retained provenance snapshot's consent fingerprint against its manifest and content hash before flipping `current`.
 
 ### 5.3 Atomic Hot-Swap & Rollback
 
@@ -411,28 +493,28 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 
 ### 6.1 Rust `PluginService` (Single Authoritative Host)
 
-Implemented in L3 crate `crates/braid-plugins` and wired into `crates/braid-server`, `crates/braid-cli`, and `desktop-host`:
+Implemented in crate `crates/braid-plugins` and wired into `crates/braid-server`, `crates/braid-cli`, and `desktop-host`:
 
 - Serialized `reconcile()` runs behind one lifecycle lock, updates active contributions, stops removed/disabled/changed sidecars, starts enabled sidecars, refreshes host runtime gates, writes `audit.log`, and broadcasts `ServerEvent::PluginsChanged { revision, reason }` through the change listener. Reasons include lifecycle transitions (`install`, `enable`, `disable`, `update`, `rollback`, `uninstall`, `settings`, `bootstrap`) and sidecar/bridge events (`sidecar_restart`, `sidecar_error`, `settings.updated`, `plugin_invalidate`).
 - Locking is fine-grained: the global service state lock is taken only briefly to snapshot/replace runtime handles; sidecar IO, callbacks and deactivation run outside the lock. Each sidecar owns a stdout reader task, a bounded stdin writer task, a pending-request map, and a termination monitor that drives automatic restart decisions (6.2).
-- `SidecarHostHandler` is the per-runtime callback handler: it enforces the sidecar's granted capability set and dispatches `host.*` calls through the configured `HostBridge` (`PluginServiceConfig::with_host_bridge`). The default `UnavailableHostBridge` fails closed for every host call; the real server/CLI/desktop entry points install `AssemblyHostBridge`, whose provider and runtime slots are late-bound immediately after spawn.
+- `SidecarHostHandler` is the per-runtime callback handler: it enforces the sidecar's granted capability set and dispatches `host.*` calls through the configured `HostBridge` (`PluginServiceConfig::with_host_bridge`). The default `HostBridge` implementation fails closed (`unavailable`) for provider, workspace, collab and notification-delivery methods, with `notifications_show` degrading to `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`; `host.settings.*`, `host.storage.*` and `host.ui.invalidate` are served directly by `PluginService`. The real server/CLI/desktop entry points install `AssemblyHostBridge`, whose provider and runtime slots are late-bound immediately after spawn.
 - Every host HTTP API and RPC surface checks live plugin state (`installed && enabled`) without restarting the host process.
 
-### 6.2 Language-Agnostic Sidecar Protocol (Full-Duplex Multiplexed NDJSON over `stdio`)
+### 6.2 Sidecar RPC & Capability Gating
 
-Sidecar executables receive an allowlisted environment (`BRAID_PLUGIN_KEY`, `BRAID_PLUGIN_DATA_DIR`, `BRAID_PLUGIN_ROOT`, `PATH`) and exchange single-line JSON-RPC 2.0 envelopes over `stdin`/`stdout`. The transport is full-duplex and multiplexed: host requests, sidecar callbacks, and notifications flow in both directions at once, while legacy one-way sidecars that only answer host requests remain compatible.
+#### Transport, Framing & Method Set
 
-**Transport and multiplexing**
+Sidecar executables receive only the allowlisted environment (`BRAID_PLUGIN_KEY`, `BRAID_PLUGIN_DATA_DIR`, `BRAID_PLUGIN_ROOT`, `PATH`) with a cleared environment, run with the package root as their working directory, and exchange single-line JSON-RPC 2.0 envelopes over `stdin`/`stdout` as NDJSON. On Unix the process runs in its own process group so deactivation can terminate the whole group. The transport is full-duplex and multiplexed: host requests, sidecar callbacks, and notifications flow in both directions at once, while legacy one-way sidecars that only answer host requests remain compatible.
 
 - One background task reads bounded NDJSON frames from stdout, one task drains a bounded stdin writer queue (64 frames), and one task observes process exit. A pending map matches requests to responses by canonical JSON id.
-- Host -> sidecar request ids use the `"h-<u64>"` namespace; sidecar -> host callback request ids use `"s-<u64>"`. Legacy numeric or arbitrary string ids are accepted and echoed exactly in the corresponding response, so older peers interoperate and out-of-order responses are matched correctly.
+- Host -> sidecar request ids use the `"h-<n>"` namespace; sidecar -> host callback request ids use the `"s-<n>"`. Legacy numeric or arbitrary string ids are accepted and echoed exactly in the corresponding response, so older peers interoperate and out-of-order responses are matched correctly.
 - A sidecar may issue its own JSON-RPC requests (host callbacks) and notifications while host requests are in flight. Unknown methods return JSON-RPC error `-32601` `method_not_found`.
 - Host -> Sidecar requests:
   - `activate` `{ plugin_key, version, settings, data_dir }` -> `{ ok: true, capabilities_ack: [...] }`
   - `panel.render` `{ panel_id, context }` -> `{ title, nodes: PluginUiTreeNode[] }`
   - `panel.action` `{ panel_id, action_id, payload, context }` -> `{ ok, message?, nodes?, dialog?, close_dialog?, toast?, navigation? }`
   - `command.invoke` `{ command_id, payload, project_id?, thread_id?, scope? }` -> `{ ok, result?, message?, dialog?, close_dialog?, toast?, navigation? }`
-  - `deactivate` `{}` -> `{ ok: true }` (2s graceful shutdown timeout before process-group termination)
+  - `deactivate` `{}` -> `{ ok: true }` (2 s graceful shutdown timeout before process-group termination)
 - Host -> Sidecar notifications: `settings.updated` `{ values }`, sent incrementally when `host.settings.set` succeeds from the current sidecar.
 - Sidecar -> Host requests are the `host.*` methods in the table below; sidecar -> host notifications are accepted and ignored unless a future standard defines them.
 
@@ -440,14 +522,14 @@ The `context` on `panel.render` and `panel.action` can include `surface` (for ex
 
 `panel.action` payload carries `{ field_id, value, form_values }` when triggered by an `on_change_action_id` linkage (3.5). Both `panel.action` and `command.invoke` responses may include the native response extensions in 3.6 (`dialog`, `close_dialog`, `toast`, `navigation`), and all returned trees, dialog nodes, and navigation intents are subject to the server-side sanitization limits in 3.7.
 
-**Limits, timeouts and locking**
+#### Limits, Timeouts and Locking
 
 - The maximum size of one NDJSON frame is **1 MiB (`1048576` bytes)** in either direction (`MAX_FRAME_BYTES`). The reader accumulates with bounded buffering (`read_frame`) and never buffers past the cap. An oversized inbound frame immediately terminates the process/connection, marks the runtime `error` with a message containing `frame exceeds the limit`, writes audit `sidecar_error`, emits `PluginsChanged` reason `sidecar_error`, and is **not** auto-restarted. An oversized outbound frame is rejected before writing (`response_too_large`).
 - At most **16 concurrent Host -> Sidecar requests** (`MAX_INFLIGHT_HOST_REQUESTS`) and **16 concurrent Sidecar -> Host callbacks** (`MAX_INFLIGHT_CALLBACKS`; excess callbacks receive JSON-RPC error `-32000` `too_many_callbacks`).
-- Default request timeout is **10 s** (`DEFAULT_SIDECAR_TIMEOUT`); `deactivate` gets a 2 s grace window (`DEACTIVATE_GRACE`); each sidecar-to-host callback times out after **5 s** (`CALLBACK_TIMEOUT`, error `callback_timeout`). Pending requests fail with a `sidecar` error when the transport closes.
+- Default request timeout is **10 s** (`DEFAULT_SIDECAR_TIMEOUT`); `deactivate` gets a **2 s** grace window (`DEACTIVATE_GRACE`); each sidecar-to-host callback times out after **5 s** (`CALLBACK_TIMEOUT`, error `callback_timeout`). Pending requests fail with a `sidecar` error when the transport closes.
 - Fine-grained locking: the global service state lock is held only briefly to clone/snapshot runtime handles or mutate the runtime map; all sidecar IO, callback dispatch and deactivation happen outside that lock. A sidecar callback into `host.settings.set` can therefore never deadlock against the host action that is awaiting it.
 
-**Automatic restart and backoff**
+#### Automatic Restart and Backoff
 
 - An unexpected exit (or transport read/write failure) of an active sidecar is restartable. The termination monitor owns recovery and restarts it after backoff **500 ms -> 2 s -> 5 s**, allowing at most **3 automatic restarts within a 60 s rolling window**.
 - Each successful restart writes audit `restart` (`ok`) and emits `PluginsChanged` reason `sidecar_restart`.
@@ -456,23 +538,23 @@ The `context` on `panel.render` and `panel.action` can include `surface` (for ex
 - Manual `enable`/`disable` (and successful `update`/`rollback`/`uninstall`) clears the stored error and restart history for that plugin.
 - If a request fails while the process is already gone, the termination monitor owns recovery; if the process is still running, the service deactivates that runtime and records the error.
 
-**Activation and capability runtime enforcement**
+#### Activation and Capability Runtime Enforcement
 
 - `activate` returns `capabilities_ack`. Every ack entry must be a known token of the closed capability enum and must be declared in the manifest `capabilities`. An unknown or undeclared ack entry rejects activation: the plugin becomes `error` with `sidecar_error` audit and never runs.
 - `capabilities_ack` is the actual runtime grant (a subset of manifest capabilities, never larger). Every `host.*` method is checked against the granted set at call time. A missing capability returns JSON-RPC error **`-32003`** with message **`capability_denied`** and `data: { method, capability }`, and writes a `host_bridge` audit entry with outcome `denied` (detail names method and capability).
 - Host methods not in the table below return JSON-RPC error `-32601` `method_not_found` and audit outcome `error`.
 
-**Anti-reentrancy (`host.settings.set`)**
+#### Anti-Reentrancy (`host.settings.set`)
 
 Calling `host.settings.set` from the current sidecar validates the declared keys/types/bounds/enums, persists `<data_dir>/plugins-data/<key>/settings.json`, masks secret keys/values in audit, updates the live runtime settings snapshot in place, sends an incremental `settings.updated` JSON-RPC notification to the sidecar, bumps the revision, and emits `PluginsChanged` reason `settings.updated`. It never kills, restarts, or reconciles its own sidecar synchronously, so the call completes without deadlock and the sidecar PID is preserved.
 
-**Host bridge method table**
+#### Host Bridge Method Table
 
 | Method | Required capability | Params (JSON) | Result (JSON) | Boundary |
 | --- | --- | --- | --- | --- |
 | `host.settings.get` | `settings:own` | `{}` | `{ plugin_key, values }` | Declared settings effective values (defaults + overrides) for the current plugin. |
 | `host.settings.set` | `settings:own` | `{ values: { <key>: <value> } }` | `{ plugin_key, values }` | Declared settings only, server-validated; persists overrides, masks secrets in audit, sends incremental `settings.updated`, no self-restart. |
-| `host.storage.get` | `storage:own` | `{ key }` | `{ key, found, value }` | Isolated KV under `<data_dir>/plugins-data/<key>/kv`; safe key grammar `[A-Za-z0-9._-]{1,128}`, never `.`/`..`, no traversal or symlinks. |
+| `host.storage.get` | `storage:own` | `{ key }` | `{ key, found, value }` | Isolated KV under `<data_dir>/plugins-data/<key>/kv`; key grammar `[A-Za-z0-9._-]{1,128}`, never `.`/`..`, no traversal or symlinks; missing key returns `found: false` and `value: null`. |
 | `host.storage.set` | `storage:own` | `{ key, value }` | `{ key, stored, bytes }` | Max **1 MiB** serialized value (`MAX_KV_VALUE_BYTES`), max **16 MiB** total per plugin (`MAX_KV_TOTAL_BYTES`); replacing an existing key does not double-count. |
 | `host.storage.delete` | `storage:own` | `{ key }` | `{ key, deleted }` | Missing key returns `deleted: false`. |
 | `host.storage.list` | `storage:own` | `{}` | `{ keys, used_bytes, quota_bytes }` | Sorted keys, current usage and the 16 MiB quota. |
@@ -488,13 +570,11 @@ Calling `host.settings.set` from the current sidecar validates the declared keys
 | `host.collab.policy.update` | `role:orchestrate` | `{ thread_id, max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ thread_id, policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting through the runtime command path. |
 | `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; emits `PluginsChanged` reason `plugin_invalidate`; no restart. |
 
-**Audit trail**
+#### Audit Trail
 
-Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `host_bridge`, and outcome `ok`, `denied`, `error`, `degraded`, or `rate_limited`. Details record only safe metadata — method, storage key, byte counts, found/stored flags, delivery state and failure diagnostics. Secret setting keys/values and stored KV values are never written to audit details; settings writes use the masked form (`updated settings keys: <public>; updated N secret setting(s)`). Lifecycle and supervision events use their own actions (`activate`, `restart`, `sidecar_error`, `settings_update`, `panel_action`, …).
+Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `host_bridge`, and outcome `ok`, `denied`, `error`, `degraded`, or `rate_limited`. Details record only safe metadata — method, storage key, byte counts, found/stored flags, delivery state and failure diagnostics. Secret setting keys/values and stored KV values are never written to audit details; settings writes use the masked form (`updated settings keys: <public>; updated N secret setting(s)`). Lifecycle and supervision events use their own actions (`activate`, `restart`, `sidecar_error`, `settings_update`, `panel_action`, `command_invoke`, …).
 
-**Naming rule**
-
-JSON-RPC methods, envelope fields, capability tokens, manifest keys, audit actions/outcomes and HTTP routes use clean semantic names without numeric version suffixes (`v1`/`v2`). Compatibility is governed exclusively by SemVer plugin `version`, `engines.braid`, additive wire fields, and exact JSON-RPC id echo — never version-suffixed names.
+---
 
 ### 6.3 Host HTTP Surface (`/api/plugins/*`)
 
@@ -508,23 +588,23 @@ JSON-RPC methods, envelope fields, capability tokens, manifest keys, audit actio
 - `GET` / `PUT /api/plugins/{key}/settings` — Read/update declarative settings
 - `POST /api/plugins/{key}/panels/{panel_id}/render` & `/action` — Render & interact with `components` component trees for panels and settings sections; responses honor the native response extensions (3.6) and sanitization limits (3.7)
 - `POST /api/plugins/{key}/commands/{command_id}` — Authenticated protected route invoking one contributed command. The request body is `PluginCommandInvokeRequest` (`payload?`, `project_id?`, `thread_id?`, `scope?`); the response is `PluginCommandInvokeResponse` (`ok`, `message?`, `result?`, `dialog?`, `close_dialog`, `toast?`, `navigation?`). Commands with a declarative manifest `action` return `navigation` directly without a sidecar round-trip; all other commands forward to `PluginService::invoke_command` / sidecar `command.invoke`.
-- `GET /api/plugins/audit` — Query recent audit log entries
+- `GET /api/plugins/audit?limit=<n>` — Query recent audit log entries (limit clamped `1..=500`, default 50)
 
 ### 6.4 CLI Authoring & Management (`braid plugin ...`)
 
-- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors)
+- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`.
 - `braid plugin list` — Show installed plugins and statuses
-- `braid plugin install <path-or-id>` / `enable` / `disable` / `update` / `rollback` / `remove`
+- `braid plugin install <path-or-id>` (`--approve-access-growth`) / `enable` / `disable` / `update` (`--approve-access-growth`) / `rollback` / `remove` (`--purge-data`)
 
 ---
 
 ## 7. Frontend Integration, Strict CSP & Hot-Plug UI
 
-1. **Navigation Entry**: `Plugins` sits directly below `New Thread` in the left sidebar, showing installed count and available-update indicator. Clicking switches the main workspace to `PluginMarketplacePage` (hiding the right drawer and restoring on exit).
+1. **Navigation Entry**: `Plugins` sits directly below `New Thread` in the left sidebar, showing installed count and an available-update indicator. Clicking switches the main workspace to `PluginMarketplacePage` (hiding the right drawer and restoring it on exit).
 2. **Real-Time Hot Plugging**: `@braid/client-runtime` listens to `ServerEvent::PluginsChanged` and re-fetches `/api/plugins`. React views derive active UI slots from the live store—enabling, disabling, updating, rolling back, or uninstalling a plugin immediately mounts or removes its UI slots without page reload or host restart.
 3. **Strict CSP Compliance (`script-src 'self'`)**:
    - Plugins never inject arbitrary remote scripts or inline JS into the Braid workbench DOM.
-   - `sandboxed-ui` panels emit declarative `PluginUiTreeNode` structures covering the full primitive set in 3.4 (`stack`, `row`, `card`, `section`, `tabs`, `grid`, `divider`, `text`, `badge`, `kv`, `callout`, `code`, `list`, `table`, `empty_state`, `input`, `textarea`, `select`, `switch`, `checkbox`, `button`), which Braid's `PluginComponentsRenderer` renders with native Braid React components and OKLCH theme tokens. Unknown primitives degrade safely; `panels[].ui` only accepts `components`, and `ui: "html"` is rejected by strict validation.
+   - `sandboxed-ui` and `sidecar` panels emit declarative `PluginUiTreeNode` structures covering the full primitive set in 3.4 (`stack`, `row`, `card`, `section`, `tabs`, `grid`, `divider`, `text`, `badge`, `kv`, `callout`, `code`, `list`, `table`, `empty_state`, `input`, `textarea`, `select`, `switch`, `checkbox`, `button`), which Braid's `PluginComponentsRenderer` renders with native Braid React components and OKLCH theme tokens. Unknown primitives degrade safely; `panels[].ui` only accepts `components`, and `ui: "html"` is rejected by strict validation.
 4. **Standard Workbench Slots**:
 
 | Slot | Source | Mount mechanism |
@@ -534,23 +614,134 @@ JSON-RPC methods, envelope fields, capability tokens, manifest keys, audit actio
 | `command.palette` | `contributes.commands` entries with `palette` in `surfaces` | Palette entries invoke `POST /api/plugins/{key}/commands/{command_id}` through the command route; declarative actions navigate directly. |
 | `thread.actions` | `contributes.commands` entries with `thread_actions` in `surfaces` | Thread header actions; invocation sends `project_id` and `thread_id`. |
 | `session.context` | `contributes.commands` entries with `session_context` in `surfaces` | Session context panel sections; invocation sends `project_id` and `thread_id`. |
-| `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@agent`, `@role:*`, …). |
+| `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@agent`, `@role:*`, …), deduplicated in contribution order. |
 | `sidebar.plugins` | live plugin store | Left sidebar `Plugins` entry and `PluginMarketplacePage`. |
 | `timeline.items` | active plugin contributions | Thread timeline extension items (for example Collaboration run cards). |
 
-`App` dispatches controlled navigation responses: `open_settings_section` opens Settings at category `plugin:<qualified_key>:<section_id>`, forwarding `scope`, `projectId`, and `threadId` into the settings dialog context; `open_panel` opens a right-hand workbench `plugin_panel` tab. Navigation is whitelist-only and cannot target external URLs or another plugin's pages. The bundled `braid.collaboration` plugin keeps its hardcoded Settings, composer, thread-action, session-context, and workbench entries until the Phase 4 migration moves them onto generic slots.
+`App` dispatches command responses and controlled navigation: `toast` (or `message`) shows transient feedback, `dialog` opens the native component renderer in a modal dialog, and `close_dialog` dismisses it. `open_settings_section` opens Settings at category `plugin:<qualified_key>:<section_id>` (or `plugin:<qualified_key>` when no section id is supplied), forwarding `scope`, `projectId`, and `threadId` into the settings dialog context; `open_panel` opens a right-hand workbench `plugin_panel` tab. Navigation is whitelist-only and cannot target external URLs or another plugin's pages; server-side validation rejects foreign or undeclared targets before the response reaches the frontend. Dialog nodes join the shared Escape stack, and actions rendered inside a plugin dialog are routed back through the owning plugin's panel/command surface rather than executing plugin code in the workbench.
 
 ---
 
 ## 8. Reference Plugin: `braid.collaboration`
 
-`plugins/collaboration/` is the flagship standalone plugin adhering to this standard:
+`plugins/collaboration/` is the flagship standalone plugin adhering to this standard as a pure Level 3 (`sidecar`) plugin:
 
 1. **Hot-Pluggable Isolation**:
-   - When `braid.collaboration` is installed and enabled: Composer `@agent`/`@role` mentions, Timeline collaboration cards, Session Context collaboration section, Workbench `collab`/`collab_diff` tabs, Settings `Collaboration` section, `collab_*` RPC commands, and `collab_*` MCP tools are all active.
+   - When `braid.collaboration` is installed and enabled: Composer `@agent`/`@role` mentions, Timeline collaboration cards, Session Context collaboration section, Workbench `collab`/`collab_diff` tabs, the Settings `Plugins / Collaboration` section, `collab_*` RPC commands, and `collab_*` MCP tools are all active.
    - When disabled or uninstalled: all UI slots, RPC endpoints, and MCP tools deactivate immediately without restarting Braid, while normal main-thread conversations continue uninterrupted.
 2. **Automatic Lead Feedback (`@agent` / `@role` -> Main Session)**:
    - When a root-level collaboration run (`parent_run_id IS NULL`) finishes and `auto_feedback_to_lead` is enabled, the host automatically enqueues an idempotent `directed_wake` turn (`wake_key = collab-feedback:<run_id>`) into the parent thread (tail-queued if the lead session is busy, started immediately if idle) carrying the structured result summary so the lead agent automatically processes the outcome without manual handoff.
 3. **Built-in `orchestrator` Role (Cross-Agent Workflow Coordinator)**:
    - Built-in role `orchestrator` (`can_delegate = true`, `max_child_depth = 1`) carries a multi-stage workflow prompt (similar to `ai-workflow /worker` and Antigravity Orchestrator) that decomposes goals and delegates across distinct agents/roles (`scout`, `implementer`, `reviewer`) within the same thread, waits for child results, and synthesizes the final response back to the main session.
    - Host-enforced delegation guardrails restrict `orchestrator` to its own child subtree (`parent_run_id`), prevent leaf recursion (`depth >= max_child_depth`), inherit permission caps fail-closed, and never expose host admin tokens.
+4. **Pure-Plugin Settings & Overview Migration**:
+   - `contributes.settingsSections` declares `{ id: "collaboration", title: "Collaboration", icon: "users", order: 10, mode: "panel", panelId: "collab-settings", scopes: ["global", "project", "thread"] }`. The section appears under **Settings → Plugins**, not a native System category. With three scopes the host renders the native scope switcher and injects the selected `scope` into `panel.render` / `panel.action` context alongside `project_id` and `thread_id`.
+   - `collab-settings` is a `sidecar`-served native UI DSL panel (`entry: "ui/settings.json"` is a validated static manifest entry required by manifest validation; the sidecar returns live dynamic trees from `panel.render` and the host does not serve the static entry at runtime). It renders role cards in a `stack` from `host.collab.roles.list` (including inherited-from badges), provider/model/custom-model selectors from `host.providers.list` and reasoning-effort selectors (`Model default`, `low`, `medium`, `high`, `xhigh`, preserving any custom current value) with `on_change_action_id` linkage refreshing model and reasoning defaults (provider → model → reasoning), permission policy and system prompt fields, and Save / Reset / Delete actions wired through `host.collab.roles.upsert`, `host.collab.roles.reset`, and `host.collab.roles.delete` with native confirmations and toasts. Successful mutations also issue best-effort `host.ui.invalidate`. A `+ Custom role` button opens a `PluginUiDialog` form (regex validation, provider/model/prompt fields) that upserts and closes with `close_dialog: true`; `Preview effective prompt` calls `host.collab.roles.preview_prompt` and returns a `PluginUiDialog` with `section`/`code` blocks for Host guardrails, Effective role prompt, and Composed prompt. When `context.scope == "thread"`, it renders the thread policy section (concurrency `1..=16`, review rounds `1..=10`, auto-merge and auto-feedback switches) persisted via `host.collab.policy.update`. The role list is bounded so a very large number of custom roles is truncated with a warning callout instead of exceeding the host's 500-node UI tree limit.
+   - `collab-overview` (`entry: "ui/panel.json"`) is the overview panel and reads real host roles and settings through the capability-gated bridge (`host.collab.roles.list`, `host.settings.get`) from the authoritative host bridge instead of static plugin data.
+   - `contributes.commands` declares `collaboration.open_roles` with `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "collaboration", "scope": "thread" }`. The palette, thread actions, and session context entries show this declarative command, and invoking it opens `plugin:braid.collaboration:collaboration` at thread scope without a sidecar round-trip. Marketplace `Configure` opens the same section. The host carries no Collaboration-specific settings/entry special case; disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
+   - Declared capabilities include `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `providers:read`, `storage:own`, `settings:own`, `mcp:register`, and `notifications:show`. In `activate`, the sidecar acknowledges only the bridge capabilities it consumes (`role:orchestrate`, `settings:own`, `providers:read`); the host treats that acknowledgement as the runtime grant for `host.*` calls.
+
+---
+
+## 9. Community Plugin Developer Guide
+
+The standard supports three progressive authoring levels. Start at the lowest level that solves the problem; the same manifest, validation, consent, catalog, and UI tree rules apply at every level.
+
+### 9.1 Level 1 — Declarative (0 Lines of Code)
+
+Write only `braid-plugin.json` with `execution: "declarative"`, `engines.braid: ">=0.1.0"`, and `contributes.settings`; optionally add `contributes.settingsSections` for custom titles, icons, ordering, submenus, or scopes.
+
+- If only `contributes.settings` is declared, the host automatically creates a Settings → Plugins entry at `plugin:<qualified_key>` titled with `plugin.name`, using the `blocks` icon and `mode: "form"`.
+- You get validation, type-checked persistence (`settings.json` overrides), the native settings form (with `control`, `min`/`max`/`step`, `group`, `dependsOn`, `secret`), and a Marketplace `Configure` entry automatically.
+- No `main`, no panels, no privileged capabilities, and no runtime process. Commands may use declarative `action` navigation; commands without an action cannot be invoked on a non-sidecar profile.
+- Reference official package: `plugins/quick-prompts` (declarative; `settings`, `settingsSections`, `composerMentions`, and `settings:own`; its command entries are manifest-only declarations without `surfaces`/`action` and therefore are not offered on a host surface).
+
+Minimal shape:
+
+```json
+{
+  "schema": "braid-plugin",
+  "id": "example",
+  "publisher": "acme",
+  "name": "Example",
+  "version": "1.0.0",
+  "execution": "declarative",
+  "engines": { "braid": ">=0.1.0" },
+  "capabilities": ["settings:own"],
+  "contributes": {
+    "settings": [
+      { "key": "tone", "title": "Tone", "type": "string", "default": "concise", "enum": ["concise", "detailed"] }
+    ],
+    "settingsSections": [
+      { "id": "general", "title": "Example", "icon": "sparkles", "mode": "form" }
+    ]
+  }
+}
+```
+
+### 9.2 Level 2 — Sandboxed UI (Mixed Panels)
+
+Add static `ui/*.json` component trees and `execution: "sandboxed-ui"` when you need a read-only or lightly interactive workspace panel beside declarative settings.
+
+- Declare `contributes.panels` with `ui: "components"` and an `entry` file such as `ui/panel.json`. The entry file may be a single node array, an object with `{ title, nodes }`, or a single node object; the host validates it with `sanitize_ui_tree` before rendering.
+- Use `contributes.settingsSections` with `mode: "panel"` or `mode: "hybrid"` to render the panel as the settings page or beneath the declarative form. All `entry` files must exist as safe regular files inside the package.
+- No plugin JavaScript, HTML, or `ui: "html"` is allowed. Panel actions on a static panel are host-acknowledged and return the static tree again; there is no plugin process or `host.*` bridge, so capabilities such as `storage:own` are declarative consent entries rather than live host calls.
+- Reference official package: `plugins/workspace-notes` (sandboxed-ui; `panels` id `notes-board`, `settingsSections` mode `hybrid`, `settings`).
+
+Example manifest excerpt:
+
+```json
+{
+  "execution": "sandboxed-ui",
+  "engines": { "braid": ">=0.1.0" },
+  "capabilities": ["settings:own", "storage:own"],
+  "contributes": {
+    "panels": [
+      { "id": "notes-board", "title": "Workspace Notes", "ui": "components", "entry": "ui/panel.json" }
+    ],
+    "settingsSections": [
+      {
+        "id": "workspace-notes",
+        "title": "Workspace Notes",
+        "icon": "notebook",
+        "mode": "hybrid",
+        "panelId": "notes-board"
+      }
+    ]
+  }
+}
+```
+
+### 9.3 Level 3 — Sidecar (Bidirectional Bridge)
+
+Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, or `.sh`) when you need dynamic data, runtime state, sidecar-rendered UI, command handlers, or privileged host bridge access. The sidecar can be written in any language and communicates over full-duplex NDJSON stdio.
+
+- The contract is: accept host requests `activate`, `panel.render`, `panel.action`, `command.invoke`, `deactivate`; return `capabilities_ack` from `activate` as a subset of manifest `capabilities`; handle or ignore `settings.updated` notifications; and optionally issue `host.*` callbacks gated by the acknowledged capabilities.
+- Use the native UI DSL for dynamic nodes: `panel.render` returns `{ title, nodes }`, `panel.action` may return a refreshed `nodes` plus `dialog` / `close_dialog` / `toast` / `navigation`. Use `on_change_action_id` for provider → model → reasoning linkage and other form-driven refreshes; use `confirm` on buttons for destructive operations.
+- Combine `settingsSections`, `panels`, `commands`, `mcpServers`, and roles in one manifest. Declarative commands with `action` still resolve in the host without a sidecar round-trip; commands without `action` forward to `command.invoke`.
+- Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged bridge capabilities (`settings:own`, `storage:own`, `providers:read`, `workspace:read`, `notifications:show`) still require an explicit manifest declaration plus runtime `capabilities_ack`.
+- Reference official package: `plugins/collaboration` (sidecar; dynamic `collab-settings` settings panel and `collab-overview`, host bridge usage, declarative `collaboration.open_roles` command, roles and MCP declaration).
+
+### 9.4 Choosing a Level
+
+| If you need… | Choose |
+| --- | --- |
+| Only settings values, palette presets, or host-managed declarations | Level 1 `declarative` |
+| A static native panel or notes/template board alongside settings | Level 2 `sandboxed-ui` |
+| Runtime data, dynamic UI trees, command handlers, external processes, or `host.*` host services | Level 3 `sidecar` |
+| Only static data packs with no executable behavior | `data` |
+
+### 9.5 Publishing Self-Check Checklist
+
+- [ ] `braid plugin validate <path>` exits 0 with `valid: true` and no failing checks (`manifest_strict`, `identity`, `version_semver`, `engine_host`, `execution_guards`, `main_entry`, `panel_entries`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`).
+- [ ] `engines.braid` is `>=0.1.0` (satisfied by the running host `CARGO_PKG_VERSION`); `version` is valid SemVer.
+- [ ] Manifest keys use `camelCase` (`settingsSections`, `panelId`, `sectionId`, `dependsOn`, …) and unknown keys are not present; `schema` is `"braid-plugin"`; identity matches `^[a-z0-9][a-z0-9-]{1,47}$`.
+- [ ] Package contains at most 2,000 files and 50 MiB uncompressed, has no symlinks or traversal, `main` exists only for `sidecar` as an executable or `.mjs`/`.js`/`.sh` inside the package, and every panel `ui` is `"components"` with an existing relative `entry`.
+- [ ] Capabilities are minimal and use only the 12-token closed enum; privileged capabilities are declared only on `sidecar`; the sidecar's `capabilities_ack` is a subset of manifest capabilities.
+- [ ] Settings sections use valid fields (unique `id`, title ≤ 48, description ≤ 200, `order` 0–1000, `parentId` at most 2 levels, valid mode/`panelId`/`settingKeys`, `scopes` subset, ≤ 16 keywords of 1–32 chars) and icons/commands use only the 24 controlled icon tokens.
+- [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256), `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest.
+- [ ] Consent expectations are clear: sorted capabilities + execution + `main` presence + contentHash form `consent_fingerprint`; adding any capability (including `providers:read`) or raising execution triggers `access_growth` (HTTP 409 unless `approve_access_growth: true`), while adding settings sections/form fields does not.
+- [ ] Every returned UI tree respects `sanitize_ui_tree`: depth ≤ 32 (renderer fallback 64), ≤ 500 nodes, ≤ 64 KiB per `text`/`value`, ≤ 200 selector options, action ids matching `^[a-z0-9][a-z0-9._:-]{1,63}$`, and navigation targets only same-plugin declared sections/panels.
+- [ ] No plugin HTML/JS is injected anywhere (strict CSP `script-src 'self'`); dialogs use native `PluginUiDialog` nodes; static panels use only the component DSL.
+- [ ] Sidecar protocol smoke passes for your package: `activate` returns a valid `capabilities_ack`, `panel.render`/`panel.action`/`command.invoke` return bounded trees and responses, `deactivate` exits cleanly within the grace window, and capability-denied `host.*` calls return `-32003` `capability_denied`.
+- [ ] Repository gates pass: `pnpm verify:fast`, `cargo test -p braid-plugins`, plus your own manifest validation and sidecar protocol smoke run.

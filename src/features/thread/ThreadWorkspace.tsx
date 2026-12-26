@@ -278,8 +278,6 @@ export type ThreadWorkspaceProps = {
   onOpenCollabRun?: (runId: string, title?: string) => void;
   /** Opens one collaborative run worktree diff tab. */
   onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
-  /** Opens the collaboration roles settings entry. */
-  onOpenCollaborationRoles?: () => void;
   /** Plugin commands contributed to the thread actions surface. */
   pluginThreadActionCommands?: readonly ActivePluginCommand[];
   /** Invokes one thread-actions plugin command for the selected thread. */
@@ -610,7 +608,6 @@ export function ThreadWorkspace({
   onLoadCollabHistory,
   onOpenCollabRun,
   onOpenCollabDiff,
-  onOpenCollaborationRoles,
   pluginThreadActionCommands,
   onPluginThreadAction,
   pluginSessionContextCommands,
@@ -1742,9 +1739,6 @@ export function ThreadWorkspace({
               onFork={
                 onForkThread ? () => onForkThread(thread.thread_id) : undefined
               }
-              onOpenCollaborationRoles={
-                collabEnabled ? onOpenCollaborationRoles : undefined
-              }
               pluginCommands={pluginThreadActionCommands}
               onPluginCommand={
                 onPluginThreadAction
@@ -2016,9 +2010,6 @@ export function ThreadWorkspace({
                 collabEnabled={collabEnabled}
                 onOpenCollabRun={
                   collabEnabled ? openCollabFromPanel : undefined
-                }
-                onOpenCollaborationRoles={
-                  collabEnabled ? onOpenCollaborationRoles : undefined
                 }
                 pluginCommands={pluginSessionContextCommands}
                 onPluginCommand={

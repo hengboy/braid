@@ -341,15 +341,18 @@ describe("session context panel", () => {
     ).toHaveLength(0);
   });
 
-  it("keeps a compact Subagents roles entry without subagent history", async () => {
+  it("omits the Subagents section without subagent or collaboration runs", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { turns: [usageTurn()] });
     renderApp(client);
     await openThread("Auth refactor");
     const panel = contextPanel();
-    expect(within(panel).getByText("Subagents")).toBeVisible();
-    expect(within(panel).getByRole("button", { name: "Roles" })).toBeVisible();
+    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Roles" })).toBeNull();
+    expect(
+      within(panel).queryByRole("button", { name: "Collaboration roles..." }),
+    ).toBeNull();
     expect(within(panel).queryByText("No subagents")).toBeNull();
     expect(
       panel.querySelectorAll("[data-session-context-history-run]"),
@@ -848,7 +851,7 @@ describe("session context panel", () => {
     ).toBeNull();
   });
 
-  it("renders the compact Subagents roles entry without history for a zero-turn conversation", async () => {
+  it("omits the Subagents and plugin action sections for a zero-turn conversation", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { thread: { title: "Empty chat" } });
@@ -857,8 +860,14 @@ describe("session context panel", () => {
 
     const panel = contextPanel();
     expect(panel).toBeInTheDocument();
-    expect(within(panel).getByText("Subagents")).toBeVisible();
-    expect(within(panel).getByRole("button", { name: "Roles" })).toBeVisible();
+    expect(within(panel).queryByText("Subagents")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Roles" })).toBeNull();
+    expect(
+      within(panel).queryByRole("button", { name: "Collaboration roles..." }),
+    ).toBeNull();
+    expect(
+      panel.querySelector('[data-testid="session-context-plugin-commands"]'),
+    ).toBeNull();
     expect(within(panel).queryByText("No subagents")).toBeNull();
     expect(
       panel.querySelectorAll("[data-session-context-history-run]"),

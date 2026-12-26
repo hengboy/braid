@@ -9,7 +9,7 @@
           "kind": "callout",
           "id": "collab-fallback-note",
           "tone": "info",
-          "text": "The Collaboration sidecar provides the dynamic panel. This static tree is the fallback when the sidecar cannot render.",
+          "text": "The Collaboration sidecar serves the live overview panel. This static entry file is validated with the package and is not served at runtime.",
           "children": []
         },
         {

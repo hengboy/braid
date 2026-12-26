@@ -375,7 +375,7 @@ describe("plugin command registry aggregation", () => {
 });
 
 describe("plugin command slot components", () => {
-  it("renders thread_actions plugin commands while keeping the collaboration entry", async () => {
+  it("renders and invokes thread_actions plugin commands", async () => {
     const user = userEvent.setup();
     const plugin = quickPlugin();
     const entry: ActivePluginCommand = {
@@ -383,12 +383,10 @@ describe("plugin command slot components", () => {
       command: plugin.contributes.commands[0] as PluginCommandContribution,
     };
     const onPluginCommand = vi.fn();
-    const onOpenCollaborationRoles = vi.fn();
     render(
       <ThreadActionsMenu
         archived={false}
         onRename={vi.fn()}
-        onOpenCollaborationRoles={onOpenCollaborationRoles}
         onCopy={vi.fn()}
         onArchive={vi.fn()}
         onUnarchive={vi.fn()}
@@ -400,8 +398,8 @@ describe("plugin command slot components", () => {
 
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     expect(
-      await screen.findByRole("menuitem", { name: "Collaboration roles…" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("menuitem", { name: "Collaboration roles..." }),
+    ).toBeNull();
     const item = await screen.findByRole("menuitem", {
       name: "Open quick settings",
     });
@@ -409,7 +407,7 @@ describe("plugin command slot components", () => {
     expect(onPluginCommand).toHaveBeenCalledWith(entry);
   });
 
-  it("renders session_context plugin commands beside the existing Roles entry", async () => {
+  it("renders and invokes session_context plugin commands", async () => {
     const user = userEvent.setup();
     const plugin = quickPlugin();
     const entries: ActivePluginCommand[] = plugin.contributes.commands.map(
@@ -421,14 +419,14 @@ describe("plugin command slot components", () => {
         hostName="Local Host"
         subagents={[]}
         onOpenSubagent={vi.fn()}
-        onOpenCollaborationRoles={vi.fn()}
         pluginCommands={entries}
         onPluginCommand={onPluginCommand}
       />,
     );
 
-    expect(screen.getByTestId("session-context-roles")).toBeInTheDocument();
-    const button = screen.getByRole("button", {
+    const actions = screen.getByTestId("session-context-plugin-commands");
+    expect(within(actions).getByText("Plugin actions")).toBeInTheDocument();
+    const button = within(actions).getByRole("button", {
       name: "Open action board",
     });
     await user.click(button);

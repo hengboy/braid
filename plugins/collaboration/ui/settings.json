@@ -1,0 +1,53 @@
+{
+  "title": "Collaboration",
+  "nodes": [
+    {
+      "kind": "stack",
+      "id": "collab-settings-fallback-root",
+      "children": [
+        {
+          "kind": "callout",
+          "id": "collab-settings-fallback-note",
+          "tone": "info",
+          "text": "The Collaboration sidecar serves the live settings panel with role models, prompts, permissions and thread policy. This static entry file is validated with the package and is not served at runtime.",
+          "children": []
+        },
+        {
+          "kind": "list",
+          "id": "collab-settings-fallback-roles",
+          "label": "Built-in roles",
+          "children": [
+            {
+              "kind": "card",
+              "id": "collab-settings-fallback-orchestrator",
+              "label": "Orchestrator",
+              "text": "Coordinates delegation across scout, implementer and reviewer roles.",
+              "children": []
+            },
+            {
+              "kind": "card",
+              "id": "collab-settings-fallback-scout",
+              "label": "Scout",
+              "text": "Gathers bounded, evidence-backed context before implementation.",
+              "children": []
+            },
+            {
+              "kind": "card",
+              "id": "collab-settings-fallback-implementer",
+              "label": "Implementer",
+              "text": "Implements the requested change within the declared write scope.",
+              "children": []
+            },
+            {
+              "kind": "card",
+              "id": "collab-settings-fallback-reviewer",
+              "label": "Reviewer",
+              "text": "Independently reviews changes for correctness and regressions.",
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

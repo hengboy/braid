@@ -15,7 +15,6 @@ import {
   Pin,
   PinOff,
   Trash2,
-  Users,
 } from "lucide-react";
 import {
   Menu,
@@ -84,7 +83,6 @@ export type ThreadActionsMenuProps = {
   onUnpin?: () => void;
   onRename: () => void;
   onFork?: () => void;
-  onOpenCollaborationRoles?: () => void;
   /** Plugin commands contributed to the thread actions surface. */
   pluginCommands?: readonly ActivePluginCommand[];
   /** Invoked with the selected plugin command entry. */
@@ -112,7 +110,6 @@ export function ThreadActionsMenu({
   onUnpin,
   onRename,
   onFork,
-  onOpenCollaborationRoles,
   pluginCommands,
   onPluginCommand,
   onDismissMergeConflict,
@@ -151,14 +148,6 @@ export function ThreadActionsMenu({
       {onFork ? (
         <MenuItem icon={<GitFork className="size-3.5" />} onClick={onFork}>
           {t("Fork conversation")}
-        </MenuItem>
-      ) : null}
-      {onOpenCollaborationRoles ? (
-        <MenuItem
-          icon={<Users className="size-3.5" />}
-          onClick={onOpenCollaborationRoles}
-        >
-          {t("Collaboration roles…")}
         </MenuItem>
       ) : null}
       {pluginCommands?.map((entry) => {
