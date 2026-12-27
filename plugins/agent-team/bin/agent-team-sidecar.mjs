@@ -2322,6 +2322,25 @@ async function handleCreateFieldChange(actionId, context, payload) {
   }
   const originPanel = createSession?.originPanel ?? "agent-team-settings";
   const next = mergeCreateForm(payload);
+  if (
+    createSession &&
+    Object.keys(createSession.errors ?? {}).length > 0 &&
+    CREATE_FIELD_IDS.every(
+      (fieldId) =>
+        String(next[fieldId] ?? "") ===
+        String(createSession.values?.[fieldId] ?? ""),
+    )
+  ) {
+    return {
+      ok: true,
+      dialog: buildCreateDialog(
+        createSession.values,
+        createSession.errors,
+        locale,
+        true,
+      ),
+    };
+  }
   if (actionId === "agent_team.create.provider_changed") {
     const providerId = String(next["agent-team-create-provider"] ?? "").trim();
     if (providersCache.length === 0) {

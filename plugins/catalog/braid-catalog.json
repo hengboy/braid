@@ -16,7 +16,7 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "5cabdbc19a19e4e2b5ea1e0fa2d2a271b4e8b6c63dd41b78dabfe7fa05fdcfa0",
+          "contentHash": "ac1859ab2939e86b1d2198a3e555d4046cf8305907d0e25dab0be56c104d39ad",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
           "changelog": "Add Agent Team settings panel, provider catalog access and declarative roles command.",

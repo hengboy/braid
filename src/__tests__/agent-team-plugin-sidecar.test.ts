@@ -1959,6 +1959,30 @@ describe("agent-team sidecar create custom Agent dialog", () => {
       }
       expect(harness.callsFor("host.agent_team.roles.upsert")).toHaveLength(0);
 
+      // A delayed text-change action carrying the same submitted values must not
+      // clear the duplicate error that the submit response just rendered.
+      const staleEcho = await harness.panelAction(
+        "agent-team-settings",
+        "agent_team.create.draft_changed",
+        {
+          field_id: "agent-team-create-role-id",
+          value: "docs",
+          form_values: {
+            ...invalidPayload,
+            "agent-team-create-role-id": "docs",
+          },
+        },
+        context,
+      );
+      expect(staleEcho.ok).toBe(true);
+      expect(
+        findNode(staleEcho.dialog?.nodes ?? [], "agent-team-create-role-id")
+          ?.error,
+      ).toContain("already in use");
+      expect(
+        findNode(staleEcho.dialog?.nodes ?? [], "agent-team-create-error"),
+      ).toBeDefined();
+
       const cleared = await harness.panelAction(
         "agent-team-settings",
         "agent_team.create.draft_changed",
