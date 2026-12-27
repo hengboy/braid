@@ -1199,6 +1199,40 @@ export function useReviewDrawer(input: {
     [hostKey, tabsByScope, updateScopeKey],
   );
 
+  // Updates whichever scope owns `tabId`, so async panel callbacks can never
+  // rewrite a tab in a different conversation that happens to be on screen.
+  const updateTabInOwningScope = useCallback(
+    (
+      tabId: string,
+      updater: (current: ScopedTabState, index: number) => ScopedTabState,
+    ) => {
+      setTabsByScope((previous) => {
+        let changed = false;
+        const next: Record<string, ScopedTabState> = {};
+        for (const [key, current] of Object.entries(previous)) {
+          const index = current.tabs.findIndex((tab) => tab.id === tabId);
+          if (index === -1) {
+            next[key] = current;
+            continue;
+          }
+          const updated = updater(current, index);
+          if (updated === current) {
+            next[key] = current;
+            continue;
+          }
+          changed = true;
+          if (updated.tabs.length === 0) {
+            delete next[key];
+          } else {
+            next[key] = updated;
+          }
+        }
+        return changed ? next : previous;
+      });
+    },
+    [],
+  );
+
   const resolveBrowserSession = useCallback(
     (tabId: string, session: BrowserSession): void => {
       const sessionId = session.session_id;
@@ -1210,9 +1244,8 @@ export function useReviewDrawer(input: {
         normalizedTitle.toLowerCase() !== "new tab"
           ? normalizedTitle
           : null;
-      updateCurrentScope((current) => {
-        const index = current.tabs.findIndex((tab) => tab.id === tabId);
-        const target = index === -1 ? undefined : current.tabs[index];
+      updateTabInOwningScope(tabId, (current, index) => {
+        const target = current.tabs[index];
         if (target?.kind !== "browser") {
           return current;
         }
@@ -1249,7 +1282,7 @@ export function useReviewDrawer(input: {
         };
       });
     },
-    [updateCurrentScope],
+    [updateTabInOwningScope],
   );
 
   const setBrowserTabTitle = useCallback(
@@ -1258,51 +1291,43 @@ export function useReviewDrawer(input: {
       if (!normalized) {
         return;
       }
-      updateCurrentScope((current) => {
-        let changed = false;
-        const nextTabs = current.tabs.map((tab) => {
-          if (
-            tab.id !== tabId ||
-            tab.kind !== "browser" ||
-            tab.title === normalized
-          ) {
-            return tab;
-          }
-          changed = true;
-          return { ...tab, title: normalized };
-        });
-        return changed ? { ...current, tabs: nextTabs } : current;
+      updateTabInOwningScope(tabId, (current, index) => {
+        const tab = current.tabs[index];
+        if (tab?.kind !== "browser" || tab.title === normalized) {
+          return current;
+        }
+        const nextTabs = [...current.tabs];
+        nextTabs[index] = { ...tab, title: normalized };
+        return { ...current, tabs: nextTabs };
       });
     },
-    [updateCurrentScope],
+    [updateTabInOwningScope],
   );
 
   const setBrowserTabFavicon = useCallback(
     (tabId: string, faviconUrl: string | null) => {
       const normalized = normalizeBrowserTabFaviconUrl(faviconUrl);
-      updateCurrentScope((current) => {
-        let changed = false;
-        const nextTabs = current.tabs.map((tab) => {
-          if (tab.id !== tabId || tab.kind !== "browser") {
-            return tab;
-          }
-          const currentFavicon = tab.faviconUrl ?? null;
-          if (currentFavicon === normalized) {
-            return tab;
-          }
-          changed = true;
-          const next = { ...tab };
-          if (normalized) {
-            next.faviconUrl = normalized;
-          } else {
-            delete next.faviconUrl;
-          }
-          return next;
-        });
-        return changed ? { ...current, tabs: nextTabs } : current;
+      updateTabInOwningScope(tabId, (current, index) => {
+        const tab = current.tabs[index];
+        if (tab?.kind !== "browser") {
+          return current;
+        }
+        const currentFavicon = tab.faviconUrl ?? null;
+        if (currentFavicon === normalized) {
+          return current;
+        }
+        const next = { ...tab };
+        if (normalized) {
+          next.faviconUrl = normalized;
+        } else {
+          delete next.faviconUrl;
+        }
+        const nextTabs = [...current.tabs];
+        nextTabs[index] = next;
+        return { ...current, tabs: nextTabs };
       });
     },
-    [updateCurrentScope],
+    [updateTabInOwningScope],
   );
 
   const toggleReviewTab = useCallback(() => {

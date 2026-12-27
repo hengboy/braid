@@ -2815,6 +2815,14 @@ function AppContent({
     [openHumanBrowserUrl, selectedThread?.thread_id],
   );
 
+  // Switching conversations from a browser-session event must always see the
+  // latest navigation callbacks and known rows without invalidating the
+  // event callbacks on every render.
+  const selectThreadRef = useRef(selectThread);
+  selectThreadRef.current = selectThread;
+  const knownThreadRowsRef = useRef(knownThreadRows);
+  knownThreadRowsRef.current = knownThreadRows;
+
   const openBrowserSession = useCallback(
     (
       sessionId: string,
@@ -2830,20 +2838,47 @@ function AppContent({
       );
       const lease = browser?.leasesBySessionId[sessionId] ?? null;
       const threadId = session?.thread_id ?? null;
-      const projectId =
-        space?.project_id ?? projectIdOverride ?? drawerProjectId ?? null;
-      // A tool page replaces the workspace pane, so leave it only when the
-      // session's own scope is visible here; background auto-opens keep the
-      // current conversation untouched.
-      const isCurrentScope =
+      const ownerThread =
         threadId !== null
-          ? threadId === selectedThreadId
-          : selectedThreadId === null &&
-            projectId !== null &&
-            projectId === drawerProjectId;
-      if (isCurrentScope) {
+          ? knownThreadRowsRef.current.find(
+              (candidate) => candidate.thread_id === threadId,
+            )
+          : undefined;
+      const projectId =
+        ownerThread?.project_id ??
+        space?.project_id ??
+        projectIdOverride ??
+        drawerProjectId ??
+        null;
+      // A conversation-bound browser session belongs to the conversation that
+      // opened it. Switch to that conversation's detail first so the browser
+      // never binds to whichever conversation happened to be on screen.
+      if (threadId !== null && threadId !== selectedThreadId) {
+        selectThreadRef.current(threadId, projectId ?? NO_PROJECT_ID);
+        if (!ownerThread) {
+          setPendingJump({
+            hostId: client.hostId,
+            threadId,
+            workspaceId: null,
+            projectId,
+          });
+        }
         setToolPage(null);
         setToolNavTarget(null);
+      } else {
+        // A tool page replaces the workspace pane, so leave it only when the
+        // session's own scope is visible here; background auto-opens keep the
+        // current conversation untouched.
+        const isCurrentScope =
+          threadId !== null
+            ? threadId === selectedThreadId
+            : selectedThreadId === null &&
+              projectId !== null &&
+              projectId === drawerProjectId;
+        if (isCurrentScope) {
+          setToolPage(null);
+          setToolNavTarget(null);
+        }
       }
       const agent =
         agentFlag === true ||

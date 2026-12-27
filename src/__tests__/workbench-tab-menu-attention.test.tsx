@@ -612,7 +612,8 @@ describe("thread-scoped browser attention", () => {
     );
   });
 
-  it("binds an agent-opened session tab to its own thread instead of the viewed thread", async () => {
+  it("switches to the opener thread and binds an agent-opened session there instead of the viewed thread", async () => {
+    const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
     await openThread("Alpha");
@@ -631,12 +632,7 @@ describe("thread-scoped browser attention", () => {
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
       ).toEqual([]),
     );
-    expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
-
-    await openThread("Beta");
+    await screen.findByRole("heading", { name: "Beta" });
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -659,6 +655,21 @@ describe("thread-scoped browser attention", () => {
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
 
+    await user.click(screen.getByRole("button", { name: "Beta" }));
+    const reopened = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      reopened.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(1);
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-beta-agent",
+      ),
+    );
+
+    await openThread("Alpha");
     emit({
       type: "browser_session_opened_by_agent",
       session: browserSession({
