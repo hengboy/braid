@@ -780,7 +780,7 @@ export function PluginMarketplacePage({
   return (
     <section
       className={cn(
-        "flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground",
+        "flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground",
         className,
       )}
       aria-label={t("Plugin marketplace")}

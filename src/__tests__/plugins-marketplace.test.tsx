@@ -1244,6 +1244,44 @@ describe("PluginMarketplacePage", () => {
     expect(screen.queryByText("Examples")).toBeNull();
   });
 
+  it("constrains the page to its workspace pane so the detail document scrolls", async () => {
+    const user = userEvent.setup();
+    const scrollable = plugin({
+      qualified_key: "acme.scrollable",
+      id: "scrollable",
+      publisher: "acme",
+      name: "Scrollable Plugin",
+      description: "A long plugin detail.",
+      official: false,
+      readme: "# Long readme\n\nMore content below the fold.",
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [scrollable],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      scrollable,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await user.click(
+      await screen.findByRole("article", { name: "Scrollable Plugin" }),
+    );
+    await screen.findByRole("heading", { level: 1, name: "Scrollable Plugin" });
+    expect(
+      screen.getByRole("region", { name: "Plugin marketplace" }),
+    ).toHaveClass("h-full");
+    const scroller = document.querySelector("[data-plugin-page-scroll]");
+    expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(scroller).toContainElement(
+      document.getElementById("plugin-detail-overview"),
+    );
+  });
+
   it("lists installed plugins flat, updates in place, filters, and opens detail from a row", async () => {
     const user = userEvent.setup();
     const active = plugin({
