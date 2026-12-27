@@ -506,8 +506,9 @@ pub(super) const RESUMED_TURN_PROMPT: &str = "The host restarted while this turn
 /// Reset one restart-interrupted turn so startup resume can dispatch it again.
 ///
 /// Only the turn a thread was last working on may resume: an older interrupted turn that a later
-/// turn already superseded, an archived thread and an inactive workspace all stay terminal. A turn
-/// that never reached its provider replays the persisted message, while a turn whose provider
+/// turn already superseded, an archived thread and an inactive workspace all stay terminal. The
+/// persisted output stays in place so the resumed stream continues after the retained history. A
+/// turn that never reached its provider replays the persisted message, while a turn whose provider
 /// session already received the request continues from one host-restart prompt instead.
 pub(super) async fn plan_resume_interrupted_turn(
     transaction: &mut Transaction<'_, Sqlite>,
@@ -544,9 +545,7 @@ pub(super) async fn plan_resume_interrupted_turn(
     }
     let claimed = sqlx::query(
         "UPDATE proj_turns SET status = 'preparing', finished_at = NULL, error_code = NULL, \
-         error_message = NULL, assistant_message = NULL, reasoning_summary = NULL, \
-         assistant_blob_sha256 = NULL, checkpoint_id = NULL, tool_calls_json = '[]', \
-         items_json = '[]', usage_json = NULL, first_token_at = NULL \
+         error_message = NULL, checkpoint_id = NULL, usage_json = NULL \
          WHERE turn_id = ? AND status = 'interrupted'",
     )
     .bind(turn_id)
@@ -573,14 +572,8 @@ pub(super) async fn plan_resume_interrupted_turn(
     resumed.finished_at = None;
     resumed.error_code = None;
     resumed.error_message = None;
-    resumed.assistant_message = None;
-    resumed.reasoning_summary = None;
-    resumed.assistant_blob_sha256 = None;
     resumed.checkpoint_id = None;
-    resumed.tool_calls.clear();
-    resumed.items = Some(Vec::new());
     resumed.usage = None;
-    resumed.first_token_at = None;
 
     // A provider session that already received this request continues from one prompt without
     // re-uploading files; a turn the provider never started is replayed verbatim.

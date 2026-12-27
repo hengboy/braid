@@ -1423,13 +1423,15 @@ impl ActiveRunSupervisor {
             return;
         }
 
-        let buffer = Arc::new(AsyncMutex::new(ActiveTurnBuffer::new(
+        let mut hot_buffer = ActiveTurnBuffer::new(
             thread.thread_id.clone(),
             turn_id.clone(),
             thread.last_event_seq,
             self.blobs.clone(),
             self.limits,
-        )));
+        );
+        hot_buffer.seed_from_turn(&turn);
+        let buffer = Arc::new(AsyncMutex::new(hot_buffer));
         let slot_outcome = {
             let mut state = lock(&self.state);
             let valid = !self.shutting_down.load(Ordering::SeqCst)

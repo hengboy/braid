@@ -36,6 +36,16 @@ pub mod browser;
 
 pub use agent_team::{AgentTeamRoleProfileField, AgentTeamRoleProfileRecord, AgentTeamRunPatch};
 
+/// Recovery snapshot of a running turn's live output written during host shutdown.
+pub struct TurnProgressOutputs<'a> {
+    pub assistant_message: Option<&'a str>,
+    pub reasoning_summary: Option<&'a str>,
+    pub assistant_blob_sha256: Option<&'a str>,
+    pub tool_calls: &'a [ToolCallProgress],
+    pub items: &'a [TurnItem],
+    pub first_token_at: Option<i64>,
+}
+
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::ResolvedAttachment;
@@ -1985,6 +1995,57 @@ impl Storage {
             ));
         }
         Ok(latest)
+    }
+
+    /// Every non-terminal turn with its owning thread, in thread and ordinal order.
+    pub async fn list_unfinished_turns(&self) -> Result<Vec<(String, String)>, CoreError> {
+        let rows = self
+            .fetch_all_read(sqlx::query(
+                "SELECT thread_id, turn_id FROM proj_turns \
+                 WHERE status IN ('preparing', 'running', 'waiting_approval') \
+                 ORDER BY thread_id, ordinal",
+            ))
+            .await?;
+        let mut turns = Vec::with_capacity(rows.len());
+        for row in &rows {
+            turns.push((
+                row.try_get::<String, _>("thread_id")?,
+                row.try_get::<String, _>("turn_id")?,
+            ));
+        }
+        Ok(turns)
+    }
+
+    /// Persist the live outputs of a still-active turn without changing its status.
+    ///
+    /// The hot buffer stays the live source while a turn runs; this writes a recovery snapshot on
+    /// shutdown so the next host process can keep the partial answer instead of clearing it on
+    /// restart resume.
+    pub async fn persist_turn_progress_outputs(
+        &self,
+        turn_id: &str,
+        outputs: TurnProgressOutputs<'_>,
+    ) -> Result<(), CoreError> {
+        let tool_calls_json = serde_json::to_string(outputs.tool_calls)?;
+        let items_json = serde_json::to_string(outputs.items)?;
+        let mut transaction = self.begin_write().await?;
+        sqlx::query(
+            "UPDATE proj_turns SET assistant_message = ?, reasoning_summary = ?, \
+             assistant_blob_sha256 = ?, tool_calls_json = ?, items_json = ?, \
+             first_token_at = COALESCE(first_token_at, ?) \
+             WHERE turn_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
+        )
+        .bind(outputs.assistant_message)
+        .bind(outputs.reasoning_summary)
+        .bind(outputs.assistant_blob_sha256)
+        .bind(&tool_calls_json)
+        .bind(&items_json)
+        .bind(outputs.first_token_at)
+        .bind(turn_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Persist a project's isolated-worktree policy and return the refreshed projection.

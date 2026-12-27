@@ -593,10 +593,186 @@ async fn cleaned_workspace_interrupted_turn_stays_terminal() {
     );
 }
 
-// A resumed turn must not expose an old terminal snapshot while its provider handshake runs:
-// stale outputs from the interrupted row are cleared before the re-dispatch commits.
+// A running turn's streamed output survives a clean host shutdown, and the startup resume keeps
+// that history and appends the continuation instead of clearing the turn.
 #[tokio::test]
-async fn resumed_turn_clears_stale_outputs_before_redispatch() {
+async fn clean_shutdown_persists_running_output_and_resume_appends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: "first half of the answer".to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "tool-1".to_owned(),
+                name: "bash".to_owned(),
+                input: json!({ "command": "echo hi" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "tool-1".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("hi".to_owned()),
+                exit_code: Some(0),
+                metadata: None,
+            },
+        ],
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let (storage, handle) =
+        runtime_with_config(dir.path(), vec![provider.clone()], RuntimeConfig::default()).await;
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "thread-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let response = handle
+        .submit(envelope(
+            "message-1",
+            message(
+                &tid,
+                "write the report",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("submit");
+    let turn_id = response.data["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    {
+        let bus = handle.bus();
+        let thread_id = tid.clone();
+        assert!(
+            wait_until(move || {
+                let bus = bus.clone();
+                let thread_id = thread_id.clone();
+                async move {
+                    bus.hot_snapshot(&thread_id).is_some_and(|snapshot| {
+                        snapshot.text.contains("first half")
+                            && snapshot.active_tools.iter().any(|tool| {
+                                tool.tool_call_id == "tool-1"
+                                    && tool.status == ToolCallStatus::Completed
+                            })
+                    })
+                }
+            })
+            .await,
+            "the first streamed output and tool result must reach the hot buffer"
+        );
+    }
+    handle.shutdown().await;
+
+    let persisted = storage
+        .get_turn(&turn_id)
+        .await
+        .expect("read turn after shutdown")
+        .expect("turn survives shutdown");
+    assert_eq!(
+        persisted.status,
+        TurnStatus::Running,
+        "shutdown leaves the row active for startup reconciliation"
+    );
+    assert_eq!(
+        persisted.assistant_message.as_deref(),
+        Some("first half of the answer"),
+        "shutdown must persist the partial answer"
+    );
+    assert!(
+        !persisted.items.as_deref().unwrap_or(&[]).is_empty(),
+        "shutdown must persist the partial timeline items"
+    );
+
+    let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
+    provider2.queue_turn(MockTurnScript {
+        events: vec![NormalizedAgentEvent::TextDelta {
+            text: " second half".to_owned(),
+            segment_id: None,
+        }],
+        ..Default::default()
+    });
+    let (storage2, handle2) = runtime_with_config(
+        dir.path(),
+        vec![provider2.clone()],
+        RuntimeConfig::default(),
+    )
+    .await;
+    let report = handle2
+        .reconcile_and_resume()
+        .await
+        .expect("reconcile and resume");
+    assert_eq!(report.turns_interrupted, 1);
+    {
+        let storage = storage2.clone();
+        let turn_id = turn_id.clone();
+        assert!(
+            wait_until(move || {
+                let storage = storage.clone();
+                let turn_id = turn_id.clone();
+                async move { status_is(&storage, &turn_id, TurnStatus::Completed).await }
+            })
+            .await,
+            "the resumed turn must finish after streaming its continuation"
+        );
+    }
+
+    let completed = storage2
+        .get_turn(&turn_id)
+        .await
+        .expect("read resumed turn")
+        .expect("resumed turn survives");
+    let answer = completed.assistant_message.expect("completed answer");
+    assert!(
+        answer.contains("first half of the answer"),
+        "resume must keep the pre-exit output: {answer}"
+    );
+    assert!(
+        answer.contains("second half"),
+        "resume must append the new output: {answer}"
+    );
+    let item_text = completed
+        .items
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|item| item.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        item_text.contains("first half of the answer") && item_text.contains("second half"),
+        "the persisted timeline must retain both halves: {item_text}"
+    );
+    assert!(
+        completed.tool_calls.iter().any(|tool| {
+            tool.tool_call_id == "tool-1"
+                && tool.status == ToolCallStatus::Completed
+                && tool.output_preview.as_deref() == Some("hi")
+        }),
+        "the persisted tool evidence must survive the restart"
+    );
+    assert_eq!(
+        completed.user_message.text, "write the report",
+        "resume must keep the original user message"
+    );
+    handle2.shutdown().await;
+}
+
+// A resumed turn keeps the output it already persisted so a restart never clears the detail view;
+// only the terminal error metadata of the interrupted row is cleared before re-dispatch.
+#[tokio::test]
+async fn resumed_turn_keeps_persisted_outputs_before_redispatch() {
     let dir = tempfile::tempdir().expect("temp dir");
     let provider = Arc::new(MockProvider::new("codex", caps(true, true, true)));
     let (storage, handle) =
@@ -615,16 +791,18 @@ async fn resumed_turn_clears_stale_outputs_before_redispatch() {
     seed_interrupted_turn(&storage, &tid, turn_id, None).await;
     storage
         .execute_write(&format!(
-            "UPDATE proj_turns SET assistant_message = 'stale report', \
-             reasoning_summary = 'stale reasoning', \
+            "UPDATE proj_turns SET assistant_message = 'partial report', \
+             reasoning_summary = 'partial reasoning', \
              usage_json = '{{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3,\"cost_usd\":null}}', \
              first_token_at = 123, error_message = 'old failure', error_code = 'old_code', \
-             finished_at = 456, checkpoint_id = 'old-checkpoint', \
-             tool_calls_json = '[]', items_json = '[]' \
+             finished_at = 456, checkpoint_id = 'old-checkpoint', tool_calls_json = '[]', \
+             items_json = '[{{\"item_id\":\"turn-stale-output:item:0\",\"ordinal\":0,\
+             \"kind\":\"assistant_text\",\"text\":\"partial report\",\"created_at\":1,\
+             \"finished_at\":1}}]' \
              WHERE turn_id = '{turn_id}'"
         ))
         .await
-        .expect("seed stale outputs");
+        .expect("seed persisted outputs");
     handle.shutdown().await;
 
     let provider2 = Arc::new(MockProvider::new("codex", caps(true, true, true)));
@@ -663,21 +841,27 @@ async fn resumed_turn_clears_stale_outputs_before_redispatch() {
         .expect("resumed turn survives");
     assert_eq!(persisted.status, TurnStatus::Running);
     assert_eq!(
-        persisted.assistant_message, None,
-        "stale assistant output must not stay on the resumed turn"
+        persisted.assistant_message.as_deref(),
+        Some("partial report"),
+        "the resumed turn must keep its assistant output"
     );
-    assert_eq!(persisted.reasoning_summary, None);
+    assert_eq!(
+        persisted.reasoning_summary.as_deref(),
+        Some("partial reasoning")
+    );
+    assert_eq!(persisted.first_token_at, Some(123));
     assert_eq!(persisted.usage, None);
     assert_eq!(persisted.error_code, None);
     assert_eq!(persisted.error_message, None);
-    assert_eq!(persisted.first_token_at, None);
     assert_eq!(persisted.finished_at, None);
     assert_eq!(persisted.checkpoint_id, None);
     assert!(persisted.tool_calls.is_empty());
-    assert!(persisted.items.as_deref().unwrap_or(&[]).is_empty());
+    let items = persisted.items.expect("persisted items survive");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text.as_deref(), Some("partial report"));
     assert_eq!(
         persisted.user_message.text, "seeded interrupted turn",
-        "clearing outputs must keep the original persisted user message"
+        "resume must keep the original persisted user message"
     );
     handle2.shutdown().await;
 }

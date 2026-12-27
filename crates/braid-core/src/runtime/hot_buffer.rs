@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use braid_protocol::domain::{
-    Approval, ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TurnItem,
+    Approval, ServerEvent, ToolCallMetadata, ToolCallProgress, ToolCallStatus, Turn, TurnItem,
     TurnItemKind,
 };
 use braid_protocol::rpc::TurnHotSnapshot;
@@ -300,6 +300,95 @@ impl ActiveTurnBuffer {
             blob_store,
             limits,
         }
+    }
+
+    /// Seed a resumed turn's buffer with the output persisted before the host restarted.
+    ///
+    /// New deltas then append after the retained history, and the terminal seal writes the whole
+    /// item list back instead of replacing the pre-restart output.
+    pub fn seed_from_turn(&mut self, turn: &Turn) {
+        let now = crate::now_ms();
+        self.text = turn.assistant_message.clone().unwrap_or_default();
+        self.reasoning = turn.reasoning_summary.clone().unwrap_or_default();
+        self.first_token_at = turn.first_token_at;
+        let mut tools = turn.tool_calls.clone();
+        for progress in &mut tools {
+            if progress.status == ToolCallStatus::Running {
+                progress.status = ToolCallStatus::Cancelled;
+                progress.finished_at = progress.finished_at.or(Some(now));
+            }
+        }
+        let mut items = turn.items.clone().unwrap_or_default();
+        if items.is_empty() {
+            let mut ordinal = 0i64;
+            if !self.reasoning.is_empty() {
+                items.push(TurnItem {
+                    item_id: format!("{}:item:{ordinal}", self.turn_id),
+                    ordinal,
+                    kind: TurnItemKind::Reasoning,
+                    segment_id: None,
+                    text: Some(self.reasoning.clone()),
+                    tool_call_id: None,
+                    approval_id: None,
+                    subagent_id: None,
+                    payload: None,
+                    created_at: now,
+                    finished_at: Some(now),
+                });
+                ordinal += 1;
+            }
+            for progress in &tools {
+                items.push(TurnItem {
+                    item_id: format!("{}:item:{ordinal}", self.turn_id),
+                    ordinal,
+                    kind: TurnItemKind::ToolCall,
+                    segment_id: None,
+                    text: None,
+                    tool_call_id: Some(progress.tool_call_id.clone()),
+                    approval_id: None,
+                    subagent_id: None,
+                    payload: None,
+                    created_at: progress.started_at.unwrap_or(now),
+                    finished_at: progress.finished_at.or(Some(now)),
+                });
+                ordinal += 1;
+            }
+            if !self.text.is_empty() {
+                items.push(TurnItem {
+                    item_id: format!("{}:item:{ordinal}", self.turn_id),
+                    ordinal,
+                    kind: TurnItemKind::AssistantText,
+                    segment_id: None,
+                    text: Some(self.text.clone()),
+                    tool_call_id: None,
+                    approval_id: None,
+                    subagent_id: None,
+                    payload: None,
+                    created_at: now,
+                    finished_at: Some(now),
+                });
+            }
+        }
+        for item in &mut items {
+            if item.kind == TurnItemKind::ToolCall
+                && item.finished_at.is_none()
+                && item.tool_call_id.as_deref().is_some_and(|id| {
+                    tools.iter().any(|tool| {
+                        tool.tool_call_id == id && tool.status == ToolCallStatus::Cancelled
+                    })
+                })
+            {
+                item.finished_at = Some(now);
+            }
+        }
+        self.next_item_ordinal = items
+            .iter()
+            .map(|item| item.ordinal.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.items = items;
+        self.active_tools = tools;
+        self.recompute();
     }
 
     /// Thread this buffer belongs to.

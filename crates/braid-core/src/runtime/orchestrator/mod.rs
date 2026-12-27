@@ -2719,6 +2719,12 @@ impl Actor {
                     self.internal_hooks.clear_background_notify();
                     let wakes = self.take_all_pending_provider_wakes();
                     self.cancel_provider_wakes(wakes);
+                    if let Err(error) = self.persist_active_turn_outputs().await {
+                        tracing::warn!(
+                            %error,
+                            "saving active turn outputs before shutdown failed"
+                        );
+                    }
                     let _ = reply.send(());
                     break;
                 }

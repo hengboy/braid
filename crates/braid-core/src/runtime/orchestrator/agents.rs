@@ -3477,6 +3477,41 @@ impl Actor {
             first_token_at: guard.first_token_at(),
         }
     }
+    /// Persist the partial outputs of every active turn before the host stops.
+    ///
+    /// Shutdown keeps the turn row active so the next host process still reconciles it as
+    /// interrupted and resumes it. Saving the hot buffer first means that resume can keep the
+    /// output produced before the exit instead of clearing it.
+    pub(super) async fn persist_active_turn_outputs(&self) -> Result<(), CoreError> {
+        let turns = self.storage.list_unfinished_turns().await?;
+        for (thread_id, turn_id) in turns {
+            let Some(buffer) = self.bus.buffer_for(&thread_id) else {
+                continue;
+            };
+            let matches = buffer.lock().await.turn_id() == turn_id;
+            if !matches {
+                continue;
+            }
+            let prepared = self
+                .prepare_terminal_outputs(&thread_id, &turn_id, TerminalSealMode::Prefix)
+                .await;
+            let outputs = &prepared.outputs;
+            self.storage
+                .persist_turn_progress_outputs(
+                    &turn_id,
+                    crate::storage::TurnProgressOutputs {
+                        assistant_message: outputs.assistant_message.as_deref(),
+                        reasoning_summary: outputs.reasoning_summary.as_deref(),
+                        assistant_blob_sha256: outputs.assistant_blob_sha256.as_deref(),
+                        tool_calls: &outputs.tool_calls,
+                        items: &outputs.items,
+                        first_token_at: prepared.first_token_at,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
     /// Whether the thread's active worktree checkout is missing.
     async fn thread_checkout_removed(&self, thread_id: &str) -> Result<bool, CoreError> {
         let Some(thread) = self.storage.get_thread(thread_id).await? else {
