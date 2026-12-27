@@ -273,6 +273,10 @@ export const zhHosts: Record<string, string> = {
   "Secret (new device token)": "密钥（新设备令牌）",
   Settings: "设置",
   "Settings categories": "设置分类",
+  Global: "全局",
+  Project: "项目",
+  Thread: "会话",
+  Scope: "作用域",
   "Shift works with letters and digits only.": "Shift 仅可与字母和数字组合。",
   "Shortcut settings are not available on this host.":
     "此主机不支持快捷键设置。",

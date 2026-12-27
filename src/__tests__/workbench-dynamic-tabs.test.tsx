@@ -2709,7 +2709,14 @@ describe("workbench plugin panel revision forwarding", () => {
     expect(renderPluginPanel).toHaveBeenCalledWith(
       "braid.workspace-notes",
       "notes",
-      { thread_id: null, project_id: null, surface: null, scope: null },
+      {
+        thread_id: null,
+        project_id: null,
+        surface: null,
+        scope: null,
+        locale: "en",
+        tab: null,
+      },
     );
 
     view.rerender(renderPanel(2));
@@ -2718,7 +2725,14 @@ describe("workbench plugin panel revision forwarding", () => {
     expect(renderPluginPanel).toHaveBeenCalledWith(
       "braid.workspace-notes",
       "notes",
-      { thread_id: null, project_id: null, surface: null, scope: null },
+      {
+        thread_id: null,
+        project_id: null,
+        surface: null,
+        scope: null,
+        locale: "en",
+        tab: null,
+      },
     );
   });
 });

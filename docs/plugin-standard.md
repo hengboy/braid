@@ -121,25 +121,16 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
         "entry": "ui/settings.json"
       }
     ],
-    "settings": [
-      {
-        "key": "auto_feedback_to_lead",
-        "title": "Auto-feedback results to lead session",
-        "description": "Automatically return completed @role outputs to the main thread and wake the lead agent.",
-        "type": "boolean",
-        "default": true
-      }
-    ],
     "settingsSections": [
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage agent roles, model overrides, and thread orchestration policies.",
+        "description": "Manage all Agents, models and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
-        "scopes": ["global", "project", "thread"],
+        "scopes": ["global"],
         "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
       }
     ],
@@ -152,13 +143,13 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
     "commands": [
       {
         "id": "agent-team.open_roles",
-        "title": "Agent Team roles...",
+        "title": "Agent Team settings...",
+        "description": "Manage all Agents, models and collaboration policies.",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
           "kind": "open_settings_section",
-          "sectionId": "agent-team",
-          "scope": "thread"
+          "sectionId": "agent-team"
         }
       }
     ],
@@ -282,24 +273,16 @@ A plugin that declares only `contributes.settings` needs no manifest change: the
         "entry": "ui/settings.json"
       }
     ],
-    "settings": [
-      {
-        "key": "auto_feedback_to_lead",
-        "title": "Auto-feedback results to lead session",
-        "type": "boolean",
-        "default": true
-      }
-    ],
     "settingsSections": [
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage agent roles, model overrides, and thread orchestration policies.",
+        "description": "Manage all Agents, models and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
-        "scopes": ["global", "project", "thread"],
+        "scopes": ["global"],
         "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
       }
     ]
@@ -403,10 +386,10 @@ Form controls (`input`, `textarea`, `select`, `switch`/`checkbox`, `tabs`) may d
 
 | Field | Type | Semantics |
 | --- | --- | --- |
-| `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }` where `size` is `sm`, `md`, or `lg` (default `md`). Its `nodes` reuse the same component renderer and sanitization limits as panels. |
+| `dialog` | `PluginUiDialog` (optional) | Native modal dialog `{ id, title, description?, size?, nodes }` where `size` is `sm`, `md`, `lg` (~45rem), or `xl` (~40rem) (default `md`). Its `nodes` reuse the same component renderer and sanitization limits as panels. |
 | `close_dialog` | `boolean` | When `true`, closes the currently open native plugin dialog (defaults to `false`). |
 | `toast` | `PluginUiToast` (optional) | Lightweight toast `{ tone, message }` with `tone` such as `info`, `success`, `warning`, or `error`. |
-| `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope? }` where `kind` is `open_settings_section` or `open_panel`. `section_id` is required for `open_settings_section` and must reference a declared settings section of the same plugin; `panel_id` is required for `open_panel`. |
+| `navigation` | `PluginUiNavigation` (optional) | Controlled navigation `{ kind, section_id?, panel_id?, scope?, tab? }` where `kind` is `open_settings_section` or `open_panel`. `section_id` is required for `open_settings_section` and must reference a declared settings section of the same plugin; `panel_id` is required for `open_panel`; optional `tab` selects a panel-internal settings tab (forwarded in panel context). |
 
 Dialog nodes join the shared host Escape stack, so Escape closes the topmost native dialog before the underlying panel or workbench. Navigation is whitelist-only: `open_settings_section` requires an explicit `section_id` naming a declared settings section of the same plugin (without it the response is rejected by server validation), `open_panel` must name a declared `components` panel of the same plugin, and `scope` is one of `global`, `project`, or `thread`. External URLs, arbitrary routes, and other plugins' pages are rejected.
 
@@ -580,7 +563,7 @@ Sidecar executables receive only the allowlisted environment (`BRAID_PLUGIN_KEY`
 - Host -> Sidecar notifications: `settings.updated` `{ values }`, sent incrementally when `host.settings.set` succeeds from the current sidecar.
 - Sidecar -> Host requests are the `host.*` methods in the table below; sidecar -> host notifications are accepted and ignored unless a future standard defines them.
 
-The `context` on `panel.render` and `panel.action` can include `surface` (for example `"settings_section"` when rendered inside a settings section) and `scope` (`"global"`, `"project"`, or `"thread"`) alongside `thread_id` and `project_id`. Settings sections in `panel` or `hybrid` mode pass the currently selected scope in this context.
+The `context` on `panel.render` and `panel.action` includes `surface` (for example `"settings_section"` when rendered inside a settings section), `scope` (`"global"`, `"project"`, or `"thread"` when the section declares it), `thread_id`, `project_id`, the current UI `locale`, the requested `tab`, and the sidecar's granted `capabilities` string array so panels can localize themselves and render read-only when a write capability is absent. Settings sections in `panel` or `hybrid` mode pass the currently selected scope and navigation tab in this context.
 
 `panel.action` payload carries `{ field_id, value, form_values }` when triggered by an `on_change_action_id` linkage (3.5). Both `panel.action` and `command.invoke` responses may include the native response extensions in 3.6 (`dialog`, `close_dialog`, `toast`, `navigation`), and all returned trees, dialog nodes, and navigation intents are subject to the server-side sanitization limits in 3.7.
 
@@ -625,13 +608,13 @@ Calling `host.settings.set` from the current sidecar validates the declared keys
 | `host.notifications.show` | `notifications:show` | `{ title, body }` | `{ delivered, degraded, reason? }` | Rolling limit **10 calls/min**; the 11th within 60 s returns JSON-RPC error `-32000` `rate_limited` and audit outcome `rate_limited`. No host sink -> `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`. |
 | `host.providers.list` | `providers:read` | `{}` | `{ providers: [{ provider_id, display_name, version, health, models: [{ model_id, display_name, reasoning_efforts, default_reasoning_effort }] }] }` | Provider summaries from the host registry. **Never** exposes API keys, tokens or credentials. |
 | `host.workspace.read_info` | `workspace:read` | `{ project_id?, thread_id? }` (at least one string) | `{ project_id, project_name, default_branch, thread_id, thread_title, workspace_id, branch, working_directory }` | Read-only project/thread/workspace context; no credentials. Mismatched project/thread -> `-32602`; missing target -> `-32004` not found. |
-| `host.agent_team.roles.list` | `role:orchestrate` | `{ project_id?, thread_id? }` | `{ roles: AgentTeamRoleProfile[] }` | Effective builtin/custom roles resolved by the single authoritative host runtime. |
-| `host.agent_team.roles.upsert` | `role:orchestrate` | `{ input: AgentTeamRoleUpsertInput }` | `{ role: AgentTeamRoleProfile }` | Persists one scoped override through the host runtime. |
-| `host.agent_team.roles.reset` | `role:orchestrate` | `{ scope_kind, scope_id?, role_id? }` | `{ roles: AgentTeamRoleProfile[] }` | Resets scoped override(s) back to builtin defaults. |
-| `host.agent_team.roles.delete` | `role:orchestrate` | `{ scope_kind, scope_id?, role_id }` | `{ role_id, deleted, deleted_count }` | Custom roles only; builtins are rejected. |
-| `host.agent_team.roles.preview_prompt` | `role:orchestrate` | `{ project_id?, thread_id?, role_id, system_prompt_override?, permission_policy_override? }` | `{ role_id, prompt_source, effective_role_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for the role. |
-| `host.agent_team.policy.get` | `role:orchestrate` | `{ thread_id }` | `{ thread_id, policy }` | Reads `proj_threads.agent_team_policy_json`, defaulting when unset. |
-| `host.agent_team.policy.update` | `role:orchestrate` | `{ thread_id, max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ thread_id, policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting through the runtime command path. |
+| `host.agent_team.roles.list` | `role:orchestrate` | `{}` | `{ roles: AgentTeamRoleProfile[] }` | Effective builtin/custom roles resolved from the single global table; built-in `system_prompt` is returned empty and never exposed. |
+| `host.agent_team.roles.upsert` | `settings:own` | `{ input: AgentTeamRoleUpsertInput }` | `{ role: AgentTeamRoleProfile }` | Persists one global role profile. Built-in roles may change only provider/model/reasoning effort/prefer_heterogeneous; a `system_prompt` attempt is rejected. |
+| `host.agent_team.roles.reset` | `settings:own` | `{ role_id? }` | `{ roles: AgentTeamRoleProfile[] }` | Resets one global role row, or all built-in overrides when `role_id` is omitted. |
+| `host.agent_team.roles.delete` | `settings:own` | `{ role_id }` | `{ role_id, deleted, deleted_count }` | Custom roles only; builtins are rejected. |
+| `host.agent_team.roles.preview_prompt` | `role:orchestrate` | `{ role_id, system_prompt_override?, permission_policy_override? }` | `{ role_id, effective_role_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for a custom role; built-in roles are rejected. |
+| `host.agent_team.policy.get` | `role:orchestrate` | `{}` | `{ policy }` | Reads the single global collaboration policy (defaults `4 / 2 / false / true`). |
+| `host.agent_team.policy.update` | `settings:own` | `{ max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting the global row; `auto_feedback_to_lead` has this policy as its only source. |
 | `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; bumps the plugin revision (persisting the lockfile) and emits `PluginsChanged` reason `plugin_invalidate` (no restart), so open plugin panels re-render on the new revision. |
 
 #### Audit Trail
@@ -700,10 +683,10 @@ There is no generic `timeline.items` plugin-contribution slot in the protocol. T
    - Built-in role `orchestrator` (`can_delegate = true`, `max_child_depth = 1`) carries a multi-stage workflow prompt (similar to `ai-workflow /worker` and Antigravity Orchestrator) that decomposes goals and delegates across distinct agents/roles (`scout`, `implementer`, `reviewer`) within the same thread, waits for child results, and synthesizes the final response back to the main session.
    - Host-enforced delegation guardrails restrict `orchestrator` to its own child subtree (`parent_run_id`), prevent leaf recursion (`depth >= max_child_depth`), inherit permission caps fail-closed, and never expose host admin tokens.
 4. **Pure-Plugin Settings & Overview Migration**:
-   - `contributes.settingsSections` declares `{ id: "agent-team", title: "Agent Team", icon: "users", order: 10, mode: "panel", panelId: "agent-team-settings", scopes: ["global", "project", "thread"] }`. The section appears under **Settings → Plugins**, not a native System category. With three scopes the host renders the native scope switcher and injects the selected `scope` into `panel.render` / `panel.action` context alongside `project_id` and `thread_id`.
-   - `agent-team-settings` is a `sidecar`-served native UI DSL panel (`entry: "ui/settings.json"` is a validated static manifest entry required by manifest validation; the sidecar returns live dynamic trees from `panel.render` and the host does not serve the static entry at runtime). It renders role cards in a `stack` from `host.agent_team.roles.list` (including inherited-from badges), provider/model/custom-model selectors from `host.providers.list` and reasoning-effort selectors (`Model default`, `low`, `medium`, `high`, `xhigh`, preserving any custom current value) with `on_change_action_id` linkage refreshing model and reasoning defaults (provider → model → reasoning) and system prompt fields, and Save / Reset / Delete actions wired through `host.agent_team.roles.upsert`, `host.agent_team.roles.reset`, and `host.agent_team.roles.delete` with native confirmations and toasts. Successful mutations also issue best-effort `host.ui.invalidate`. A `+ Custom role` button opens a `PluginUiDialog` form (regex validation, provider/model/prompt fields) that upserts and closes with `close_dialog: true`; `Preview effective prompt` calls `host.agent_team.roles.preview_prompt` and returns a `PluginUiDialog` with `section`/`code` blocks for Host guardrails, Effective role prompt, and Composed prompt. When `context.scope == "thread"`, it renders the thread policy section (concurrency `1..=16`, review rounds `1..=10`, auto-merge and auto-feedback switches) persisted via `host.agent_team.policy.update`. The role list is bounded so a very large number of custom roles is truncated with a warning callout instead of exceeding the host's 500-node UI tree limit.
-   - `agent-team-overview` (`entry: "ui/panel.json"`) is the overview panel and reads real host roles and settings through the capability-gated bridge (`host.agent_team.roles.list`, `host.settings.get`) from the authoritative host bridge instead of static plugin data.
-   - `contributes.commands` declares `agent-team.open_roles` with `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "agent-team", "scope": "thread" }`. The palette, thread actions, and session context entries show this declarative command, and invoking it opens `plugin:braid.agent-team:agent-team` at thread scope without a sidecar round-trip. Marketplace `Configure` opens the same section. The host carries no Agent Team-specific settings/entry special case; disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
+   - `contributes.settingsSections` declares `{ id: "agent-team", title: "Agent Team", description: "Manage all Agents, models and collaboration policies.", icon: "users", order: 10, mode: "panel", panelId: "agent-team-settings", scopes: ["global"] }`. The section appears under **Settings → Plugins**, not a native System category, with no scope switcher. No declarative `contributes.settings` is declared: `auto_feedback_to_lead` lives only in the global collaboration policy.
+   - `agent-team-settings` is a `sidecar`-served native UI DSL panel (`entry: "ui/settings.json"` is a validated static manifest entry required by manifest validation; the sidecar returns live dynamic trees from `panel.render` and the host does not serve the static entry at runtime). It localizes through `context.locale`, treats missing `settings:own` in `context.capabilities` as read-only, and renders two tabs: `Agents (N)` (default) and `协作策略 / Collaboration policy`. Agents are unified in one responsive 3/2/1-column grid of compact read-only cards; clicking a card opens a draft dialog. Built-in detail dialogs expose only Provider/Model/Reasoning effort/prefer_heterogeneous plus Reset to default/Cancel/Save and never show or accept prompt content; custom detail dialogs add Display name, System prompt, Preview prompt (three code blocks from the current draft, with Back to edit), Undo changes and Delete behind a confirmation dialog. The create dialog validates `role_id` format and duplicates, links Provider → Model → Reasoning effort, and upserts through `host.agent_team.roles.upsert`. The policy tab edits the four global fields through `host.agent_team.policy.update` (no thread id). Successful mutations issue best-effort `host.ui.invalidate`. Role cards are bounded with a warning callout rather than exceeding the host's 500-node UI tree limit.
+   - `agent-team-overview` (`entry: "ui/panel.json"`) is the read-only overview panel: it shows the global policy summary (four stats), unified Agents list, Refresh, Open settings (Agents tab) and Edit policy (policy tab), and reads `host.agent_team.roles.list` and `host.agent_team.policy.get` through the capability-gated bridge; no prompts, runtime state JSON, interaction counts, built-in/custom headings or quick toggles are shown.
+   - `contributes.commands` declares `agent-team.open_roles` titled `Agent Team settings...` with a localized description, `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "agent-team" }`. The palette, thread actions, and session context entries show this declarative command (localized by the host), and invoking it opens `plugin:braid.agent-team:agent-team` on the Agents tab without a sidecar round-trip, even without thread/project context. Marketplace `Configure` opens the same section. The host carries no Agent Team-specific settings/entry special case; disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
    - Declared capabilities include `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `providers:read`, `storage:own`, `settings:own`, `mcp:register`, and `notifications:show`. In `activate`, the sidecar acknowledges only the bridge capabilities it consumes (`role:orchestrate`, `settings:own`, `providers:read`); the host treats that acknowledgement as the runtime grant for `host.*` calls.
    - `contributes.skills` declares `/orchestrate-task`, `/review-gate`, and `/summarize-runs`, and the package `README.md` documents the same skills so the marketplace detail page projects both `contributes.skills` and `readme`.
 
@@ -789,7 +772,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 - Use the native UI DSL for dynamic nodes: `panel.render` returns `{ title, nodes }`, `panel.action` may return a refreshed `nodes` plus `dialog` / `close_dialog` / `toast` / `navigation`. Use `on_change_action_id` for provider → model → reasoning linkage and other form-driven refreshes; use `confirm` on buttons for destructive operations.
 - Combine `settingsSections`, `panels`, `commands`, `mcpServers`, and roles in one manifest. Declarative commands with `action` still resolve in the host without a sidecar round-trip; commands without `action` forward to `command.invoke`.
 - Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged bridge capabilities (`settings:own`, `storage:own`, `providers:read`, `workspace:read`, `notifications:show`) still require an explicit manifest declaration plus runtime `capabilities_ack`.
-- Reference official package: `plugins/agent-team` (sidecar; dynamic `agent-team-settings` settings panel and `agent-team-overview`, host bridge usage, declarative `agent-team.open_roles` command, roles and MCP declaration).
+- Reference official package: `plugins/agent-team` (sidecar; localized two-tab `agent-team-settings` panel and read-only `agent-team-overview`, host bridge usage, declarative `agent-team.open_roles` command, roles and MCP declaration).
 
 ### 9.4 Choosing a Level
 

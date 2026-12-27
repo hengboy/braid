@@ -1,11 +1,10 @@
-//! Agent Team role registry, four-layer profile resolution, heterogeneous provider routing and
+//! Agent Team role registry, global profile resolution, heterogeneous provider routing and
 //! immutable host guardrail prompt composition.
 
 use std::collections::{BTreeSet, HashMap};
 
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamRoleProfile,
-    AgentTeamRoleScopeKind, AgentTeamTaskPacket,
+    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamRoleProfile, AgentTeamTaskPacket,
 };
 use braid_protocol::host::{ModelDescriptor, ProviderHealthStatus, ProviderSummary};
 use braid_protocol::rpc::AgentTeamRolePreviewPromptResult;
@@ -33,15 +32,6 @@ pub const BUILTIN_ROLE_IDS: [&str; 4] = [
     BUILTIN_ROLE_REVIEWER,
     BUILTIN_ROLE_ORCHESTRATOR,
 ];
-
-/// Precedence layer tag for built-in role defaults.
-pub const LAYER_BUILTIN: &str = "builtin";
-/// Precedence layer tag for global role overrides.
-pub const LAYER_GLOBAL: &str = "global";
-/// Precedence layer tag for project role overrides.
-pub const LAYER_PROJECT: &str = "project";
-/// Precedence layer tag for thread role overrides.
-pub const LAYER_THREAD: &str = "thread";
 
 /// Fallback provider identifier used when no provider summaries are available.
 const FALLBACK_PROVIDER_ID: &str = "codex";
@@ -167,27 +157,18 @@ pub fn validate_role_id(role_id: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Resolve every built-in and custom Agent Team role profile effective at the given scope.
+/// Resolve every built-in and custom Agent Team role profile from persisted global records.
 ///
-/// Layers merge sparsely in order `builtin <- global <- project <- thread`. Unset `provider` or
-/// `model` fields fall back to a healthy installed provider and model from `summaries`.
+/// Unset `provider` or `model` fields fall back to a healthy installed provider and model from
+/// `summaries`. Built-in roles always keep their fixed display name, permission policy,
+/// delegation rules and default system prompt regardless of stored overrides.
 pub fn resolve_effective_roles(
     records: &[AgentTeamRoleProfileRecord],
-    project_id: Option<&str>,
-    thread_id: Option<&str>,
     summaries: &[ProviderSummary],
 ) -> Vec<AgentTeamRoleProfile> {
-    let project_id = normalize_optional_id(project_id);
-    let thread_id = normalize_optional_id(thread_id);
-    let scoped = index_scoped_records(records, project_id, thread_id);
-
+    let records_by_role = index_global_records(records);
     let mut custom_role_ids = BTreeSet::new();
-    for role_id in scoped
-        .global
-        .keys()
-        .chain(scoped.project.keys())
-        .chain(scoped.thread.keys())
-    {
+    for role_id in records_by_role.keys() {
         if !is_builtin_role(role_id) {
             custom_role_ids.insert(role_id.as_str());
         }
@@ -198,9 +179,7 @@ pub fn resolve_effective_roles(
         profiles.push(build_role_profile(
             spec.role_id,
             Some(spec),
-            scoped.global.get(spec.role_id).copied(),
-            scoped.project.get(spec.role_id).copied(),
-            scoped.thread.get(spec.role_id).copied(),
+            records_by_role.get(spec.role_id).copied(),
             summaries,
         ));
     }
@@ -208,88 +187,44 @@ pub fn resolve_effective_roles(
         profiles.push(build_role_profile(
             role_id,
             None,
-            scoped.global.get(role_id).copied(),
-            scoped.project.get(role_id).copied(),
-            scoped.thread.get(role_id).copied(),
+            records_by_role.get(role_id).copied(),
             summaries,
         ));
     }
     profiles
 }
 
-/// Resolve one effective Agent Team role profile at the given scope, if it exists.
+/// Resolve one effective Agent Team role profile from persisted global records, if it exists.
 pub fn resolve_effective_role(
     role_id: &str,
     records: &[AgentTeamRoleProfileRecord],
-    project_id: Option<&str>,
-    thread_id: Option<&str>,
     summaries: &[ProviderSummary],
 ) -> Option<AgentTeamRoleProfile> {
-    let project_id = normalize_optional_id(project_id);
-    let thread_id = normalize_optional_id(thread_id);
-    let scoped = index_scoped_records(records, project_id, thread_id);
+    let records_by_role = index_global_records(records);
+    let record = records_by_role.get(role_id).copied();
     let spec = builtin_spec(role_id);
-    let global = scoped.global.get(role_id).copied();
-    let project = scoped.project.get(role_id).copied();
-    let thread = scoped.thread.get(role_id).copied();
-
-    if spec.is_none() && global.is_none() && project.is_none() && thread.is_none() {
+    if spec.is_none() && record.is_none() {
         return None;
     }
-
-    Some(build_role_profile(
-        role_id, spec, global, project, thread, summaries,
-    ))
+    Some(build_role_profile(role_id, spec, record, summaries))
 }
 
-/// Validate optional `project_id`/`thread_id` query scopes against storage and derive the owning
-/// `project_id` whenever `thread_id` is supplied.
-pub async fn resolve_read_scope(
-    storage: &Storage,
-    project_id: Option<&str>,
-    thread_id: Option<&str>,
-) -> Result<(Option<String>, Option<String>), CoreError> {
-    let project_id = normalize_optional_id(project_id);
-    let thread_id = normalize_optional_id(thread_id);
-
-    if let Some(tid) = thread_id {
-        let thread = storage.get_thread(tid).await?.ok_or(CoreError::NotFound)?;
-        if let Some(pid) = project_id
-            && pid != thread.project_id
-        {
-            return Err(CoreError::InvalidInput(format!(
-                "thread `{tid}` belongs to project `{}`, not `{pid}`",
-                thread.project_id
-            )));
-        }
-        return Ok((Some(thread.project_id), Some(thread.thread_id)));
+/// Strip built-in prompt content from a role profile before returning it to clients.
+pub fn public_role_profile(mut role: AgentTeamRoleProfile) -> AgentTeamRoleProfile {
+    if role.builtin {
+        role.system_prompt.clear();
     }
-
-    if let Some(pid) = project_id {
-        let project = storage.get_project(pid).await?.ok_or(CoreError::NotFound)?;
-        return Ok((Some(project.project_id), None));
-    }
-
-    Ok((None, None))
+    role
 }
 
-/// Load persisted overrides from storage and resolve every effective role profile for the scope.
+/// Load persisted global overrides from storage and resolve every effective role profile.
 pub async fn load_effective_roles(
     storage: &Storage,
     providers: &dyn ProviderRegistry,
-    project_id: Option<&str>,
-    thread_id: Option<&str>,
 ) -> Result<Vec<AgentTeamRoleProfile>, CoreError> {
-    let (resolved_project_id, resolved_thread_id) =
-        resolve_read_scope(storage, project_id, thread_id).await?;
-    let records = storage.list_agent_team_role_profiles(None, None).await?;
+    let records = storage.list_agent_team_role_profiles().await?;
     let summaries = providers.summaries();
-    Ok(resolve_effective_roles(
-        &records,
-        resolved_project_id.as_deref(),
-        resolved_thread_id.as_deref(),
-        &summaries,
-    ))
+    Ok(resolve_effective_roles(&records, &summaries))
 }
 
 /// Select a provider/model pair, preferring a healthy heterogeneous provider when requested and
@@ -527,52 +462,20 @@ pub fn preview_role_prompt(profile: &AgentTeamRoleProfile) -> AgentTeamRolePrevi
 
     AgentTeamRolePreviewPromptResult {
         role_id: profile.role_id.clone(),
-        prompt_source: profile.prompt_source.clone(),
         effective_role_prompt,
         host_guardrails,
         composed_prompt,
     }
 }
 
-struct ScopedRecords<'a> {
-    global: HashMap<String, &'a AgentTeamRoleProfileRecord>,
-    project: HashMap<String, &'a AgentTeamRoleProfileRecord>,
-    thread: HashMap<String, &'a AgentTeamRoleProfileRecord>,
-}
-
-fn index_scoped_records<'a>(
-    records: &'a [AgentTeamRoleProfileRecord],
-    project_id: Option<&str>,
-    thread_id: Option<&str>,
-) -> ScopedRecords<'a> {
-    let mut global = HashMap::new();
-    let mut project = HashMap::new();
-    let mut thread = HashMap::new();
-
+fn index_global_records(
+    records: &[AgentTeamRoleProfileRecord],
+) -> HashMap<String, &AgentTeamRoleProfileRecord> {
+    let mut by_role = HashMap::new();
     for record in records {
-        match record.scope_kind {
-            AgentTeamRoleScopeKind::Global if record.scope_id.is_empty() => {
-                global.insert(record.role_id.clone(), record);
-            }
-            AgentTeamRoleScopeKind::Project
-                if project_id.is_some_and(|pid| record.scope_id == pid) =>
-            {
-                project.insert(record.role_id.clone(), record);
-            }
-            AgentTeamRoleScopeKind::Thread
-                if thread_id.is_some_and(|tid| record.scope_id == tid) =>
-            {
-                thread.insert(record.role_id.clone(), record);
-            }
-            _ => {}
-        }
+        by_role.insert(record.role_id.clone(), record);
     }
-
-    ScopedRecords {
-        global,
-        project,
-        thread,
-    }
+    by_role
 }
 
 fn builtin_spec(role_id: &str) -> Option<&'static BuiltinRoleSpec> {
@@ -584,71 +487,59 @@ fn builtin_spec(role_id: &str) -> Option<&'static BuiltinRoleSpec> {
 fn build_role_profile(
     role_id: &str,
     builtin: Option<&BuiltinRoleSpec>,
-    global: Option<&AgentTeamRoleProfileRecord>,
-    project: Option<&AgentTeamRoleProfileRecord>,
-    thread: Option<&AgentTeamRoleProfileRecord>,
+    record: Option<&AgentTeamRoleProfileRecord>,
     summaries: &[ProviderSummary],
 ) -> AgentTeamRoleProfile {
-    let mut display_name = builtin
-        .map(|spec| spec.display_name.to_owned())
-        .unwrap_or_else(|| role_id.to_owned());
-    let mut provider: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut reasoning_effort: Option<String> = None;
-    let mut permission_policy = builtin
-        .map(|spec| spec.permission_policy)
-        .unwrap_or(AgentTeamPermissionPolicy::ReadOnly);
-    let mut prefer_heterogeneous = builtin.is_some_and(|spec| spec.prefer_heterogeneous);
-    let mut system_prompt = builtin
-        .map(|spec| spec.system_prompt.to_owned())
-        .unwrap_or_else(|| DEFAULT_CUSTOM_ROLE_PROMPT.to_owned());
-    let can_delegate = builtin.is_some_and(|spec| spec.can_delegate);
-    let max_child_depth = builtin.map(|spec| spec.max_child_depth).unwrap_or(0);
-    let mut prompt_source = LAYER_BUILTIN.to_owned();
-    let mut inherited_from = LAYER_BUILTIN.to_owned();
-    let mut updated_at: i64 = 0;
-
-    for (layer_name, maybe_record) in [
-        (LAYER_GLOBAL, global),
-        (LAYER_PROJECT, project),
-        (LAYER_THREAD, thread),
-    ] {
-        let Some(record) = maybe_record else {
-            continue;
-        };
-        inherited_from = layer_name.to_owned();
-        updated_at = updated_at.max(record.updated_at);
-
-        if let Some(name) = normalize_optional_id(record.display_name.as_deref()) {
-            display_name = name.to_owned();
-        }
-        if let Some(value) = normalize_optional_id(record.provider.as_deref()) {
-            provider = Some(value.to_owned());
-        }
-        if let Some(value) = normalize_optional_id(record.model.as_deref()) {
-            model = Some(value.to_owned());
-        }
-        if let Some(value) = normalize_optional_id(record.reasoning_effort.as_deref()) {
-            reasoning_effort = Some(value.to_owned());
-        }
-        if let Some(policy) = record.permission_policy
-            && policy != AgentTeamPermissionPolicy::Unknown
-        {
-            permission_policy = policy;
-        }
-        if let Some(prefer) = record.prefer_heterogeneous {
-            prefer_heterogeneous = prefer;
-        }
-        if let Some(prompt) = record.system_prompt.as_deref()
-            && !prompt.trim().is_empty()
-        {
-            system_prompt = prompt.to_owned();
-            prompt_source = layer_name.to_owned();
-        }
-    }
-
+    let provider = record
+        .and_then(|record| normalize_optional_id(record.provider.as_deref()))
+        .map(str::to_owned);
+    let model = record
+        .and_then(|record| normalize_optional_id(record.model.as_deref()))
+        .map(str::to_owned);
+    let reasoning_effort = record
+        .and_then(|record| normalize_optional_id(record.reasoning_effort.as_deref()))
+        .map(str::to_owned);
     let (resolved_provider, resolved_model, resolved_effort) =
         fill_default_provider_and_model(provider, model, reasoning_effort, summaries);
+    let updated_at = record.map(|record| record.updated_at).unwrap_or(0);
+
+    let (
+        display_name,
+        permission_policy,
+        prefer_heterogeneous,
+        system_prompt,
+        can_delegate,
+        max_child_depth,
+    ) = match builtin {
+        Some(spec) => (
+            spec.display_name.to_owned(),
+            spec.permission_policy,
+            record
+                .and_then(|record| record.prefer_heterogeneous)
+                .unwrap_or(spec.prefer_heterogeneous),
+            spec.system_prompt.to_owned(),
+            spec.can_delegate,
+            spec.max_child_depth,
+        ),
+        None => (
+            record
+                .and_then(|record| normalize_optional_id(record.display_name.as_deref()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| role_id.to_owned()),
+            record
+                .and_then(|record| record.permission_policy)
+                .filter(|policy| *policy != AgentTeamPermissionPolicy::Unknown)
+                .unwrap_or(AgentTeamPermissionPolicy::ReadOnly),
+            record
+                .and_then(|record| record.prefer_heterogeneous)
+                .unwrap_or(false),
+            record
+                .and_then(|record| record.system_prompt.clone())
+                .unwrap_or_default(),
+            false,
+            0,
+        ),
+    };
 
     AgentTeamRoleProfile {
         role_id: role_id.to_owned(),
@@ -660,8 +551,6 @@ fn build_role_profile(
         permission_policy,
         prefer_heterogeneous,
         system_prompt,
-        prompt_source,
-        inherited_from,
         updated_at,
         can_delegate,
         max_child_depth,

@@ -20,9 +20,9 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamRoleScopeKind,
-    AgentTeamRoleUpsertInput, AgentTeamRunStatus, AgentTeamRunSummary, AgentTeamTaskPacket,
-    AgentTeamTriggerSource, AgentTeamWorktreeMergeState,
+    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamRoleUpsertInput,
+    AgentTeamRunStatus, AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -254,7 +254,6 @@ impl Rig {
             .submit(envelope(
                 "cmd-policy-default-feedback",
                 Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                    thread_id: thread_id.clone(),
                     max_concurrency: None,
                     auto_merge_if_clean: None,
                     review_rounds_limit: None,
@@ -303,7 +302,6 @@ impl Rig {
             .submit(
                 "cmd-policy",
                 Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                    thread_id: self.thread_id.clone(),
                     max_concurrency: Some(max_concurrency),
                     auto_merge_if_clean: None,
                     review_rounds_limit: None,
@@ -1130,7 +1128,6 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
         .submit(
             "set-review-limit",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: None,
                 review_rounds_limit: Some(2),
@@ -1220,12 +1217,13 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
         .await
         .expect("runs");
     assert_eq!(runs.len(), 2);
-    let policy = rig
+    let review_rounds_used = rig
         .storage
-        .get_thread_agent_team_policy(&rig.thread_id)
+        .get_thread_agent_team_review_rounds_used(&rig.thread_id)
         .await
-        .expect("policy");
-    assert_eq!(policy.review_rounds_used, 2);
+        .expect("review rounds used");
+    assert_eq!(review_rounds_used, 2);
+    let policy = rig.storage.get_agent_team_policy().await.expect("policy");
     assert_eq!(policy.review_rounds_limit, 2);
     rig.handle.shutdown().await;
 }
@@ -2007,7 +2005,6 @@ async fn enable_auto_feedback(rig: &Rig) {
         .submit(
             "enable-auto-feedback",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: None,
                 review_rounds_limit: None,
@@ -2045,12 +2042,8 @@ async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_resto
 
     let thread_id = rig.thread_id.clone();
     let commands: Vec<Command> = vec![
-        Command::AgentTeamRoleList(AgentTeamRoleListParams {
-            project_id: None,
-            thread_id: Some(thread_id.clone()),
-        }),
+        Command::AgentTeamRoleList(AgentTeamRoleListParams {}),
         Command::AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams {
-            thread_id: Some(thread_id.clone()),
             role_id: "scout".to_owned(),
             ..Default::default()
         }),
@@ -2062,23 +2055,15 @@ async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_resto
         }),
         Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
             input: AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Global,
                 role_id: "custom_bot".to_owned(),
                 ..Default::default()
             },
         }),
-        Command::AgentTeamRoleReset(AgentTeamRoleResetParams {
-            scope_kind: AgentTeamRoleScopeKind::Global,
-            scope_id: None,
-            role_id: None,
-        }),
+        Command::AgentTeamRoleReset(AgentTeamRoleResetParams { role_id: None }),
         Command::AgentTeamRoleDelete(AgentTeamRoleDeleteParams {
-            scope_kind: AgentTeamRoleScopeKind::Global,
-            scope_id: None,
             role_id: "custom_bot".to_owned(),
         }),
         Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-            thread_id: thread_id.clone(),
             max_concurrency: Some(2),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
@@ -2150,10 +2135,7 @@ async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_resto
     let response = rig
         .submit(
             "allowed-role-list",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams {
-                project_id: None,
-                thread_id: Some(rig.thread_id.clone()),
-            }),
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {}),
         )
         .await;
     assert_eq!(response.status, CommandStatus::Accepted);
@@ -2164,7 +2146,6 @@ async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_resto
         .submit(
             "allowed-policy",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                thread_id: rig.thread_id.clone(),
                 max_concurrency: Some(2),
                 auto_merge_if_clean: None,
                 review_rounds_limit: None,
@@ -2551,7 +2532,7 @@ async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
     let alpha = provider();
     let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
 
-    // Policy auto_feedback_to_lead defaults to false in this rig.
+    // The rig explicitly disables the global auto_feedback_to_lead policy.
     let response = rig
         .submit(
             "spawn-no-feedback-policy",

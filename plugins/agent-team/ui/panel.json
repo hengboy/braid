@@ -3,35 +3,14 @@
   "nodes": [
     {
       "kind": "stack",
-      "id": "agent-team-fallback-root",
+      "id": "agent-team-overview-fallback-root",
       "children": [
         {
           "kind": "callout",
-          "id": "agent-team-fallback-note",
+          "id": "agent-team-overview-fallback-note",
           "tone": "info",
-          "text": "The Agent Team sidecar serves the live overview panel. This static entry file is validated with the package and is not served at runtime.",
+          "text": "The Agent Team sidecar serves the live overview panel with Agents and global collaboration policy. This static entry file is validated with the package and is not served at runtime.",
           "children": []
-        },
-        {
-          "kind": "list",
-          "id": "agent-team-fallback-roles",
-          "label": "Built-in roles",
-          "children": [
-            {
-              "kind": "card",
-              "id": "agent-team-fallback-orchestrator",
-              "label": "Orchestrator",
-              "text": "Delegates scoped work across scout, implementer and reviewer roles.",
-              "children": []
-            },
-            {
-              "kind": "card",
-              "id": "agent-team-fallback-reviewer",
-              "label": "Reviewer",
-              "text": "Independently verifies changes before the lead session processes results.",
-              "children": []
-            }
-          ]
         }
       ]
     }

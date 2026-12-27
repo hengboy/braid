@@ -669,6 +669,8 @@ describe("PluginPanelView dialog, toast and navigation handling", () => {
           project_id: "proj-1",
           surface: null,
           scope: "thread",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -677,5 +679,96 @@ describe("PluginPanelView dialog, toast and navigation handling", () => {
         screen.queryByRole("dialog", { name: "Dialog with action" }),
       ).toBeNull(),
     );
+  });
+});
+
+describe("plugin UI DSL tabs, interactive cards and responsive grids", () => {
+  it("renders only the selected valued tab panel and keeps unvalued children", async () => {
+    const user = userEvent.setup();
+    const nodes: PluginUiTreeNode[] = [
+      node("tabs", {
+        id: "tab",
+        label: "Sections",
+        value: "alpha",
+        options: [
+          { value: "alpha", label: "Alpha" },
+          { value: "beta", label: "Beta" },
+        ],
+        children: [
+          node("stack", {
+            value: "alpha",
+            children: [node("text", { text: "Alpha panel" })],
+          }),
+          node("stack", {
+            value: "beta",
+            children: [node("text", { text: "Beta panel" })],
+          }),
+          node("text", { text: "Always visible" }),
+        ],
+      }),
+    ];
+    render(<PluginComponentsRenderer nodes={nodes} />);
+    expect(screen.getByText("Alpha panel")).toBeInTheDocument();
+    expect(screen.queryByText("Beta panel")).toBeNull();
+    expect(screen.getByText("Always visible")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Beta" }));
+    expect(screen.queryByText("Alpha panel")).toBeNull();
+    expect(screen.getByText("Beta panel")).toBeInTheDocument();
+    expect(screen.getByText("Always visible")).toBeInTheDocument();
+  });
+
+  it("fires a card action from click and keyboard with form values", async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn(async () => undefined);
+    const nodes: PluginUiTreeNode[] = [
+      node("input", { id: "note", label: "Note", value: "draft" }),
+      node("card", {
+        id: "role.scout",
+        label: "Scout",
+        action_id: "role.open.scout",
+        children: [node("text", { text: "Read-only scout" })],
+      }),
+    ];
+    render(<PluginComponentsRenderer nodes={nodes} onAction={onAction} />);
+    const card = screen.getByRole("button", { name: "Scout" });
+    expect(card.tagName).toBe("BUTTON");
+
+    await user.click(card);
+    expect(onAction).toHaveBeenCalledWith("role.open.scout", { note: "draft" });
+
+    onAction.mockClear();
+    fireEvent.keyDown(card, { key: "Enter" });
+    await waitFor(() =>
+      expect(onAction).toHaveBeenCalledWith("role.open.scout", {
+        note: "draft",
+      }),
+    );
+
+    onAction.mockClear();
+    fireEvent.keyDown(card, { key: " " });
+    await waitFor(() =>
+      expect(onAction).toHaveBeenCalledWith("role.open.scout", {
+        note: "draft",
+      }),
+    );
+  });
+
+  it("uses a responsive three-column grid with 10px gaps", () => {
+    const view = render(
+      <PluginComponentsRenderer
+        nodes={[
+          node("grid", {
+            columns: 3,
+            children: [node("text", { text: "Cell" })],
+          }),
+        ]}
+      />,
+    );
+    const grid = view.container.querySelector('[data-plugin-grid-columns="3"]');
+    expect(grid).not.toBeNull();
+    expect(grid?.className).toContain("min-[761px]:grid-cols-2");
+    expect(grid?.className).toContain("min-[1001px]:grid-cols-3");
+    expect(grid?.className).toContain("gap-2.5");
   });
 });

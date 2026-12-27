@@ -1,5 +1,5 @@
-//! Unit and runtime integration tests for Agent Team role profiles, four-layer resolution,
-//! heterogeneous provider selection, immutable host guardrails and Agent Team policy updates.
+//! Unit and runtime integration tests for global Agent Team role profiles, heterogeneous provider
+//! selection, immutable host guardrails and global Agent Team policy updates.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,17 +9,17 @@ use braid_core::blob_store::BlobStore;
 use braid_core::ports::{ProviderAdapter, ProviderRegistry};
 use braid_core::runtime::agent_team_roles::{
     BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER, BUILTIN_ROLE_SCOUT,
-    DEFAULT_ORCHESTRATOR_PROMPT, DEFAULT_REVIEWER_PROMPT, LAYER_BUILTIN, LAYER_GLOBAL,
-    LAYER_PROJECT, LAYER_THREAD, compose_effective_prompt, compose_effective_prompt_at_depth,
-    host_guardrail_block, host_guardrail_block_at_depth, is_builtin_role, preview_role_prompt,
-    resolve_effective_role, resolve_effective_roles, select_heterogeneous_provider,
-    validate_role_id,
+    DEFAULT_CUSTOM_ROLE_PROMPT, DEFAULT_IMPLEMENTER_PROMPT, DEFAULT_ORCHESTRATOR_PROMPT,
+    DEFAULT_REVIEWER_PROMPT, DEFAULT_SCOUT_PROMPT, compose_effective_prompt,
+    compose_effective_prompt_at_depth, host_guardrail_block, host_guardrail_block_at_depth,
+    is_builtin_role, preview_role_prompt, public_role_profile, resolve_effective_role,
+    resolve_effective_roles, select_heterogeneous_provider, validate_role_id,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{AgentTeamRoleProfileRecord, Storage, StorageConfig};
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleScopeKind,
-    AgentTeamRoleUpsertInput, AgentTeamTaskPacket,
+    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleUpsertInput,
+    AgentTeamTaskPacket,
 };
 use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
@@ -185,7 +185,7 @@ fn validate_role_id_and_builtin_flags() {
 }
 
 #[test]
-fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
+fn global_sparse_overrides_and_smart_provider_defaults() {
     let summaries = vec![
         provider_summary(
             "broken_cli",
@@ -213,7 +213,7 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
     ];
 
     // No overrides: built-ins resolve cleanly and pick the first healthy provider + model.
-    let defaults = resolve_effective_roles(&[], None, None, &summaries);
+    let defaults = resolve_effective_roles(&[], &summaries);
     assert_eq!(defaults.len(), 4);
     let scout = defaults
         .iter()
@@ -225,8 +225,7 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
     assert_eq!(scout.provider, "codex");
     assert_eq!(scout.model, "gpt-5.4");
     assert_eq!(scout.reasoning_effort.as_deref(), Some("medium"));
-    assert_eq!(scout.inherited_from, LAYER_BUILTIN);
-    assert_eq!(scout.prompt_source, LAYER_BUILTIN);
+    assert_eq!(scout.system_prompt, DEFAULT_SCOUT_PROMPT);
 
     let implementer = defaults
         .iter()
@@ -237,6 +236,7 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
         AgentTeamPermissionPolicy::AutoWrite
     );
     assert!(!implementer.prefer_heterogeneous);
+    assert_eq!(implementer.system_prompt, DEFAULT_IMPLEMENTER_PROMPT);
 
     let reviewer = defaults
         .iter()
@@ -268,55 +268,25 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
     assert!(!implementer.can_delegate);
 
     // No healthy providers at all: falls back without panicking.
-    let empty_defaults = resolve_effective_roles(&[], None, None, &[]);
+    let empty_defaults = resolve_effective_roles(&[], &[]);
     assert_eq!(empty_defaults.len(), 4);
     assert!(!empty_defaults[0].provider.is_empty());
     assert!(!empty_defaults[0].model.is_empty());
 
-    // Four-layer sparse merge: builtin <- global <- project <- thread.
+    // Global records apply sparse overrides; built-in display name, permission and prompt stay fixed.
     let records = vec![
         AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Global,
-            scope_id: String::new(),
             role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
-            display_name: None,
+            display_name: Some("Renamed Reviewer".to_owned()),
             provider: Some("claude_code".to_owned()),
-            model: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            prefer_heterogeneous: None,
+            model: Some("claude-opus-4-6".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
+            prefer_heterogeneous: Some(false),
             system_prompt: Some("Global reviewer rubric.".to_owned()),
             updated_at: 100,
         },
         AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Project,
-            scope_id: "proj-1".to_owned(),
-            role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
-            display_name: None,
-            provider: None,
-            model: Some("claude-opus-4-6".to_owned()),
-            reasoning_effort: None,
-            permission_policy: None,
-            prefer_heterogeneous: None,
-            system_prompt: None,
-            updated_at: 200,
-        },
-        AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Thread,
-            scope_id: "thread-1".to_owned(),
-            role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
-            display_name: None,
-            provider: None,
-            model: None,
-            reasoning_effort: Some("high".to_owned()),
-            permission_policy: None,
-            prefer_heterogeneous: None,
-            system_prompt: None,
-            updated_at: 300,
-        },
-        AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Project,
-            scope_id: "proj-1".to_owned(),
             role_id: "sec_auditor".to_owned(),
             display_name: Some("Security Auditor".to_owned()),
             provider: Some("claude_code".to_owned()),
@@ -328,53 +298,36 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
             updated_at: 250,
         },
         AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Project,
-            scope_id: "proj-other".to_owned(),
-            role_id: "other_custom".to_owned(),
-            display_name: Some("Other".to_owned()),
+            role_id: "no_prompt".to_owned(),
+            display_name: None,
             provider: None,
             model: None,
             reasoning_effort: None,
             permission_policy: None,
             prefer_heterogeneous: None,
-            system_prompt: Some("Should not leak.".to_owned()),
-            updated_at: 400,
+            system_prompt: None,
+            updated_at: 300,
         },
     ];
 
-    // Project view: reviewer inherits prompt from global, model from project.
-    let project_reviewer = resolve_effective_role(
-        BUILTIN_ROLE_REVIEWER,
-        &records,
-        Some("proj-1"),
-        None,
-        &summaries,
-    )
-    .expect("project reviewer");
-    assert_eq!(project_reviewer.provider, "claude_code");
-    assert_eq!(project_reviewer.model, "claude-opus-4-6");
-    assert_eq!(project_reviewer.system_prompt, "Global reviewer rubric.");
-    assert_eq!(project_reviewer.inherited_from, LAYER_PROJECT);
-    assert_eq!(project_reviewer.prompt_source, LAYER_GLOBAL);
-    assert_eq!(project_reviewer.updated_at, 200);
-
-    // Thread view: reviewer overrides reasoning_effort at thread while preserving global prompt.
-    let thread_roles =
-        resolve_effective_roles(&records, Some("proj-1"), Some("thread-1"), &summaries);
-    let thread_reviewer = thread_roles
+    let roles = resolve_effective_roles(&records, &summaries);
+    let reviewer = roles
         .iter()
         .find(|role| role.role_id == BUILTIN_ROLE_REVIEWER)
-        .expect("thread reviewer");
-    assert_eq!(thread_reviewer.provider, "claude_code");
-    assert_eq!(thread_reviewer.model, "claude-opus-4-6");
-    assert_eq!(thread_reviewer.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(thread_reviewer.inherited_from, LAYER_THREAD);
-    assert_eq!(thread_reviewer.prompt_source, LAYER_GLOBAL);
-    assert_eq!(thread_reviewer.updated_at, 300);
+        .expect("reviewer");
+    assert_eq!(reviewer.provider, "claude_code");
+    assert_eq!(reviewer.model, "claude-opus-4-6");
+    assert_eq!(reviewer.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(reviewer.display_name, "Reviewer");
+    assert_eq!(
+        reviewer.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
+    );
+    assert!(!reviewer.prefer_heterogeneous);
+    assert_eq!(reviewer.system_prompt, DEFAULT_REVIEWER_PROMPT);
+    assert_eq!(reviewer.updated_at, 100);
 
-    // Custom role in proj-1 appears with smart model fallback from claude_code; other project's
-    // custom role is excluded.
-    let auditor = thread_roles
+    let auditor = roles
         .iter()
         .find(|role| role.role_id == "sec_auditor")
         .expect("sec_auditor");
@@ -382,13 +335,29 @@ fn four_layer_sparse_inheritance_and_smart_provider_defaults() {
     assert_eq!(auditor.display_name, "Security Auditor");
     assert_eq!(auditor.provider, "claude_code");
     assert_eq!(auditor.model, "claude-sonnet-4-6");
-    assert_eq!(auditor.inherited_from, LAYER_PROJECT);
-    assert_eq!(auditor.prompt_source, LAYER_PROJECT);
-    assert!(
-        thread_roles
-            .iter()
-            .all(|role| role.role_id != "other_custom")
+    assert_eq!(auditor.system_prompt, "Inspect auth boundaries.");
+    assert_eq!(
+        auditor.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
     );
+
+    let no_prompt = roles
+        .iter()
+        .find(|role| role.role_id == "no_prompt")
+        .expect("no_prompt");
+    assert_eq!(no_prompt.display_name, "no_prompt");
+    assert_eq!(no_prompt.system_prompt, "");
+
+    let single = resolve_effective_role(BUILTIN_ROLE_REVIEWER, &records, &summaries)
+        .expect("reviewer resolves");
+    assert_eq!(single, *reviewer);
+
+    // Public projection strips built-in prompts but keeps custom prompts.
+    let public_reviewer = public_role_profile(reviewer.clone());
+    assert_eq!(public_reviewer.system_prompt, "");
+    assert_eq!(public_reviewer.display_name, "Reviewer");
+    let public_auditor = public_role_profile(auditor.clone());
+    assert_eq!(public_auditor.system_prompt, "Inspect auth boundaries.");
 }
 
 #[test]
@@ -475,7 +444,7 @@ fn compose_effective_prompt_and_preview_preserve_immutable_guardrails() {
     assert!(guardrails.contains("read-only"));
     assert!(guardrails.contains("shared_read"));
 
-    let mut profile = resolve_effective_roles(&[], None, None, &[])
+    let mut profile = resolve_effective_roles(&[], &[])
         .into_iter()
         .find(|role| role.role_id == BUILTIN_ROLE_IMPLEMENTER)
         .expect("implementer");
@@ -516,6 +485,30 @@ fn compose_effective_prompt_and_preview_preserve_immutable_guardrails() {
     assert!(preview.composed_prompt.contains("[Role System Prompt]"));
     assert!(preview.composed_prompt.contains("[Task Packet]"));
     assert!(preview.host_guardrails.contains("braid-agent-team"));
+
+    // Custom profiles with an empty prompt preview the default custom fallback prompt.
+    let custom = resolve_effective_role(
+        "custom_preview",
+        &[AgentTeamRoleProfileRecord {
+            role_id: "custom_preview".to_owned(),
+            display_name: None,
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            permission_policy: None,
+            prefer_heterogeneous: None,
+            system_prompt: None,
+            updated_at: 0,
+        }],
+        &[],
+    )
+    .expect("custom");
+    assert_eq!(custom.system_prompt, "");
+    let custom_preview = preview_role_prompt(&custom);
+    assert_eq!(
+        custom_preview.effective_role_prompt,
+        DEFAULT_CUSTOM_ROLE_PROMPT
+    );
 }
 
 #[tokio::test]
@@ -539,14 +532,11 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
     ];
     let (_storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
 
-    // 1. Initial list returns the 4 built-in roles.
+    // 1. Initial list returns the 4 built-in roles without scope parameters and without prompts.
     let list_resp = handle
         .submit(envelope(
             "cmd-list-initial",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams {
-                project_id: Some(project_id.clone()),
-                thread_id: Some(thread_id.clone()),
-            }),
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {}),
         ))
         .await
         .expect("list should succeed");
@@ -554,15 +544,19 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
     let initial: AgentTeamRoleListResult =
         serde_json::from_value(list_resp.data).expect("list result dto");
     assert_eq!(initial.roles.len(), 4);
+    assert!(
+        initial
+            .roles
+            .iter()
+            .all(|role| role.builtin && role.system_prompt.is_empty())
+    );
 
-    // 2. Global override on built-in `reviewer`, plus project and thread sparse overrides.
-    let upsert_global = handle
+    // 2. Built-in prompt writes are rejected and never persisted.
+    let reject_prompt = handle
         .submit(envelope(
-            "cmd-upsert-reviewer-global",
+            "cmd-upsert-reviewer-prompt",
             Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
                 input: AgentTeamRoleUpsertInput {
-                    scope_kind: AgentTeamRoleScopeKind::Global,
-                    scope_id: None,
                     role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
                     provider: Some("claude_code".to_owned()),
                     system_prompt: Some("Global strict review checklist.".to_owned()),
@@ -571,150 +565,109 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             }),
         ))
         .await
-        .expect("global upsert");
-    assert_eq!(upsert_global.status, CommandStatus::Accepted);
-    let global_role: AgentTeamRoleUpsertResult =
-        serde_json::from_value(upsert_global.data).expect("upsert dto");
-    assert_eq!(global_role.role.inherited_from, LAYER_GLOBAL);
-    assert_eq!(global_role.role.prompt_source, LAYER_GLOBAL);
-    assert_eq!(global_role.role.provider, "claude_code");
-
-    let upsert_project = handle
+        .expect("builtin prompt upsert");
+    assert_eq!(reject_prompt.status, CommandStatus::Rejected);
+    assert_eq!(
+        reject_prompt.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::InvalidRequest)
+    );
+    let list_after_reject = handle
         .submit(envelope(
-            "cmd-upsert-reviewer-project",
+            "cmd-list-after-reject",
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {}),
+        ))
+        .await
+        .expect("list after reject");
+    let after_reject: AgentTeamRoleListResult =
+        serde_json::from_value(list_after_reject.data).expect("list dto");
+    let reviewer = after_reject
+        .roles
+        .iter()
+        .find(|role| role.role_id == BUILTIN_ROLE_REVIEWER)
+        .expect("reviewer");
+    assert_eq!(reviewer.provider, "codex");
+    assert_eq!(reviewer.system_prompt, "");
+    assert_eq!(reviewer.display_name, "Reviewer");
+    assert_eq!(
+        reviewer.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
+    );
+
+    // 3. Built-in model/routing overrides remain editable; display name, permission and prompt
+    // stay fixed and public responses never expose the built-in prompt.
+    let upsert_reviewer = handle
+        .submit(envelope(
+            "cmd-upsert-reviewer",
             Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
                 input: AgentTeamRoleUpsertInput {
-                    scope_kind: AgentTeamRoleScopeKind::Project,
-                    scope_id: Some(project_id.clone()),
                     role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
-                    model: Some("claude-opus-4-6".to_owned()),
+                    display_name: Some("Ignored Name".to_owned()),
+                    provider: Some("claude_code".to_owned()),
+                    model: Some("claude-sonnet-4-6".to_owned()),
+                    permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
+                    prefer_heterogeneous: Some(false),
                     ..AgentTeamRoleUpsertInput::default()
                 },
             }),
         ))
         .await
-        .expect("project upsert");
-    assert_eq!(upsert_project.status, CommandStatus::Accepted);
-    let project_role: AgentTeamRoleUpsertResult =
-        serde_json::from_value(upsert_project.data).expect("project upsert dto");
-    assert_eq!(project_role.role.inherited_from, LAYER_PROJECT);
-    assert_eq!(project_role.role.prompt_source, LAYER_GLOBAL);
-    assert_eq!(project_role.role.model, "claude-opus-4-6");
+        .expect("reviewer upsert");
+    assert_eq!(upsert_reviewer.status, CommandStatus::Accepted);
+    let reviewer_role: AgentTeamRoleUpsertResult =
+        serde_json::from_value(upsert_reviewer.data).expect("upsert dto");
+    assert_eq!(reviewer_role.role.provider, "claude_code");
+    assert_eq!(reviewer_role.role.model, "claude-sonnet-4-6");
+    assert_eq!(reviewer_role.role.display_name, "Reviewer");
+    assert_eq!(
+        reviewer_role.role.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
+    );
+    assert_eq!(reviewer_role.role.system_prompt, "");
 
-    let upsert_thread = handle
-        .submit(envelope(
-            "cmd-upsert-reviewer-thread",
-            Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
-                input: AgentTeamRoleUpsertInput {
-                    scope_kind: AgentTeamRoleScopeKind::Thread,
-                    scope_id: Some(thread_id.clone()),
-                    role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
-                    system_prompt: Some("Thread focus: SQL migrations.".to_owned()),
-                    ..AgentTeamRoleUpsertInput::default()
-                },
-            }),
-        ))
-        .await
-        .expect("thread upsert");
-    assert_eq!(upsert_thread.status, CommandStatus::Accepted);
-    let thread_role: AgentTeamRoleUpsertResult =
-        serde_json::from_value(upsert_thread.data).expect("thread upsert dto");
-    assert_eq!(thread_role.role.inherited_from, LAYER_THREAD);
-    assert_eq!(thread_role.role.prompt_source, LAYER_THREAD);
-    assert_eq!(thread_role.role.model, "claude-opus-4-6");
-
-    // 3. Preview prompt at thread scope (both stored and live override).
-    let preview_resp = handle
+    // 4. Previewing a built-in role prompt is rejected.
+    let preview_builtin = handle
         .submit(envelope(
             "cmd-preview-reviewer",
             Command::AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams {
-                project_id: None,
-                thread_id: Some(thread_id.clone()),
                 role_id: BUILTIN_ROLE_REVIEWER.to_owned(),
                 system_prompt_override: None,
                 permission_policy_override: None,
             }),
         ))
         .await
-        .expect("preview prompt");
-    assert_eq!(preview_resp.status, CommandStatus::Accepted);
-    let preview: AgentTeamRolePreviewPromptResult =
-        serde_json::from_value(preview_resp.data).expect("preview dto");
-    assert_eq!(preview.role_id, BUILTIN_ROLE_REVIEWER);
-    assert_eq!(preview.prompt_source, LAYER_THREAD);
-    assert!(
-        preview
-            .composed_prompt
-            .contains("Thread focus: SQL migrations.")
-    );
-    assert!(
-        preview
-            .composed_prompt
-            .starts_with("[Braid Host Guardrails]")
+        .expect("preview builtin response");
+    assert_eq!(preview_builtin.status, CommandStatus::Rejected);
+    assert_eq!(
+        preview_builtin.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::InvalidRequest)
     );
 
-    // 4. Reset thread override -> falls back to project (inherited_from=project, prompt_source=global).
-    let reset_thread = handle
+    // 5. Reset built-in reviewer restores default routing and the built-in prompt resolution.
+    let reset_reviewer = handle
         .submit(envelope(
-            "cmd-reset-reviewer-thread",
+            "cmd-reset-reviewer",
             Command::AgentTeamRoleReset(AgentTeamRoleResetParams {
-                scope_kind: AgentTeamRoleScopeKind::Thread,
-                scope_id: Some(thread_id.clone()),
                 role_id: Some(BUILTIN_ROLE_REVIEWER.to_owned()),
             }),
         ))
         .await
-        .expect("thread reset");
-    assert_eq!(reset_thread.status, CommandStatus::Accepted);
-    let after_thread_reset: AgentTeamRoleResetResult =
-        serde_json::from_value(reset_thread.data).expect("reset dto");
-    let rev = after_thread_reset
+        .expect("reviewer reset");
+    assert_eq!(reset_reviewer.status, CommandStatus::Accepted);
+    let after_reset: AgentTeamRoleResetResult =
+        serde_json::from_value(reset_reviewer.data).expect("reset dto");
+    let reviewer = after_reset
         .roles
         .iter()
         .find(|role| role.role_id == BUILTIN_ROLE_REVIEWER)
         .expect("reviewer");
-    assert_eq!(rev.inherited_from, LAYER_PROJECT);
-    assert_eq!(rev.prompt_source, LAYER_GLOBAL);
+    assert_eq!(reviewer.provider, "codex");
+    assert_eq!(reviewer.model, "gpt-5.4");
+    assert_eq!(reviewer.system_prompt, "");
+    let resolved =
+        resolve_effective_role(BUILTIN_ROLE_REVIEWER, &[], &[]).expect("builtin resolution");
+    assert_eq!(resolved.system_prompt, DEFAULT_REVIEWER_PROMPT);
 
-    // Reset project override -> falls back to global.
-    let reset_project = handle
-        .submit(envelope(
-            "cmd-reset-reviewer-project",
-            Command::AgentTeamRoleReset(AgentTeamRoleResetParams {
-                scope_kind: AgentTeamRoleScopeKind::Project,
-                scope_id: Some(project_id.clone()),
-                role_id: Some(BUILTIN_ROLE_REVIEWER.to_owned()),
-            }),
-        ))
-        .await
-        .expect("project reset");
-    assert_eq!(reset_project.status, CommandStatus::Accepted);
-
-    // Reset global built-in reviewer -> restores built-in prompt and defaults.
-    let reset_global = handle
-        .submit(envelope(
-            "cmd-reset-reviewer-global",
-            Command::AgentTeamRoleReset(AgentTeamRoleResetParams {
-                scope_kind: AgentTeamRoleScopeKind::Global,
-                scope_id: None,
-                role_id: Some(BUILTIN_ROLE_REVIEWER.to_owned()),
-            }),
-        ))
-        .await
-        .expect("global reset");
-    assert_eq!(reset_global.status, CommandStatus::Accepted);
-    let after_global_reset: AgentTeamRoleResetResult =
-        serde_json::from_value(reset_global.data).expect("global reset dto");
-    let rev = after_global_reset
-        .roles
-        .iter()
-        .find(|role| role.role_id == BUILTIN_ROLE_REVIEWER)
-        .expect("reviewer");
-    assert_eq!(rev.inherited_from, LAYER_BUILTIN);
-    assert_eq!(rev.prompt_source, LAYER_BUILTIN);
-    assert_eq!(rev.system_prompt, DEFAULT_REVIEWER_PROMPT);
-
-    // 5. Reject deleting any built-in role with InvalidRequest.
+    // 6. Reject deleting built-in roles with InvalidRequest.
     for (idx, builtin) in [
         BUILTIN_ROLE_SCOUT,
         BUILTIN_ROLE_IMPLEMENTER,
@@ -727,8 +680,6 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             .submit(envelope(
                 &format!("cmd-delete-builtin-{idx}"),
                 Command::AgentTeamRoleDelete(AgentTeamRoleDeleteParams {
-                    scope_kind: AgentTeamRoleScopeKind::Global,
-                    scope_id: None,
                     role_id: (*builtin).to_owned(),
                 }),
             ))
@@ -741,14 +692,12 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
         );
     }
 
-    // 6. Custom role CRUD across multiple scopes and cascading delete across all scopes.
-    let create_custom_global = handle
+    // 7. Custom role stores its prompt and previews both stored and draft prompt overrides.
+    let create_custom = handle
         .submit(envelope(
             "cmd-custom-global",
             Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
                 input: AgentTeamRoleUpsertInput {
-                    scope_kind: AgentTeamRoleScopeKind::Global,
-                    scope_id: None,
                     role_id: "perf_analyst".to_owned(),
                     display_name: Some("Perf Analyst".to_owned()),
                     permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
@@ -758,32 +707,75 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             }),
         ))
         .await
-        .expect("create custom global");
-    assert_eq!(create_custom_global.status, CommandStatus::Accepted);
+        .expect("create custom");
+    assert_eq!(create_custom.status, CommandStatus::Accepted);
+    let created: AgentTeamRoleUpsertResult =
+        serde_json::from_value(create_custom.data).expect("custom dto");
+    assert_eq!(created.role.system_prompt, "Analyze latency bottlenecks.");
+    assert_eq!(created.role.display_name, "Perf Analyst");
 
-    let create_custom_thread = handle
+    let preview_custom = handle
         .submit(envelope(
-            "cmd-custom-thread",
+            "cmd-preview-custom",
+            Command::AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams {
+                role_id: "perf_analyst".to_owned(),
+                system_prompt_override: Some("Draft prompt for preview.".to_owned()),
+                permission_policy_override: Some(AgentTeamPermissionPolicy::IsolatedWrite),
+            }),
+        ))
+        .await
+        .expect("preview custom");
+    assert_eq!(preview_custom.status, CommandStatus::Accepted);
+    let preview: AgentTeamRolePreviewPromptResult =
+        serde_json::from_value(preview_custom.data).expect("preview dto");
+    assert_eq!(preview.role_id, "perf_analyst");
+    assert_eq!(preview.effective_role_prompt, "Draft prompt for preview.");
+    assert!(
+        preview
+            .composed_prompt
+            .contains("Draft prompt for preview.")
+    );
+    assert!(preview.composed_prompt.contains("isolated_worktree"));
+    assert!(
+        preview
+            .composed_prompt
+            .starts_with("[Braid Host Guardrails]")
+    );
+
+    // Empty custom prompt resolves to an empty string and previews the default fallback prompt.
+    let create_empty = handle
+        .submit(envelope(
+            "cmd-custom-empty",
             Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
                 input: AgentTeamRoleUpsertInput {
-                    scope_kind: AgentTeamRoleScopeKind::Thread,
-                    scope_id: Some(thread_id.clone()),
-                    role_id: "perf_analyst".to_owned(),
-                    model: Some("gpt-5.4".to_owned()),
+                    role_id: "empty_bot".to_owned(),
                     ..AgentTeamRoleUpsertInput::default()
                 },
             }),
         ))
         .await
-        .expect("create custom thread override");
-    assert_eq!(create_custom_thread.status, CommandStatus::Accepted);
+        .expect("create empty custom");
+    assert_eq!(create_empty.status, CommandStatus::Accepted);
+    let preview_empty = handle
+        .submit(envelope(
+            "cmd-preview-empty",
+            Command::AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams {
+                role_id: "empty_bot".to_owned(),
+                system_prompt_override: None,
+                permission_policy_override: None,
+            }),
+        ))
+        .await
+        .expect("preview empty custom");
+    let preview: AgentTeamRolePreviewPromptResult =
+        serde_json::from_value(preview_empty.data).expect("preview dto");
+    assert_eq!(preview.effective_role_prompt, DEFAULT_CUSTOM_ROLE_PROMPT);
 
+    // Delete removes the whole global custom row.
     let delete_custom = handle
         .submit(envelope(
             "cmd-delete-custom",
             Command::AgentTeamRoleDelete(AgentTeamRoleDeleteParams {
-                scope_kind: AgentTeamRoleScopeKind::Global,
-                scope_id: None,
                 role_id: "perf_analyst".to_owned(),
             }),
         ))
@@ -791,21 +783,18 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
         .expect("delete custom");
     assert_eq!(delete_custom.status, CommandStatus::Accepted);
     assert_eq!(delete_custom.data["deleted"], true);
-    assert_eq!(delete_custom.data["deleted_count"], 2);
+    assert_eq!(delete_custom.data["deleted_count"], 1);
 
     let list_after_delete = handle
         .submit(envelope(
             "cmd-list-after-delete",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams {
-                project_id: Some(project_id),
-                thread_id: Some(thread_id),
-            }),
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {}),
         ))
         .await
         .expect("list after delete");
     let final_roles: AgentTeamRoleListResult =
         serde_json::from_value(list_after_delete.data).expect("list dto");
-    assert_eq!(final_roles.roles.len(), 4);
+    assert_eq!(final_roles.roles.len(), 5);
     assert!(
         final_roles
             .roles
@@ -813,6 +802,25 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             .all(|role| role.role_id != "perf_analyst")
     );
 
+    // Reset with no role_id clears all built-in overrides only, keeping custom roles.
+    let reset_all = handle
+        .submit(envelope(
+            "cmd-reset-all",
+            Command::AgentTeamRoleReset(AgentTeamRoleResetParams { role_id: None }),
+        ))
+        .await
+        .expect("reset builtin overrides");
+    assert_eq!(reset_all.status, CommandStatus::Accepted);
+    let after_reset_all: AgentTeamRoleResetResult =
+        serde_json::from_value(reset_all.data).expect("reset dto");
+    assert!(
+        after_reset_all
+            .roles
+            .iter()
+            .any(|role| role.role_id == "empty_bot")
+    );
+
+    let _ = (project_id, thread_id);
     handle.shutdown().await;
 }
 
@@ -824,34 +832,30 @@ async fn runtime_agent_team_policy_update_validation_persistence_and_event_broad
         ProviderHealthStatus::Ready,
         vec![model_desc("gpt-5.4", &["medium"], Some("medium"))],
     )];
-    let (storage, handle, _project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+    let (storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
     let mut events = handle.events();
 
     // Out-of-range concurrency and review round limits must be rejected with InvalidRequest.
     for (idx, params) in [
         AgentTeamPolicyUpdateParams {
-            thread_id: thread_id.clone(),
             max_concurrency: Some(0),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
             auto_feedback_to_lead: None,
         },
         AgentTeamPolicyUpdateParams {
-            thread_id: thread_id.clone(),
             max_concurrency: Some(17),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
             auto_feedback_to_lead: None,
         },
         AgentTeamPolicyUpdateParams {
-            thread_id: thread_id.clone(),
             max_concurrency: None,
             auto_merge_if_clean: None,
             review_rounds_limit: Some(0),
             auto_feedback_to_lead: None,
         },
         AgentTeamPolicyUpdateParams {
-            thread_id: thread_id.clone(),
             max_concurrency: None,
             auto_merge_if_clean: None,
             review_rounds_limit: Some(11),
@@ -875,53 +879,93 @@ async fn runtime_agent_team_policy_update_validation_persistence_and_event_broad
         );
     }
 
-    // Valid update persists to SQLite and broadcasts ServerEvent::AgentTeamPolicyUpdated on thread stream.
+    // Valid update persists to the global policy table and broadcasts a threadless event on the
+    // host stream.
     let updated = handle
         .submit(envelope(
             "cmd-policy-valid",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                thread_id: thread_id.clone(),
                 max_concurrency: Some(6),
                 auto_merge_if_clean: Some(true),
                 review_rounds_limit: Some(4),
-                auto_feedback_to_lead: None,
+                auto_feedback_to_lead: Some(false),
             }),
         ))
         .await
         .expect("valid policy update");
     assert_eq!(updated.status, CommandStatus::Accepted);
+    assert!(updated.data.get("thread_id").is_none());
+    assert_eq!(
+        serde_json::from_value::<AgentTeamPolicy>(updated.data["policy"].clone())
+            .expect("policy payload"),
+        AgentTeamPolicy {
+            max_concurrency: 6,
+            auto_merge_if_clean: true,
+            review_rounds_limit: 4,
+            auto_feedback_to_lead: false,
+        }
+    );
 
     let expected_policy = AgentTeamPolicy {
         max_concurrency: 6,
         auto_merge_if_clean: true,
-        review_rounds_used: 0,
         review_rounds_limit: 4,
-        auto_feedback_to_lead: true,
+        auto_feedback_to_lead: false,
     };
-
     let stored = storage
-        .get_thread_agent_team_policy(&thread_id)
+        .get_agent_team_policy()
         .await
         .expect("persisted policy");
     assert_eq!(stored, expected_policy);
 
-    let expected_stream = format!("thread:{thread_id}");
     let event_envelope = recv_matching_event(&mut events, |env| {
-        env.stream_id == expected_stream
+        env.stream_id.starts_with("host:")
             && matches!(env.event, ServerEvent::AgentTeamPolicyUpdated { .. })
     })
     .await;
-
     match event_envelope.event {
-        ServerEvent::AgentTeamPolicyUpdated {
-            thread_id: event_thread_id,
-            policy,
-        } => {
-            assert_eq!(event_thread_id, thread_id);
+        ServerEvent::AgentTeamPolicyUpdated { policy } => {
             assert_eq!(policy, expected_policy);
         }
         other => panic!("expected AgentTeamPolicyUpdated, got {other:?}"),
     }
+
+    // A second thread observes the exact same global policy in its snapshot.
+    let second = handle
+        .submit(envelope(
+            "cmd-thread-create-2",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id,
+                title: "Second Thread".to_owned(),
+                provider: "codex".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        ))
+        .await
+        .expect("second thread create");
+    assert_eq!(second.status, CommandStatus::Accepted);
+    let second_thread_id = second.data["thread_id"]
+        .as_str()
+        .expect("second thread_id")
+        .to_owned();
+    let first_snapshot = storage
+        .read_thread_subscription_snapshot(&thread_id, None, 0, 128, &[])
+        .await
+        .expect("first snapshot");
+    let second_snapshot = storage
+        .read_thread_subscription_snapshot(&second_thread_id, None, 0, 128, &[])
+        .await
+        .expect("second snapshot");
+    assert_eq!(
+        first_snapshot.agent_team_policy,
+        Some(expected_policy.clone())
+    );
+    assert_eq!(second_snapshot.agent_team_policy, Some(expected_policy));
 
     handle.shutdown().await;
 }
@@ -930,8 +974,6 @@ async fn runtime_agent_team_policy_update_validation_persistence_and_event_broad
 fn custom_roles_cannot_escalate_delegation_fields() {
     let records = vec![
         AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Global,
-            scope_id: String::new(),
             role_id: "custom_bot".to_owned(),
             display_name: Some("Custom Bot".to_owned()),
             provider: Some("codex".to_owned()),
@@ -943,21 +985,18 @@ fn custom_roles_cannot_escalate_delegation_fields() {
             updated_at: 50,
         },
         AgentTeamRoleProfileRecord {
-            scope_kind: AgentTeamRoleScopeKind::Global,
-            scope_id: String::new(),
             role_id: BUILTIN_ROLE_ORCHESTRATOR.to_owned(),
             display_name: Some("Custom Orchestrator Name".to_owned()),
             provider: None,
             model: None,
             reasoning_effort: None,
-            permission_policy: None,
+            permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
             prefer_heterogeneous: None,
             system_prompt: Some("Custom orchestration instructions.".to_owned()),
             updated_at: 60,
         },
     ];
-    let custom = resolve_effective_role("custom_bot", &records, None, None, &[])
-        .expect("custom role resolves");
+    let custom = resolve_effective_role("custom_bot", &records, &[]).expect("custom role resolves");
     assert!(!custom.builtin);
     assert!(!custom.can_delegate);
     assert_eq!(custom.max_child_depth, 0);
@@ -967,13 +1006,19 @@ fn custom_roles_cannot_escalate_delegation_fields() {
     );
     assert_eq!(custom.display_name, "Custom Bot");
 
-    // An override row for the built-in orchestrator keeps host-controlled delegation limits.
-    let orchestrator = resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &records, None, None, &[])
+    // An override row for the built-in orchestrator keeps host-controlled prompt, name, permission
+    // and delegation limits.
+    let orchestrator = resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &records, &[])
         .expect("orchestrator resolves");
     assert!(orchestrator.builtin);
     assert!(orchestrator.can_delegate);
     assert_eq!(orchestrator.max_child_depth, 1);
-    assert_eq!(orchestrator.display_name, "Custom Orchestrator Name");
+    assert_eq!(orchestrator.display_name, "Orchestrator");
+    assert_eq!(
+        orchestrator.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
+    );
+    assert_eq!(orchestrator.system_prompt, DEFAULT_ORCHESTRATOR_PROMPT);
 }
 
 #[test]
@@ -1011,8 +1056,7 @@ fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
     assert!(at_limit.contains("Anti-nesting"));
     assert!(!at_limit.contains("Delegation"));
 
-    let profile =
-        resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &[], None, None, &[]).expect("profile");
+    let profile = resolve_effective_role(BUILTIN_ROLE_ORCHESTRATOR, &[], &[]).expect("profile");
     let packet = AgentTeamTaskPacket {
         goal: "Coordinate the work".to_owned(),
         ..Default::default()

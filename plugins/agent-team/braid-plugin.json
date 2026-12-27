@@ -43,22 +43,13 @@
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage agent roles, model overrides, and thread orchestration policies.",
+        "description": "Manage all Agents, models and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
-        "scopes": ["global", "project", "thread"],
+        "scopes": ["global"],
         "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
-      }
-    ],
-    "settings": [
-      {
-        "key": "auto_feedback_to_lead",
-        "title": "Auto-feedback results to lead session",
-        "description": "Automatically return completed @role outputs to the main thread and wake the lead agent.",
-        "type": "boolean",
-        "default": true
       }
     ],
     "composerMentions": [
@@ -70,13 +61,13 @@
     "commands": [
       {
         "id": "agent-team.open_roles",
-        "title": "Agent Team roles...",
+        "title": "Agent Team settings...",
+        "description": "Manage all Agents, models and collaboration policies.",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
           "kind": "open_settings_section",
-          "sectionId": "agent-team",
-          "scope": "thread"
+          "sectionId": "agent-team"
         }
       }
     ],

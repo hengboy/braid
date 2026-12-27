@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use braid_plugins::{HostBridge, HostBridgeError, PluginService, PluginServiceConfig};
 use braid_protocol::plugin::{
     PluginCapability, PluginCommandInvokeRequest, PluginInstallRequest, PluginInstallSource,
-    PluginInstallSourceKind, PluginPanelActionRequest, PluginPanelRenderRequest, PluginStatus,
-    PluginUiNavigationKind, PluginUiTreeNode,
+    PluginInstallSourceKind, PluginPanelActionRequest, PluginPanelRenderRequest,
+    PluginSettingsScope, PluginStatus, PluginUiNavigationKind, PluginUiTreeNode,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -65,8 +65,12 @@ fn builtin_role(
     display_name: &str,
     can_delegate: bool,
     max_child_depth: u32,
-    system_prompt: &str,
 ) -> Value {
+    let permission_policy = if role_id == "implementer" {
+        "auto_write"
+    } else {
+        "read_only"
+    };
     json!({
         "role_id": role_id,
         "display_name": display_name,
@@ -74,11 +78,9 @@ fn builtin_role(
         "provider": "alpha",
         "model": "alpha-1",
         "reasoning_effort": null,
-        "permission_policy": "isolated_write",
+        "permission_policy": permission_policy,
         "prefer_heterogeneous": false,
-        "system_prompt": system_prompt,
-        "prompt_source": "builtin",
-        "inherited_from": "builtin",
+        "system_prompt": "",
         "updated_at": 0,
         "can_delegate": can_delegate,
         "max_child_depth": max_child_depth
@@ -95,39 +97,14 @@ impl AgentTeamMockBridge {
     fn new() -> Self {
         Self {
             roles: Mutex::new(vec![
-                builtin_role(
-                    "orchestrator",
-                    "Orchestrator",
-                    true,
-                    1,
-                    "Coordinates delegation across child roles.",
-                ),
-                builtin_role(
-                    "scout",
-                    "Scout",
-                    false,
-                    0,
-                    "Gathers bounded, evidence-backed context.",
-                ),
-                builtin_role(
-                    "implementer",
-                    "Implementer",
-                    false,
-                    0,
-                    "Implements the requested change within the declared write scope.",
-                ),
-                builtin_role(
-                    "reviewer",
-                    "Reviewer",
-                    false,
-                    0,
-                    "Independently reviews changes for correctness and regressions.",
-                ),
+                builtin_role("orchestrator", "Orchestrator", true, 1),
+                builtin_role("scout", "Scout", false, 0),
+                builtin_role("implementer", "Implementer", false, 0),
+                builtin_role("reviewer", "Reviewer", false, 0),
             ]),
             policy: Mutex::new(json!({
                 "max_concurrency": 4,
                 "auto_merge_if_clean": false,
-                "review_rounds_used": 1,
                 "review_rounds_limit": 2,
                 "auto_feedback_to_lead": true
             })),
@@ -233,42 +210,43 @@ impl HostBridge for AgentTeamMockBridge {
         if role_id.is_empty() {
             return Err(HostBridgeError::invalid_params("role_id is required"));
         }
-        let scope_kind = input
-            .get("scope_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("global")
-            .to_owned();
         let mut roles = self.roles.lock().unwrap();
         let existing_index = roles
             .iter()
             .position(|role| role.get("role_id").and_then(Value::as_str) == Some(role_id.as_str()));
+        let builtin = existing_index
+            .and_then(|index| roles[index].get("builtin").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if builtin && input.get("system_prompt").is_some() {
+            return Err(HostBridgeError::host_error(format!(
+                "built-in agent_team role `{role_id}` prompt cannot be modified"
+            )));
+        }
         let updated = if let Some(index) = existing_index {
             let mut role = roles[index].clone();
-            for key in [
+            let mut keys = vec![
                 "provider",
                 "model",
                 "reasoning_effort",
-                "system_prompt",
-                "display_name",
-                "permission_policy",
-            ] {
-                if let Some(value) = input.get(key) {
-                    if value.is_string() || value.is_null() {
-                        role[key] = value.clone();
-                    }
+                "prefer_heterogeneous",
+            ];
+            if !builtin {
+                keys.extend(["display_name", "permission_policy", "system_prompt"]);
+            }
+            for key in keys {
+                if let Some(value) = input.get(key)
+                    && (value.is_string() || value.is_null() || value.is_boolean())
+                {
+                    role[key] = value.clone();
                 }
             }
-            if let Some(prefer) = input.get("prefer_heterogeneous").and_then(Value::as_bool) {
-                role["prefer_heterogeneous"] = json!(prefer);
-            }
-            role["prompt_source"] = json!("custom");
-            role["inherited_from"] = json!(scope_kind);
             roles[index] = role.clone();
             role
         } else {
             let display_name = input
                 .get("display_name")
                 .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
                 .unwrap_or(role_id.as_str())
                 .to_owned();
             let role = json!({
@@ -290,8 +268,6 @@ impl HostBridge for AgentTeamMockBridge {
                     .get("system_prompt")
                     .and_then(Value::as_str)
                     .unwrap_or(""),
-                "prompt_source": "custom",
-                "inherited_from": scope_kind,
                 "updated_at": 0,
                 "can_delegate": false,
                 "max_child_depth": 0
@@ -335,6 +311,14 @@ impl HostBridge for AgentTeamMockBridge {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if self.roles.lock().unwrap().iter().any(|role| {
+            role.get("role_id").and_then(Value::as_str) == Some(role_id.as_str())
+                && role.get("builtin").and_then(Value::as_bool) == Some(true)
+        }) {
+            return Err(HostBridgeError::host_error(format!(
+                "built-in agent_team role `{role_id}` prompt cannot be previewed"
+            )));
+        }
         let prompt = params
             .get("system_prompt_override")
             .and_then(Value::as_str)
@@ -346,31 +330,21 @@ impl HostBridge for AgentTeamMockBridge {
             .unwrap_or("read_only");
         Ok(json!({
             "role_id": role_id,
-            "prompt_source": "custom",
             "effective_role_prompt": prompt,
             "host_guardrails": format!("Host guardrails for {policy}"),
             "composed_prompt": format!("Host guardrails for {policy}\n---\n{prompt}")
         }))
     }
 
-    async fn agent_team_policy_get(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
-        self.record("agent_team.policy.get", json!({ "thread_id": thread_id }));
+    async fn agent_team_policy_get(&self) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.policy.get", json!({}));
         Ok(json!({
-            "thread_id": thread_id,
             "policy": self.policy.lock().unwrap().clone()
         }))
     }
 
     async fn agent_team_policy_update(&self, params: Value) -> Result<Value, HostBridgeError> {
         self.record("agent_team.policy.update", params.clone());
-        let thread_id = params
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if thread_id.is_empty() {
-            return Err(HostBridgeError::invalid_params("thread_id is required"));
-        }
         let mut policy = self.policy.lock().unwrap();
         if let Some(value) = params.get("max_concurrency").and_then(Value::as_u64) {
             policy["max_concurrency"] = json!(value);
@@ -384,7 +358,7 @@ impl HostBridge for AgentTeamMockBridge {
         if let Some(value) = params.get("auto_feedback_to_lead").and_then(Value::as_bool) {
             policy["auto_feedback_to_lead"] = json!(value);
         }
-        Ok(json!({ "thread_id": thread_id, "policy": policy.clone() }))
+        Ok(json!({ "policy": policy.clone() }))
     }
 }
 
@@ -416,6 +390,23 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         "agent_team must declare providers:read: {:?}",
         agent_team.capabilities
     );
+    assert!(agent_team.contributes.settings.is_empty());
+    let section = agent_team
+        .contributes
+        .settings_sections
+        .iter()
+        .find(|section| section.id == "agent-team")
+        .expect("agent-team settings section");
+    assert_eq!(section.scopes, vec![PluginSettingsScope::Global]);
+    let command = agent_team
+        .contributes
+        .commands
+        .iter()
+        .find(|command| command.id == "agent-team.open_roles")
+        .expect("agent-team command");
+    assert_eq!(command.title, "Agent Team settings...");
+    let command_action = command.action.as_ref().expect("command action");
+    assert!(command_action.scope.is_none());
     assert!(service.is_plugin_active(key));
     assert!(
         listed
@@ -430,6 +421,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             .any(|plugin| plugin.qualified_key == "braid.workspace-notes")
     );
 
+    // Overview panel renders the read-only global policy summary and unified Agents list.
     let render_started = Instant::now();
     let rendered = service
         .render_panel(
@@ -438,6 +430,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             PluginPanelRenderRequest {
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
+                locale: Some("en".into()),
                 ..Default::default()
             },
         )
@@ -446,53 +439,55 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     let render_ms = render_started.elapsed().as_millis();
     assert!(render_ms < 5_000, "sidecar panel render took {render_ms}ms");
     assert_eq!(rendered.title, "Agent Team");
-    assert!(!rendered.nodes.is_empty());
     let mut texts = Vec::new();
     collect_texts(&rendered.nodes, &mut texts);
-    for role in ["Orchestrator", "Scout", "Implementer", "Reviewer"] {
+    for expected in [
+        "Orchestrator",
+        "Scout",
+        "Implementer",
+        "Reviewer",
+        "4 Agents · Max concurrency 4 · Review rounds limit 2",
+        "Max concurrency",
+        "Review rounds limit",
+        "Auto-merge worktrees",
+        "Auto-feedback to main session",
+    ] {
         assert!(
-            texts.iter().any(|text| text.contains(role)),
-            "rendered panel must mention role {role}: {texts:?}"
+            texts.iter().any(|text| text.contains(expected)),
+            "overview render must include `{expected}`: {texts:?}"
+        );
+    }
+    let mut overview_ids = Vec::new();
+    collect_ids(&rendered.nodes, &mut overview_ids);
+    for expected in [
+        "agent-team-overview-root",
+        "agent-team-overview-policy",
+        "agent-team-overview-stat-max-concurrency",
+        "agent-team-overview-stat-review-rounds",
+        "agent-team-overview-stat-auto-merge",
+        "agent-team-overview-stat-auto-feedback",
+        "agent-team-overview-agents",
+        "agent-team-overview-role-orchestrator",
+        "agent-team-overview-role-scout",
+        "agent-team-overview-open-settings",
+        "agent-team-overview-edit-policy",
+    ] {
+        assert!(
+            overview_ids.iter().any(|id| id == expected),
+            "overview render must contain node id `{expected}`: {overview_ids:?}"
         );
     }
     assert!(
-        texts
+        !texts
             .iter()
-            .any(|text| text.contains("Auto-feedback to lead: enabled"))
+            .any(|text| text.contains("Auto-feedback to lead: enabled")),
+        "overview must not keep the legacy auto-feedback summary: {texts:?}"
     );
-
-    let toggled = service
-        .invoke_panel_action(
-            key,
-            "agent-team-overview",
-            PluginPanelActionRequest {
-                action_id: "agent-team.toggle_auto_feedback".into(),
-                payload: None,
-                thread_id: Some("thread-1".into()),
-                project_id: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(toggled.ok);
-    assert!(toggled.message.as_deref().unwrap().contains("disabled"));
-    assert!(toggled.nodes.is_some());
-
-    let after_toggle = service
-        .render_panel(
-            key,
-            "agent-team-overview",
-            PluginPanelRenderRequest::default(),
-        )
-        .await
-        .unwrap();
-    let mut texts = Vec::new();
-    collect_texts(&after_toggle.nodes, &mut texts);
     assert!(
-        texts
+        !overview_ids
             .iter()
-            .any(|text| text.contains("Auto-feedback to lead: disabled"))
+            .any(|id| id.contains("toggle_auto_feedback")),
+        "overview must not expose a quick auto-feedback toggle: {overview_ids:?}"
     );
 
     let refreshed = service
@@ -502,15 +497,57 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             PluginPanelActionRequest {
                 action_id: "agent-team.refresh_roles".into(),
                 payload: Some(json!({ "origin": "test" })),
-                thread_id: None,
-                project_id: None,
+                locale: Some("en".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(refreshed.ok);
-    assert!(refreshed.message.as_deref().unwrap().contains('4'));
+    assert_eq!(
+        refreshed.message.as_deref(),
+        Some("Agent Team data refreshed")
+    );
+    let refreshed_toast = refreshed.toast.expect("refresh toast");
+    assert_eq!(refreshed_toast.tone, "success");
+    assert!(refreshed.nodes.is_some());
+
+    let open_settings = service
+        .invoke_panel_action(
+            key,
+            "agent-team-overview",
+            PluginPanelActionRequest {
+                action_id: "agent-team.open_settings".into(),
+                payload: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(open_settings.ok);
+    let open_nav = open_settings.navigation.expect("open settings navigation");
+    assert_eq!(open_nav.kind, PluginUiNavigationKind::OpenSettingsSection);
+    assert_eq!(open_nav.section_id.as_deref(), Some("agent-team"));
+    assert_eq!(open_nav.tab.as_deref(), Some("agents"));
+    assert_eq!(open_nav.scope, None);
+
+    let edit_policy = service
+        .invoke_panel_action(
+            key,
+            "agent-team-overview",
+            PluginPanelActionRequest {
+                action_id: "agent-team.edit_policy".into(),
+                payload: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edit_policy.ok);
+    let edit_nav = edit_policy.navigation.expect("edit policy navigation");
+    assert_eq!(edit_nav.kind, PluginUiNavigationKind::OpenSettingsSection);
+    assert_eq!(edit_nav.section_id.as_deref(), Some("agent-team"));
+    assert_eq!(edit_nav.tab.as_deref(), Some("policy"));
 
     let unknown_action = service
         .invoke_panel_action(
@@ -519,8 +556,6 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             PluginPanelActionRequest {
                 action_id: "agent-team.unknown".into(),
                 payload: None,
-                thread_id: None,
-                project_id: None,
                 ..Default::default()
             },
         )
@@ -550,10 +585,10 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         .expect("declarative navigation intent");
     assert_eq!(navigation.kind, PluginUiNavigationKind::OpenSettingsSection);
     assert_eq!(navigation.section_id.as_deref(), Some("agent-team"));
-    assert_eq!(navigation.scope.as_deref(), Some("thread"));
+    assert_eq!(navigation.scope, None);
     assert_eq!(navigation.panel_id, None);
 
-    // Settings panel render resolves roles, providers and thread policy through the host bridge.
+    // Settings panel renders the two-tab unified Agents view and global policy tab.
     let settings_rendered = service
         .render_panel(
             key,
@@ -562,7 +597,9 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
                 surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                tab: Some("agents".into()),
+                ..Default::default()
             },
         )
         .await
@@ -571,16 +608,30 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     let mut settings_texts = Vec::new();
     collect_texts(&settings_rendered.nodes, &mut settings_texts);
     for expected in [
-        "Agent Team roles",
-        "Role models and prompts resolved across precedence layers.",
-        "builtin <- global <- project <- thread",
-        "Current thread policy",
-        "Used 1 of 2 rounds.",
-        "1 to 16 concurrent child runs.",
+        "Manage all Agents, models and collaboration policies.",
+        "Built-in and custom Agents are shown together; click any card to view details and edit in a dialog.",
+        "Concurrency, auto-merge and feedback settings for Agent Team live here and apply immediately after saving.",
+        "Max concurrent subtasks",
+        "Review rounds limit",
+        "Auto-merge clean worktrees",
+        "Auto-feedback subtask results to the main session",
     ] {
         assert!(
             settings_texts.iter().any(|text| text.contains(expected)),
             "agent-team-settings render must include `{expected}`: {settings_texts:?}"
+        );
+    }
+    for forbidden in [
+        "builtin <- global <- project <- thread",
+        "Role models and prompts resolved across precedence layers.",
+        "Current thread policy",
+        "Used 1 of 2 rounds.",
+        "prompt_source",
+        "inherited_from",
+    ] {
+        assert!(
+            !settings_texts.iter().any(|text| text.contains(forbidden)),
+            "agent-team-settings render must not include `{forbidden}`: {settings_texts:?}"
         );
     }
     let mut settings_ids = Vec::new();
@@ -590,20 +641,16 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         "agent-team-settings-heading",
         "agent-team-settings-description",
         "agent-team-role-create-open",
-        "agent-team-inheritance-chain",
+        "agent-team-settings-tabs",
+        "agent-team-agents-tab",
+        "agent-team-agents-grid",
         "agent-team-role-orchestrator",
-        "agent-team-role-orchestrator-provider",
-        "agent-team-role-orchestrator-model",
-        "agent-team-role-orchestrator-reasoning",
-        "agent-team-role-orchestrator-heterogeneous",
-        "agent-team-role-orchestrator-prompt",
-        "agent-team-role-save-orchestrator",
-        "agent-team-role-reset-orchestrator",
-        "agent-team-role-preview-orchestrator",
-        "agent-team-policy-section",
+        "agent-team-role-scout",
+        "agent-team-role-implementer",
+        "agent-team-role-reviewer",
+        "agent-team-policy-tab",
         "agent-team-policy-max-concurrency",
         "agent-team-policy-review-rounds",
-        "agent-team-policy-review-rounds-hint",
         "agent-team-policy-auto-merge",
         "agent-team-policy-auto-feedback",
         "agent-team-policy-save",
@@ -613,27 +660,90 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             "agent-team-settings render must contain node id `{expected}`: {settings_ids:?}"
         );
     }
-    assert!(
-        find_node(
-            &settings_rendered.nodes,
-            "agent-team-role-delete-orchestrator"
-        )
-        .is_none(),
-        "builtin roles must not expose a delete button"
-    );
-    assert!(
-        find_node(
-            &settings_rendered.nodes,
-            "agent-team-role-orchestrator-display-name"
-        )
-        .is_none(),
-        "builtin roles must not expose a display name input"
-    );
-    let provider_node = find_node(
-        &settings_rendered.nodes,
+    for forbidden in [
+        "agent-team-inheritance-chain",
+        "agent-team-role-prompt-source-orchestrator",
+        "agent-team-role-inherited-orchestrator",
         "agent-team-role-orchestrator-provider",
-    )
-    .expect("provider select");
+    ] {
+        assert!(
+            !settings_ids.iter().any(|id| id == forbidden),
+            "agent-team-settings render must not contain node id `{forbidden}`: {settings_ids:?}"
+        );
+    }
+    let tabs_node =
+        find_node(&settings_rendered.nodes, "agent-team-settings-tabs").expect("tabs node");
+    assert_eq!(tabs_node.value.as_deref(), Some("agents"));
+    let tab_labels: Vec<&str> = tabs_node
+        .options
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(tab_labels, vec!["Agents (4)", "Collaboration policy"]);
+    let orchestrator_card =
+        find_node(&settings_rendered.nodes, "agent-team-role-orchestrator").expect("card");
+    assert_eq!(
+        orchestrator_card.action_id.as_deref(),
+        Some("agent_team.role.open.orchestrator")
+    );
+    assert_eq!(
+        find_node(
+            &settings_rendered.nodes,
+            "agent-team-role-type-orchestrator"
+        )
+        .expect("type badge")
+        .label
+        .as_deref(),
+        Some("Built-in")
+    );
+    assert_eq!(
+        find_node(
+            &settings_rendered.nodes,
+            "agent-team-role-permission-orchestrator"
+        )
+        .expect("permission badge")
+        .label
+        .as_deref(),
+        Some("Read-only")
+    );
+    assert_eq!(
+        find_node(
+            &settings_rendered.nodes,
+            "agent-team-role-delegate-orchestrator"
+        )
+        .expect("delegate badge")
+        .label
+        .as_deref(),
+        Some("Delegable · depth 1")
+    );
+    let policy_save_button =
+        find_node(&settings_rendered.nodes, "agent-team-policy-save").expect("policy save");
+    assert_eq!(policy_save_button.disabled, Some(true));
+
+    // Opening a built-in card shows only model/heterogeneous fields, never prompt or delete.
+    let opened = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.open.orchestrator".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(opened.ok, "{opened:?}");
+    let dialog = opened.dialog.expect("builtin role dialog");
+    assert_eq!(dialog.id, "agent-team-role-dialog-orchestrator");
+    assert_eq!(dialog.title, "Orchestrator");
+    assert_eq!(dialog.description.as_deref(), Some("orchestrator"));
+    assert_eq!(dialog.size.as_deref(), Some("xl"));
+    let provider_node =
+        find_node(&dialog.nodes, "agent-team-role-orchestrator-provider").expect("provider select");
     let provider_options: Vec<&str> = provider_node
         .options
         .as_deref()
@@ -642,11 +752,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         .map(|option| option.value.as_str())
         .collect();
     assert_eq!(provider_options, vec!["alpha", "beta"]);
-    let model_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-orchestrator-model",
-    )
-    .expect("model select");
+    let model_node =
+        find_node(&dialog.nodes, "agent-team-role-orchestrator-model").expect("model select");
     assert_eq!(model_node.value.as_deref(), Some("alpha-1"));
     assert_eq!(model_node.allow_custom, Some(true));
     let model_options: Vec<&str> = model_node
@@ -657,45 +764,25 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         .map(|option| option.value.as_str())
         .collect();
     assert_eq!(model_options, vec!["alpha-1", "alpha-2"]);
-    let meta_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-meta-orchestrator",
-    )
-    .expect("role meta");
-    assert_eq!(meta_node.text.as_deref(), Some("orchestrator · Built-in"));
-    let inherited_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-inherited-orchestrator",
-    )
-    .expect("inherited badge");
-    assert_eq!(inherited_node.tone.as_deref(), Some("neutral"));
+    for forbidden in [
+        "agent-team-role-orchestrator-prompt",
+        "agent-team-role-preview-orchestrator",
+        "agent-team-role-delete-orchestrator",
+        "agent-team-role-orchestrator-display-name",
+    ] {
+        assert!(
+            find_node(&dialog.nodes, forbidden).is_none(),
+            "builtin role dialog must not expose `{forbidden}`"
+        );
+    }
     assert_eq!(
-        inherited_node.label.as_deref(),
-        Some("inherited_from: builtin")
-    );
-    let delegate_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-delegate-orchestrator",
-    )
-    .expect("delegate badge");
-    assert_eq!(delegate_node.tone.as_deref(), Some("info"));
-    let depth_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-depth-orchestrator",
-    )
-    .expect("depth badge");
-    assert_eq!(depth_node.label.as_deref(), Some("Max depth 1"));
-    let prompt_source_node = find_node(
-        &settings_rendered.nodes,
-        "agent-team-role-prompt-source-orchestrator",
-    )
-    .expect("prompt source");
-    assert_eq!(
-        prompt_source_node.text.as_deref(),
-        Some("prompt_source: builtin")
+        find_node(&dialog.nodes, "agent-team-role-save-orchestrator")
+            .expect("save button")
+            .disabled,
+        Some(true)
     );
 
-    // Provider -> Model -> Reasoning linkage keeps per-context drafts.
+    // Provider -> Model -> Reasoning linkage keeps per-dialog drafts.
     let provider_changed = service
         .invoke_panel_action(
             key,
@@ -707,36 +794,34 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                     "value": "beta",
                     "form_values": { "agent-team-role-orchestrator-provider": "beta" }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(provider_changed.ok);
-    let provider_changed_nodes = provider_changed.nodes.expect("provider changed nodes");
-    let model_after_provider = find_node(
-        &provider_changed_nodes,
-        "agent-team-role-orchestrator-model",
-    )
-    .expect("model select after provider change");
-    assert_eq!(model_after_provider.value.as_deref(), Some("beta-1"));
-    let model_options_after_provider: Vec<&str> = model_after_provider
-        .options
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|option| option.value.as_str())
-        .collect();
-    assert_eq!(model_options_after_provider, vec!["beta-1"]);
-    let reasoning_after_provider = find_node(
-        &provider_changed_nodes,
-        "agent-team-role-orchestrator-reasoning",
-    )
-    .expect("reasoning select after provider change");
-    assert_eq!(reasoning_after_provider.value.as_deref(), Some("xhigh"));
+    let provider_changed_dialog = provider_changed.dialog.expect("provider changed dialog");
+    assert_eq!(
+        find_node(
+            &provider_changed_dialog.nodes,
+            "agent-team-role-orchestrator-model"
+        )
+        .expect("model select")
+        .value
+        .as_deref(),
+        Some("beta-1")
+    );
+    assert_eq!(
+        find_node(
+            &provider_changed_dialog.nodes,
+            "agent-team-role-orchestrator-reasoning"
+        )
+        .expect("reasoning select")
+        .value
+        .as_deref(),
+        Some("xhigh")
+    );
 
     let provider_back = service
         .invoke_panel_action(
@@ -749,26 +834,27 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                     "value": "alpha",
                     "form_values": { "agent-team-role-orchestrator-provider": "alpha" }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(provider_back.ok);
-    let provider_back_nodes = provider_back.nodes.expect("provider back nodes");
+    let provider_back_dialog = provider_back.dialog.expect("provider back dialog");
     assert_eq!(
-        find_node(&provider_back_nodes, "agent-team-role-orchestrator-model")
-            .expect("model select")
-            .value
-            .as_deref(),
+        find_node(
+            &provider_back_dialog.nodes,
+            "agent-team-role-orchestrator-model"
+        )
+        .expect("model select")
+        .value
+        .as_deref(),
         Some("alpha-1")
     );
     assert_eq!(
         find_node(
-            &provider_back_nodes,
+            &provider_back_dialog.nodes,
             "agent-team-role-orchestrator-reasoning"
         )
         .expect("reasoning select")
@@ -791,26 +877,17 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-role-orchestrator-model": "alpha-2"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(model_changed.ok);
-    let model_changed_nodes = model_changed.nodes.expect("model changed nodes");
-    assert_eq!(
-        find_node(&model_changed_nodes, "agent-team-role-orchestrator-model")
-            .expect("model select")
-            .value
-            .as_deref(),
-        Some("alpha-2")
-    );
+    let model_changed_dialog = model_changed.dialog.expect("model changed dialog");
     assert_eq!(
         find_node(
-            &model_changed_nodes,
+            &model_changed_dialog.nodes,
             "agent-team-role-orchestrator-reasoning"
         )
         .expect("reasoning select")
@@ -824,7 +901,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             key,
             "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "agent_team.role.reasoning_changed".into(),
+                action_id: "agent_team.role.draft_changed".into(),
                 payload: Some(json!({
                     "field_id": "agent-team-role-orchestrator-reasoning",
                     "value": "medium",
@@ -834,19 +911,17 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-role-orchestrator-reasoning": "medium"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(reasoning_changed.ok);
-    let reasoning_changed_nodes = reasoning_changed.nodes.expect("reasoning changed nodes");
+    let reasoning_changed_dialog = reasoning_changed.dialog.expect("reasoning changed dialog");
     assert_eq!(
         find_node(
-            &reasoning_changed_nodes,
+            &reasoning_changed_dialog.nodes,
             "agent-team-role-orchestrator-reasoning"
         )
         .expect("reasoning select")
@@ -854,52 +929,44 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         .as_deref(),
         Some("medium")
     );
-    assert_eq!(
-        find_node(
-            &reasoning_changed_nodes,
-            "agent-team-role-orchestrator-model"
-        )
-        .expect("model select")
-        .value
-        .as_deref(),
-        Some("alpha-2")
-    );
 
-    // Save a builtin role override through the host bridge.
+    // Save a built-in role model override through the host bridge without any prompt fields.
     let save_response = service
         .invoke_panel_action(
             key,
             "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "agent_team.role.save.orchestrator".into(),
+                action_id: "agent_team.role.save".into(),
                 payload: Some(json!({
                     "form_values": {
                         "agent-team-role-orchestrator-provider": "alpha",
                         "agent-team-role-orchestrator-model": "alpha-2",
                         "agent-team-role-orchestrator-reasoning": "medium",
-                        "agent-team-role-orchestrator-heterogeneous": true,
-                        "agent-team-role-orchestrator-prompt": "Updated orchestrator prompt"
+                        "agent-team-role-orchestrator-heterogeneous": true
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(save_response.ok);
-    assert_eq!(save_response.message.as_deref(), Some("Role saved."));
+    assert!(save_response.ok, "{save_response:?}");
+    assert_eq!(
+        save_response.message.as_deref(),
+        Some("Saved Orchestrator settings")
+    );
+    assert!(save_response.close_dialog);
     let save_toast = save_response.toast.expect("save toast");
     assert_eq!(save_toast.tone, "success");
-    assert_eq!(save_toast.message, "Role saved.");
+    assert_eq!(save_toast.message, "Saved Orchestrator settings");
     let save_nodes = save_response.nodes.expect("save nodes");
-    let saved_prompt_node =
-        find_node(&save_nodes, "agent-team-role-orchestrator-prompt").expect("saved prompt");
     assert_eq!(
-        saved_prompt_node.value.as_deref(),
-        Some("Updated orchestrator prompt")
+        find_node(&save_nodes, "agent-team-role-summary-orchestrator")
+            .expect("orchestrator summary")
+            .text
+            .as_deref(),
+        Some("alpha · alpha-2 · medium")
     );
     let calls_snapshot = bridge_impl.calls();
     let last_upsert = calls_snapshot
@@ -908,8 +975,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         .find(|(method, _)| method == "agent_team.roles.upsert")
         .expect("role upsert call");
     let upsert_input = last_upsert.1.get("input").expect("upsert input");
-    assert_eq!(upsert_input["scope_kind"], json!("thread"));
-    assert_eq!(upsert_input["scope_id"], json!("thread-1"));
+    assert!(upsert_input.get("scope_kind").is_none(), "{upsert_input}");
+    assert!(upsert_input.get("scope_id").is_none(), "{upsert_input}");
     assert_eq!(upsert_input["role_id"], json!("orchestrator"));
     assert_eq!(upsert_input["provider"], json!("alpha"));
     assert_eq!(upsert_input["model"], json!("alpha-2"));
@@ -919,195 +986,76 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
         "role saves must not send a permission policy: {upsert_input}"
     );
     assert_eq!(upsert_input["prefer_heterogeneous"], json!(true));
-    assert_eq!(
-        upsert_input["system_prompt"],
-        json!("Updated orchestrator prompt")
-    );
     assert!(
         upsert_input.get("display_name").is_none(),
         "builtin role save must not send display_name: {upsert_input}"
     );
-
-    let reset_response = service
-        .invoke_panel_action(
-            key,
-            "agent-team-settings",
-            PluginPanelActionRequest {
-                action_id: "agent_team.role.reset.orchestrator".into(),
-                payload: Some(json!({})),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(reset_response.ok);
-    assert_eq!(
-        reset_response.message.as_deref(),
-        Some("Role reset to default.")
-    );
-    let reset_toast = reset_response.toast.expect("reset toast");
-    assert_eq!(reset_toast.tone, "success");
-    assert_eq!(reset_toast.message, "Role reset to default.");
     assert!(
-        bridge_impl
-            .calls()
-            .iter()
-            .any(|(method, params)| method == "agent_team.roles.reset"
-                && params["role_id"] == json!("orchestrator")
-                && params["scope_kind"] == json!("thread"))
+        upsert_input.get("system_prompt").is_none(),
+        "builtin role save must never send a prompt: {upsert_input}"
     );
 
-    // Preview effective prompt returns the three-section dialog.
-    let preview_response = service
+    // Built-in reset only restores the dialog draft; it does not call the host reset endpoint.
+    let reopened = service
         .invoke_panel_action(
             key,
             "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "agent_team.role.preview.orchestrator".into(),
-                payload: Some(json!({
-                    "form_values": {
-                        "agent-team-role-orchestrator-prompt": "Preview prompt override"
-                    }
-                })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(preview_response.ok);
-    let preview_dialog = preview_response.dialog.expect("preview dialog");
-    assert_eq!(preview_dialog.id, "agent-team-preview-orchestrator");
-    assert_eq!(preview_dialog.title, "Effective prompt preview");
-    assert_eq!(preview_dialog.size.as_deref(), Some("lg"));
-    assert_eq!(
-        preview_dialog.description.as_deref(),
-        Some("orchestrator · custom")
-    );
-    let mut preview_texts = Vec::new();
-    collect_texts(&preview_dialog.nodes, &mut preview_texts);
-    for expected in [
-        "Host guardrails",
-        "Effective role prompt",
-        "Composed prompt",
-    ] {
-        assert!(
-            preview_texts.iter().any(|text| text == expected),
-            "preview dialog must include section `{expected}`: {preview_texts:?}"
-        );
-    }
-    let composed_node = find_node(&preview_dialog.nodes, "agent-team-composed-prompt")
-        .expect("composed prompt code node");
-    assert_eq!(
-        composed_node.text.as_deref(),
-        Some("Host guardrails for read_only\n---\nPreview prompt override")
-    );
-    let calls_snapshot = bridge_impl.calls();
-    let preview_call = calls_snapshot
-        .iter()
-        .rev()
-        .find(|(method, _)| method == "agent_team.roles.preview_prompt")
-        .expect("preview call");
-    assert_eq!(preview_call.1["thread_id"], json!("thread-1"));
-    assert_eq!(preview_call.1["project_id"], json!("project-1"));
-    assert_eq!(preview_call.1["role_id"], json!("orchestrator"));
-    assert_eq!(
-        preview_call.1["system_prompt_override"],
-        json!("Preview prompt override")
-    );
-    assert!(
-        preview_call.1.get("permission_policy_override").is_none(),
-        "preview must not send a role permission override: {}",
-        preview_call.1
-    );
-
-    let closed = service
-        .invoke_panel_action(
-            key,
-            "agent-team-settings",
-            PluginPanelActionRequest {
-                action_id: "agent_team.dialog.close".into(),
+                action_id: "agent_team.role.open.orchestrator".into(),
                 payload: None,
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(closed.ok);
-    assert!(closed.close_dialog);
-
-    // Thread policy save clamps values and persists through the host bridge.
-    let policy_save = service
+    assert!(reopened.ok);
+    let reset_default = service
         .invoke_panel_action(
             key,
             "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "agent_team.policy.save".into(),
-                payload: Some(json!({
-                    "form_values": {
-                        "agent-team-policy-max-concurrency": "8",
-                        "agent-team-policy-review-rounds": "3",
-                        "agent-team-policy-auto-merge": true,
-                        "agent-team-policy-auto-feedback": false
-                    }
-                })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                action_id: "agent_team.role.reset_default".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(policy_save.ok);
+    assert!(reset_default.ok);
+    let reset_dialog = reset_default.dialog.expect("reset dialog");
     assert_eq!(
-        policy_save.message.as_deref(),
-        Some("Agent Team policy saved.")
-    );
-    let policy_toast = policy_save.toast.expect("policy toast");
-    assert_eq!(policy_toast.tone, "success");
-    assert_eq!(policy_toast.message, "Agent Team policy saved.");
-    let policy_nodes = policy_save.nodes.expect("policy nodes");
-    let mut policy_texts = Vec::new();
-    collect_texts(&policy_nodes, &mut policy_texts);
-    assert!(
-        policy_texts
-            .iter()
-            .any(|text| text.contains("Used 1 of 3 rounds.")),
-        "policy hint must reflect the new limit: {policy_texts:?}"
-    );
-    assert_eq!(
-        find_node(&policy_nodes, "agent-team-policy-max-concurrency")
-            .expect("max concurrency input")
+        find_node(&reset_dialog.nodes, "agent-team-role-orchestrator-provider")
+            .expect("provider select")
             .value
             .as_deref(),
-        Some("8")
+        Some("alpha")
     );
     assert_eq!(
-        find_node(&policy_nodes, "agent-team-policy-auto-merge")
-            .expect("auto merge switch")
-            .checked,
-        Some(true)
+        find_node(&reset_dialog.nodes, "agent-team-role-orchestrator-model")
+            .expect("model select")
+            .value
+            .as_deref(),
+        Some("alpha-1")
     );
     assert_eq!(
-        find_node(&policy_nodes, "agent-team-policy-auto-feedback")
-            .expect("auto feedback switch")
-            .checked,
-        Some(false)
+        find_node(
+            &reset_dialog.nodes,
+            "agent-team-role-orchestrator-reasoning"
+        )
+        .expect("reasoning select")
+        .value
+        .as_deref(),
+        Some("high")
     );
-    let saved_policy = bridge_impl.policy();
-    assert_eq!(saved_policy["max_concurrency"], json!(8));
-    assert_eq!(saved_policy["review_rounds_limit"], json!(3));
-    assert_eq!(saved_policy["auto_merge_if_clean"], json!(true));
-    assert_eq!(saved_policy["auto_feedback_to_lead"], json!(false));
+    assert!(
+        !bridge_impl
+            .calls()
+            .iter()
+            .any(|(method, _)| method == "agent_team.roles.reset"),
+        "builtin reset is draft-only and must not hit the host reset bridge"
+    );
 
     // Create dialog provider/model linkage, validation and submission.
     let create_open = service
@@ -1117,10 +1065,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             PluginPanelActionRequest {
                 action_id: "agent_team.role.create_open".into(),
                 payload: None,
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
@@ -1128,7 +1074,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     assert!(create_open.ok);
     let create_dialog = create_open.dialog.expect("create dialog");
     assert_eq!(create_dialog.id, "agent-team-create-role");
-    assert_eq!(create_dialog.title, "New custom role");
+    assert_eq!(create_dialog.title, "New custom Agent");
     assert_eq!(create_dialog.size.as_deref(), Some("lg"));
     assert_eq!(
         find_node(&create_dialog.nodes, "agent-team-create-role-id")
@@ -1181,10 +1127,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
@@ -1238,10 +1182,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
@@ -1272,30 +1214,61 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-create-system-prompt": "Nope"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(!invalid_create.ok);
-    assert_eq!(
-        invalid_create.message.as_deref(),
-        Some("role_id must be 2 to 32 characters matching [a-z0-9_-].")
-    );
+    let invalid_message =
+        "role_id must be 2 to 32 lowercase letters, digits, underscores or hyphens.";
+    assert_eq!(invalid_create.message.as_deref(), Some(invalid_message));
     let invalid_dialog = invalid_create.dialog.expect("invalid dialog");
     assert_eq!(
         find_node(&invalid_dialog.nodes, "agent-team-create-role-id")
             .expect("role id input")
             .error
             .as_deref(),
-        Some("role_id must be 2 to 32 characters matching [a-z0-9_-].")
+        Some(invalid_message)
     );
     assert!(
         find_node(&invalid_dialog.nodes, "agent-team-create-error").is_some(),
         "invalid create dialog must include an error callout"
+    );
+
+    let duplicate_create = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.create_submit".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "agent-team-create-role-id": "scout",
+                        "agent-team-create-display-name": "Scout Two",
+                        "agent-team-create-provider": "alpha",
+                        "agent-team-create-model": "alpha-1",
+                        "agent-team-create-effort": "high",
+                        "agent-team-create-system-prompt": ""
+                    }
+                })),
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!duplicate_create.ok);
+    let duplicate_message = "role_id \"scout\" is already in use. Choose a different role_id.";
+    assert_eq!(duplicate_create.message.as_deref(), Some(duplicate_message));
+    let duplicate_dialog = duplicate_create.dialog.expect("duplicate dialog");
+    assert_eq!(
+        find_node(&duplicate_dialog.nodes, "agent-team-create-role-id")
+            .expect("role id input")
+            .error
+            .as_deref(),
+        Some(duplicate_message)
     );
 
     let created = service
@@ -1314,37 +1287,22 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
                         "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(created.ok);
+    assert!(created.ok, "{created:?}");
     assert!(created.close_dialog);
     let created_toast = created.toast.expect("create toast");
     assert_eq!(created_toast.tone, "success");
-    assert_eq!(created_toast.message, "Role created.");
+    assert_eq!(created_toast.message, "Custom Agent created");
     let created_nodes = created.nodes.expect("created nodes");
     assert!(
         find_node(&created_nodes, "agent-team-role-researcher").is_some(),
         "created role card must be rendered"
     );
-    let custom_display_name = find_node(&created_nodes, "agent-team-role-researcher-display-name")
-        .expect("custom display name input");
-    assert_eq!(custom_display_name.value.as_deref(), Some("Researcher"));
-    let delete_button = find_node(&created_nodes, "agent-team-role-delete-researcher")
-        .expect("custom role delete button");
-    let confirm = delete_button.confirm.as_ref().expect("delete confirm");
-    assert_eq!(confirm.title.as_deref(), Some("Delete this role?"));
-    assert_eq!(
-        confirm.message.as_deref(),
-        Some("Delete custom role \"Researcher\"? This cannot be undone.")
-    );
-    assert_eq!(confirm.confirm_label.as_deref(), Some("Delete"));
-    assert_eq!(confirm.cancel_label.as_deref(), Some("Cancel"));
     let created_roles = bridge_impl.roles();
     let researcher = created_roles
         .iter()
@@ -1357,30 +1315,233 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     assert_eq!(researcher["reasoning_effort"], json!("xhigh"));
     assert_eq!(researcher["permission_policy"], json!("read_only"));
     assert_eq!(researcher["system_prompt"], json!("Gather things"));
-    assert_eq!(researcher["inherited_from"], json!("thread"));
+    assert!(researcher.get("scope_kind").is_none());
+    assert!(researcher.get("scope_id").is_none());
+    assert!(researcher.get("prompt_source").is_none());
+    assert!(researcher.get("inherited_from").is_none());
+
+    // Custom Agent detail dialog exposes prompt editing, preview, undo and delete.
+    let custom_opened = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.open.researcher".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(custom_opened.ok);
+    let custom_dialog = custom_opened.dialog.expect("custom role dialog");
+    assert_eq!(custom_dialog.id, "agent-team-role-dialog-researcher");
+    assert_eq!(custom_dialog.title, "Researcher");
+    assert_eq!(custom_dialog.description.as_deref(), Some("researcher"));
+    assert_eq!(custom_dialog.size.as_deref(), Some("lg"));
+    assert_eq!(
+        find_node(
+            &custom_dialog.nodes,
+            "agent-team-role-researcher-display-name"
+        )
+        .expect("display name input")
+        .value
+        .as_deref(),
+        Some("Researcher")
+    );
+    assert_eq!(
+        find_node(&custom_dialog.nodes, "agent-team-role-researcher-prompt")
+            .expect("prompt textarea")
+            .value
+            .as_deref(),
+        Some("Gather things")
+    );
+    assert_eq!(
+        find_node(&custom_dialog.nodes, "agent-team-role-preview-researcher")
+            .expect("preview button")
+            .action_id
+            .as_deref(),
+        Some("agent_team.role.preview")
+    );
+    assert_eq!(
+        find_node(&custom_dialog.nodes, "agent-team-role-delete-researcher")
+            .expect("delete button")
+            .action_id
+            .as_deref(),
+        Some("agent_team.role.delete_open")
+    );
+    assert_eq!(
+        find_node(&custom_dialog.nodes, "agent-team-role-save-researcher")
+            .expect("save button")
+            .disabled,
+        Some(true)
+    );
+
+    let preview_response = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.preview".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "agent-team-role-researcher-prompt": "Preview prompt override"
+                    }
+                })),
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(preview_response.ok, "{preview_response:?}");
+    let preview_dialog = preview_response.dialog.expect("preview dialog");
+    assert_eq!(preview_dialog.id, "agent-team-preview-researcher");
+    assert_eq!(preview_dialog.title, "Prompt preview");
+    assert_eq!(preview_dialog.description.as_deref(), Some("researcher"));
+    assert_eq!(preview_dialog.size.as_deref(), Some("lg"));
+    let mut preview_texts = Vec::new();
+    collect_texts(&preview_dialog.nodes, &mut preview_texts);
+    for expected in [
+        "Host guardrails (read-only)",
+        "Effective role prompt",
+        "Composed prompt",
+    ] {
+        assert!(
+            preview_texts.iter().any(|text| text == expected),
+            "preview dialog must include section `{expected}`: {preview_texts:?}"
+        );
+    }
+    let composed_node = find_node(&preview_dialog.nodes, "agent-team-composed-prompt")
+        .expect("composed prompt code node");
+    assert_eq!(
+        composed_node.text.as_deref(),
+        Some("Host guardrails for read_only\n---\nPreview prompt override")
+    );
+    let calls_snapshot = bridge_impl.calls();
+    let preview_call = calls_snapshot
+        .iter()
+        .rev()
+        .find(|(method, _)| method == "agent_team.roles.preview_prompt")
+        .expect("preview call");
+    assert_eq!(preview_call.1["role_id"], json!("researcher"));
+    assert_eq!(
+        preview_call.1["system_prompt_override"],
+        json!("Preview prompt override")
+    );
+    assert!(preview_call.1.get("thread_id").is_none());
+    assert!(preview_call.1.get("project_id").is_none());
+    assert!(
+        preview_call.1.get("permission_policy_override").is_none(),
+        "preview must not send a role permission override: {}",
+        preview_call.1
+    );
+
+    let preview_back = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.preview_back".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(preview_back.ok);
+    let preview_back_dialog = preview_back.dialog.expect("preview back dialog");
+    assert_eq!(
+        find_node(
+            &preview_back_dialog.nodes,
+            "agent-team-role-researcher-prompt"
+        )
+        .expect("prompt textarea")
+        .value
+        .as_deref(),
+        Some("Preview prompt override")
+    );
+
+    let undone = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.undo".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(undone.ok);
+    let undone_dialog = undone.dialog.expect("undo dialog");
+    assert_eq!(
+        find_node(&undone_dialog.nodes, "agent-team-role-researcher-prompt")
+            .expect("prompt textarea")
+            .value
+            .as_deref(),
+        Some("Gather things")
+    );
+
+    let delete_open = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.delete_open".into(),
+                payload: Some(json!({})),
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(delete_open.ok);
+    let delete_dialog = delete_open.dialog.expect("delete confirm dialog");
+    assert_eq!(delete_dialog.id, "agent-team-delete-dialog-researcher");
+    assert_eq!(delete_dialog.title, "Delete custom Agent?");
+    let delete_description = delete_dialog.description.as_deref().unwrap_or("");
+    assert!(
+        delete_description.contains("cannot be undone"),
+        "{delete_description}"
+    );
+    assert!(
+        delete_description.contains("@role:researcher"),
+        "{delete_description}"
+    );
 
     let deleted = service
         .invoke_panel_action(
             key,
             "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "agent_team.role.delete.researcher".into(),
+                action_id: "agent_team.role.delete_confirm".into(),
                 payload: Some(json!({})),
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(deleted.ok);
-    assert_eq!(deleted.message.as_deref(), Some("Role deleted."));
+    assert!(deleted.ok, "{deleted:?}");
+    assert!(deleted.close_dialog);
+    assert_eq!(deleted.message.as_deref(), Some("Deleted Researcher"));
     let deleted_toast = deleted.toast.expect("delete toast");
     assert_eq!(deleted_toast.tone, "success");
-    assert_eq!(deleted_toast.message, "Role deleted.");
+    assert_eq!(deleted_toast.message, "Deleted Researcher");
     let deleted_nodes = deleted.nodes.expect("deleted nodes");
     assert!(find_node(&deleted_nodes, "agent-team-role-researcher").is_none());
+    let delete_call = bridge_impl
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|(method, _)| method == "agent_team.roles.delete")
+        .expect("delete bridge call");
+    assert_eq!(delete_call.1, json!({ "role_id": "researcher" }));
     assert!(
         bridge_impl
             .roles()
@@ -1388,6 +1549,20 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             .all(|role| role["role_id"] != json!("researcher"))
     );
 
+    let create_open_again = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.role.create_open".into(),
+                payload: None,
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(create_open_again.ok);
     let canceled = service
         .invoke_panel_action(
             key,
@@ -1395,10 +1570,8 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             PluginPanelActionRequest {
                 action_id: "agent_team.role.create_cancel".into(),
                 payload: None,
-                thread_id: Some("thread-1".into()),
-                project_id: Some("project-1".into()),
-                surface: Some("settings_section".into()),
-                scope: Some("thread".into()),
+                locale: Some("en".into()),
+                ..Default::default()
             },
         )
         .await
@@ -1406,26 +1579,159 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     assert!(canceled.ok);
     assert!(canceled.close_dialog);
 
-    // Settings updates persist and hot-restart the sidecar with new effective values.
-    let settings = service
-        .update_settings(key, json!({ "auto_feedback_to_lead": false }))
-        .await
-        .unwrap();
-    assert_eq!(settings.values["auto_feedback_to_lead"], json!(false));
-    let after_settings = service
+    // Policy tab renders global-only controls; saving clamps values and persists via the bridge.
+    let policy_tab_rendered = service
         .render_panel(
             key,
-            "agent-team-overview",
-            PluginPanelRenderRequest::default(),
+            "agent-team-settings",
+            PluginPanelRenderRequest {
+                surface: Some("settings_section".into()),
+                locale: Some("en".into()),
+                tab: Some("policy".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
-    let mut texts = Vec::new();
-    collect_texts(&after_settings.nodes, &mut texts);
+    let policy_tabs =
+        find_node(&policy_tab_rendered.nodes, "agent-team-settings-tabs").expect("tabs node");
+    assert_eq!(policy_tabs.value.as_deref(), Some("policy"));
+    let mut policy_tab_texts = Vec::new();
+    collect_texts(&policy_tab_rendered.nodes, &mut policy_tab_texts);
     assert!(
-        texts
+        !policy_tab_texts
             .iter()
-            .any(|text| text.contains("Auto-feedback to lead: disabled"))
+            .any(|text| text.contains("Used 1 of") || text.contains("Current thread policy")),
+        "policy tab must not expose per-thread usage: {policy_tab_texts:?}"
+    );
+
+    let policy_save = service
+        .invoke_panel_action(
+            key,
+            "agent-team-settings",
+            PluginPanelActionRequest {
+                action_id: "agent_team.policy.save".into(),
+                payload: Some(json!({
+                    "form_values": {
+                        "agent-team-policy-max-concurrency": "99",
+                        "agent-team-policy-review-rounds": "0",
+                        "agent-team-policy-auto-merge": true,
+                        "agent-team-policy-auto-feedback": false
+                    }
+                })),
+                locale: Some("en".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(policy_save.ok, "{policy_save:?}");
+    assert_eq!(
+        policy_save.message.as_deref(),
+        Some("Collaboration policy saved")
+    );
+    let policy_toast = policy_save.toast.expect("policy toast");
+    assert_eq!(policy_toast.tone, "success");
+    assert_eq!(policy_toast.message, "Collaboration policy saved");
+    let policy_save_call = bridge_impl
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|(method, _)| method == "agent_team.policy.update")
+        .expect("policy update call");
+    assert!(policy_save_call.1.get("thread_id").is_none());
+    assert_eq!(
+        policy_save_call.1,
+        json!({
+            "max_concurrency": 16,
+            "auto_merge_if_clean": true,
+            "review_rounds_limit": 1,
+            "auto_feedback_to_lead": false
+        })
+    );
+    let saved_policy = bridge_impl.policy();
+    assert_eq!(saved_policy["max_concurrency"], json!(16));
+    assert_eq!(saved_policy["review_rounds_limit"], json!(1));
+    assert_eq!(saved_policy["auto_merge_if_clean"], json!(true));
+    assert_eq!(saved_policy["auto_feedback_to_lead"], json!(false));
+    let policy_nodes = policy_save.nodes.expect("policy nodes");
+    let mut policy_texts = Vec::new();
+    collect_texts(&policy_nodes, &mut policy_texts);
+    for expected in [
+        "Max concurrency 16",
+        "Review rounds limit 1",
+        "Auto-merge worktrees: On",
+        "Auto-feedback to main session: Off",
+    ] {
+        assert!(
+            policy_texts.iter().any(|text| text.contains(expected)),
+            "policy summary must show `{expected}`: {policy_texts:?}"
+        );
+    }
+    assert_eq!(
+        find_node(&policy_nodes, "agent-team-policy-max-concurrency")
+            .expect("max concurrency input")
+            .value
+            .as_deref(),
+        Some("16")
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "agent-team-policy-review-rounds")
+            .expect("review rounds input")
+            .value
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "agent-team-policy-auto-merge")
+            .expect("auto merge switch")
+            .checked,
+        Some(true)
+    );
+    assert_eq!(
+        find_node(&policy_nodes, "agent-team-policy-auto-feedback")
+            .expect("auto feedback switch")
+            .checked,
+        Some(false)
+    );
+    assert!(
+        !policy_texts
+            .iter()
+            .any(|text| text.contains("Used 1 of") || text.contains("Current thread policy")),
+        "policy tab must not expose per-thread usage after save: {policy_texts:?}"
+    );
+
+    // Chinese locale switches all settings copy to Chinese.
+    let zh_rendered = service
+        .render_panel(
+            key,
+            "agent-team-settings",
+            PluginPanelRenderRequest {
+                surface: Some("settings_section".into()),
+                locale: Some("zh".into()),
+                tab: Some("agents".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut zh_texts = Vec::new();
+    collect_texts(&zh_rendered.nodes, &mut zh_texts);
+    for expected in [
+        "管理所有 Agent 的模型配置，以及协作策略。",
+        "内置与自定义 Agent 统一展示；点击任意卡片，在弹窗中查看详情并编辑。",
+        "Agent Team 的并发、自动合并与回传设置统一在这里维护，保存后立即生效。",
+    ] {
+        assert!(
+            zh_texts.iter().any(|text| text.contains(expected)),
+            "zh settings render must include `{expected}`: {zh_texts:?}"
+        );
+    }
+    assert!(
+        !zh_texts
+            .iter()
+            .any(|text| text.contains("Manage all Agents, models and collaboration policies.")),
+        "zh settings render must not leak English description: {zh_texts:?}"
     );
 
     let invalid_panel = service
@@ -1471,7 +1777,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     assert!(!agent_team.installed);
     assert_eq!(agent_team.status, PluginStatus::Available);
 
-    let audit = service.list_audit(100);
+    let audit = service.list_audit(300);
     assert!(
         audit
             .entries
@@ -1489,12 +1795,6 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
             .entries
             .iter()
             .any(|entry| entry.plugin_key == key && entry.action == "command_invoke")
-    );
-    assert!(
-        audit
-            .entries
-            .iter()
-            .any(|entry| entry.plugin_key == key && entry.action == "settings_update")
     );
     eprintln!("measurement: agent-team_sidecar_panel_render_ms={render_ms}");
 }
@@ -1647,8 +1947,11 @@ process.stdin.on("data", (chunk) => {
         serde_json::from_str(rendered.nodes[0].text.as_deref().unwrap()).unwrap();
     assert_eq!(render_context["surface"], Value::Null);
     assert_eq!(render_context["scope"], Value::Null);
+    assert_eq!(render_context["locale"], Value::Null);
+    assert_eq!(render_context["tab"], Value::Null);
+    assert_eq!(render_context["capabilities"], json!(["thread:read"]));
 
-    // Surface and scope are forwarded to the sidecar panel.render context.
+    // Surface, scope, locale, tab and granted capabilities are forwarded to panel.render context.
     let rendered = service
         .render_panel(
             key,
@@ -1658,6 +1961,8 @@ process.stdin.on("data", (chunk) => {
                 project_id: Some("project-9".into()),
                 surface: Some("settings_section".into()),
                 scope: Some("project".into()),
+                locale: Some("zh".into()),
+                tab: Some("policy".into()),
             },
         )
         .await
@@ -1668,8 +1973,11 @@ process.stdin.on("data", (chunk) => {
     assert_eq!(render_context["scope"], json!("project"));
     assert_eq!(render_context["thread_id"], json!("thread-9"));
     assert_eq!(render_context["project_id"], json!("project-9"));
+    assert_eq!(render_context["locale"], json!("zh"));
+    assert_eq!(render_context["tab"], json!("policy"));
+    assert_eq!(render_context["capabilities"], json!(["thread:read"]));
 
-    // Surface and scope are forwarded to the sidecar panel.action context.
+    // Surface, scope, locale, tab and granted capabilities are forwarded to panel.action context.
     let acted = service
         .invoke_panel_action(
             key,
@@ -1681,6 +1989,8 @@ process.stdin.on("data", (chunk) => {
                 project_id: Some("project-9".into()),
                 surface: Some("settings_section".into()),
                 scope: Some("thread".into()),
+                locale: Some("en".into()),
+                tab: Some("agents".into()),
             },
         )
         .await
@@ -1691,6 +2001,9 @@ process.stdin.on("data", (chunk) => {
     assert_eq!(action_context["scope"], json!("thread"));
     assert_eq!(action_context["thread_id"], json!("thread-9"));
     assert_eq!(action_context["project_id"], json!("project-9"));
+    assert_eq!(action_context["locale"], json!("en"));
+    assert_eq!(action_context["tab"], json!("agents"));
+    assert_eq!(action_context["capabilities"], json!(["thread:read"]));
     service.uninstall(key, true).await.unwrap();
 }
 

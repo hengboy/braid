@@ -6,12 +6,11 @@ Multi-agent Agent Team sessions for Braid with automatic lead feedback and an or
 
 - `@role:*` composer mentions; each role is bound to an agent tool.
 - Built-in roles: `orchestrator` (delegation depth 1), `scout`, `implementer`, `reviewer`.
-- Automatic idempotent feedback from completed child runs to the lead thread.
+- Automatic idempotent feedback from completed child runs to the lead thread, controlled only by the global collaboration policy.
 - Dynamic component-tree panel served by the bundled sidecar process.
-- Settings → Plugins / Agent Team panel for role models, prompts and thread policy.
-- Declarative `Agent Team roles...` command that opens the settings section.
-- Declarative setting for automatic lead feedback; child runs inherit the session permission mode.
-- Controlled host bridge access to providers, Agent Team roles and thread policy.
+- Settings → Plugins / Agent Team panel with unified Agents cards, per-Agent detail dialogs and the global collaboration policy.
+- Declarative `Agent Team settings...` command that opens the settings section on the Agents tab.
+- Controlled host bridge access to providers, global Agent Team roles and the global collaboration policy.
 
 ## Skills
 

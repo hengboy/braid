@@ -204,8 +204,6 @@ const scoutRole: AgentTeamRoleProfile = {
   permission_policy: "read_only",
   prefer_heterogeneous: true,
   system_prompt: "Scout the codebase.",
-  prompt_source: "builtin",
-  inherited_from: "builtin",
   updated_at: 1,
   can_delegate: false,
   max_child_depth: 0,
@@ -895,7 +893,7 @@ describe("agent-team workbench UI", () => {
       } as ActivePluginCommand["plugin"],
       command: {
         id: "agent-team.open_roles",
-        title: "Agent Team roles...",
+        title: "Agent Team settings...",
         surfaces: ["thread_actions", "session_context"],
       },
     };
@@ -916,7 +914,6 @@ describe("agent-team workbench UI", () => {
         agentTeamPolicy={{
           max_concurrency: 4,
           auto_merge_if_clean: false,
-          review_rounds_used: 0,
           review_rounds_limit: 2,
         }}
         onOpenAgentTeamRun={onOpenAgentTeamRun}
@@ -929,7 +926,7 @@ describe("agent-team workbench UI", () => {
       screen.getByTestId("session-context-agent-team-slots"),
     ).toHaveTextContent("1/4");
     await user.click(
-      screen.getByRole("button", { name: "Agent Team roles..." }),
+      screen.getByRole("button", { name: "Agent Team settings..." }),
     );
     expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
     await user.click(screen.getByRole("button", { name: /Review auth flow/ }));
@@ -948,7 +945,7 @@ describe("agent-team workbench UI", () => {
       } as ActivePluginCommand["plugin"],
       command: {
         id: "agent-team.open_roles",
-        title: "Agent Team roles...",
+        title: "Agent Team settings...",
         surfaces: ["thread_actions", "session_context"],
       },
     };
@@ -967,7 +964,7 @@ describe("agent-team workbench UI", () => {
     expect(screen.queryByText("No subagents")).toBeNull();
     expect(screen.getByText("Plugins")).toBeVisible();
     await user.click(
-      screen.getByRole("button", { name: "Agent Team roles..." }),
+      screen.getByRole("button", { name: "Agent Team settings..." }),
     );
     expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
   });
@@ -981,7 +978,7 @@ describe("agent-team workbench UI", () => {
       } as ActivePluginCommand["plugin"],
       command: {
         id: "agent-team.open_roles",
-        title: "Agent Team roles...",
+        title: "Agent Team settings...",
         surfaces: ["thread_actions"],
       },
     };
@@ -1002,7 +999,7 @@ describe("agent-team workbench UI", () => {
     );
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     const item = await screen.findByRole("menuitem", {
-      name: "Agent Team roles...",
+      name: "Agent Team settings...",
     });
     await user.click(item);
     expect(onPluginThreadAction).toHaveBeenCalledWith(

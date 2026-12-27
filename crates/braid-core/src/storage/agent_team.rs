@@ -5,9 +5,8 @@
 
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamRoleScopeKind, AgentTeamRoleUpsertInput, AgentTeamRunItem, AgentTeamRunStatus,
-    AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict,
-    AgentTeamWorktreeMergeState,
+    AgentTeamRoleUpsertInput, AgentTeamRunItem, AgentTeamRunStatus, AgentTeamRunSummary,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{MergeConflict, ToolFileChange, TurnUsage};
 use sqlx::sqlite::SqliteRow;
@@ -17,8 +16,14 @@ use super::{Storage, decode_wire_enum};
 use crate::error::CoreError;
 
 /// Selected columns of `agent_team_role_profiles`, matching [`agent_team_role_profile_from_row`].
-pub(crate) const AGENT_TEAM_ROLE_PROFILE_COLUMNS: &str = "scope_kind, scope_id, role_id, display_name, provider, \
+pub(crate) const AGENT_TEAM_ROLE_PROFILE_COLUMNS: &str = "role_id, display_name, provider, \
      model, reasoning_effort, permission_policy, prefer_heterogeneous, system_prompt, updated_at";
+
+/// Selected columns of `agent_team_policy`, matching [`agent_team_policy_from_row`].
+pub(crate) const AGENT_TEAM_POLICY_COLUMNS: &str =
+    "max_concurrency, auto_merge_if_clean, review_rounds_limit, auto_feedback_to_lead, updated_at";
+
+const BUILTIN_ROLE_IDS: [&str; 4] = ["scout", "implementer", "reviewer", "orchestrator"];
 
 /// Selected columns of `proj_agent_team_runs`, matching [`agent_team_run_from_row`].
 pub(crate) const AGENT_TEAM_RUN_COLUMNS: &str = "run_id, parent_thread_id, parent_turn_id, \
@@ -31,11 +36,9 @@ pub(crate) const AGENT_TEAM_RUN_COLUMNS: &str = "run_id, parent_thread_id, paren
 /// Selected columns of `proj_agent_team_items`, matching [`agent_team_item_from_row`].
 const AGENT_TEAM_ITEM_COLUMNS: &str = "run_id, sequence, kind, text, tool_name, created_at";
 
-/// Sparse persisted override row for one Agent Team role at a given precedence scope.
+/// Sparse persisted override row for one global Agent Team role.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTeamRoleProfileRecord {
-    pub scope_kind: AgentTeamRoleScopeKind,
-    pub scope_id: String,
     pub role_id: String,
     pub display_name: Option<String>,
     pub provider: Option<String>,
@@ -90,49 +93,19 @@ pub struct AgentTeamRunPatch {
 }
 
 impl Storage {
-    /// List sparse Agent Team role profile overrides, optionally filtered by scope kind/id.
+    /// List sparse global Agent Team role profile overrides ordered by role identifier.
     pub async fn list_agent_team_role_profiles(
         &self,
-        scope_kind: Option<AgentTeamRoleScopeKind>,
-        scope_id: Option<&str>,
     ) -> Result<Vec<AgentTeamRoleProfileRecord>, CoreError> {
-        let mut sql =
-            format!("SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles");
-        let mut conditions = Vec::new();
-        let mut bind_kind: Option<&'static str> = None;
-        let mut bind_scope_id: Option<String> = None;
-
-        if let Some(kind) = scope_kind {
-            conditions.push("scope_kind = ?");
-            bind_kind = Some(kind.as_str());
-        }
-        if let Some(id) = scope_id {
-            let normalized = match scope_kind {
-                Some(AgentTeamRoleScopeKind::Global) => String::new(),
-                _ => id.trim().to_owned(),
-            };
-            conditions.push("scope_id = ?");
-            bind_scope_id = Some(normalized);
-        }
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
-        sql.push_str(" ORDER BY scope_kind, scope_id, role_id");
-
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        if let Some(kind) = bind_kind {
-            query = query.bind(kind);
-        }
-        if let Some(id) = bind_scope_id {
-            query = query.bind(id);
-        }
-
-        let rows = self.fetch_all_read(query).await?;
+        let sql = format!(
+            "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
+             ORDER BY role_id"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
         rows.iter().map(agent_team_role_profile_from_row).collect()
     }
 
-    /// Insert or sparsely update one Agent Team role profile override at a given scope.
+    /// Insert or sparsely update one global Agent Team role profile.
     ///
     /// Unspecified (`None`) override fields preserve previously stored values for an existing row;
     /// use [`Storage::reset_agent_team_role_field_or_row`] to clear individual fields back to `NULL`.
@@ -147,17 +120,31 @@ impl Storage {
                 "agent_team role_id must not be empty".to_owned(),
             ));
         }
-        let scope_id = normalize_write_scope_id(input.scope_kind, input.scope_id.as_deref())?;
-        let permission_policy = input.permission_policy.map(|policy| policy.as_str());
+        let builtin = BUILTIN_ROLE_IDS.contains(&role_id);
+        let display_name = if builtin {
+            None
+        } else {
+            input.display_name.as_deref()
+        };
+        let permission_policy = if builtin {
+            None
+        } else {
+            input.permission_policy.map(|policy| policy.as_str())
+        };
+        let system_prompt = if builtin {
+            None
+        } else {
+            input.system_prompt.as_deref()
+        };
         let prefer_heterogeneous = input.prefer_heterogeneous.map(i64::from);
 
         let mut transaction = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO agent_team_role_profiles \
-             (scope_kind, scope_id, role_id, display_name, provider, model, reasoning_effort, \
+             (role_id, display_name, provider, model, reasoning_effort, \
               permission_policy, prefer_heterogeneous, system_prompt, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(scope_kind, scope_id, role_id) DO UPDATE SET \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(role_id) DO UPDATE SET \
              display_name = COALESCE(excluded.display_name, agent_team_role_profiles.display_name), \
              provider = COALESCE(excluded.provider, agent_team_role_profiles.provider), \
              model = COALESCE(excluded.model, agent_team_role_profiles.model), \
@@ -167,27 +154,23 @@ impl Storage {
              system_prompt = COALESCE(excluded.system_prompt, agent_team_role_profiles.system_prompt), \
              updated_at = excluded.updated_at",
         )
-        .bind(input.scope_kind.as_str())
-        .bind(&scope_id)
         .bind(role_id)
-        .bind(input.display_name.as_deref())
+        .bind(display_name)
         .bind(input.provider.as_deref())
         .bind(input.model.as_deref())
         .bind(input.reasoning_effort.as_deref())
         .bind(permission_policy)
         .bind(prefer_heterogeneous)
-        .bind(input.system_prompt.as_deref())
+        .bind(system_prompt)
         .bind(updated_at)
         .execute(&mut *transaction)
         .await?;
 
         let select_sql = format!(
             "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
-             WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+             WHERE role_id = ?"
         );
         let row = sqlx::query(AssertSqlSafe(select_sql))
-            .bind(input.scope_kind.as_str())
-            .bind(&scope_id)
             .bind(role_id)
             .fetch_one(&mut *transaction)
             .await?;
@@ -196,100 +179,84 @@ impl Storage {
         Ok(record)
     }
 
-    /// Delete one Agent Team role profile override row, returning whether a row was removed.
-    pub async fn delete_agent_team_role_profile(
-        &self,
-        scope_kind: AgentTeamRoleScopeKind,
-        scope_id: &str,
-        role_id: &str,
-    ) -> Result<bool, CoreError> {
-        let normalized_scope_id = normalize_scope_id_for_lookup(scope_kind, scope_id)?;
+    /// Delete one global Agent Team role profile row, returning whether a row was removed.
+    pub async fn delete_agent_team_role_profile(&self, role_id: &str) -> Result<bool, CoreError> {
         crate::metrics::global().record_persist_tx();
-        let affected = sqlx::query(
-            "DELETE FROM agent_team_role_profiles \
-             WHERE scope_kind = ? AND scope_id = ? AND role_id = ?",
-        )
-        .bind(scope_kind.as_str())
-        .bind(&normalized_scope_id)
-        .bind(role_id.trim())
-        .execute(&self.write_pool)
-        .await?
-        .rows_affected();
+        let affected = sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
+            .bind(role_id.trim())
+            .execute(&self.write_pool)
+            .await?
+            .rows_affected();
         Ok(affected > 0)
     }
 
-    /// Reset either one sparse field of a role row, one complete role row, or every role row at a
-    /// scope.
+    /// Reset either one sparse field of a role row, one complete role row, or every built-in role
+    /// row.
     ///
     /// When resetting an individual field leaves every sparse override column `NULL`, the empty
-    /// row is automatically deleted so lower precedence layers take over cleanly.
+    /// row is automatically deleted.
     pub async fn reset_agent_team_role_field_or_row(
         &self,
-        scope_kind: AgentTeamRoleScopeKind,
-        scope_id: &str,
         role_id: Option<&str>,
         field: Option<AgentTeamRoleProfileField>,
         updated_at: i64,
     ) -> Result<u64, CoreError> {
-        let normalized_scope_id = normalize_scope_id_for_lookup(scope_kind, scope_id)?;
         let mut transaction = self.begin_write().await?;
 
         let affected = match (role_id, field) {
             (None, _) => sqlx::query(
-                "DELETE FROM agent_team_role_profiles WHERE scope_kind = ? AND scope_id = ?",
-            )
-            .bind(scope_kind.as_str())
-            .bind(&normalized_scope_id)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected(),
-            (Some(role_id), None) => sqlx::query(
                 "DELETE FROM agent_team_role_profiles \
-                 WHERE scope_kind = ? AND scope_id = ? AND role_id = ?",
+                 WHERE role_id IN (?, ?, ?, ?)",
             )
-            .bind(scope_kind.as_str())
-            .bind(&normalized_scope_id)
-            .bind(role_id.trim())
+            .bind(BUILTIN_ROLE_IDS[0])
+            .bind(BUILTIN_ROLE_IDS[1])
+            .bind(BUILTIN_ROLE_IDS[2])
+            .bind(BUILTIN_ROLE_IDS[3])
             .execute(&mut *transaction)
             .await?
             .rows_affected(),
+            (Some(role_id), None) => {
+                sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
+                    .bind(role_id.trim())
+                    .execute(&mut *transaction)
+                    .await?
+                    .rows_affected()
+            }
             (Some(role_id), Some(field)) => {
                 let role_id = role_id.trim();
                 let update_sql = match field {
                     AgentTeamRoleProfileField::DisplayName => {
                         "UPDATE agent_team_role_profiles SET display_name = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::Provider => {
                         "UPDATE agent_team_role_profiles SET provider = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::Model => {
                         "UPDATE agent_team_role_profiles SET model = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::ReasoningEffort => {
                         "UPDATE agent_team_role_profiles SET reasoning_effort = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::PermissionPolicy => {
                         "UPDATE agent_team_role_profiles SET permission_policy = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::PreferHeterogeneous => {
                         "UPDATE agent_team_role_profiles \
                          SET prefer_heterogeneous = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                     AgentTeamRoleProfileField::SystemPrompt => {
                         "UPDATE agent_team_role_profiles SET system_prompt = NULL, updated_at = ? \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ?"
+                         WHERE role_id = ?"
                     }
                 };
                 let updated = sqlx::query(update_sql)
                     .bind(updated_at)
-                    .bind(scope_kind.as_str())
-                    .bind(&normalized_scope_id)
                     .bind(role_id)
                     .execute(&mut *transaction)
                     .await?
@@ -297,7 +264,7 @@ impl Storage {
                 if updated > 0 {
                     sqlx::query(
                         "DELETE FROM agent_team_role_profiles \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id = ? \
+                         WHERE role_id = ? \
                            AND display_name IS NULL \
                            AND provider IS NULL \
                            AND model IS NULL \
@@ -306,8 +273,6 @@ impl Storage {
                            AND prefer_heterogeneous IS NULL \
                            AND system_prompt IS NULL",
                     )
-                    .bind(scope_kind.as_str())
-                    .bind(&normalized_scope_id)
                     .bind(role_id)
                     .execute(&mut *transaction)
                     .await?;
@@ -529,37 +494,80 @@ impl Storage {
         Ok((items, has_more))
     }
 
-    /// Read the effective persisted Agent Team policy of a thread, defaulting when unset.
-    pub async fn get_thread_agent_team_policy(
+    /// Read the persisted global Agent Team policy, defaulting when the row is missing.
+    pub async fn get_agent_team_policy(&self) -> Result<AgentTeamPolicy, CoreError> {
+        let sql = format!("SELECT {AGENT_TEAM_POLICY_COLUMNS} FROM agent_team_policy WHERE id = 1");
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        match rows.first() {
+            Some(row) => agent_team_policy_from_row(row),
+            None => Ok(AgentTeamPolicy::default()),
+        }
+    }
+
+    /// Persist the single global Agent Team policy row.
+    pub async fn set_agent_team_policy(
+        &self,
+        policy: &AgentTeamPolicy,
+        updated_at: i64,
+    ) -> Result<(), CoreError> {
+        crate::metrics::global().record_persist_tx();
+        sqlx::query(
+            "INSERT INTO agent_team_policy \
+             (id, max_concurrency, auto_merge_if_clean, review_rounds_limit, \
+              auto_feedback_to_lead, updated_at) \
+             VALUES (1, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET \
+             max_concurrency = excluded.max_concurrency, \
+             auto_merge_if_clean = excluded.auto_merge_if_clean, \
+             review_rounds_limit = excluded.review_rounds_limit, \
+             auto_feedback_to_lead = excluded.auto_feedback_to_lead, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(i64::from(policy.max_concurrency))
+        .bind(i64::from(policy.auto_merge_if_clean))
+        .bind(i64::from(policy.review_rounds_limit))
+        .bind(i64::from(policy.auto_feedback_to_lead))
+        .bind(updated_at)
+        .execute(&self.write_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Read how many review rounds a thread has already consumed.
+    pub async fn get_thread_agent_team_review_rounds_used(
         &self,
         thread_id: &str,
-    ) -> Result<AgentTeamPolicy, CoreError> {
+    ) -> Result<u32, CoreError> {
         let rows = self
             .fetch_all_read(
-                sqlx::query("SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?")
-                    .bind(thread_id),
+                sqlx::query(
+                    "SELECT agent_team_review_rounds_used FROM proj_threads WHERE thread_id = ?",
+                )
+                .bind(thread_id),
             )
             .await?;
         let row = rows.first().ok_or(CoreError::NotFound)?;
-        let raw: Option<String> = row.try_get("agent_team_policy_json")?;
-        Ok(parse_agent_team_policy_json(raw)?.unwrap_or_default())
+        let used: i64 = row.try_get("agent_team_review_rounds_used")?;
+        u32::try_from(used).map_err(|_| {
+            CoreError::Internal("stored review rounds must not be negative".to_owned())
+        })
     }
 
-    /// Persist the Agent Team policy of an existing thread.
-    pub async fn set_thread_agent_team_policy(
+    /// Persist how many review rounds a thread has consumed.
+    pub async fn set_thread_agent_team_review_rounds_used(
         &self,
         thread_id: &str,
-        policy: &AgentTeamPolicy,
+        used: u32,
     ) -> Result<(), CoreError> {
-        let json = serde_json::to_string(policy)?;
         crate::metrics::global().record_persist_tx();
-        let affected =
-            sqlx::query("UPDATE proj_threads SET agent_team_policy_json = ? WHERE thread_id = ?")
-                .bind(json)
-                .bind(thread_id)
-                .execute(&self.write_pool)
-                .await?
-                .rows_affected();
+        let affected = sqlx::query(
+            "UPDATE proj_threads SET agent_team_review_rounds_used = ? WHERE thread_id = ?",
+        )
+        .bind(i64::from(used))
+        .bind(thread_id)
+        .execute(&self.write_pool)
+        .await?
+        .rows_affected();
         if affected == 0 {
             return Err(CoreError::NotFound);
         }
@@ -567,14 +575,20 @@ impl Storage {
     }
 }
 
-/// Parse an optional `proj_threads.agent_team_policy_json` column into `Option<AgentTeamPolicy>`.
-pub(crate) fn parse_agent_team_policy_json(
-    raw: Option<String>,
-) -> Result<Option<AgentTeamPolicy>, CoreError> {
-    match raw.as_deref() {
-        Some(text) if !text.trim().is_empty() => Ok(Some(serde_json::from_str(text)?)),
-        _ => Ok(None),
-    }
+/// Decode one row of `agent_team_policy` selected with [`AGENT_TEAM_POLICY_COLUMNS`].
+pub(crate) fn agent_team_policy_from_row(row: &SqliteRow) -> Result<AgentTeamPolicy, CoreError> {
+    let max_concurrency: i64 = row.try_get("max_concurrency")?;
+    let review_rounds_limit: i64 = row.try_get("review_rounds_limit")?;
+    Ok(AgentTeamPolicy {
+        max_concurrency: u32::try_from(max_concurrency).map_err(|_| {
+            CoreError::Internal("stored max_concurrency must not be negative".to_owned())
+        })?,
+        auto_merge_if_clean: row.try_get::<i64, _>("auto_merge_if_clean")? != 0,
+        review_rounds_limit: u32::try_from(review_rounds_limit).map_err(|_| {
+            CoreError::Internal("stored review_rounds_limit must not be negative".to_owned())
+        })?,
+        auto_feedback_to_lead: row.try_get::<i64, _>("auto_feedback_to_lead")? != 0,
+    })
 }
 
 /// Decode one row of `proj_agent_team_runs` selected with [`AGENT_TEAM_RUN_COLUMNS`].
@@ -665,10 +679,6 @@ pub(crate) fn agent_team_role_profile_from_row(
         .map(|flag| flag != 0);
 
     Ok(AgentTeamRoleProfileRecord {
-        scope_kind: decode_wire_enum::<AgentTeamRoleScopeKind>(
-            &row.try_get::<String, _>("scope_kind")?,
-        )?,
-        scope_id: row.try_get("scope_id")?,
         role_id: row.try_get("role_id")?,
         display_name: row.try_get("display_name")?,
         provider: row.try_get("provider")?,
@@ -690,50 +700,6 @@ fn agent_team_item_from_row(row: &SqliteRow) -> Result<AgentTeamRunItem, CoreErr
         tool_name: row.try_get("tool_name")?,
         created_at: row.try_get("created_at")?,
     })
-}
-
-fn normalize_write_scope_id(
-    scope_kind: AgentTeamRoleScopeKind,
-    scope_id: Option<&str>,
-) -> Result<String, CoreError> {
-    match scope_kind {
-        AgentTeamRoleScopeKind::Global => Ok(String::new()),
-        AgentTeamRoleScopeKind::Project | AgentTeamRoleScopeKind::Thread => {
-            let trimmed = scope_id.map(str::trim).unwrap_or_default();
-            if trimmed.is_empty() {
-                return Err(CoreError::InvalidInput(format!(
-                    "scope_id is required for {} agent_team role profile",
-                    scope_kind.as_str()
-                )));
-            }
-            Ok(trimmed.to_owned())
-        }
-        AgentTeamRoleScopeKind::Unknown => Err(CoreError::InvalidInput(
-            "unknown agent_team role scope_kind".to_owned(),
-        )),
-    }
-}
-
-fn normalize_scope_id_for_lookup(
-    scope_kind: AgentTeamRoleScopeKind,
-    scope_id: &str,
-) -> Result<String, CoreError> {
-    match scope_kind {
-        AgentTeamRoleScopeKind::Global => Ok(String::new()),
-        AgentTeamRoleScopeKind::Project | AgentTeamRoleScopeKind::Thread => {
-            let trimmed = scope_id.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::InvalidInput(format!(
-                    "scope_id is required for {} agent_team role profile",
-                    scope_kind.as_str()
-                )));
-            }
-            Ok(trimmed.to_owned())
-        }
-        AgentTeamRoleScopeKind::Unknown => Err(CoreError::InvalidInput(
-            "unknown agent_team role scope_kind".to_owned(),
-        )),
-    }
 }
 
 fn apply_agent_team_run_patch(run: &mut AgentTeamRunSummary, patch: &AgentTeamRunPatch) {

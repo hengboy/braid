@@ -3893,14 +3893,17 @@ impl Storage {
             .map(agent_team::agent_team_run_from_row)
             .collect::<Result<_, _>>()?;
 
-        let agent_team_policy_raw: Option<String> = sqlx::query_scalar(
-            "SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?",
-        )
-        .bind(thread_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
-        let agent_team_policy = agent_team::parse_agent_team_policy_json(agent_team_policy_raw)?;
+        let agent_team_policy_sql = format!(
+            "SELECT {} FROM agent_team_policy WHERE id = 1",
+            agent_team::AGENT_TEAM_POLICY_COLUMNS
+        );
+        let agent_team_policy_row = sqlx::query(AssertSqlSafe(agent_team_policy_sql))
+            .fetch_optional(&mut *conn)
+            .await?;
+        let agent_team_policy = Some(match agent_team_policy_row.as_ref() {
+            Some(row) => agent_team::agent_team_policy_from_row(row)?,
+            None => AgentTeamPolicy::default(),
+        });
 
         Ok(ThreadSubscriptionSnapshot {
             thread,

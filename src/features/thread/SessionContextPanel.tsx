@@ -1437,7 +1437,11 @@ export function SessionContextPanel({
                             key={`${entry.plugin.qualified_key}:${entry.command.id}`}
                             type="button"
                             data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
-                            title={entry.command.description ?? undefined}
+                            title={
+                              entry.command.description
+                                ? t(entry.command.description)
+                                : undefined
+                            }
                             onClick={() => onPluginCommand(entry)}
                             className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                           >
@@ -1448,7 +1452,7 @@ export function SessionContextPanel({
                               />
                             ) : null}
                             <span className="min-w-0 flex-1 truncate text-foreground">
-                              {entry.command.title}
+                              {t(entry.command.title)}
                             </span>
                             <ChevronRight
                               aria-hidden="true"

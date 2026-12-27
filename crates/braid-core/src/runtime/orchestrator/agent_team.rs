@@ -1,10 +1,9 @@
-//! Serial command handlers for Agent Team role profiles and per-thread agent-team policies.
+//! Serial command handlers for global Agent Team role profiles and collaboration policy.
 
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamRoleProfile, AgentTeamRoleScopeKind, AgentTeamRunItem, AgentTeamRunStatus,
-    AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict,
-    AgentTeamWorktreeMergeState,
+    AgentTeamRoleProfile, AgentTeamRunItem, AgentTeamRunStatus, AgentTeamRunSummary,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -25,14 +24,14 @@ use braid_protocol::rpc::{
 use super::*;
 use crate::runtime::agent_team_roles::{
     self, BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER,
-    BUILTIN_ROLE_SCOUT, LAYER_GLOBAL, LAYER_PROJECT, LAYER_THREAD,
+    BUILTIN_ROLE_SCOUT,
 };
 use crate::runtime::supervisor::AgentTeamWorkerLaunch;
 use crate::runtime::tool_activity;
 use crate::storage::AgentTeamRoleProfileRecord;
 use crate::storage::agent_team::{
-    AGENT_TEAM_ROLE_PROFILE_COLUMNS, AGENT_TEAM_RUN_COLUMNS, agent_team_role_profile_from_row,
-    agent_team_run_from_row, parse_agent_team_policy_json,
+    AGENT_TEAM_POLICY_COLUMNS, AGENT_TEAM_ROLE_PROFILE_COLUMNS, AGENT_TEAM_RUN_COLUMNS,
+    agent_team_policy_from_row, agent_team_role_profile_from_row, agent_team_run_from_row,
 };
 
 /// Explicit rejection message returned when the Agent Team plugin is inactive.
@@ -53,13 +52,6 @@ fn agent_team_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamPermi
         PermissionMode::Auto => AgentTeamPermissionPolicy::AutoWrite,
         PermissionMode::FullAccess => AgentTeamPermissionPolicy::FullAccess,
     }
-}
-
-struct ResolvedWriteScope {
-    scope_kind: AgentTeamRoleScopeKind,
-    normalized_scope_id: String,
-    project_id: Option<String>,
-    thread_id: Option<String>,
 }
 
 fn rejected_response(
@@ -101,7 +93,7 @@ async fn list_role_records_in_tx(
 ) -> Result<Vec<AgentTeamRoleProfileRecord>, CoreError> {
     let sql = format!(
         "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
-         ORDER BY scope_kind, scope_id, role_id"
+         ORDER BY role_id"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .fetch_all(&mut **transaction)
@@ -109,102 +101,24 @@ async fn list_role_records_in_tx(
     rows.iter().map(agent_team_role_profile_from_row).collect()
 }
 
-async fn resolve_write_scope_in_tx(
-    transaction: &mut Transaction<'_, Sqlite>,
-    scope_kind: AgentTeamRoleScopeKind,
-    scope_id: Option<&str>,
-) -> Result<Result<ResolvedWriteScope, Outcome>, CoreError> {
-    let trimmed_scope_id = scope_id.map(str::trim).unwrap_or_default();
-    match scope_kind {
-        AgentTeamRoleScopeKind::Global => {
-            if !trimmed_scope_id.is_empty() {
-                return Ok(Err(Outcome::rejected(
-                    "",
-                    "scope_id must be omitted or empty for global agent_team role scope",
-                )));
-            }
-            Ok(Ok(ResolvedWriteScope {
-                scope_kind,
-                normalized_scope_id: String::new(),
-                project_id: None,
-                thread_id: None,
-            }))
-        }
-        AgentTeamRoleScopeKind::Project => {
-            if trimmed_scope_id.is_empty() {
-                return Ok(Err(Outcome::rejected(
-                    "",
-                    "scope_id is required for project agent_team role scope",
-                )));
-            }
-            let exists: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM proj_projects WHERE project_id = ?")
-                    .bind(trimmed_scope_id)
-                    .fetch_optional(&mut **transaction)
-                    .await?;
-            if exists.is_none() {
-                return Ok(Err(Outcome::rejected_with(
-                    "",
-                    ErrorCode::NotFound,
-                    format!("project `{trimmed_scope_id}` does not exist"),
-                )));
-            }
-            Ok(Ok(ResolvedWriteScope {
-                scope_kind,
-                normalized_scope_id: trimmed_scope_id.to_owned(),
-                project_id: Some(trimmed_scope_id.to_owned()),
-                thread_id: None,
-            }))
-        }
-        AgentTeamRoleScopeKind::Thread => {
-            if trimmed_scope_id.is_empty() {
-                return Ok(Err(Outcome::rejected(
-                    "",
-                    "scope_id is required for thread agent_team role scope",
-                )));
-            }
-            let Some(thread) = load_thread(transaction, trimmed_scope_id).await? else {
-                return Ok(Err(thread_not_found(trimmed_scope_id)));
-            };
-            Ok(Ok(ResolvedWriteScope {
-                scope_kind,
-                normalized_scope_id: thread.thread_id.clone(),
-                project_id: Some(thread.project_id),
-                thread_id: Some(thread.thread_id),
-            }))
-        }
-        AgentTeamRoleScopeKind::Unknown => Ok(Err(Outcome::rejected(
-            "",
-            "unknown agent_team role scope_kind",
-        ))),
-    }
-}
-
 impl Actor {
     pub(super) async fn handle_agent_team_role_list(
         &self,
         command_id: String,
-        params: AgentTeamRoleListParams,
+        _params: AgentTeamRoleListParams,
     ) -> Result<CommandResponse, CoreError> {
-        match agent_team_roles::load_effective_roles(
-            &self.storage,
-            self.providers.as_ref(),
-            params.project_id.as_deref(),
-            params.thread_id.as_deref(),
-        )
-        .await
-        {
+        match agent_team_roles::load_effective_roles(&self.storage, self.providers.as_ref()).await {
             Ok(roles) => Ok(CommandResponse {
                 command_id,
                 status: CommandStatus::Accepted,
-                data: serde_json::to_value(AgentTeamRoleListResult { roles })?,
+                data: serde_json::to_value(AgentTeamRoleListResult {
+                    roles: roles
+                        .into_iter()
+                        .map(agent_team_roles::public_role_profile)
+                        .collect(),
+                })?,
                 error: None,
             }),
-            Err(CoreError::NotFound) => Ok(rejected_response(
-                command_id,
-                ErrorCode::NotFound,
-                "requested project or thread scope does not exist",
-            )),
             Err(CoreError::InvalidInput(message)) => Ok(rejected_response(
                 command_id,
                 ErrorCode::InvalidRequest,
@@ -239,70 +153,34 @@ impl Actor {
             ));
         }
 
-        let (project_id, thread_id) = match agent_team_roles::resolve_read_scope(
-            &self.storage,
-            params.project_id.as_deref(),
-            params.thread_id.as_deref(),
-        )
-        .await
-        {
-            Ok(scope) => scope,
-            Err(CoreError::NotFound) => {
-                return Ok(rejected_response(
-                    command_id,
-                    ErrorCode::NotFound,
-                    "requested project or thread scope does not exist",
-                ));
-            }
-            Err(CoreError::InvalidInput(message)) => {
-                return Ok(rejected_response(
-                    command_id,
-                    ErrorCode::InvalidRequest,
-                    message,
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-
-        let records = self
-            .storage
-            .list_agent_team_role_profiles(None, None)
-            .await?;
+        let records = self.storage.list_agent_team_role_profiles().await?;
         let summaries = self.providers.summaries();
-        let Some(mut profile) = agent_team_roles::resolve_effective_role(
-            &params.role_id,
-            &records,
-            project_id.as_deref(),
-            thread_id.as_deref(),
-            &summaries,
-        ) else {
+        let Some(mut profile) =
+            agent_team_roles::resolve_effective_role(&params.role_id, &records, &summaries)
+        else {
             return Ok(rejected_response(
                 command_id,
                 ErrorCode::NotFound,
                 format!("agent_team role `{}` does not exist", params.role_id),
             ));
         };
+        if profile.builtin {
+            return Ok(rejected_response(
+                command_id,
+                ErrorCode::InvalidRequest,
+                format!(
+                    "built-in agent_team role `{}` prompt cannot be previewed",
+                    params.role_id
+                ),
+            ));
+        }
 
         if let Some(override_prompt) = params.system_prompt_override {
             profile.system_prompt = override_prompt;
-            profile.prompt_source = if thread_id.is_some() {
-                LAYER_THREAD.to_owned()
-            } else if project_id.is_some() {
-                LAYER_PROJECT.to_owned()
-            } else {
-                LAYER_GLOBAL.to_owned()
-            };
         }
-        let session_policy = if let Some(thread_id) = thread_id.as_deref() {
-            self.storage
-                .get_thread(thread_id)
-                .await?
-                .map(|thread| agent_team_policy_for_permission_mode(thread.permission_mode))
-                .unwrap_or(AgentTeamPermissionPolicy::ReadOnly)
-        } else {
-            AgentTeamPermissionPolicy::ReadOnly
-        };
-        profile.permission_policy = params.permission_policy_override.unwrap_or(session_policy);
+        profile.permission_policy = params
+            .permission_policy_override
+            .unwrap_or(profile.permission_policy);
 
         let preview = agent_team_roles::preview_role_prompt(&profile);
         Ok(CommandResponse {
@@ -325,17 +203,16 @@ impl Actor {
         {
             return Ok(Outcome::rejected("", message));
         }
-
-        let scope = match resolve_write_scope_in_tx(
-            transaction,
-            input.scope_kind,
-            input.scope_id.as_deref(),
-        )
-        .await?
-        {
-            Ok(scope) => scope,
-            Err(outcome) => return Ok(outcome),
-        };
+        let builtin = agent_team_roles::is_builtin_role(&input.role_id);
+        if builtin && input.system_prompt.is_some() {
+            return Ok(Outcome::rejected(
+                "",
+                format!(
+                    "built-in agent_team role `{}` prompt cannot be modified",
+                    input.role_id
+                ),
+            ));
+        }
 
         let display_name =
             match validate_optional_non_empty("display_name", input.display_name.as_deref()) {
@@ -367,15 +244,25 @@ impl Actor {
             ));
         }
 
-        let permission_policy = input.permission_policy.map(|policy| policy.as_str());
+        let display_name = if builtin { None } else { display_name };
+        let permission_policy = if builtin {
+            None
+        } else {
+            input.permission_policy.map(|policy| policy.as_str())
+        };
+        let system_prompt = if builtin {
+            None
+        } else {
+            input.system_prompt.as_deref()
+        };
         let prefer_heterogeneous = input.prefer_heterogeneous.map(i64::from);
 
         sqlx::query(
             "INSERT INTO agent_team_role_profiles \
-             (scope_kind, scope_id, role_id, display_name, provider, model, reasoning_effort, \
+             (role_id, display_name, provider, model, reasoning_effort, \
               permission_policy, prefer_heterogeneous, system_prompt, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(scope_kind, scope_id, role_id) DO UPDATE SET \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(role_id) DO UPDATE SET \
              display_name = COALESCE(excluded.display_name, agent_team_role_profiles.display_name), \
              provider = COALESCE(excluded.provider, agent_team_role_profiles.provider), \
              model = COALESCE(excluded.model, agent_team_role_profiles.model), \
@@ -385,8 +272,6 @@ impl Actor {
              system_prompt = COALESCE(excluded.system_prompt, agent_team_role_profiles.system_prompt), \
              updated_at = excluded.updated_at",
         )
-        .bind(scope.scope_kind.as_str())
-        .bind(&scope.normalized_scope_id)
         .bind(&input.role_id)
         .bind(display_name)
         .bind(provider)
@@ -394,28 +279,23 @@ impl Actor {
         .bind(reasoning_effort)
         .bind(permission_policy)
         .bind(prefer_heterogeneous)
-        .bind(input.system_prompt.as_deref())
+        .bind(system_prompt)
         .bind(now)
         .execute(&mut **transaction)
         .await?;
 
         let records = list_role_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let role = agent_team_roles::resolve_effective_role(
-            &input.role_id,
-            &records,
-            scope.project_id.as_deref(),
-            scope.thread_id.as_deref(),
-            &summaries,
-        )
-        .ok_or_else(|| {
-            CoreError::Internal(format!(
-                "upserted agent_team role `{}` could not be resolved",
-                input.role_id
-            ))
-        })?;
+        let role = agent_team_roles::resolve_effective_role(&input.role_id, &records, &summaries)
+            .map(agent_team_roles::public_role_profile)
+            .ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "upserted agent_team role `{}` could not be resolved",
+                    input.role_id
+                ))
+            })?;
 
-        let mut outcome = Outcome::accepted(scope.thread_id.unwrap_or_default());
+        let mut outcome = Outcome::accepted("");
         outcome.data = serde_json::to_value(AgentTeamRoleUpsertResult { role })?;
         Ok(outcome)
     }
@@ -425,71 +305,34 @@ impl Actor {
         transaction: &mut Transaction<'_, Sqlite>,
         params: AgentTeamRoleResetParams,
     ) -> Result<Outcome, CoreError> {
-        let scope = match resolve_write_scope_in_tx(
-            transaction,
-            params.scope_kind,
-            params.scope_id.as_deref(),
-        )
-        .await?
-        {
-            Ok(scope) => scope,
-            Err(outcome) => return Ok(outcome),
-        };
-
         if let Some(role_id) = params.role_id.as_deref() {
             if let Err(CoreError::InvalidInput(message)) =
                 agent_team_roles::validate_role_id(role_id)
             {
                 return Ok(Outcome::rejected("", message));
             }
-            sqlx::query(
-                "DELETE FROM agent_team_role_profiles \
-                 WHERE scope_kind = ? AND scope_id = ? AND role_id = ?",
-            )
-            .bind(scope.scope_kind.as_str())
-            .bind(&scope.normalized_scope_id)
-            .bind(role_id)
-            .execute(&mut **transaction)
-            .await?;
+            sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
+                .bind(role_id)
+                .execute(&mut **transaction)
+                .await?;
         } else {
-            match scope.scope_kind {
-                AgentTeamRoleScopeKind::Global => {
-                    sqlx::query(
-                        "DELETE FROM agent_team_role_profiles \
-                         WHERE scope_kind = ? AND scope_id = ? AND role_id IN (?, ?, ?, ?)",
-                    )
-                    .bind(scope.scope_kind.as_str())
-                    .bind(&scope.normalized_scope_id)
-                    .bind(BUILTIN_ROLE_SCOUT)
-                    .bind(BUILTIN_ROLE_IMPLEMENTER)
-                    .bind(BUILTIN_ROLE_REVIEWER)
-                    .bind(BUILTIN_ROLE_ORCHESTRATOR)
-                    .execute(&mut **transaction)
-                    .await?;
-                }
-                AgentTeamRoleScopeKind::Project | AgentTeamRoleScopeKind::Thread => {
-                    sqlx::query(
-                        "DELETE FROM agent_team_role_profiles WHERE scope_kind = ? AND scope_id = ?",
-                    )
-                    .bind(scope.scope_kind.as_str())
-                    .bind(&scope.normalized_scope_id)
-                    .execute(&mut **transaction)
-                    .await?;
-                }
-                AgentTeamRoleScopeKind::Unknown => {}
-            }
+            sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id IN (?, ?, ?, ?)")
+                .bind(BUILTIN_ROLE_SCOUT)
+                .bind(BUILTIN_ROLE_IMPLEMENTER)
+                .bind(BUILTIN_ROLE_REVIEWER)
+                .bind(BUILTIN_ROLE_ORCHESTRATOR)
+                .execute(&mut **transaction)
+                .await?;
         }
 
         let records = list_role_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let roles = agent_team_roles::resolve_effective_roles(
-            &records,
-            scope.project_id.as_deref(),
-            scope.thread_id.as_deref(),
-            &summaries,
-        );
+        let roles = agent_team_roles::resolve_effective_roles(&records, &summaries)
+            .into_iter()
+            .map(agent_team_roles::public_role_profile)
+            .collect();
 
-        let mut outcome = Outcome::accepted(scope.thread_id.unwrap_or_default());
+        let mut outcome = Outcome::accepted("");
         outcome.data = serde_json::to_value(AgentTeamRoleResetResult { roles })?;
         Ok(outcome)
     }
@@ -514,17 +357,6 @@ impl Actor {
             ));
         }
 
-        let scope = match resolve_write_scope_in_tx(
-            transaction,
-            params.scope_kind,
-            params.scope_id.as_deref(),
-        )
-        .await?
-        {
-            Ok(scope) => scope,
-            Err(outcome) => return Ok(outcome),
-        };
-
         let affected = sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
             .bind(&params.role_id)
             .execute(&mut **transaction)
@@ -533,13 +365,13 @@ impl Actor {
 
         if affected == 0 {
             return Ok(Outcome::rejected_with(
-                scope.thread_id.as_deref().unwrap_or_default(),
+                "",
                 ErrorCode::NotFound,
                 format!("custom agent_team role `{}` does not exist", params.role_id),
             ));
         }
 
-        let mut outcome = Outcome::accepted(scope.thread_id.unwrap_or_default());
+        let mut outcome = Outcome::accepted("");
         outcome.data = json!({
             "role_id": params.role_id,
             "deleted": true,
@@ -554,16 +386,12 @@ impl Actor {
         params: AgentTeamPolicyUpdateParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        let Some(_) = load_thread(transaction, &params.thread_id).await? else {
-            return Ok(thread_not_found(&params.thread_id));
-        };
-
         if let Some(max_concurrency) = params.max_concurrency
             && !(MIN_AGENT_TEAM_MAX_CONCURRENCY..=MAX_AGENT_TEAM_MAX_CONCURRENCY)
                 .contains(&max_concurrency)
         {
             return Ok(Outcome::rejected(
-                &params.thread_id,
+                "",
                 format!(
                     "max_concurrency must be between {MIN_AGENT_TEAM_MAX_CONCURRENCY} and {MAX_AGENT_TEAM_MAX_CONCURRENCY}"
                 ),
@@ -575,20 +403,14 @@ impl Actor {
                 .contains(&review_rounds_limit)
         {
             return Ok(Outcome::rejected(
-                &params.thread_id,
+                "",
                 format!(
                     "review_rounds_limit must be between {MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT} and {MAX_AGENT_TEAM_REVIEW_ROUNDS_LIMIT}"
                 ),
             ));
         }
 
-        let raw_policy: Option<String> = sqlx::query_scalar(
-            "SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?",
-        )
-        .bind(&params.thread_id)
-        .fetch_one(&mut **transaction)
-        .await?;
-        let mut policy = parse_agent_team_policy_json(raw_policy)?.unwrap_or_default();
+        let mut policy = load_global_agent_team_policy_in_tx(transaction).await?;
 
         if let Some(max_concurrency) = params.max_concurrency {
             policy.max_concurrency = max_concurrency;
@@ -603,31 +425,25 @@ impl Actor {
             policy.auto_feedback_to_lead = auto_feedback_to_lead;
         }
 
-        let policy_json = serde_json::to_string(&policy)?;
-        sqlx::query(
-            "UPDATE proj_threads SET agent_team_policy_json = ?, updated_at = ? WHERE thread_id = ?",
-        )
-        .bind(&policy_json)
-        .bind(now)
-        .bind(&params.thread_id)
-        .execute(&mut **transaction)
-        .await?;
+        persist_global_agent_team_policy_in_tx(transaction, &policy, now).await?;
 
-        let mut outcome = Outcome::accepted(params.thread_id.clone());
-        outcome.events.push((
-            "agent_team_policy_updated",
-            ServerEvent::AgentTeamPolicyUpdated {
-                thread_id: params.thread_id.clone(),
+        let thread_ids: Vec<String> =
+            sqlx::query_scalar("SELECT thread_id FROM proj_threads ORDER BY thread_id")
+                .fetch_all(&mut **transaction)
+                .await?;
+
+        let mut outcome = Outcome::accepted("");
+        outcome
+            .host_events
+            .push(ServerEvent::AgentTeamPolicyUpdated {
                 policy: policy.clone(),
-            },
-        ));
-        outcome.actions.push(Action::DrainAgentTeamQueue {
-            thread_id: params.thread_id.clone(),
-        });
-        outcome.data = json!({
-            "thread_id": params.thread_id,
-            "policy": policy,
-        });
+            });
+        for thread_id in thread_ids {
+            outcome
+                .actions
+                .push(Action::DrainAgentTeamQueue { thread_id });
+        }
+        outcome.data = json!({ "policy": policy });
         Ok(outcome)
     }
 }
@@ -678,17 +494,59 @@ async fn list_queued_agent_team_runs_in_tx(
     rows.iter().map(agent_team_run_from_row).collect()
 }
 
-async fn load_agent_team_policy_in_tx(
+async fn load_global_agent_team_policy_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<AgentTeamPolicy, CoreError> {
+    let sql = format!("SELECT {AGENT_TEAM_POLICY_COLUMNS} FROM agent_team_policy WHERE id = 1");
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .fetch_optional(&mut **transaction)
+        .await?;
+    match row.as_ref() {
+        Some(row) => agent_team_policy_from_row(row),
+        None => Ok(AgentTeamPolicy::default()),
+    }
+}
+
+async fn persist_global_agent_team_policy_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    policy: &AgentTeamPolicy,
+    updated_at: i64,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        "INSERT INTO agent_team_policy \
+         (id, max_concurrency, auto_merge_if_clean, review_rounds_limit, \
+          auto_feedback_to_lead, updated_at) \
+         VALUES (1, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+         max_concurrency = excluded.max_concurrency, \
+         auto_merge_if_clean = excluded.auto_merge_if_clean, \
+         review_rounds_limit = excluded.review_rounds_limit, \
+         auto_feedback_to_lead = excluded.auto_feedback_to_lead, \
+         updated_at = excluded.updated_at",
+    )
+    .bind(i64::from(policy.max_concurrency))
+    .bind(i64::from(policy.auto_merge_if_clean))
+    .bind(i64::from(policy.review_rounds_limit))
+    .bind(i64::from(policy.auto_feedback_to_lead))
+    .bind(updated_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn load_agent_team_review_rounds_used_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
-) -> Result<AgentTeamPolicy, CoreError> {
-    let raw: Option<String> =
-        sqlx::query_scalar("SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?")
-            .bind(thread_id)
-            .fetch_optional(&mut **transaction)
-            .await?
-            .flatten();
-    Ok(parse_agent_team_policy_json(raw)?.unwrap_or_default())
+) -> Result<u32, CoreError> {
+    let used: Option<i64> = sqlx::query_scalar(
+        "SELECT agent_team_review_rounds_used FROM proj_threads WHERE thread_id = ?",
+    )
+    .bind(thread_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+    u32::try_from(used.unwrap_or_default())
+        .map_err(|_| CoreError::Internal("stored review rounds must not be negative".to_owned()))
 }
 
 async fn insert_agent_team_run_in_tx(
@@ -990,8 +848,6 @@ fn synthetic_agent_team_profile(run: &AgentTeamRunSummary) -> AgentTeamRoleProfi
         permission_policy: run.permission_policy,
         prefer_heterogeneous: false,
         system_prompt: String::new(),
-        prompt_source: agent_team_roles::LAYER_BUILTIN.to_owned(),
-        inherited_from: agent_team_roles::LAYER_BUILTIN.to_owned(),
         updated_at: run.created_at,
         can_delegate: false,
         max_child_depth: 0,
@@ -1632,13 +1488,7 @@ impl Actor {
                     ));
                 }
                 let Some(parent_profile) = parent.role_id.as_deref().and_then(|role_id| {
-                    agent_team_roles::resolve_effective_role(
-                        role_id,
-                        &records,
-                        Some(&thread.project_id),
-                        Some(&thread.thread_id),
-                        &summaries,
-                    )
+                    agent_team_roles::resolve_effective_role(role_id, &records, &summaries)
                 }) else {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
@@ -1714,13 +1564,9 @@ impl Actor {
                             message,
                         ));
                     }
-                    let Some(profile) = agent_team_roles::resolve_effective_role(
-                        &role_id,
-                        &records,
-                        Some(&thread.project_id),
-                        Some(&thread.thread_id),
-                        &summaries,
-                    ) else {
+                    let Some(profile) =
+                        agent_team_roles::resolve_effective_role(&role_id, &records, &summaries)
+                    else {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
                             ErrorCode::NotFound,
@@ -1831,10 +1677,12 @@ impl Actor {
             });
         }
 
-        let mut policy = load_agent_team_policy_in_tx(transaction, &thread.thread_id).await?;
+        let policy = load_global_agent_team_policy_in_tx(transaction).await?;
+        let review_rounds_used =
+            load_agent_team_review_rounds_used_in_tx(transaction, &thread.thread_id).await?;
         let review_count = resolved.iter().filter(|target| target.is_review).count() as u32;
         if review_count > 0
-            && policy.review_rounds_used.saturating_add(review_count) > policy.review_rounds_limit
+            && review_rounds_used.saturating_add(review_count) > policy.review_rounds_limit
         {
             return Ok(Outcome {
                 thread_id: params.thread_id.clone(),
@@ -1848,7 +1696,7 @@ impl Actor {
                     code: ErrorCode::QuotaExceeded,
                     message: format!(
                         "review_budget_exhausted: used {} of {} review rounds",
-                        policy.review_rounds_used, policy.review_rounds_limit
+                        review_rounds_used, policy.review_rounds_limit
                     ),
                     detail: None,
                 }),
@@ -1899,7 +1747,7 @@ impl Actor {
                 },
             ));
         }
-        let mut next_review_round = policy.review_rounds_used;
+        let mut next_review_round = review_rounds_used;
 
         for target in resolved {
             let isolation_mode = match target.permission_policy {
@@ -2002,24 +1850,14 @@ impl Actor {
         }
 
         if review_count > 0 {
-            policy.review_rounds_used = next_review_round;
-            let policy_json = serde_json::to_string(&policy)?;
             sqlx::query(
-                "UPDATE proj_threads SET agent_team_policy_json = ?, updated_at = ? \
+                "UPDATE proj_threads SET agent_team_review_rounds_used = ? \
                  WHERE thread_id = ?",
             )
-            .bind(policy_json)
-            .bind(now)
+            .bind(i64::from(next_review_round))
             .bind(&thread.thread_id)
             .execute(&mut **transaction)
             .await?;
-            events.push((
-                "agent_team_policy_updated",
-                ServerEvent::AgentTeamPolicyUpdated {
-                    thread_id: thread.thread_id.clone(),
-                    policy,
-                },
-            ));
         }
 
         let mut outcome = Outcome::accepted(&params.thread_id);
@@ -2166,7 +2004,7 @@ impl Actor {
             now,
         )
         .await?;
-        let policy = load_agent_team_policy_in_tx(transaction, &params.thread_id).await?;
+        let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
         let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
             .await?
@@ -2371,7 +2209,7 @@ impl Actor {
         } else {
             AgentTeamWorktreeMergeState::None
         };
-        let policy = load_agent_team_policy_in_tx(transaction, &params.thread_id).await?;
+        let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
         let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
             .await?
@@ -2565,22 +2403,13 @@ impl Actor {
         let (run, workspace) = self
             .prepare_agent_team_execution_workspace(run, &thread, &parent_workspace)
             .await?;
-        let records = self
-            .storage
-            .list_agent_team_role_profiles(None, None)
-            .await?;
+        let records = self.storage.list_agent_team_role_profiles().await?;
         let summaries = self.providers.summaries();
         let mut profile = run
             .role_id
             .as_deref()
             .and_then(|role_id| {
-                agent_team_roles::resolve_effective_role(
-                    role_id,
-                    &records,
-                    Some(&thread.project_id),
-                    Some(&thread.thread_id),
-                    &summaries,
-                )
+                agent_team_roles::resolve_effective_role(role_id, &records, &summaries)
             })
             .unwrap_or_else(|| synthetic_agent_team_profile(&run));
         profile.permission_policy = run.permission_policy;
@@ -3373,7 +3202,7 @@ impl Actor {
                 transaction.rollback().await?;
                 return Ok(());
             }
-            let policy = load_agent_team_policy_in_tx(&mut transaction, parent_thread_id).await?;
+            let policy = load_global_agent_team_policy_in_tx(&mut transaction).await?;
             let max_concurrency = policy.max_concurrency.max(1) as usize;
             let active =
                 list_agent_team_runs_by_status_in_tx(&mut transaction, parent_thread_id).await?;
@@ -3709,7 +3538,7 @@ impl Actor {
         if run.parent_run_id.is_some() || !run.auto_feedback || run.summarized_to_lead {
             return Ok(PlannedAgentTeamFeedback::default());
         }
-        let policy = load_agent_team_policy_in_tx(transaction, &run.parent_thread_id).await?;
+        let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         if !policy.auto_feedback_to_lead {
             return Ok(PlannedAgentTeamFeedback::default());
         }

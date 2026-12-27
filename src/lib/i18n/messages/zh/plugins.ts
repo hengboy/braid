@@ -27,6 +27,19 @@ export const zhPlugins: Record<string, string> = {
   Community: "社区",
   "Self-developed": "自研",
   "Agent Team & orchestration": "Agent Team 与编排",
+  "Agent Team settings...": "Agent Team 设置…",
+  "Agent Team settings": "Agent Team 设置",
+  "Agent Team overview": "Agent Team 概览",
+  "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.":
+    "多 Agent Agent Team 工作流，支持自动回传与编排角色。",
+  "Agent Team roles...": "Agent Team 角色…",
+  "Open the Agent Team settings section.": "打开 Agent Team 设置分区。",
+  "Manage all Agents, models and collaboration policies.":
+    "管理所有 Agent、模型与协作策略。",
+  "Manage agent roles, model overrides and thread orchestration policies.":
+    "管理 Agent 角色、模型覆盖与线程编排策略。",
+  "Manage agent roles, model overrides, and thread orchestration policies.":
+    "管理 Agent 角色、模型覆盖与线程编排策略。",
   "Productivity & prompts": "效率与提示词",
   "Workspace & knowledge": "工作区与知识",
   "Development & integrations": "开发与集成",
@@ -197,6 +210,10 @@ export const zhPlugins: Record<string, string> = {
   "Could not install plugin.": "无法安装插件。",
   "Could not update plugin.": "无法更新插件。",
   "Plugin action failed.": "插件操作失败。",
+  "Plugin panel": "插件面板",
+  "Could not render plugin panel.": "无法渲染插件面板。",
+  "Loading plugin panel": "正在加载插件面板",
+  "This panel has no content yet.": "该面板暂无内容。",
   "Plugin installed.": "插件已安装。",
   "Plugin updated.": "插件已更新。",
   "Plugin disabled.": "插件已禁用。",

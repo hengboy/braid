@@ -53,6 +53,7 @@ pub fn sanitize_ui_navigation(
     manifest: &PluginManifest,
     navigation: &PluginUiNavigation,
 ) -> PluginResult<()> {
+    validate_text_field("navigation `tab`", navigation.tab.as_deref())?;
     match navigation.kind {
         PluginUiNavigationKind::OpenSettingsSection => {
             if navigation.panel_id.is_some() {

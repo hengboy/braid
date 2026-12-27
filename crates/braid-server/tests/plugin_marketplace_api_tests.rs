@@ -838,10 +838,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         .runtime
         .submit(envelope(
             "agent-team-role-list-disabled",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams {
-                project_id: None,
-                thread_id: Some(rig.thread_id.clone()),
-            }),
+            Command::AgentTeamRoleList(AgentTeamRoleListParams::default()),
         ))
         .await
         .expect("rpc answered");
@@ -854,13 +851,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         "{rpc:?}"
     );
 
-    let (status, roles_body) = rig
-        .http(
-            "GET",
-            &format!("/api/agent_team/roles?thread_id={}", rig.thread_id),
-            None,
-        )
-        .await;
+    let (status, roles_body) = rig.http("GET", "/api/agent_team/roles", None).await;
     assert!(!status.is_success(), "{roles_body}");
     assert!(
         roles_body["message"]
@@ -897,22 +888,13 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         .runtime
         .submit(envelope(
             "agent-team-role-list-enabled",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams {
-                project_id: None,
-                thread_id: Some(rig.thread_id.clone()),
-            }),
+            Command::AgentTeamRoleList(AgentTeamRoleListParams::default()),
         ))
         .await
         .expect("rpc answered");
     assert_eq!(rpc.status, CommandStatus::Accepted, "{rpc:?}");
 
-    let (status, roles_body) = rig
-        .http(
-            "GET",
-            &format!("/api/agent_team/roles?thread_id={}", rig.thread_id),
-            None,
-        )
-        .await;
+    let (status, roles_body) = rig.http("GET", "/api/agent_team/roles", None).await;
     assert_eq!(status, StatusCode::OK, "{roles_body}");
     assert!(
         roles_body["roles"]
@@ -1396,7 +1378,8 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
             "kind": "open_settings_section",
             "section_id": "agent-team",
             "panel_id": null,
-            "scope": "thread"
+            "scope": null,
+            "tab": null
         }),
         "{agent_team}"
     );

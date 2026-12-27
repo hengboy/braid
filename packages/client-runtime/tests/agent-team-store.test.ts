@@ -99,8 +99,8 @@ function item(
 const policy: AgentTeamPolicy = {
   max_concurrency: 4,
   auto_merge_if_clean: false,
-  review_rounds_used: 0,
   review_rounds_limit: 2,
+  auto_feedback_to_lead: true,
 };
 
 function snapshot(
@@ -250,8 +250,7 @@ describe("agent-team client-runtime store", () => {
       "h",
       event(8, {
         type: "agent_team_policy_updated",
-        thread_id: "t1",
-        policy: { ...policy, review_rounds_used: 1 },
+        policy: { ...policy, max_concurrency: 5 },
       }),
     );
     const host = store.getState().hosts.h;
@@ -267,7 +266,30 @@ describe("agent-team client-runtime store", () => {
     expect(
       items.filter((entry) => entry.kind === "guardrail_blocked"),
     ).toHaveLength(1);
-    expect(host.agentTeamPolicyByThread.t1?.review_rounds_used).toBe(1);
+    expect(host.agentTeamPolicy).toEqual({ ...policy, max_concurrency: 5 });
+    expect(host.agentTeamPolicyByThread.t1).toEqual({
+      ...policy,
+      max_concurrency: 5,
+    });
+  });
+
+  it("syncs the global policy event to every cached thread policy", () => {
+    const store = createBraidStore();
+    store.applySnapshot("h", "t1", snapshot([], policy, "t1"));
+    store.applySnapshot("h", "t2", snapshot([], policy, "t2"));
+    const next = {
+      ...policy,
+      max_concurrency: 7,
+      auto_feedback_to_lead: false,
+    };
+    store.applyEvent(
+      "h",
+      event(1, { type: "agent_team_policy_updated", policy: next }),
+    );
+    const host = store.getState().hosts.h;
+    expect(host.agentTeamPolicy).toEqual(next);
+    expect(host.agentTeamPolicyByThread.t1).toEqual(next);
+    expect(host.agentTeamPolicyByThread.t2).toEqual(next);
   });
 
   it("cleans agent_team slices on thread deletion and LRU eviction", () => {
@@ -363,23 +385,18 @@ describe("agent-team client-runtime store", () => {
     });
     // Detached methods keep their client binding.
     const listRoles = http.listAgentTeamRoles;
-    const roles = await listRoles({ thread_id: "t1" });
+    const roles = await listRoles();
     expect(roles).toHaveLength(1);
-    expect(calls[0]).toBe(
-      "https://host.example/api/agent_team/roles?thread_id=t1",
-    );
+    expect(calls[0]).toBe("https://host.example/api/agent_team/roles");
     const diff = await http.getAgentTeamRunDiff("t1", "run-1");
     expect(diff.has_more).toBe(false);
     expect(calls[1]).toBe(
       "https://host.example/api/threads/t1/agent-team-runs/run-1/diff",
     );
-    expect(agentTeamKeys.roles("h", { thread_id: "t1" }).queryKey).toEqual([
+    expect(agentTeamKeys.roles("h").queryKey).toEqual([
       "h",
       "agent_team",
       "roles",
-      null,
-      null,
-      "t1",
     ]);
     expect(agentTeamKeys.runDiff("h", "t1", "run-1").queryKey).toEqual([
       "h",
@@ -462,16 +479,18 @@ describe("agent-team client-runtime store", () => {
     });
     await client.connect();
     expect(socket?.readyState).toBe(1);
-    await client.agentTeamRoleList({ project_id: "p1" });
+    await client.agentTeamRoleList();
     await client.agentTeamRoleUpsert({
-      input: { scope_kind: "global", role_id: "custom" },
+      input: { role_id: "custom" },
     });
-    await client.agentTeamRoleReset({ scope_kind: "global" });
+    await client.agentTeamRoleReset({});
     await client.agentTeamRoleDelete({
-      scope_kind: "global",
       role_id: "custom",
     });
-    await client.agentTeamRolePreviewPrompt({ role_id: "scout" });
+    await client.agentTeamRolePreviewPrompt({
+      role_id: "scout",
+      system_prompt_override: "Custom prompt",
+    });
     await client.agentTeamRunSpawn({
       thread_id: "t1",
       trigger_source: "user_mention",
@@ -509,8 +528,8 @@ describe("agent-team client-runtime store", () => {
     await client.agentTeamWorktreeMerge({ thread_id: "t1", run_id: "r1" });
     await client.agentTeamWorktreeDiscard({ thread_id: "t1", run_id: "r1" });
     await client.agentTeamPolicyUpdate({
-      thread_id: "t1",
       max_concurrency: 2,
+      auto_feedback_to_lead: false,
     });
     expect(frames.map((frame) => frame.method)).toEqual([
       "agent_team_role_list",
@@ -529,10 +548,21 @@ describe("agent-team client-runtime store", () => {
       "agent_team_worktree_discard",
       "agent_team_policy_update",
     ]);
+    expect(frames[0]?.params).toEqual({});
+    expect(frames[1]?.params).toEqual({ input: { role_id: "custom" } });
+    expect(frames[2]?.params).toEqual({ role_id: null });
+    expect(frames[3]?.params).toEqual({ role_id: "custom" });
+    expect(frames[4]?.params).toEqual({
+      role_id: "scout",
+      system_prompt_override: "Custom prompt",
+      permission_policy_override: null,
+    });
     expect(frames[5]?.params.trigger_source).toBe("user_mention");
-    expect(frames[14]?.params).toMatchObject({
-      thread_id: "t1",
+    expect(frames[14]?.params).toEqual({
       max_concurrency: 2,
+      auto_merge_if_clean: null,
+      review_rounds_limit: null,
+      auto_feedback_to_lead: false,
     });
     expect(client.agentTeamRunSpawn.name).toMatch(/^bound /);
   });

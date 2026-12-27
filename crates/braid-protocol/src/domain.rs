@@ -1718,7 +1718,6 @@ pub enum ServerEvent {
         detail: String,
     },
     AgentTeamPolicyUpdated {
-        thread_id: String,
         policy: AgentTeamPolicy,
     },
     /// The host's installed plugin set, settings or catalog state changed.
@@ -1991,7 +1990,6 @@ enum KnownServerEvent {
         detail: String,
     },
     AgentTeamPolicyUpdated {
-        thread_id: String,
         policy: AgentTeamPolicy,
     },
     PluginsChanged {
@@ -2224,8 +2222,8 @@ impl From<KnownServerEvent> for ServerEvent {
                 reason,
                 detail,
             },
-            KnownServerEvent::AgentTeamPolicyUpdated { thread_id, policy } => {
-                Self::AgentTeamPolicyUpdated { thread_id, policy }
+            KnownServerEvent::AgentTeamPolicyUpdated { policy } => {
+                Self::AgentTeamPolicyUpdated { policy }
             }
             KnownServerEvent::PluginsChanged { revision, reason } => {
                 Self::PluginsChanged { revision, reason }

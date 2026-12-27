@@ -262,7 +262,6 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<AgentTeamPermissionPolicy>(cfg),
         chunk::<AgentTeamPolicy>(cfg),
         chunk::<AgentTeamRoleProfile>(cfg),
-        chunk::<AgentTeamRoleScopeKind>(cfg),
         chunk::<AgentTeamRoleUpsertInput>(cfg),
         chunk::<AgentTeamRunItem>(cfg),
         chunk::<AgentTeamRunStatus>(cfg),

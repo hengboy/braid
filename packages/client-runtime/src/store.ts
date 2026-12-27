@@ -375,6 +375,8 @@ export type HostState = {
   agentTeamRunsByThread: Record<string, AgentTeamRunSummary[]>;
   /** Ordered trace items of each Agent Team child run, keyed by run id. */
   agentTeamItemsByRun: Record<string, AgentTeamRunItem[]>;
+  /** Latest global Agent Team policy reported by the host, when known. */
+  agentTeamPolicy: AgentTeamPolicy | null;
   /** Effective Agent Team policy of a thread, when configured. */
   agentTeamPolicyByThread: Record<string, AgentTeamPolicy>;
   /** Timeline activities, appended in committed sequence order per thread. */
@@ -1555,6 +1557,7 @@ function emptyHostState(): HostState {
     subagentHistoryCompleteByRun: {},
     agentTeamRunsByThread: {},
     agentTeamItemsByRun: {},
+    agentTeamPolicy: null,
     agentTeamPolicyByThread: {},
     checkpointByThread: {},
     hotByThread: {},
@@ -2263,6 +2266,22 @@ function withAgentTeamPolicy(
     policyByThread[key] = policy;
   }
   return { ...host, agentTeamPolicyByThread: policyByThread };
+}
+
+/** Applies the global policy and syncs every cached per-thread entry. */
+function withGlobalAgentTeamPolicy(
+  host: HostState,
+  policy: AgentTeamPolicy,
+): HostState {
+  const policyByThread: Record<string, AgentTeamPolicy> = {};
+  for (const key of Object.keys(host.agentTeamPolicyByThread ?? {})) {
+    policyByThread[key] = policy;
+  }
+  return {
+    ...host,
+    agentTeamPolicy: policy,
+    agentTeamPolicyByThread: policyByThread,
+  };
 }
 
 function syncTurnCollections(
@@ -3761,7 +3780,7 @@ function reduceEvent(
       // `agent_team_run_item_appended`; this event only announces the refusal.
       return applied;
     case "agent_team_policy_updated":
-      return withAgentTeamPolicy(applied, event.thread_id, event.policy);
+      return withGlobalAgentTeamPolicy(applied, event.policy);
     default:
       return applied;
   }

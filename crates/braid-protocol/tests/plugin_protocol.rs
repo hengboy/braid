@@ -631,12 +631,54 @@ fn plugin_setting_and_section_additive_fields_default_when_missing() {
         serde_json::from_value(json!({})).expect("empty render request must decode");
     assert_eq!(render.surface, None);
     assert_eq!(render.scope, None);
+    assert_eq!(render.locale, None);
+    assert_eq!(render.tab, None);
     let action: PluginPanelActionRequest = serde_json::from_value(json!({
         "action_id": "review.run"
     }))
     .expect("minimal action request must decode");
     assert_eq!(action.surface, None);
     assert_eq!(action.scope, None);
+    assert_eq!(action.locale, None);
+    assert_eq!(action.tab, None);
+}
+
+#[test]
+fn plugin_panel_requests_carry_locale_and_tab() {
+    use braid_protocol::plugin::{
+        PluginCommandInvokeRequest, PluginUiNavigation, PluginUiNavigationKind,
+    };
+
+    let render: PluginPanelRenderRequest = serde_json::from_value(json!({
+        "locale": "zh",
+        "tab": "policy"
+    }))
+    .expect("render request with locale and tab must decode");
+    assert_eq!(render.locale.as_deref(), Some("zh"));
+    assert_eq!(render.tab.as_deref(), Some("policy"));
+
+    let action: PluginPanelActionRequest = serde_json::from_value(json!({
+        "action_id": "agent_team.tab.changed",
+        "locale": "en",
+        "tab": "agents"
+    }))
+    .expect("action request with locale and tab must decode");
+    assert_eq!(action.locale.as_deref(), Some("en"));
+    assert_eq!(action.tab.as_deref(), Some("agents"));
+
+    let invoke: PluginCommandInvokeRequest =
+        serde_json::from_value(json!({ "locale": "zh" })).expect("locale must decode");
+    assert_eq!(invoke.locale.as_deref(), Some("zh"));
+
+    let navigation: PluginUiNavigation = serde_json::from_value(json!({
+        "kind": "open_settings_section",
+        "section_id": "agent-team",
+        "tab": "policy"
+    }))
+    .expect("navigation tab must decode");
+    assert_eq!(navigation.kind, PluginUiNavigationKind::OpenSettingsSection);
+    assert_eq!(navigation.section_id.as_deref(), Some("agent-team"));
+    assert_eq!(navigation.tab.as_deref(), Some("policy"));
 }
 
 #[test]
@@ -744,16 +786,167 @@ fn legacy_agent_team_policy_defaults_auto_feedback_to_lead_true() {
 }
 
 #[test]
+fn agent_team_policy_defaults_and_ignores_removed_review_rounds_used() {
+    assert_eq!(
+        AgentTeamPolicy::default(),
+        AgentTeamPolicy {
+            max_concurrency: 4,
+            auto_merge_if_clean: false,
+            review_rounds_limit: 2,
+            auto_feedback_to_lead: true,
+        }
+    );
+
+    let policy: AgentTeamPolicy = serde_json::from_value(json!({
+        "max_concurrency": 2,
+        "review_rounds_used": 1
+    }))
+    .expect("legacy review_rounds_used must be ignored");
+    assert_eq!(policy.max_concurrency, 2);
+    assert!(
+        serde_json::to_value(&policy)
+            .unwrap()
+            .get("review_rounds_used")
+            .is_none()
+    );
+}
+
+#[test]
+fn agent_team_policy_updated_event_round_trips_without_thread_scope() {
+    let event = ServerEvent::AgentTeamPolicyUpdated {
+        policy: AgentTeamPolicy::default(),
+    };
+    let value = serde_json::to_value(&event).expect("policy update must serialize");
+    assert_eq!(value["type"], json!("agent_team_policy_updated"));
+    assert!(value.get("thread_id").is_none());
+
+    let back: ServerEvent = serde_json::from_value(value).expect("policy update event must decode");
+    assert_eq!(back, event);
+
+    let legacy: ServerEvent = serde_json::from_value(json!({
+        "type": "agent_team_policy_updated",
+        "thread_id": "thread-1",
+        "policy": { "max_concurrency": 2 }
+    }))
+    .expect("legacy thread-scoped policy event must still decode");
+    assert_eq!(
+        legacy,
+        ServerEvent::AgentTeamPolicyUpdated {
+            policy: AgentTeamPolicy {
+                max_concurrency: 2,
+                ..AgentTeamPolicy::default()
+            },
+        }
+    );
+}
+
+#[test]
+fn agent_team_role_scope_fields_are_removed_and_ignored() {
+    use braid_protocol::agent_team::AgentTeamRoleUpsertInput;
+    use braid_protocol::rpc::{
+        AgentTeamRoleDeleteParams, AgentTeamRoleListParams, AgentTeamRolePreviewPromptParams,
+        AgentTeamRolePreviewPromptResult, AgentTeamRoleResetParams,
+    };
+
+    let upsert: AgentTeamRoleUpsertInput = serde_json::from_value(json!({
+        "role_id": "reviewer",
+        "scope_kind": "project",
+        "scope_id": "proj-1"
+    }))
+    .expect("legacy scope fields must be ignored");
+    assert_eq!(upsert.role_id, "reviewer");
+    let back = serde_json::to_value(&upsert).expect("upsert must serialize");
+    assert!(back.get("scope_kind").is_none());
+    assert!(back.get("scope_id").is_none());
+
+    let list: AgentTeamRoleListParams = serde_json::from_value(json!({
+        "project_id": "proj-1",
+        "thread_id": "thread-1"
+    }))
+    .expect("legacy list scope params must be ignored");
+    assert_eq!(serde_json::to_value(&list).unwrap(), json!({}));
+
+    let reset: AgentTeamRoleResetParams = serde_json::from_value(json!({
+        "scope_kind": "global",
+        "role_id": "reviewer"
+    }))
+    .expect("legacy reset scope params must be ignored");
+    assert_eq!(reset.role_id.as_deref(), Some("reviewer"));
+    assert_eq!(
+        serde_json::to_value(&reset).unwrap(),
+        json!({ "role_id": "reviewer" })
+    );
+
+    let delete: AgentTeamRoleDeleteParams = serde_json::from_value(json!({
+        "scope_kind": "thread",
+        "scope_id": "thread-1",
+        "role_id": "custom"
+    }))
+    .expect("legacy delete scope params must be ignored");
+    assert_eq!(
+        serde_json::to_value(&delete).unwrap(),
+        json!({ "role_id": "custom" })
+    );
+
+    let preview: AgentTeamRolePreviewPromptParams = serde_json::from_value(json!({
+        "project_id": "proj-1",
+        "thread_id": "thread-1",
+        "role_id": "reviewer"
+    }))
+    .expect("legacy preview scope params must be ignored");
+    let back = serde_json::to_value(&preview).expect("preview params must serialize");
+    assert!(back.get("project_id").is_none());
+    assert!(back.get("thread_id").is_none());
+
+    let result: AgentTeamRolePreviewPromptResult =
+        serde_json::from_value(json!({ "role_id": "reviewer", "prompt_source": "global" }))
+            .expect("legacy prompt_source must be ignored");
+    assert!(
+        serde_json::to_value(&result)
+            .unwrap()
+            .get("prompt_source")
+            .is_none()
+    );
+
+    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
+        "role_id": "reviewer",
+        "display_name": "Reviewer",
+        "system_prompt": "custom",
+        "prompt_source": "global",
+        "inherited_from": "builtin"
+    }))
+    .expect("legacy scope provenance fields must be ignored");
+    assert_eq!(role.system_prompt, "custom");
+    let back = serde_json::to_value(&role).expect("role must serialize");
+    assert!(back.get("prompt_source").is_none());
+    assert!(back.get("inherited_from").is_none());
+}
+
+#[test]
 fn agent_team_policy_update_and_spawn_target_default_new_options_to_none() {
-    let update: AgentTeamPolicyUpdateParams =
-        serde_json::from_value(json!({ "thread_id": "thread-1" })).unwrap();
+    let update: AgentTeamPolicyUpdateParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(update.max_concurrency, None);
+    assert_eq!(update.auto_merge_if_clean, None);
+    assert_eq!(update.review_rounds_limit, None);
     assert_eq!(update.auto_feedback_to_lead, None);
     let update: AgentTeamPolicyUpdateParams = serde_json::from_value(json!({
-        "thread_id": "thread-1",
         "auto_feedback_to_lead": false
     }))
     .unwrap();
     assert_eq!(update.auto_feedback_to_lead, Some(false));
+
+    let legacy: AgentTeamPolicyUpdateParams = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "auto_feedback_to_lead": false
+    }))
+    .expect("legacy thread-scoped update must be ignored");
+    assert_eq!(legacy.auto_feedback_to_lead, Some(false));
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("thread_id")
+            .is_none()
+    );
 
     let target: AgentTeamRunSpawnTarget = serde_json::from_value(json!({
         "task_packet": {}
@@ -825,15 +1018,15 @@ fn generated_plugin_bindings_match_wire_names() {
     );
     assert!(
         bindings.contains(
-            "export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };"
+            "export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, locale?: string | null, tab?: string | null, };"
         ),
-        "panel render request TS type must include surface and scope"
+        "panel render request TS type must include surface, scope, locale and tab"
     );
     assert!(
         bindings.contains(
-            "export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };"
+            "export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, locale?: string | null, tab?: string | null, };"
         ),
-        "panel action request TS type must include surface and scope"
+        "panel action request TS type must include surface, scope, locale and tab"
     );
     assert!(
         bindings.contains(
