@@ -106,7 +106,7 @@ export function DetailOverviewSection({ plugin }: { plugin: PluginSummary }) {
         <div className="flex flex-col gap-2">
           {plugin.description ? (
             <p className="text-[12.5px] leading-[1.75] text-foreground/90">
-              {plugin.description}
+              {t(plugin.description)}
             </p>
           ) : null}
           <p className="text-[11.5px] text-muted-foreground/75">
@@ -168,13 +168,13 @@ export function DetailContentsSection({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
                         <span className="font-mono">
-                          /<span>{command.title}</span>
+                          /<span>{t(command.title)}</span>
                         </span>
                       </div>
                       <div className={CARD_META_CLASS}>
                         {command.description ? (
                           <>
-                            <span>{command.description}</span>
+                            <span>{t(command.description)}</span>
                             <MetaSep />
                           </>
                         ) : null}
@@ -341,7 +341,7 @@ export function DetailContentsSection({
                     <div key={panel.id} className={CARD_ROW_CLASS}>
                       <div className="min-w-0 flex-1">
                         <div className="text-[12.5px] font-semibold text-foreground">
-                          {panel.title}
+                          {t(panel.title)}
                         </div>
                         <div className={CARD_META_CLASS}>
                           <span className="font-mono">{panel.id}</span>
@@ -384,10 +384,10 @@ export function DetailContentsSection({
                     <div key={page.category} className={CARD_ROW_CLASS}>
                       <div className="min-w-0 flex-1">
                         <div className="text-[12.5px] font-semibold text-foreground">
-                          {page.title}
+                          {t(page.title)}
                         </div>
                         <div className={CARD_META_CLASS}>
-                          {page.description}
+                          {t(page.description)}
                           <MetaSep />
                           <span>{page.mode}</span>
                           <MetaSep />
@@ -407,7 +407,7 @@ export function DetailContentsSection({
                             variant="secondary"
                             className="h-7 rounded-lg px-2.5 text-[11.5px]"
                             aria-label={t("Configure {name}", {
-                              name: page.title,
+                              name: t(page.title),
                             })}
                             disabled={!onConfigurePlugin}
                             onClick={() => onConfigurePlugin?.(plugin)}

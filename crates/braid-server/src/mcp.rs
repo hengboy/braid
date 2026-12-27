@@ -2006,15 +2006,12 @@ async fn agent_team_list_roles(
 ) -> Result<Value, ToolFailure> {
     let roles = submit_command(
         gateway,
-        Command::AgentTeamRoleList(AgentTeamRoleListParams {
-            project_id: None,
-            thread_id: Some(thread_id.to_owned()),
-        }),
+        Command::AgentTeamRoleList(AgentTeamRoleListParams::default()),
     )
     .await?;
     let policy = gateway
         .storage
-        .get_thread_agent_team_policy(thread_id)
+        .get_agent_team_policy()
         .await
         .map_err(ToolFailure::from)?;
     let active_runs = gateway
@@ -2215,7 +2212,7 @@ async fn agent_team_merge_worktree(
     let run_id = require_string(arguments, "run_id")?;
     let policy = gateway
         .storage
-        .get_thread_agent_team_policy(thread_id)
+        .get_agent_team_policy()
         .await
         .map_err(ToolFailure::from)?;
     if !policy.auto_merge_if_clean {
@@ -2740,7 +2737,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "agent_team_list_roles",
-            "List effective Agent Team roles, the thread Agent Team policy and remaining concurrency slots.",
+            "List effective Agent Team roles, the global Agent Team policy and remaining concurrency slots.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(

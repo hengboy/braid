@@ -95,29 +95,27 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
         {
           id: "agent-team",
           title: "Agent Team",
-          description:
-            "Manage agent roles, model overrides and thread orchestration policies.",
+          description: "Manage all Agents, models and collaboration policies.",
           icon: "users",
           order: 10,
           parent_id: null,
           mode: "panel",
           panel_id: "agent-team-settings",
           setting_keys: [],
-          scopes: ["global", "project", "thread"],
+          scopes: ["global"],
           keywords: [],
         },
       ],
       commands: [
         {
           id: "agent-team.open_roles",
-          title: "Agent Team roles...",
-          description: "Open the Agent Team settings section.",
+          title: "Agent Team settings...",
+          description: "Manage all Agents, models and collaboration policies.",
           icon: "users",
           surfaces: ["palette", "thread_actions", "session_context"],
           action: {
             kind: "open_settings_section",
             section_id: "agent-team",
-            scope: "thread",
           },
         },
       ],
@@ -189,8 +187,6 @@ function roleProfile(
     permission_policy: "read_only",
     prefer_heterogeneous: false,
     system_prompt: "Inspect the codebase.",
-    prompt_source: "builtin",
-    inherited_from: "builtin",
     updated_at: 1,
     can_delegate: false,
     max_child_depth: 0,
@@ -463,7 +459,7 @@ describe("plugin hot-plug workbench wiring", () => {
     );
     expect(
       within(screen.getByTestId("session-context-panel")).getByRole("button", {
-        name: "Agent Team roles...",
+        name: "Agent Team settings...",
       }),
     ).toBeInTheDocument();
 
@@ -486,7 +482,7 @@ describe("plugin hot-plug workbench wiring", () => {
       within(workspace).getByRole("button", { name: "Thread actions" }),
     );
     expect(
-      await screen.findByRole("menuitem", { name: "Agent Team roles..." }),
+      await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
@@ -536,7 +532,7 @@ describe("plugin hot-plug workbench wiring", () => {
       document.querySelector('[data-session-context-agent-team-run="run-1"]'),
     ).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "Agent Team roles..." }),
+      screen.queryByRole("button", { name: "Agent Team settings..." }),
     ).toBeNull();
     expect(screen.queryByTestId("session-context-agent-team-slots")).toBeNull();
 
@@ -564,7 +560,7 @@ describe("plugin hot-plug workbench wiring", () => {
       await screen.findByRole("menuitem", { name: "Rename" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("menuitem", { name: "Agent Team roles..." }),
+      screen.queryByRole("menuitem", { name: "Agent Team settings..." }),
     ).toBeNull();
     await user.keyboard("{Escape}");
 
@@ -624,6 +620,8 @@ describe("plugin hot-plug workbench wiring", () => {
         project_id: "proj-1",
         surface: null,
         scope: null,
+        locale: "en",
+        tab: null,
       },
     );
 
@@ -656,7 +654,7 @@ describe("plugin hot-plug workbench wiring", () => {
     );
     expect(
       within(screen.getByTestId("session-context-panel")).getByRole("button", {
-        name: "Agent Team roles...",
+        name: "Agent Team settings...",
       }),
     ).toBeInTheDocument();
 
@@ -697,7 +695,7 @@ describe("plugin hot-plug workbench wiring", () => {
       }),
     );
     expect(
-      await screen.findByRole("menuitem", { name: "Agent Team roles..." }),
+      await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
@@ -726,27 +724,17 @@ describe("plugin hot-plug workbench wiring", () => {
           project_id: "proj-1",
           surface: "settings_section",
           scope: "global",
+          locale: "en",
+          tab: null,
         },
       ),
     );
     expect(
       await within(restoredSettings).findByText("Agent Team settings panel"),
     ).toBeInTheDocument();
-    await user.click(
-      within(restoredSettings).getByRole("button", { name: "Thread" }),
-    );
-    await waitFor(() =>
-      expect(harness.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "thread",
-        },
-      ),
-    );
+    expect(
+      within(restoredSettings).queryByRole("button", { name: "Thread" }),
+    ).toBeNull();
   });
 
   it("forwards pluginRevision bumps to an embedded settings plugin panel", async () => {
@@ -811,6 +799,8 @@ describe("plugin hot-plug workbench wiring", () => {
         project_id: null,
         surface: "settings_section",
         scope: "global",
+        locale: "en",
+        tab: null,
       },
     );
 
@@ -976,6 +966,8 @@ describe("plugin hot-plug workbench wiring", () => {
           project_id: "proj-1",
           surface: "settings_section",
           scope: "global",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -989,6 +981,8 @@ describe("plugin hot-plug workbench wiring", () => {
           project_id: "proj-1",
           surface: "settings_section",
           scope: "thread",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -1046,6 +1040,8 @@ describe("plugin hot-plug workbench wiring", () => {
           project_id: "proj-1",
           surface: "settings_section",
           scope: "global",
+          locale: "en",
+          tab: null,
         },
       ),
     );

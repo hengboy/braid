@@ -168,9 +168,8 @@ impl Inner {
         self.kill_process_group();
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            match self.child_status() {
-                Ok(Some(_)) => break,
-                _ => {}
+            if let Ok(Some(_)) = self.child_status() {
+                break;
             }
             if Instant::now() >= deadline {
                 break;

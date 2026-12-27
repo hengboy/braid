@@ -417,18 +417,13 @@ impl AssemblyHostBridge {
             .await
     }
 
-    async fn agent_team_policy_get_value(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
-        if thread_id.trim().is_empty() {
-            return Err(HostBridgeError::invalid_params("thread_id is required"));
-        }
+    async fn agent_team_policy_get_value(&self) -> Result<Value, HostBridgeError> {
         let policy = self
             .storage
-            .get_thread_agent_team_policy(thread_id)
+            .get_agent_team_policy()
             .await
             .map_err(map_core_error)?;
-        let policy = serde_json::to_value(&policy)
-            .map_err(|error| HostBridgeError::host_error(format!("serialize policy: {error}")))?;
-        Ok(json!({ "thread_id": thread_id, "policy": policy }))
+        Ok(json!({ "policy": policy }))
     }
 
     async fn agent_team_policy_update_value(
@@ -548,16 +543,12 @@ impl HostBridge for AssemblyHostBridge {
         Box::pin(async move { self.agent_team_roles_preview_prompt_value(params).await })
     }
 
-    fn agent_team_policy_get<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        thread_id: &'life1 str,
-    ) -> BridgeFuture<'async_trait>
+    fn agent_team_policy_get<'life0, 'async_trait>(&'life0 self) -> BridgeFuture<'async_trait>
     where
         'life0: 'async_trait,
-        'life1: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_policy_get_value(thread_id).await })
+        Box::pin(async move { self.agent_team_policy_get_value().await })
     }
 
     fn agent_team_policy_update<'life0, 'async_trait>(

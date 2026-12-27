@@ -44,7 +44,6 @@ import type {
   AgentTeamRoleProfile,
   AgentTeamRoleResetParams,
   AgentTeamRoleResetResult,
-  AgentTeamRoleScopeKind,
   AgentTeamRoleUpsertParams,
   AgentTeamRoleUpsertResult,
   AgentTeamRunHistoryParams,
@@ -432,10 +431,8 @@ export type AppHttp = {
     provider: string,
     projectId: string,
   ) => Promise<AgentExtensionList>;
-  /** Effective Agent Team role profiles resolved for a scope. */
-  listAgentTeamRoles?: (
-    params?: AgentTeamRoleListParams & { scope_kind?: AgentTeamRoleScopeKind },
-  ) => Promise<AgentTeamRoleProfile[]>;
+  /** Global Agent Team role profiles. */
+  listAgentTeamRoles?: () => Promise<AgentTeamRoleProfile[]>;
   /** Changed files and patches of one Agent Team run's isolated worktree. */
   getAgentTeamRunDiff?: (
     threadId: string,
@@ -497,10 +494,10 @@ export type BraidClient = {
   agentTeamRolePreviewPrompt?: (
     params: AgentTeamRolePreviewPromptParams,
   ) => Promise<AgentTeamRolePreviewPromptResult>;
-  /** Updates one thread's agent-team scheduling and review policy. */
+  /** Updates the global agent-team scheduling and review policy. */
   agentTeamPolicyUpdate?: (
     params: AgentTeamPolicyUpdateParams,
-  ) => Promise<{ thread_id: string; policy: AgentTeamPolicy }>;
+  ) => Promise<{ policy: AgentTeamPolicy }>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
@@ -588,6 +585,7 @@ type PluginCommandContext = {
   projectId?: string | null;
   threadId?: string | null;
   scope?: string | null;
+  tab?: string | null;
 };
 
 /** Open command-returned dialog plus the invocation that produced it. */
@@ -1451,6 +1449,10 @@ function AppContent({
       state.hosts[hostId]?.agentTeamPolicyByThread ??
       EMPTY_AGENT_TEAM_POLICY_BY_THREAD,
   );
+  const agentTeamPolicyGlobal = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.agentTeamPolicy ?? null,
+  );
   // An archived row never reaches the visible groups or the implicit selection
   // fallback, but an explicit selection may still name one: opening an archived
   // thread from the Archived group shows it read-only without unarchiving it.
@@ -1663,6 +1665,7 @@ function AppContent({
     useState<SettingsCategory>("appearance");
   const [settingsContext, setSettingsContext] = useState<HostSettingsContext>({
     scope: "global",
+    tab: null,
   });
   const [agentSetupOpen, setAgentSetupOpen] = useState<{
     open: boolean;
@@ -2059,9 +2062,12 @@ function AppContent({
   const agentTeamRuns: AgentTeamRunSummary[] = selectedThreadId
     ? (agentTeamRunsByThread[selectedThreadId] ?? EMPTY_AGENT_TEAM_RUNS)
     : EMPTY_AGENT_TEAM_RUNS;
-  const agentTeamPolicy: AgentTeamPolicy | null = selectedThreadId
-    ? (agentTeamPolicyByThread[selectedThreadId] ?? null)
-    : null;
+  const agentTeamPolicy: AgentTeamPolicy | null =
+    (selectedThreadId
+      ? agentTeamPolicyByThread[selectedThreadId]
+      : undefined) ??
+    agentTeamPolicyGlobal ??
+    null;
   // Only the selected thread's background task array reaches the workbench
   // root, so another thread's progress updates never re-render it.
   const backgroundTasks = useBraidSlice(store, (state) =>
@@ -2070,18 +2076,14 @@ function AppContent({
         EMPTY_BACKGROUND_TASKS)
       : EMPTY_BACKGROUND_TASKS,
   );
-  const agentTeamRoleParams: AgentTeamRoleListParams = {
-    project_id: selectedThread?.project_id ?? null,
-    thread_id: selectedThread?.thread_id ?? null,
-  };
   const agentTeamRolesQuery = useQuery<AgentTeamRoleProfile[]>({
-    queryKey: agentTeamKeys.roles(client.hostId, agentTeamRoleParams).queryKey,
+    queryKey: agentTeamKeys.roles(client.hostId).queryKey,
     queryFn: async () => {
       const listRoles = client.http.listAgentTeamRoles;
       if (!listRoles) {
         return [];
       }
-      return await listRoles(agentTeamRoleParams);
+      return await listRoles();
     },
     enabled: agentTeamPluginActive && Boolean(client.http.listAgentTeamRoles),
   });
@@ -4303,6 +4305,7 @@ function AppContent({
           context?.scope === "project" || context?.scope === "thread"
             ? context.scope
             : "global",
+        tab: context?.tab ?? null,
       });
       setSettingsCategory(category);
       setSettingsOpen(true);
@@ -4331,6 +4334,7 @@ function AppContent({
             ),
             projectId: context.projectId ?? null,
             threadId: context.threadId ?? null,
+            tab: navigation.tab ?? context.tab ?? null,
           });
           break;
         }
@@ -4387,6 +4391,7 @@ function AppContent({
           project_id: context.projectId ?? null,
           thread_id: context.threadId ?? null,
           scope: context.scope ?? null,
+          locale: language,
         };
         const response = await invoke(pluginKey, commandId, request);
         if (response.toast) {
@@ -4422,7 +4427,7 @@ function AppContent({
         });
       }
     },
-    [client.http, dispatchPluginNavigation],
+    [client.http, dispatchPluginNavigation, language],
   );
 
   const openSettings = () => {
@@ -5754,12 +5759,13 @@ function AppContent({
   });
   for (const entry of pluginPaletteCommands) {
     const { plugin, command } = entry;
-    const keywords = [plugin.name, command.description].filter(
+    const description = command.description ? t(command.description) : "";
+    const keywords = [plugin.name, description, command.description].filter(
       (value): value is string => typeof value === "string" && value.length > 0,
     );
     paletteItems.push({
       id: `plugin:${plugin.qualified_key}:${command.id}`,
-      label: command.title,
+      label: t(command.title),
       group: t("Plugins"),
       keywords,
       run: () => {
@@ -6099,6 +6105,7 @@ function AppContent({
               threadId:
                 settingsContext.threadId ?? selectedThread?.thread_id ?? null,
               scope: settingsContext.scope ?? "global",
+              tab: settingsContext.tab ?? null,
             }}
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}

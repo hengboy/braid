@@ -626,19 +626,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_team_roles_scopes() {
-        match parse_agent_team(&["roles", "--project", "proj-1", "--thread", "thread-1"]) {
-            AgentTeamAction::Roles {
-                project,
-                thread,
-                json,
-            } => {
-                assert_eq!(project.as_deref(), Some("proj-1"));
-                assert_eq!(thread.as_deref(), Some("thread-1"));
+    fn parses_agent_team_roles() {
+        match parse_agent_team(&["roles", "--json"]) {
+            AgentTeamAction::Roles { json } => {
+                assert!(json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_agent_team(&["roles"]) {
+            AgentTeamAction::Roles { json } => {
                 assert!(!json);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+        assert!(
+            Cli::try_parse_from(["braid", "agent-team", "roles", "--project", "proj-1"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["braid", "agent-team", "roles", "--thread", "thread-1"]).is_err()
+        );
     }
 
     #[test]

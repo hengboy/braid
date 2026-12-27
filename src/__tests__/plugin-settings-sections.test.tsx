@@ -413,6 +413,8 @@ describe("HostSettingsDialog plugin panel sections", () => {
           project_id: "proj-9",
           surface: "settings_section",
           scope: "project",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -432,6 +434,8 @@ describe("HostSettingsDialog plugin panel sections", () => {
           project_id: "proj-9",
           surface: "settings_section",
           scope: "thread",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -448,6 +452,8 @@ describe("HostSettingsDialog plugin panel sections", () => {
           project_id: "proj-9",
           surface: "settings_section",
           scope: "thread",
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -520,6 +526,7 @@ describe("HostSettingsDialog plugin panel sections", () => {
           projectId: "proj-9",
           threadId: "thread-9",
           scope: "project",
+          tab: null,
         },
       ),
     );
@@ -603,6 +610,8 @@ describe("HostSettingsDialog plugin panel sections", () => {
           project_id: "proj-c",
           surface: "settings_section",
           scope: "global",
+          locale: "en",
+          tab: null,
         },
       ),
     );

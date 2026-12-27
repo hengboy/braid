@@ -7,8 +7,8 @@ use braid_core::error::CoreError;
 use braid_core::storage::{AgentTeamRoleProfileField, AgentTeamRunPatch, Storage, StorageConfig};
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamRoleScopeKind, AgentTeamRoleUpsertInput, AgentTeamRunStatus, AgentTeamRunSummary,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
+    AgentTeamRoleUpsertInput, AgentTeamRunStatus, AgentTeamRunSummary, AgentTeamTaskPacket,
+    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{MergeConflict, ToolFileChange, TurnUsage, WorkspaceKind};
 
@@ -164,58 +164,254 @@ async fn migration_creates_agent_team_tables_indexes_and_columns() {
         .expect("proj_approvals columns should load");
     assert!(approval_cols.contains(&"agent_team_run_id".to_owned()));
 
+    let role_cols = storage
+        .read_string_column(
+            "SELECT name FROM pragma_table_info('agent_team_role_profiles') ORDER BY cid",
+        )
+        .await
+        .expect("agent_team_role_profiles columns should load");
+    assert_eq!(
+        role_cols,
+        vec![
+            "role_id".to_owned(),
+            "display_name".to_owned(),
+            "provider".to_owned(),
+            "model".to_owned(),
+            "reasoning_effort".to_owned(),
+            "permission_policy".to_owned(),
+            "prefer_heterogeneous".to_owned(),
+            "system_prompt".to_owned(),
+            "updated_at".to_owned(),
+        ]
+    );
+
+    let policy_cols = storage
+        .read_string_column("SELECT name FROM pragma_table_info('agent_team_policy') ORDER BY cid")
+        .await
+        .expect("agent_team_policy columns should load");
+    assert_eq!(
+        policy_cols,
+        vec![
+            "id".to_owned(),
+            "max_concurrency".to_owned(),
+            "auto_merge_if_clean".to_owned(),
+            "review_rounds_limit".to_owned(),
+            "auto_feedback_to_lead".to_owned(),
+            "updated_at".to_owned(),
+        ]
+    );
+    let policy = storage
+        .get_agent_team_policy()
+        .await
+        .expect("default policy should load");
+    assert_eq!(policy, AgentTeamPolicy::default());
+    assert_eq!(policy.max_concurrency, 4);
+    assert_eq!(policy.review_rounds_limit, 2);
+    assert!(!policy.auto_merge_if_clean);
+    assert!(policy.auto_feedback_to_lead);
+
     let thread_cols = storage
         .read_string_column("SELECT name FROM pragma_table_info('proj_threads')")
         .await
         .expect("proj_threads columns should load");
     assert!(thread_cols.contains(&"agent_team_policy_json".to_owned()));
+    assert!(thread_cols.contains(&"agent_team_review_rounds_used".to_owned()));
 }
 
 #[tokio::test]
-async fn agent_team_role_profiles_sparse_three_tier_crud_and_reset() {
+async fn migration_cleans_scoped_role_rows_builtin_prompt_overrides_and_thread_policies() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-agent-team-legacy", &["t-legacy"]).await;
+
+    // Roll the schema back to the pre-0040 shape and clear its migration record.
+    storage
+        .execute_write("DROP TABLE agent_team_policy")
+        .await
+        .expect("drop global policy table");
+    storage
+        .execute_write("DROP TABLE agent_team_role_profiles")
+        .await
+        .expect("drop new role profiles table");
+    storage
+        .execute_write(
+            "CREATE TABLE agent_team_role_profiles (\
+             scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL, \
+             display_name TEXT, provider TEXT, model TEXT, reasoning_effort TEXT, \
+             permission_policy TEXT, prefer_heterogeneous INTEGER, system_prompt TEXT, \
+             updated_at INTEGER NOT NULL, PRIMARY KEY (scope_kind, scope_id, role_id))",
+        )
+        .await
+        .expect("create legacy role profiles table");
+    storage
+        .execute_write("ALTER TABLE proj_threads DROP COLUMN agent_team_review_rounds_used")
+        .await
+        .expect("drop review rounds column");
+    storage
+        .execute_write(
+            "UPDATE proj_threads SET agent_team_policy_json = \
+             '{\"max_concurrency\":9,\"review_rounds_limit\":7,\"auto_merge_if_clean\":true,\"review_rounds_used\":4,\"auto_feedback_to_lead\":false}' \
+             WHERE thread_id = 't-legacy'",
+        )
+        .await
+        .expect("seed legacy thread policy");
+    storage
+        .execute_write("DELETE FROM _sqlx_migrations WHERE version = 40")
+        .await
+        .expect("clear migration 40 record");
+
+    // Legacy mixed data: global built-in overrides (some prompt-only, some model), global custom
+    // role with prompt, project and thread rows.
+    storage
+        .execute_write(
+            "INSERT INTO agent_team_role_profiles \
+             (scope_kind, scope_id, role_id, display_name, provider, model, reasoning_effort, \
+              permission_policy, prefer_heterogeneous, system_prompt, updated_at) VALUES \
+             ('global', '', 'reviewer', 'Global Reviewer', 'claude_code', 'claude-opus-4-6', 'high', \
+              'read_only', 1, 'overridden reviewer prompt', 100), \
+             ('global', '', 'scout', NULL, NULL, NULL, NULL, NULL, NULL, 'overridden scout prompt', 110), \
+             ('global', '', 'sec_auditor', 'Security Auditor', 'claude_code', NULL, NULL, \
+              'read_only', 1, 'Inspect auth boundaries.', 120), \
+             ('global', '', 'minimal_custom', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 121), \
+             ('project', 'proj-1', 'reviewer', NULL, NULL, 'gpt-5', NULL, NULL, NULL, \
+              'project reviewer prompt', 200), \
+             ('thread', 't-legacy', 'reviewer', NULL, NULL, NULL, NULL, NULL, NULL, \
+              'thread reviewer prompt', 300), \
+             ('thread', 't-legacy', 'thread_bot', 'Thread Bot', NULL, NULL, NULL, NULL, NULL, \
+              'thread only', 310)",
+        )
+        .await
+        .expect("seed legacy role rows");
+
+    drop(storage);
+    let storage = open_storage(temp.path()).await;
+
+    let records = storage
+        .list_agent_team_role_profiles()
+        .await
+        .expect("migrated role profiles should load");
+    assert_eq!(
+        records.len(),
+        3,
+        "global custom rows remain even when sparse and only global built-in prompt-only rows are dropped"
+    );
+    let reviewer = records
+        .iter()
+        .find(|record| record.role_id == "reviewer")
+        .expect("reviewer row");
+    assert_eq!(reviewer.display_name.as_deref(), Some("Global Reviewer"));
+    assert_eq!(reviewer.provider.as_deref(), Some("claude_code"));
+    assert_eq!(reviewer.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(reviewer.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        reviewer.permission_policy,
+        Some(AgentTeamPermissionPolicy::ReadOnly)
+    );
+    assert_eq!(reviewer.prefer_heterogeneous, Some(true));
+    assert_eq!(reviewer.system_prompt, None);
+    assert_eq!(reviewer.updated_at, 100);
+
+    let auditor = records
+        .iter()
+        .find(|record| record.role_id == "sec_auditor")
+        .expect("custom role row");
+    assert_eq!(auditor.display_name.as_deref(), Some("Security Auditor"));
+    assert_eq!(
+        auditor.system_prompt.as_deref(),
+        Some("Inspect auth boundaries.")
+    );
+    let minimal = records
+        .iter()
+        .find(|record| record.role_id == "minimal_custom")
+        .expect("sparse global custom row must be preserved");
+    assert_eq!(minimal.display_name, None);
+    assert_eq!(minimal.system_prompt, None);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.role_id != "scout" && record.role_id != "thread_bot")
+    );
+
+    let policy = storage
+        .get_agent_team_policy()
+        .await
+        .expect("migrated global policy");
+    assert_eq!(
+        policy,
+        AgentTeamPolicy {
+            max_concurrency: 4,
+            auto_merge_if_clean: false,
+            review_rounds_limit: 2,
+            auto_feedback_to_lead: true,
+        }
+    );
+    let policy_rows = storage
+        .read_scalar_i64("SELECT COUNT(*) FROM agent_team_policy")
+        .await
+        .expect("policy row count");
+    assert_eq!(policy_rows, 1);
+    let legacy_json = storage
+        .read_string_column(
+            "SELECT COALESCE(agent_team_policy_json, '<null>') FROM proj_threads \
+             WHERE thread_id = 't-legacy'",
+        )
+        .await
+        .expect("legacy policy json should load");
+    assert_eq!(legacy_json, vec!["<null>".to_owned()]);
+    assert_eq!(
+        storage
+            .get_thread_agent_team_review_rounds_used("t-legacy")
+            .await
+            .expect("review rounds used"),
+        0
+    );
+    let _ = workspace_id;
+}
+
+#[tokio::test]
+async fn agent_team_role_profiles_global_sparse_crud_and_reset() {
     let temp = tempfile::tempdir().expect("tempdir should exist");
     let storage = open_storage(temp.path()).await;
 
-    let invalid = storage
+    let empty = storage
         .upsert_agent_team_role_profile(
             &AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Project,
-                scope_id: None,
-                role_id: "reviewer".to_owned(),
+                role_id: "  ".to_owned(),
                 ..AgentTeamRoleUpsertInput::default()
             },
             10,
         )
         .await;
-    assert!(matches!(invalid, Err(CoreError::InvalidInput(_))));
+    assert!(matches!(empty, Err(CoreError::InvalidInput(_))));
 
-    let global = storage
+    let reviewer = storage
         .upsert_agent_team_role_profile(
             &AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Global,
-                scope_id: Some("ignored-for-global".to_owned()),
                 role_id: "reviewer".to_owned(),
-                display_name: Some("Global Reviewer".to_owned()),
+                display_name: Some("Ignored Reviewer".to_owned()),
                 provider: Some("claude".to_owned()),
                 model: Some("claude-sonnet-4".to_owned()),
-                permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
+                permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
                 prefer_heterogeneous: Some(true),
+                system_prompt: Some("Should never persist".to_owned()),
                 ..AgentTeamRoleUpsertInput::default()
             },
             100,
         )
         .await
-        .expect("global profile upsert should succeed");
-    assert_eq!(global.scope_id, "");
-    assert_eq!(global.provider.as_deref(), Some("claude"));
-    assert_eq!(global.prefer_heterogeneous, Some(true));
+        .expect("builtin profile upsert should succeed");
+    assert_eq!(reviewer.provider.as_deref(), Some("claude"));
+    assert_eq!(reviewer.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(reviewer.prefer_heterogeneous, Some(true));
+    assert_eq!(reviewer.display_name, None);
+    assert_eq!(reviewer.permission_policy, None);
+    assert_eq!(reviewer.system_prompt, None);
 
-    // Sparse update on the same global row preserves unspecified fields.
-    let updated_global = storage
+    // Sparse update on the same row preserves unspecified fields.
+    let updated = storage
         .upsert_agent_team_role_profile(
             &AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Global,
-                scope_id: None,
                 role_id: "reviewer".to_owned(),
                 reasoning_effort: Some("high".to_owned()),
                 ..AgentTeamRoleUpsertInput::default()
@@ -224,59 +420,44 @@ async fn agent_team_role_profiles_sparse_three_tier_crud_and_reset() {
         )
         .await
         .expect("sparse update should succeed");
-    assert_eq!(updated_global.provider.as_deref(), Some("claude"));
-    assert_eq!(updated_global.model.as_deref(), Some("claude-sonnet-4"));
-    assert_eq!(updated_global.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(updated_global.updated_at, 150);
+    assert_eq!(updated.provider.as_deref(), Some("claude"));
+    assert_eq!(updated.model.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(updated.updated_at, 150);
 
-    storage
+    let custom = storage
         .upsert_agent_team_role_profile(
             &AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Project,
-                scope_id: Some("proj-1".to_owned()),
-                role_id: "reviewer".to_owned(),
+                role_id: "sec_auditor".to_owned(),
+                display_name: Some("Security Auditor".to_owned()),
                 model: Some("gpt-5".to_owned()),
-                system_prompt: Some("Project prompt".to_owned()),
+                system_prompt: Some("Audit auth boundaries.".to_owned()),
                 ..AgentTeamRoleUpsertInput::default()
             },
             200,
         )
         .await
-        .expect("project override should upsert");
-
-    storage
-        .upsert_agent_team_role_profile(
-            &AgentTeamRoleUpsertInput {
-                scope_kind: AgentTeamRoleScopeKind::Thread,
-                scope_id: Some("thread-1".to_owned()),
-                role_id: "reviewer".to_owned(),
-                system_prompt: Some("Thread prompt".to_owned()),
-                ..AgentTeamRoleUpsertInput::default()
-            },
-            300,
-        )
-        .await
-        .expect("thread override should upsert");
+        .expect("custom profile upsert should succeed");
+    assert_eq!(
+        custom.system_prompt.as_deref(),
+        Some("Audit auth boundaries.")
+    );
+    assert_eq!(custom.display_name.as_deref(), Some("Security Auditor"));
 
     let all = storage
-        .list_agent_team_role_profiles(None, None)
+        .list_agent_team_role_profiles()
         .await
         .expect("list all profiles should succeed");
-    assert_eq!(all.len(), 3);
-
-    let project_only = storage
-        .list_agent_team_role_profiles(Some(AgentTeamRoleScopeKind::Project), Some("proj-1"))
-        .await
-        .expect("list project profiles should succeed");
-    assert_eq!(project_only.len(), 1);
-    assert_eq!(project_only[0].model.as_deref(), Some("gpt-5"));
-    assert_eq!(project_only[0].provider, None);
+    assert_eq!(
+        all.iter()
+            .map(|record| record.role_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["reviewer", "sec_auditor"]
+    );
 
     // Resetting one field keeps the row when another override field remains.
     let reset_count = storage
         .reset_agent_team_role_field_or_row(
-            AgentTeamRoleScopeKind::Project,
-            "proj-1",
             Some("reviewer"),
             Some(AgentTeamRoleProfileField::Model),
             350,
@@ -285,59 +466,70 @@ async fn agent_team_role_profiles_sparse_three_tier_crud_and_reset() {
         .expect("single-field reset should succeed");
     assert_eq!(reset_count, 1);
     let after_partial_reset = storage
-        .list_agent_team_role_profiles(Some(AgentTeamRoleScopeKind::Project), Some("proj-1"))
+        .list_agent_team_role_profiles()
         .await
         .expect("list after partial reset should succeed");
-    assert_eq!(after_partial_reset.len(), 1);
-    assert_eq!(after_partial_reset[0].model, None);
-    assert_eq!(
-        after_partial_reset[0].system_prompt.as_deref(),
-        Some("Project prompt")
-    );
+    let reviewer = after_partial_reset
+        .iter()
+        .find(|record| record.role_id == "reviewer")
+        .expect("reviewer remains");
+    assert_eq!(reviewer.model, None);
+    assert_eq!(reviewer.provider.as_deref(), Some("claude"));
 
-    // Resetting the final remaining field automatically prunes the now-empty sparse row.
-    let final_reset = storage
-        .reset_agent_team_role_field_or_row(
-            AgentTeamRoleScopeKind::Project,
-            "proj-1",
-            Some("reviewer"),
-            Some(AgentTeamRoleProfileField::SystemPrompt),
-            360,
-        )
-        .await
-        .expect("final field reset should succeed");
-    assert_eq!(final_reset, 1);
+    // Resetting the final remaining fields prunes the now-empty sparse row once all are cleared.
+    for (field, at) in [
+        (AgentTeamRoleProfileField::Provider, 360),
+        (AgentTeamRoleProfileField::ReasoningEffort, 370),
+        (AgentTeamRoleProfileField::PreferHeterogeneous, 380),
+    ] {
+        storage
+            .reset_agent_team_role_field_or_row(Some("reviewer"), Some(field), at)
+            .await
+            .expect("field reset should succeed");
+    }
     assert!(
         storage
-            .list_agent_team_role_profiles(Some(AgentTeamRoleScopeKind::Project), Some("proj-1"))
+            .list_agent_team_role_profiles()
             .await
-            .expect("list after empty-row prune should succeed")
-            .is_empty()
+            .expect("list after prune")
+            .iter()
+            .all(|record| record.role_id != "reviewer")
     );
 
     // Delete single row and verify idempotency.
     assert!(
         storage
-            .delete_agent_team_role_profile(AgentTeamRoleScopeKind::Thread, "thread-1", "reviewer")
+            .delete_agent_team_role_profile("sec_auditor")
             .await
             .expect("delete should succeed")
     );
     assert!(
         !storage
-            .delete_agent_team_role_profile(AgentTeamRoleScopeKind::Thread, "thread-1", "reviewer")
+            .delete_agent_team_role_profile("sec_auditor")
             .await
             .expect("second delete should return false")
     );
 
-    // Reset entire global scope.
-    let wiped = storage
-        .reset_agent_team_role_field_or_row(AgentTeamRoleScopeKind::Global, "", None, None, 400)
+    // Reset with no role_id wipes built-in rows only.
+    storage
+        .upsert_agent_team_role_profile(
+            &AgentTeamRoleUpsertInput {
+                role_id: "reviewer".to_owned(),
+                provider: Some("claude".to_owned()),
+                ..AgentTeamRoleUpsertInput::default()
+            },
+            400,
+        )
         .await
-        .expect("scope reset should succeed");
+        .expect("reviewer upsert");
+    let wiped = storage
+        .reset_agent_team_role_field_or_row(None, None, 410)
+        .await
+        .expect("builtin reset should succeed");
     assert_eq!(wiped, 1);
     assert!(
         storage
-            .list_agent_team_role_profiles(None, None)
+            .list_agent_team_role_profiles()
             .await
             .expect("all profiles should now be empty")
             .is_empty()
@@ -692,9 +884,9 @@ async fn approval_agent_team_run_id_and_subscription_snapshot_round_trip() {
     let (_, workspace_id) =
         seed_project_and_threads(&storage, "/tmp/braid-agent-team-snapshot", &["t-snap"]).await;
 
-    // Default policy before explicit persistence: helper returns defaults, snapshot reports None.
+    // Default global policy before explicit persistence.
     let default_policy = storage
-        .get_thread_agent_team_policy("t-snap")
+        .get_agent_team_policy()
         .await
         .expect("default policy should load");
     assert_eq!(default_policy, AgentTeamPolicy::default());
@@ -704,27 +896,61 @@ async fn approval_agent_team_run_id_and_subscription_snapshot_round_trip() {
         .await
         .expect("initial snapshot should load");
     assert!(initial_snapshot.agent_team_runs.is_empty());
-    assert_eq!(initial_snapshot.agent_team_policy, None);
+    assert_eq!(
+        initial_snapshot.agent_team_policy,
+        Some(default_policy.clone())
+    );
 
-    // Persist explicit policy and agent_team runs.
+    // Persist explicit global policy and agent_team runs.
     let custom_policy = AgentTeamPolicy {
         max_concurrency: 2,
         auto_merge_if_clean: true,
-        review_rounds_used: 1,
         review_rounds_limit: 3,
-        auto_feedback_to_lead: true,
+        auto_feedback_to_lead: false,
     };
     storage
-        .set_thread_agent_team_policy("t-snap", &custom_policy)
+        .set_agent_team_policy(&custom_policy, 123)
         .await
-        .expect("set_thread_agent_team_policy should succeed");
+        .expect("set_agent_team_policy should succeed");
     assert_eq!(
         storage
-            .get_thread_agent_team_policy("t-snap")
+            .get_agent_team_policy()
             .await
             .expect("updated policy should load"),
         custom_policy
     );
+
+    // Per-thread review round budget is stored separately from the global policy.
+    assert_eq!(
+        storage
+            .get_thread_agent_team_review_rounds_used("t-snap")
+            .await
+            .expect("initial review rounds used"),
+        0
+    );
+    storage
+        .set_thread_agent_team_review_rounds_used("t-snap", 2)
+        .await
+        .expect("set review rounds used");
+    assert_eq!(
+        storage
+            .get_thread_agent_team_review_rounds_used("t-snap")
+            .await
+            .expect("updated review rounds used"),
+        2
+    );
+    assert!(matches!(
+        storage
+            .get_thread_agent_team_review_rounds_used("missing-thread")
+            .await,
+        Err(CoreError::NotFound)
+    ));
+    assert!(matches!(
+        storage
+            .set_thread_agent_team_review_rounds_used("missing-thread", 1)
+            .await,
+        Err(CoreError::NotFound)
+    ));
 
     let run_a = sample_run(
         "run-a",

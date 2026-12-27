@@ -156,6 +156,7 @@ impl HostBridge for UnavailableHostBridge {}
 struct ActiveSidecar {
     content_hash: String,
     settings: RwLock<Value>,
+    capabilities: Vec<String>,
     client: Arc<SidecarClient>,
     runtime_id: u64,
 }
@@ -1003,11 +1004,18 @@ impl PluginService {
             };
             (entry, manifest, panel, runtime)
         };
+        let capabilities = runtime
+            .as_ref()
+            .map(|(runtime, _)| runtime.capabilities.clone())
+            .unwrap_or_default();
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
             "surface": request.surface,
             "scope": request.scope,
+            "locale": request.locale,
+            "tab": request.tab,
+            "capabilities": capabilities,
         });
         if manifest.execution == PluginExecutionProfile::Sidecar {
             let (runtime, runtime_id) = runtime.expect("sidecar runtime");
@@ -1092,11 +1100,18 @@ impl PluginService {
             };
             (entry, manifest, panel, runtime)
         };
+        let capabilities = runtime
+            .as_ref()
+            .map(|(runtime, _)| runtime.capabilities.clone())
+            .unwrap_or_default();
         let context = json!({
             "thread_id": request.thread_id,
             "project_id": request.project_id,
             "surface": request.surface,
             "scope": request.scope,
+            "locale": request.locale,
+            "tab": request.tab,
+            "capabilities": capabilities,
         });
         let response = if manifest.execution == PluginExecutionProfile::Sidecar {
             let (runtime, runtime_id) = runtime.expect("sidecar runtime");
@@ -1206,6 +1221,7 @@ impl PluginService {
                 section_id: action.section_id.clone(),
                 panel_id: action.panel_id.clone(),
                 scope: action.scope.clone(),
+                tab: None,
             };
             if let Err(error) = sanitize_ui_navigation(&manifest, &navigation) {
                 self.audit(make_audit_entry(
@@ -1963,12 +1979,17 @@ impl PluginService {
                 return;
             }
         };
+        let capabilities: Vec<String> = resolved
+            .iter()
+            .map(|capability| capability.as_str().to_owned())
+            .collect();
         *granted.write().unwrap_or_else(|error| error.into_inner()) = resolved;
         let runtime_id = self.next_runtime_id.fetch_add(1, Ordering::SeqCst);
         let client = Arc::new(client);
         let runtime = Arc::new(ActiveSidecar {
             content_hash: entry.content_hash.clone(),
             settings: RwLock::new(settings),
+            capabilities,
             client: Arc::clone(&client),
             runtime_id,
         });
@@ -2780,14 +2801,7 @@ impl PluginService {
                 .await
             }
             "host.agent_team.policy.get" => {
-                let thread_id = params
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty());
-                let Some(thread_id) = thread_id else {
-                    return bridge_invalid_params(method, "thread_id is required");
-                };
-                self.bridge_host_call(method, self.host_bridge.agent_team_policy_get(thread_id))
+                self.bridge_host_call(method, self.host_bridge.agent_team_policy_get())
                     .await
             }
             "host.agent_team.policy.update" => {

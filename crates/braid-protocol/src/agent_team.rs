@@ -75,16 +75,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Override precedence scope for persisted Agent Team role profiles.
-    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
-    AgentTeamRoleScopeKind {
-        Global => "global",
-        Project => "project",
-        Thread => "thread",
-    }
-}
-
-wire_enum! {
     /// Kind of ordered evidence item emitted inside one Agent Team child run.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     AgentTeamItemKind {
@@ -117,7 +107,7 @@ pub struct AgentTeamTaskPacket {
     pub expected_verdict: Option<String>,
 }
 
-/// Effective Agent Team role profile resolved across builtin, global, project and thread layers.
+/// Effective global Agent Team role profile resolved across builtin and global layers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
@@ -133,8 +123,6 @@ pub struct AgentTeamRoleProfile {
     pub permission_policy: AgentTeamPermissionPolicy,
     pub prefer_heterogeneous: bool,
     pub system_prompt: String,
-    pub prompt_source: String,
-    pub inherited_from: String,
     pub updated_at: i64,
     /// Whether this role may delegate work to child runs.
     #[serde(default)]
@@ -144,15 +132,11 @@ pub struct AgentTeamRoleProfile {
     pub max_child_depth: u32,
 }
 
-/// Sparse override payload used to create or update one Agent Team role profile at a scope.
+/// Sparse override payload used to create or update one global Agent Team role profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
 pub struct AgentTeamRoleUpsertInput {
-    pub scope_kind: AgentTeamRoleScopeKind,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub scope_id: Option<String>,
     pub role_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -177,20 +161,19 @@ pub struct AgentTeamRoleUpsertInput {
     pub system_prompt: Option<String>,
 }
 
-/// Default per-thread concurrency limit for Agent Team child runs.
+/// Default global concurrency limit for Agent Team child runs.
 pub const DEFAULT_AGENT_TEAM_MAX_CONCURRENCY: u32 = 4;
 
 /// Default maximum cross-review rounds permitted for one agent-team thread.
 pub const DEFAULT_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 2;
 
-/// Per-thread agent-team scheduling and review policy.
+/// Global agent-team scheduling and review policy.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
 pub struct AgentTeamPolicy {
     pub max_concurrency: u32,
     pub auto_merge_if_clean: bool,
-    pub review_rounds_used: u32,
     pub review_rounds_limit: u32,
     /// Whether finished child runs automatically report a summary back to the lead thread.
     ///
@@ -212,7 +195,6 @@ impl Default for AgentTeamPolicy {
         Self {
             max_concurrency: DEFAULT_AGENT_TEAM_MAX_CONCURRENCY,
             auto_merge_if_clean: false,
-            review_rounds_used: 0,
             review_rounds_limit: DEFAULT_AGENT_TEAM_REVIEW_ROUNDS_LIMIT,
             auto_feedback_to_lead: true,
         }

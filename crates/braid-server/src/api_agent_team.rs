@@ -33,75 +33,13 @@ fn ensure_agent_team_plugin_active(state: &ServerState) -> Result<(), ApiError> 
 
 pub(crate) async fn list_roles(
     State(state): State<Arc<ServerState>>,
-    Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<AgentTeamRoleListResult>, ApiError> {
     ensure_agent_team_plugin_active(&state)?;
-    let scope_kind = params
-        .get("scope_kind")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let project_id = params
-        .get("project_id")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let thread_id = params
-        .get("thread_id")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-
-    let (effective_project_id, effective_thread_id) = match scope_kind {
-        None => (project_id, thread_id),
-        Some("global") => {
-            if project_id.is_some() || thread_id.is_some() {
-                return Err(ApiError::bad_request(
-                    ErrorCode::ValidationFailed,
-                    "project_id and thread_id must not be set when scope_kind is `global`",
-                ));
-            }
-            (None, None)
-        }
-        Some("project") => {
-            if project_id.is_none() {
-                return Err(ApiError::bad_request(
-                    ErrorCode::ValidationFailed,
-                    "project_id is required when scope_kind is `project`",
-                ));
-            }
-            if thread_id.is_some() {
-                return Err(ApiError::bad_request(
-                    ErrorCode::ValidationFailed,
-                    "thread_id must not be set when scope_kind is `project`",
-                ));
-            }
-            (project_id, None)
-        }
-        Some("thread") => {
-            if thread_id.is_none() {
-                return Err(ApiError::bad_request(
-                    ErrorCode::ValidationFailed,
-                    "thread_id is required when scope_kind is `thread`",
-                ));
-            }
-            (project_id, thread_id)
-        }
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                ErrorCode::ValidationFailed,
-                "scope_kind must be `global`, `project`, or `thread`",
-            ));
-        }
-    };
-
-    let roles = agent_team_roles::load_effective_roles(
-        &state.storage,
-        state.providers.as_ref(),
-        effective_project_id,
-        effective_thread_id,
-    )
-    .await?;
+    let roles = agent_team_roles::load_effective_roles(&state.storage, state.providers.as_ref())
+        .await?
+        .into_iter()
+        .map(agent_team_roles::public_role_profile)
+        .collect();
 
     Ok(Json(AgentTeamRoleListResult { roles }))
 }

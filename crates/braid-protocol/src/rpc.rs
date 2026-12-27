@@ -5,9 +5,8 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::agent_team::{
-    AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRoleScopeKind,
-    AgentTeamRoleUpsertInput, AgentTeamRunItem, AgentTeamRunSummary, AgentTeamTaskPacket,
-    AgentTeamTriggerSource,
+    AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRoleUpsertInput,
+    AgentTeamRunItem, AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource,
 };
 use crate::browser::BrowserApproval;
 use crate::domain::{
@@ -373,13 +372,13 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
-    /// List effective Agent Team role profiles for optional project/thread scopes.
+    /// List effective global Agent Team role profiles.
     AgentTeamRoleList(AgentTeamRoleListParams),
-    /// Create or update one Agent Team role profile override at a given scope.
+    /// Create or update one global Agent Team role profile override.
     AgentTeamRoleUpsert(AgentTeamRoleUpsertParams),
-    /// Reset Agent Team role profile overrides at a scope.
+    /// Reset global Agent Team role profile overrides.
     AgentTeamRoleReset(AgentTeamRoleResetParams),
-    /// Delete one custom Agent Team role profile at a scope.
+    /// Delete one custom global Agent Team role profile.
     AgentTeamRoleDelete(AgentTeamRoleDeleteParams),
     /// Preview the composed system prompt and immutable host guardrails for a role.
     AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams),
@@ -401,7 +400,7 @@ pub enum Command {
     AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams),
     /// Discard an isolated Agent Team child run worktree without merging.
     AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams),
-    /// Update per-thread agent-team concurrency, merge and review policies.
+    /// Update global agent-team concurrency, merge and review policies.
     AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
@@ -1083,7 +1082,7 @@ pub struct ThreadSubscribeResult {
     /// Agent Team child runs attached to the thread.
     #[serde(default)]
     pub agent_team_runs: Vec<AgentTeamRunSummary>,
-    /// Persisted Agent Team policy for the thread, when configured.
+    /// Persisted global Agent Team policy.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub agent_team_policy: Option<AgentTeamPolicy>,
@@ -1375,18 +1374,11 @@ pub struct PongResult {
     pub server_time: i64,
 }
 
-/// Parameters for listing effective Agent Team role profiles across precedence scopes.
+/// Parameters for listing effective global Agent Team role profiles.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleListParams {
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub thread_id: Option<String>,
-}
+pub struct AgentTeamRoleListParams {}
 
 /// Effective Agent Team role profiles resolved for the requested scope.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
@@ -1413,21 +1405,17 @@ pub struct AgentTeamRoleUpsertResult {
     pub role: AgentTeamRoleProfile,
 }
 
-/// Parameters for resetting Agent Team role overrides at one scope.
+/// Parameters for resetting global Agent Team role overrides.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamRoleResetParams {
-    pub scope_kind: AgentTeamRoleScopeKind,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub scope_id: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub role_id: Option<String>,
 }
 
-/// Effective Agent Team role profiles remaining after a scope reset.
+/// Effective Agent Team role profiles remaining after a reset.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
@@ -1436,15 +1424,11 @@ pub struct AgentTeamRoleResetResult {
     pub roles: Vec<AgentTeamRoleProfile>,
 }
 
-/// Parameters for deleting one custom Agent Team role profile at a scope.
+/// Parameters for deleting one custom global Agent Team role profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamRoleDeleteParams {
-    pub scope_kind: AgentTeamRoleScopeKind,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub scope_id: Option<String>,
     pub role_id: String,
 }
 
@@ -1453,12 +1437,6 @@ pub struct AgentTeamRoleDeleteParams {
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamRolePreviewPromptParams {
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub thread_id: Option<String>,
     pub role_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -1474,7 +1452,6 @@ pub struct AgentTeamRolePreviewPromptParams {
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamRolePreviewPromptResult {
     pub role_id: String,
-    pub prompt_source: String,
     pub effective_role_prompt: String,
     pub host_guardrails: String,
     pub composed_prompt: String,
@@ -1649,12 +1626,11 @@ pub struct AgentTeamWorktreeDiscardParams {
     pub run_id: String,
 }
 
-/// Parameters for updating per-thread Agent Team policy fields.
+/// Parameters for updating global Agent Team policy fields.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamPolicyUpdateParams {
-    pub thread_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub max_concurrency: Option<u32>,

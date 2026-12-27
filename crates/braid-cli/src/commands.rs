@@ -185,12 +185,8 @@ pub enum CheckpointAction {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum AgentTeamAction {
-    /// List effective Agent Team roles for a project or thread.
+    /// List effective global Agent Team roles.
     Roles {
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        thread: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -642,23 +638,9 @@ async fn run_thread(action: ThreadAction, data_dir: &Path) -> Result<Value, CliE
 async fn run_agent_team(action: AgentTeamAction, data_dir: &Path) -> Result<Value, CliError> {
     let endpoint = HostEndpoint::discover(data_dir)?;
     match action {
-        AgentTeamAction::Roles {
-            project, thread, ..
-        } => {
-            let mut query = Vec::new();
-            if let Some(project) = project {
-                query.push(format!("project_id={}", segment(&project)));
-            }
-            if let Some(thread) = thread {
-                query.push(format!("thread_id={}", segment(&thread)));
-            }
-            let path = if query.is_empty() {
-                "/api/agent_team/roles".to_owned()
-            } else {
-                format!("/api/agent_team/roles?{}", query.join("&"))
-            };
+        AgentTeamAction::Roles { .. } => {
             let http = Http::new(endpoint)?;
-            let response = http.get(&path).await?;
+            let response = http.get("/api/agent_team/roles").await?;
             Ok(response.get("roles").cloned().unwrap_or(json!([])))
         }
         AgentTeamAction::Spawn {

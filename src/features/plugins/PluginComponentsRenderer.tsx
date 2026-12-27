@@ -76,7 +76,7 @@ const CUSTOM_OPTION_VALUE = "__plugin_custom_option__";
 const GRID_COLUMN_CLASSES: Record<number, string> = {
   1: "grid-cols-1",
   2: "grid-cols-1 sm:grid-cols-2",
-  3: "grid-cols-1 sm:grid-cols-3",
+  3: "grid-cols-1 min-[761px]:grid-cols-2 min-[1001px]:grid-cols-3",
   4: "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4",
 };
 
@@ -288,7 +288,21 @@ function TabsNode({ node, path, shared, depth }: NodeViewProps) {
     fieldKey,
     node.value ?? options[0]?.value ?? "",
   );
-  const children = renderChildren(node, shared, path, depth);
+  const children = (node.children ?? []).map((child, index) => {
+    const panelValue = child.value?.trim();
+    if (panelValue && panelValue !== selected) {
+      return null;
+    }
+    return (
+      <PluginTreeNode
+        key={`${path}.${index}`}
+        {...shared}
+        node={child}
+        path={`${path}.${index}`}
+        depth={depth + 1}
+      />
+    );
+  });
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <div
@@ -806,8 +820,55 @@ function PluginTreeNode({ node, path, depth, ...shared }: NodeProps) {
       );
     case "card": {
       const label = node.label ?? node.text;
+      const actionId = node.action_id?.trim() ?? "";
+      const pending = shared.pendingAction === actionId && actionId.length > 0;
+      const interactive = actionId.length > 0 && Boolean(shared.onAction);
+      const disabled = pending || node.disabled === true;
+      const fire = () => {
+        if (!interactive || disabled || !shared.onAction) {
+          return;
+        }
+        const onAction = shared.onAction;
+        shared.onPendingAction(actionId);
+        void (async () => {
+          try {
+            await onAction(actionId, { ...shared.formValues });
+          } finally {
+            shared.onPendingAction(null);
+          }
+        })();
+      };
+      if (interactive) {
+        return (
+          <button
+            type="button"
+            aria-label={label ?? node.id ?? undefined}
+            aria-busy={pending || undefined}
+            aria-disabled={disabled || undefined}
+            onClick={fire}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                fire();
+              }
+            }}
+            className={cn(
+              "flex w-full min-w-0 flex-col gap-1.5 rounded-card border border-border bg-surface-raised p-2.5 text-left",
+              "cursor-pointer transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+              disabled && "opacity-60",
+            )}
+          >
+            {label ? (
+              <div className="text-sm font-semibold text-foreground">
+                {label}
+              </div>
+            ) : null}
+            {renderedChildren}
+          </button>
+        );
+      }
       return (
-        <div className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface-raised p-3">
+        <div className="flex min-w-0 flex-col gap-1.5 rounded-card border border-border bg-surface-raised p-2.5">
           {label ? (
             <div className="text-sm font-semibold text-foreground">{label}</div>
           ) : null}
@@ -833,7 +894,7 @@ function PluginTreeNode({ node, path, depth, ...shared }: NodeProps) {
       return (
         <div
           data-plugin-grid-columns={columns}
-          className={cn("grid min-w-0 gap-2", GRID_COLUMN_CLASSES[columns])}
+          className={cn("grid min-w-0 gap-2.5", GRID_COLUMN_CLASSES[columns])}
         >
           {renderedChildren}
         </div>
@@ -843,7 +904,12 @@ function PluginTreeNode({ node, path, depth, ...shared }: NodeProps) {
       return <hr className="w-full border-0 border-t border-border" />;
     case "text":
       return (
-        <p className="text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
+        <p
+          className={cn(
+            "text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]",
+            node.monospace === true && "font-mono text-xs",
+          )}
+        >
           {text}
         </p>
       );

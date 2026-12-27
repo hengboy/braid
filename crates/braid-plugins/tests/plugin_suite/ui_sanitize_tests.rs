@@ -98,6 +98,7 @@ fn sanitize_accepts_valid_tree_and_navigation() {
             section_id: Some("demo-section".into()),
             panel_id: None,
             scope: Some("project".into()),
+            tab: None,
         },
     )
     .expect("valid settings navigation must pass");
@@ -108,6 +109,7 @@ fn sanitize_accepts_valid_tree_and_navigation() {
             section_id: None,
             panel_id: Some("board".into()),
             scope: Some("thread".into()),
+            tab: None,
         },
     )
     .expect("valid panel navigation must pass");
@@ -118,6 +120,7 @@ fn sanitize_accepts_valid_tree_and_navigation() {
             section_id: None,
             panel_id: Some("board".into()),
             scope: None,
+            tab: None,
         },
     )
     .expect("navigation scope is optional");
@@ -186,7 +189,8 @@ fn sanitize_bounds_all_rendered_node_strings_by_64_kib() {
     let manifest = manifest_with_targets();
     let exact = "x".repeat(MAX_UI_TEXT_BYTES);
     let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
-    let cases: Vec<(&str, fn(&mut PluginUiTreeNode, String))> = vec![
+    type NodeSetter = fn(&mut PluginUiTreeNode, String);
+    let cases: Vec<(&str, NodeSetter)> = vec![
         ("label", |node, value| node.label = Some(value)),
         ("description", |node, value| node.description = Some(value)),
         ("error", |node, value| node.error = Some(value)),
@@ -287,7 +291,8 @@ fn sanitize_bounds_dialog_strings_by_64_kib() {
     let manifest = manifest_with_targets();
     let exact = "x".repeat(MAX_UI_TEXT_BYTES);
     let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
-    let cases: Vec<(&str, fn(&mut PluginUiDialog, String))> = vec![
+    type DialogSetter = fn(&mut PluginUiDialog, String);
+    let cases: Vec<(&str, DialogSetter)> = vec![
         ("dialog `title`", |dialog, value| dialog.title = value),
         ("dialog `description`", |dialog, value| {
             dialog.description = Some(value)
@@ -327,7 +332,8 @@ fn sanitize_bounds_toast_strings_in_panel_and_command_responses() {
     let manifest = manifest_with_targets();
     let exact = "x".repeat(MAX_UI_TEXT_BYTES);
     let over = "x".repeat(MAX_UI_TEXT_BYTES + 1);
-    let cases: Vec<(&str, fn(String) -> PluginUiToast)> = vec![
+    type ToastSetter = fn(String) -> PluginUiToast;
+    let cases: Vec<(&str, ToastSetter)> = vec![
         ("toast `message`", |value| PluginUiToast {
             tone: "info".into(),
             message: value,
@@ -523,78 +529,91 @@ fn sanitize_rejects_invalid_foreign_url_and_traversal_navigation() {
             section_id: None,
             panel_id: None,
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenSettingsSection,
             section_id: Some("foreign-section".into()),
             panel_id: None,
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenSettingsSection,
             section_id: Some("https://evil.example/section".into()),
             panel_id: None,
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenSettingsSection,
             section_id: Some("../demo-section".into()),
             panel_id: None,
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenSettingsSection,
             section_id: Some("demo-section".into()),
             panel_id: Some("board".into()),
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenSettingsSection,
             section_id: Some("demo-section".into()),
             panel_id: None,
             scope: Some("workspace".into()),
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: None,
             panel_id: None,
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: None,
             panel_id: Some("foreign-panel".into()),
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: None,
             panel_id: Some("https://evil.example/panel".into()),
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: None,
             panel_id: Some("/absolute/path".into()),
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: Some("demo-section".into()),
             panel_id: Some("board".into()),
             scope: None,
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::OpenPanel,
             section_id: None,
             panel_id: Some("board".into()),
             scope: Some("bogus".into()),
+            tab: None,
         },
         PluginUiNavigation {
             kind: PluginUiNavigationKind::Unknown,
             section_id: None,
             panel_id: None,
             scope: None,
+            tab: None,
         },
     ];
     for navigation in rejected {

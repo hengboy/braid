@@ -401,7 +401,7 @@ describe("plugin command slot components", () => {
 
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     expect(
-      screen.queryByRole("menuitem", { name: "Agent Team roles..." }),
+      screen.queryByRole("menuitem", { name: "Agent Team settings..." }),
     ).toBeNull();
     const item = await screen.findByRole("menuitem", {
       name: "Open quick settings",
@@ -502,6 +502,7 @@ describe("App plugin command surfaces", () => {
           project_id: "proj-1",
           thread_id: "thread-1",
           scope: null,
+          locale: "en",
         },
       ),
     );
@@ -525,6 +526,7 @@ describe("App plugin command surfaces", () => {
           project_id: "proj-1",
           thread_id: "thread-1",
           scope: null,
+          locale: "en",
         },
       ),
     );
@@ -550,6 +552,7 @@ describe("App plugin command surfaces", () => {
           project_id: "proj-1",
           thread_id: "thread-1",
           scope: null,
+          locale: "en",
         },
       ),
     );
@@ -607,6 +610,7 @@ describe("App plugin command surfaces", () => {
           project_id: "proj-1",
           thread_id: "thread-1",
           scope: null,
+          locale: "en",
         },
       ),
     );
@@ -677,6 +681,8 @@ describe("App plugin command surfaces", () => {
       project_id: "proj-1",
       surface: null,
       scope: null,
+      locale: "en",
+      tab: null,
     });
   });
 
@@ -788,6 +794,7 @@ describe("App plugin command surfaces", () => {
         project_id: "proj-1",
         thread_id: "thread-1",
         scope: null,
+        locale: "en",
       },
     );
     expect(await screen.findByText("Saved")).toBeInTheDocument();
@@ -865,6 +872,8 @@ describe("App plugin command surfaces", () => {
           project_id: "proj-1",
           surface: null,
           scope: null,
+          locale: "en",
+          tab: null,
         },
       ),
     );

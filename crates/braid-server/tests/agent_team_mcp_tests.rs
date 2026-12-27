@@ -456,6 +456,13 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         assert!(role["permission_policy"].is_string());
     }
     assert_eq!(structured["policy"]["max_concurrency"], json!(4));
+    assert_eq!(structured["policy"]["review_rounds_limit"], json!(2));
+    assert_eq!(structured["policy"]["auto_merge_if_clean"], json!(false));
+    assert_eq!(structured["policy"]["auto_feedback_to_lead"], json!(true));
+    assert!(
+        structured["policy"].get("review_rounds_used").is_none(),
+        "global policy must not carry per-thread review usage: {structured}"
+    );
     assert_eq!(structured["remaining_slots"], json!(4));
 
     rig.provider.queue_turn(MockTurnScript {
@@ -683,7 +690,6 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
         .submit(envelope(
             "enable-auto-merge",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-                thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: Some(true),
                 auto_feedback_to_lead: None,

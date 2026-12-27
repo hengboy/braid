@@ -48,7 +48,7 @@ export type PluginCommandContribution = { id: string, title: string, description
 /**
  * Request to invoke one contributed plugin command from any host surface.
  */
-export type PluginCommandInvokeRequest = { payload?: Record<string, unknown> | null, project_id?: string | null, thread_id?: string | null, scope?: string | null, };
+export type PluginCommandInvokeRequest = { payload?: Record<string, unknown> | null, project_id?: string | null, thread_id?: string | null, scope?: string | null, locale?: string | null, };
 
 /**
  * Unified result of invoking a plugin command.
@@ -108,7 +108,7 @@ export type PluginMcpServerContribution = { name: string, transport: string, com
 /**
  * Request to invoke one action from a rendered plugin panel.
  */
-export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };
+export type PluginPanelActionRequest = { action_id: string, payload?: Record<string, unknown> | null, thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, locale?: string | null, tab?: string | null, };
 
 /**
  * Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.
@@ -123,7 +123,7 @@ export type PluginPanelContribution = { id: string, title: string, ui: PluginPan
 /**
  * Request to render one plugin panel for a thread or project context.
  */
-export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, };
+export type PluginPanelRenderRequest = { thread_id?: string | null, project_id?: string | null, surface?: string | null, scope?: string | null, locale?: string | null, tab?: string | null, };
 
 /**
  * Rendered plugin panel: title plus declarative UI tree.
@@ -218,7 +218,7 @@ export type PluginUiDialog = { id: string, title: string, description?: string |
 /**
  * Controlled navigation intent returned by a plugin action or command.
  */
-export type PluginUiNavigation = { kind: PluginUiNavigationKind, section_id?: string | null, panel_id?: string | null, scope?: string | null, };
+export type PluginUiNavigation = { kind: PluginUiNavigationKind, section_id?: string | null, panel_id?: string | null, scope?: string | null, tab?: string | null, };
 
 /**
  * Declarative navigation intent a plugin command or UI action may request.

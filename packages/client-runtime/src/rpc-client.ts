@@ -398,14 +398,11 @@ export class RpcClient {
     });
   }
 
-  /** Lists effective Agent Team role profiles for an optional scope. */
+  /** Lists the global Agent Team role profiles. */
   agentTeamRoleList(
-    params: AgentTeamRoleListParams = {},
+    _params: AgentTeamRoleListParams = {},
   ): Promise<AgentTeamRoleListResult> {
-    return this.request("agent_team_role_list", {
-      project_id: params.project_id ?? null,
-      thread_id: params.thread_id ?? null,
-    });
+    return this.request("agent_team_role_list", {});
   }
 
   /** Creates or updates one Agent Team role profile override. */
@@ -415,13 +412,11 @@ export class RpcClient {
     return this.request("agent_team_role_upsert", { input: params.input });
   }
 
-  /** Resets Agent Team role overrides at one scope. */
+  /** Resets global Agent Team role overrides. */
   agentTeamRoleReset(
     params: AgentTeamRoleResetParams,
   ): Promise<AgentTeamRoleResetResult> {
     return this.request("agent_team_role_reset", {
-      scope_kind: params.scope_kind,
-      scope_id: params.scope_id ?? null,
       role_id: params.role_id ?? null,
     });
   }
@@ -431,8 +426,6 @@ export class RpcClient {
     params: AgentTeamRoleDeleteParams,
   ): Promise<{ role_id: string; deleted: boolean; deleted_count: number }> {
     return this.request("agent_team_role_delete", {
-      scope_kind: params.scope_kind,
-      scope_id: params.scope_id ?? null,
       role_id: params.role_id,
     });
   }
@@ -442,8 +435,6 @@ export class RpcClient {
     params: AgentTeamRolePreviewPromptParams,
   ): Promise<AgentTeamRolePreviewPromptResult> {
     return this.request("agent_team_role_preview_prompt", {
-      project_id: params.project_id ?? null,
-      thread_id: params.thread_id ?? null,
       role_id: params.role_id,
       system_prompt_override: params.system_prompt_override ?? null,
       permission_policy_override: params.permission_policy_override ?? null,
@@ -550,18 +541,18 @@ export class RpcClient {
     });
   }
 
-  /** Updates one thread's agent-team scheduling and review policy. */
+  /** Updates the global agent-team scheduling and review policy. */
   agentTeamPolicyUpdate(params: {
-    thread_id: string;
     max_concurrency?: number | null;
     auto_merge_if_clean?: boolean | null;
     review_rounds_limit?: number | null;
-  }): Promise<{ thread_id: string; policy: AgentTeamPolicy }> {
+    auto_feedback_to_lead?: boolean | null;
+  }): Promise<{ policy: AgentTeamPolicy }> {
     return this.request("agent_team_policy_update", {
-      thread_id: params.thread_id,
       max_concurrency: params.max_concurrency ?? null,
       auto_merge_if_clean: params.auto_merge_if_clean ?? null,
       review_rounds_limit: params.review_rounds_limit ?? null,
+      auto_feedback_to_lead: params.auto_feedback_to_lead ?? null,
     });
   }
 

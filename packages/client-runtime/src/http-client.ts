@@ -2,7 +2,6 @@ import type {
   AgentExtensionList,
   AgentTeamRoleListResult,
   AgentTeamRoleProfile,
-  AgentTeamRoleScopeKind,
   ArchivedSessionCleanupResponse,
   ArchivedSessionCleanupRules,
   AttachmentInfo,
@@ -556,21 +555,11 @@ export class HttpClient {
     );
   }
 
-  /** Effective Agent Team role profiles resolved for an optional scope. */
-  async listAgentTeamRoles(
-    params: {
-      project_id?: string | null;
-      thread_id?: string | null;
-      scope_kind?: AgentTeamRoleScopeKind;
-    } = {},
-  ): Promise<AgentTeamRoleProfile[]> {
+  /** Global Agent Team role profiles. */
+  async listAgentTeamRoles(): Promise<AgentTeamRoleProfile[]> {
     const response = await this.send<AgentTeamRoleListResult>(
       "GET",
-      `/api/agent_team/roles${queryString({
-        scope_kind: params.scope_kind,
-        project_id: params.project_id ?? undefined,
-        thread_id: params.thread_id ?? undefined,
-      })}`,
+      "/api/agent_team/roles",
     );
     return response.roles;
   }

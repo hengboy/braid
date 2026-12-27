@@ -1,7 +1,5 @@
 import type {
-  AgentTeamRoleListParams,
   AgentTeamRoleProfile,
-  AgentTeamRoleScopeKind,
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
@@ -149,21 +147,10 @@ export const agentTeamKeys = {
   all: (hostId: HostId): BraidQueryKey => [hostId, "agent_team"],
   roles: (
     hostId: HostId,
-    params: AgentTeamRoleListParams & {
-      scope_kind?: AgentTeamRoleScopeKind;
-    } = {},
     client?: HttpClient,
   ): QueryDescriptor<AgentTeamRoleProfile[]> =>
-    descriptor(
-      [
-        hostId,
-        "agent_team",
-        "roles",
-        params.scope_kind ?? null,
-        params.project_id ?? null,
-        params.thread_id ?? null,
-      ],
-      async () => requireClient(client).listAgentTeamRoles(params),
+    descriptor([hostId, "agent_team", "roles"], async () =>
+      requireClient(client).listAgentTeamRoles(),
     ),
   runDiff: (
     hostId: HostId,

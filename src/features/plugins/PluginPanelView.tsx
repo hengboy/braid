@@ -13,6 +13,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Skeleton } from "@/components/ui/skeleton";
 import { failureOr } from "@/lib/errors";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { PluginComponentsRenderer } from "./PluginComponentsRenderer";
 
@@ -40,6 +41,8 @@ export type PluginPanelViewProps = {
   surface?: string | null;
   /** Scope of a settings section render, e.g. `global`, `project`, `thread`. */
   scope?: string | null;
+  /** Settings tab requested by navigation, e.g. `policy`. */
+  tab?: string | null;
   /** Handles a controlled navigation intent returned by a plugin action. */
   onNavigation?: (navigation: PluginUiNavigation) => void;
   /** Host plugin revision; a change refetches the panel without remounting it. */
@@ -88,7 +91,9 @@ export function pluginDialogWidthClass(
     case "sm":
       return "w-[24rem] max-w-[92vw]";
     case "lg":
-      return "w-[44rem] max-w-[92vw]";
+      return "w-[45rem] max-w-[92vw]";
+    case "xl":
+      return "w-[40rem] max-w-[92vw]";
     case "md":
     default:
       return "w-[32rem] max-w-[92vw]";
@@ -109,10 +114,12 @@ export function PluginPanelView({
   projectId,
   surface,
   scope,
+  tab,
   onNavigation,
   revision,
   className,
 }: PluginPanelViewProps) {
+  const { language, t } = useI18n();
   const [panel, setPanel] = useState<PluginPanelRenderResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -146,6 +153,8 @@ export function PluginPanelView({
         project_id: projectId ?? null,
         surface: surface ?? null,
         scope: scope ?? null,
+        locale: language,
+        tab: tab ?? null,
       })
       .then((response) => {
         if (cancelled) {
@@ -158,7 +167,7 @@ export function PluginPanelView({
         if (cancelled) {
           return;
         }
-        setError(failureOr(caught, "Could not render plugin panel."));
+        setError(failureOr(caught, t("Could not render plugin panel.")));
         setPanel(null);
         setLoading(false);
       });
@@ -167,12 +176,14 @@ export function PluginPanelView({
     };
   }, [
     client,
+    language,
     panelId,
     pluginKey,
     projectId,
     retryTick,
     scope,
     surface,
+    tab,
     threadId,
   ]);
 
@@ -190,6 +201,8 @@ export function PluginPanelView({
             project_id: projectId ?? null,
             surface: surface ?? null,
             scope: scope ?? null,
+            locale: language,
+            tab: tab ?? null,
           },
         );
         if (result.nodes) {
@@ -215,7 +228,7 @@ export function PluginPanelView({
             message: result.message,
           });
         } else if (!result.ok) {
-          setFeedback({ tone: "danger", message: "Plugin action failed." });
+          setFeedback({ tone: "danger", message: t("Plugin action failed.") });
         }
         if (result.navigation) {
           onNavigation?.(result.navigation);
@@ -223,24 +236,26 @@ export function PluginPanelView({
       } catch (caught: unknown) {
         setFeedback({
           tone: "danger",
-          message: failureOr(caught, "Plugin action failed."),
+          message: failureOr(caught, t("Plugin action failed.")),
         });
       }
     },
     [
       client,
+      language,
       onNavigation,
       panelId,
       pluginKey,
       projectId,
       scope,
       surface,
+      tab,
       threadId,
       title,
     ],
   );
 
-  const heading = panel?.title || title || "Plugin panel";
+  const heading = panel?.title || title || t("Plugin panel");
 
   return (
     <section
@@ -261,7 +276,7 @@ export function PluginPanelView({
           onClick={() => setRetryTick((tick) => tick + 1)}
         >
           <RefreshCw aria-hidden="true" className="size-3.5" />
-          Refresh
+          {t("Refresh")}
         </Button>
       </header>
 
@@ -281,7 +296,7 @@ export function PluginPanelView({
         <div
           role="status"
           className="flex flex-col gap-2"
-          aria-label="Loading plugin panel"
+          aria-label={t("Loading plugin panel")}
         >
           <Skeleton className="h-5 w-1/3 rounded-md" />
           <Skeleton className="h-20 w-full rounded-card" />
@@ -299,7 +314,7 @@ export function PluginPanelView({
               variant="secondary"
               onClick={() => setRetryTick((tick) => tick + 1)}
             >
-              Retry
+              {t("Retry")}
             </Button>
           </div>
         </div>
@@ -315,7 +330,7 @@ export function PluginPanelView({
           ) : null}
           {panel.nodes.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              This panel has no content yet.
+              {t("This panel has no content yet.")}
             </p>
           ) : (
             <PluginComponentsRenderer

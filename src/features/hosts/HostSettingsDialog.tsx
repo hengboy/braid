@@ -223,6 +223,7 @@ export type HostSettingsContext = {
   projectId?: string | null;
   threadId?: string | null;
   scope?: HostSettingsScope | "unknown";
+  tab?: string | null;
 };
 
 type SettingsCategoryDefinition = {
@@ -506,6 +507,7 @@ export function HostSettingsDialog({
   }, [category, settingsCategories]);
   const contextProjectId = initialSettingsContext?.projectId ?? null;
   const contextThreadId = initialSettingsContext?.threadId ?? null;
+  const contextTab = initialSettingsContext?.tab ?? null;
   const activePluginEntry = useMemo(
     () =>
       category.startsWith("plugin:")
@@ -795,6 +797,7 @@ export function HostSettingsDialog({
           projectId={contextProjectId}
           surface="settings_section"
           scope={effectiveScope}
+          tab={contextTab}
           revision={pluginRevision}
           onNavigation={
             onPluginNavigation
@@ -803,6 +806,7 @@ export function HostSettingsDialog({
                     projectId: contextProjectId,
                     threadId: contextThreadId,
                     scope: effectiveScope,
+                    tab: contextTab,
                   })
               : undefined
           }

@@ -896,15 +896,9 @@ async fn storage_kv_quota_unit() {
         kv_get(&data_dir, round_trip_key, "greeting").unwrap(),
         Some(json!({"text": "hello"}))
     );
-    assert_eq!(
-        kv_delete(&data_dir, round_trip_key, "greeting").unwrap(),
-        true
-    );
+    assert!(kv_delete(&data_dir, round_trip_key, "greeting").unwrap());
     assert_eq!(kv_get(&data_dir, round_trip_key, "greeting").unwrap(), None);
-    assert_eq!(
-        kv_delete(&data_dir, round_trip_key, "greeting").unwrap(),
-        false
-    );
+    assert!(!kv_delete(&data_dir, round_trip_key, "greeting").unwrap());
 
     #[cfg(unix)]
     {

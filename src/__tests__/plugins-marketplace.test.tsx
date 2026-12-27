@@ -2903,7 +2903,14 @@ describe("PluginPanelView", () => {
     expect(renderPluginPanel).toHaveBeenCalledWith(
       "braid.agent-team",
       "agent-team-overview",
-      { thread_id: null, project_id: null, surface: null, scope: null },
+      {
+        thread_id: null,
+        project_id: null,
+        surface: null,
+        scope: null,
+        locale: "en",
+        tab: null,
+      },
     );
     await user.click(screen.getByRole("button", { name: "Ping" }));
     await waitFor(() =>
@@ -2917,6 +2924,8 @@ describe("PluginPanelView", () => {
           project_id: null,
           surface: null,
           scope: null,
+          locale: "en",
+          tab: null,
         },
       ),
     );
@@ -3252,6 +3261,8 @@ describe("PluginPanelView surface forwarding", () => {
         project_id: "proj-1",
         surface: "settings_section",
         scope: "project",
+        locale: "en",
+        tab: null,
       },
     );
     await user.click(screen.getByRole("button", { name: "Ping" }));
@@ -3266,6 +3277,8 @@ describe("PluginPanelView surface forwarding", () => {
           project_id: "proj-1",
           surface: "settings_section",
           scope: "project",
+          locale: "en",
+          tab: null,
         },
       ),
     );

@@ -160,7 +160,7 @@ export function ThreadActionsMenu({
             icon={Icon ? <Icon className="size-3.5" /> : undefined}
             onClick={() => onPluginCommand?.(entry)}
           >
-            {entry.command.title}
+            {t(entry.command.title)}
           </MenuItem>
         );
       })}

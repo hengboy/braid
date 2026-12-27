@@ -129,10 +129,7 @@ pub trait HostBridge: Send + Sync {
         ))
     }
 
-    async fn agent_team_policy_get(
-        &self,
-        _thread_id: &str,
-    ) -> Result<serde_json::Value, HostBridgeError> {
+    async fn agent_team_policy_get(&self) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
             "host agent_team bridge unavailable",
         ))
@@ -176,11 +173,12 @@ pub fn required_capability(method: &str) -> Option<Option<PluginCapability>> {
         "host.providers.list" => Some(ProvidersRead),
         "host.workspace.read_info" => Some(WorkspaceRead),
         "host.agent_team.roles.list"
-        | "host.agent_team.roles.upsert"
+        | "host.agent_team.roles.preview_prompt"
+        | "host.agent_team.policy.get" => Some(RoleOrchestrate),
+        "host.agent_team.roles.upsert"
         | "host.agent_team.roles.reset"
         | "host.agent_team.roles.delete"
-        | "host.agent_team.roles.preview_prompt" => Some(RoleOrchestrate),
-        "host.agent_team.policy.get" | "host.agent_team.policy.update" => Some(RoleOrchestrate),
+        | "host.agent_team.policy.update" => Some(SettingsOwn),
         "host.ui.invalidate" => None,
         _ => return None,
     })

@@ -344,7 +344,6 @@ impl Rig {
             .submit(envelope(
                 "policy-default-feedback",
                 Command::AgentTeamPolicyUpdate(braid_protocol::rpc::AgentTeamPolicyUpdateParams {
-                    thread_id: thread_id.clone(),
                     max_concurrency: None,
                     auto_merge_if_clean: None,
                     review_rounds_limit: None,

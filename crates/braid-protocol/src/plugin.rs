@@ -319,6 +319,9 @@ pub struct PluginCommandInvokeRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub locale: Option<String>,
 }
 
 /// Unified result of invoking a plugin command.
@@ -729,6 +732,9 @@ pub struct PluginUiNavigation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub tab: Option<String>,
 }
 
 /// One node of the declarative UI tree a plugin panel renders.
@@ -847,6 +853,12 @@ pub struct PluginPanelRenderRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub tab: Option<String>,
 }
 
 /// Rendered plugin panel: title plus declarative UI tree.
@@ -880,6 +892,12 @@ pub struct PluginPanelActionRequest {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub tab: Option<String>,
 }
 
 /// Result of invoking a plugin panel action, optionally carrying a refreshed UI tree.
