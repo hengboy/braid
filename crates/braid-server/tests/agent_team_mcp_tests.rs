@@ -498,6 +498,7 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         json!({
             "targets": [{
                 "role_id": "scout",
+                "permission_policy": "full_access",
                 "goal": "finish quickly",
                 "read_scope": ["crates/braid-server"]
             }]
@@ -511,6 +512,7 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         .expect("quick run id")
         .to_owned();
     assert_eq!(quick_run["role_id"], json!("scout"));
+    assert_eq!(quick_run["permission_policy"], json!("full_access"));
 
     let waited = call_tool(
         &rig,

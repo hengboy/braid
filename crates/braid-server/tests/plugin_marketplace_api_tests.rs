@@ -984,6 +984,7 @@ async fn spawn_run(
                 thread_id: rig.thread_id.clone(),
                 parent_turn_id: None,
                 trigger_source: braid_protocol::agent_team::AgentTeamTriggerSource::LeadMcp,
+                permission_mode: None,
                 targets: vec![target],
             }),
         ))

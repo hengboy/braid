@@ -403,6 +403,10 @@ pub fn host_guardrail_block_at_depth(
             "Isolated write enforcement: write only inside the dedicated worktree assigned by the \
              host and within the authorized write_scope; never touch the main checkout or other branches."
         }
+        AgentTeamPermissionPolicy::FullAccess => {
+            "Full access enforcement: the host skips approval prompts for this run; remain within \
+             the authorized workspace and task scope."
+        }
     };
 
     let isolation_rule = match isolation_mode {
@@ -494,7 +498,9 @@ pub fn preview_role_prompt(profile: &AgentTeamRoleProfile) -> AgentTeamRolePrevi
         read_scope: vec!["<read_scope paths>".to_owned()],
         write_scope: match profile.permission_policy {
             AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => Vec::new(),
-            AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite => {
+            AgentTeamPermissionPolicy::AutoWrite
+            | AgentTeamPermissionPolicy::IsolatedWrite
+            | AgentTeamPermissionPolicy::FullAccess => {
                 vec!["<authorized write_scope paths>".to_owned()]
             }
         },
@@ -773,7 +779,9 @@ fn default_isolation_for_policy(policy: AgentTeamPermissionPolicy) -> AgentTeamI
         AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
             AgentTeamIsolationMode::SharedRead
         }
-        AgentTeamPermissionPolicy::AutoWrite => AgentTeamIsolationMode::SharedWrite,
+        AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess => {
+            AgentTeamIsolationMode::SharedWrite
+        }
         AgentTeamPermissionPolicy::IsolatedWrite => AgentTeamIsolationMode::IsolatedWorktree,
     }
 }

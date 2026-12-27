@@ -458,6 +458,7 @@ export class RpcClient {
       thread_id: params.thread_id,
       parent_turn_id: params.parent_turn_id ?? null,
       trigger_source: params.trigger_source,
+      permission_mode: params.permission_mode ?? null,
       targets: params.targets,
     });
   }

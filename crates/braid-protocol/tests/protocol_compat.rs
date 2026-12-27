@@ -94,6 +94,17 @@ fn known_thread_status_round_trips() {
 }
 
 #[test]
+fn agent_team_full_access_permission_policy_round_trips() {
+    let policy: braid_protocol::AgentTeamPermissionPolicy =
+        serde_json::from_value(json!("full_access")).unwrap();
+    assert_eq!(
+        policy,
+        braid_protocol::AgentTeamPermissionPolicy::FullAccess
+    );
+    assert_eq!(serde_json::to_value(policy).unwrap(), json!("full_access"));
+}
+
+#[test]
 fn unknown_turn_status_maps_to_unknown() {
     let status: TurnStatus = serde_json::from_value(json!("teleported")).unwrap();
     assert!(matches!(status, TurnStatus::Unknown));

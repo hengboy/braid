@@ -382,6 +382,7 @@ impl Rig {
             thread_id: self.thread_id.clone(),
             parent_turn_id: None,
             trigger_source: AgentTeamTriggerSource::LeadMcp,
+            permission_mode: None,
             targets,
         })
     }

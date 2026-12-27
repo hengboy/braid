@@ -346,6 +346,7 @@ fn spawn_params(thread_id: &str, targets: Vec<AgentTeamRunSpawnTarget>) -> Agent
         thread_id: thread_id.to_owned(),
         parent_turn_id: None,
         trigger_source: AgentTeamTriggerSource::LeadMcp,
+        permission_mode: None,
         targets,
     }
 }
@@ -722,6 +723,118 @@ async fn read_only_guardrail_auto_denies_write_approval_without_persisting_it() 
     let context = alpha.contexts().remove(0);
     assert_eq!(context.permission_mode, PermissionMode::Supervised);
     assert!(context.agent_team_leaf);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn role_runs_inherit_session_permission_mode() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(MockTurnScript::default());
+
+    let response = rig
+        .submit(
+            "spawn-full-access-role",
+            Command::AgentTeamRunSpawn(AgentTeamRunSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::UserMention,
+                permission_mode: Some(PermissionMode::FullAccess),
+                targets: vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "inspect without approval prompts",
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    assert_eq!(
+        run.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess,
+        "a role run in a full-access session must carry full_access"
+    );
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored_thread.permission_mode, PermissionMode::FullAccess);
+    let finished = rig
+        .handle
+        .wait_agent_team_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("full-access role run finishes");
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
+
+    let contexts = alpha.contexts();
+    let context = contexts
+        .iter()
+        .find(|context| context.turn_id == run.run_id)
+        .expect("full-access worker context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    assert!(context.agent_team_leaf);
+
+    alpha.queue_turn(MockTurnScript::default());
+    let response = rig
+        .submit(
+            "spawn-accept-edits-role",
+            Command::AgentTeamRunSpawn(AgentTeamRunSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::UserMention,
+                permission_mode: Some(PermissionMode::AutoAcceptEdits),
+                targets: vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "edit inside an isolated worktree",
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).runs.remove(0);
+    assert_eq!(
+        run.permission_policy,
+        AgentTeamPermissionPolicy::IsolatedWrite
+    );
+    assert_eq!(run.isolation_mode, AgentTeamIsolationMode::IsolatedWorktree);
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored_thread.permission_mode,
+        PermissionMode::AutoAcceptEdits
+    );
+    let finished = rig
+        .handle
+        .wait_agent_team_runs(
+            &rig.thread_id,
+            std::slice::from_ref(&run.run_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("accept-edits role run finishes");
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
+    let contexts = alpha.contexts();
+    let context = contexts
+        .iter()
+        .find(|context| context.turn_id == run.run_id)
+        .expect("accept-edits worker context");
+    assert_eq!(context.permission_mode, PermissionMode::AutoAcceptEdits);
     rig.handle.shutdown().await;
 }
 

@@ -12,6 +12,7 @@ wire_enum! {
         ReadOnly => "read_only",
         AutoWrite => "auto_write",
         IsolatedWrite => "isolated_write",
+        FullAccess => "full_access",
     }
 }
 

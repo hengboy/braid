@@ -159,7 +159,7 @@ export type AgentTeamIsolationMode = "shared_read" | "shared_write" | "isolated_
 /**
  * Permission policy governing whether an Agent Team child run may mutate files.
  */
-export type AgentTeamPermissionPolicy = "read_only" | "auto_write" | "isolated_write" | "unknown";
+export type AgentTeamPermissionPolicy = "read_only" | "auto_write" | "isolated_write" | "full_access" | "unknown";
 
 /**
  * Per-thread agent-team scheduling and review policy.

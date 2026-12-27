@@ -50,7 +50,8 @@ fn agent_team_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamPermi
     match mode {
         PermissionMode::Supervised | PermissionMode::Unknown => AgentTeamPermissionPolicy::ReadOnly,
         PermissionMode::AutoAcceptEdits => AgentTeamPermissionPolicy::IsolatedWrite,
-        PermissionMode::Auto | PermissionMode::FullAccess => AgentTeamPermissionPolicy::AutoWrite,
+        PermissionMode::Auto => AgentTeamPermissionPolicy::AutoWrite,
+        PermissionMode::FullAccess => AgentTeamPermissionPolicy::FullAccess,
     }
 }
 
@@ -900,8 +901,9 @@ struct ResolvedAgentTeamTarget {
 
 /// Clamp a child run's permission policy to what its delegating parent may grant.
 ///
-/// A read-only parent can never dispatch a writing child, and an isolated-write parent keeps write
-/// children inside their own worktree. Only an auto-write parent may grant the requested policy.
+/// A read-only parent can never dispatch a writing child, an isolated-write parent keeps write
+/// children inside their own worktree, and an auto-write parent cannot widen a child to full
+/// access. Only a full-access parent may grant the requested full-access policy.
 fn clamp_child_permission(
     parent: AgentTeamPermissionPolicy,
     child: AgentTeamPermissionPolicy,
@@ -915,12 +917,16 @@ fn clamp_child_permission(
             AgentTeamPermissionPolicy::ReadOnly
         }
         AgentTeamPermissionPolicy::IsolatedWrite => match child {
-            AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite => {
-                AgentTeamPermissionPolicy::IsolatedWrite
-            }
+            AgentTeamPermissionPolicy::AutoWrite
+            | AgentTeamPermissionPolicy::IsolatedWrite
+            | AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::IsolatedWrite,
             _ => AgentTeamPermissionPolicy::ReadOnly,
         },
-        AgentTeamPermissionPolicy::AutoWrite => child,
+        AgentTeamPermissionPolicy::AutoWrite => match child {
+            AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::AutoWrite,
+            other => other,
+        },
+        AgentTeamPermissionPolicy::FullAccess => child,
     }
 }
 
@@ -1557,7 +1563,7 @@ impl Actor {
         now: i64,
         caller_run_id: Option<String>,
     ) -> Result<Outcome, CoreError> {
-        let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
+        let Some(mut thread) = load_thread(transaction, &params.thread_id).await? else {
             return Ok(thread_not_found(&params.thread_id));
         };
         if thread.archived_at.is_some() {
@@ -1574,6 +1580,22 @@ impl Actor {
                 "at least one Agent Team run target is required",
             ));
         }
+        let permission_mode_changed = match params.permission_mode {
+            Some(mode) if mode != thread.permission_mode => {
+                sqlx::query(
+                    "UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(mode.as_str())
+                .bind(now)
+                .bind(&thread.thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                thread.permission_mode = mode;
+                thread.updated_at = now;
+                true
+            }
+            _ => false,
+        };
         let summaries = self.providers.summaries();
         let records = list_role_records_in_tx(transaction).await?;
         let caller_parent = match caller_run_id.as_deref() {
@@ -1848,7 +1870,9 @@ impl Actor {
         let has_active_write_child = active_runs.iter().chain(queued_runs.iter()).any(|run| {
             matches!(
                 run.permission_policy,
-                AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
+                AgentTeamPermissionPolicy::AutoWrite
+                    | AgentTeamPermissionPolicy::IsolatedWrite
+                    | AgentTeamPermissionPolicy::FullAccess
             )
         });
         let batch_write_count = resolved
@@ -1856,7 +1880,9 @@ impl Actor {
             .filter(|target| {
                 matches!(
                     target.permission_policy,
-                    AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
+                    AgentTeamPermissionPolicy::AutoWrite
+                        | AgentTeamPermissionPolicy::IsolatedWrite
+                        | AgentTeamPermissionPolicy::FullAccess
                 )
             })
             .count();
@@ -1865,6 +1891,14 @@ impl Actor {
         let mut runs = Vec::with_capacity(resolved.len());
         let mut actions = Vec::new();
         let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
+        if permission_mode_changed {
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread.clone(),
+                },
+            ));
+        }
         let mut next_review_round = policy.review_rounds_used;
 
         for target in resolved {
@@ -1875,7 +1909,7 @@ impl Actor {
                 AgentTeamPermissionPolicy::IsolatedWrite => {
                     AgentTeamIsolationMode::IsolatedWorktree
                 }
-                AgentTeamPermissionPolicy::AutoWrite => {
+                AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess => {
                     if has_active_main_turn || has_active_write_child || batch_write_count >= 2 {
                         AgentTeamIsolationMode::IsolatedWorktree
                     } else {
@@ -2536,7 +2570,7 @@ impl Actor {
             .list_agent_team_role_profiles(None, None)
             .await?;
         let summaries = self.providers.summaries();
-        let profile = run
+        let mut profile = run
             .role_id
             .as_deref()
             .and_then(|role_id| {
@@ -2549,6 +2583,7 @@ impl Actor {
                 )
             })
             .unwrap_or_else(|| synthetic_agent_team_profile(&run));
+        profile.permission_policy = run.permission_policy;
         let effective_prompt = agent_team_roles::compose_effective_prompt_at_depth(
             &profile,
             &run.task_packet,
@@ -3363,11 +3398,15 @@ impl Actor {
             let has_active_write_child = active.iter().any(|run| {
                 matches!(
                     run.permission_policy,
-                    AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
+                    AgentTeamPermissionPolicy::AutoWrite
+                        | AgentTeamPermissionPolicy::IsolatedWrite
+                        | AgentTeamPermissionPolicy::FullAccess
                 )
             });
-            let upgrade_isolation = next.permission_policy == AgentTeamPermissionPolicy::AutoWrite
-                && next.isolation_mode == AgentTeamIsolationMode::SharedWrite
+            let upgrade_isolation = matches!(
+                next.permission_policy,
+                AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess
+            ) && next.isolation_mode == AgentTeamIsolationMode::SharedWrite
                 && (has_active_main_turn || has_active_write_child);
             let claimed = if upgrade_isolation {
                 sqlx::query(

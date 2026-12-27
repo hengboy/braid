@@ -661,9 +661,9 @@ impl ActiveRunSupervisor {
             AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
                 PermissionMode::Supervised
             }
-            AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite => {
-                PermissionMode::Auto
-            }
+            AgentTeamPermissionPolicy::IsolatedWrite => PermissionMode::AutoAcceptEdits,
+            AgentTeamPermissionPolicy::AutoWrite => PermissionMode::Auto,
+            AgentTeamPermissionPolicy::FullAccess => PermissionMode::FullAccess,
         };
         let agent_team_leaf = !context.agent_team_can_delegate
             || context.run.depth >= context.agent_team_max_child_depth;

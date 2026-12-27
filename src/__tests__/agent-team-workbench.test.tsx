@@ -23,6 +23,7 @@ import {
   AgentTeamRunPanel,
 } from "../features/thread/AgentTeamRunPanel";
 import { AgentTeamRunRow } from "../features/thread/AgentTeamRunRow";
+import { agentTeamPermissionPolicyForMode } from "../features/thread/agent-team-runs";
 import { Composer } from "../features/thread/Composer";
 import { SessionContextPanel } from "../features/thread/SessionContextPanel";
 import { ThreadRow } from "../features/thread/ThreadRow";
@@ -213,6 +214,16 @@ const scoutRole: AgentTeamRoleProfile = {
 describe("agent-team workbench UI", () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it("maps every composer permission mode to its matching agent team policy", () => {
+    expect(agentTeamPermissionPolicyForMode("supervised")).toBe("read_only");
+    expect(agentTeamPermissionPolicyForMode("auto_accept_edits")).toBe(
+      "isolated_write",
+    );
+    expect(agentTeamPermissionPolicyForMode("auto")).toBe("auto_write");
+    expect(agentTeamPermissionPolicyForMode("full_access")).toBe("full_access");
+    expect(agentTeamPermissionPolicyForMode("unknown")).toBe("read_only");
   });
 
   it("renders one flat agent session row per involved agent_team child", async () => {
@@ -663,6 +674,7 @@ describe("agent-team workbench UI", () => {
       method: "agent_team_run_spawn",
       thread_id: "thread-1",
       trigger_source: "user_mention",
+      permission_mode: "supervised",
       targets: [
         expect.objectContaining({
           role_id: "scout",

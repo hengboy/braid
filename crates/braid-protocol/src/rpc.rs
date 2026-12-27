@@ -1519,6 +1519,11 @@ pub struct AgentTeamRunSpawnParams {
     #[ts(optional = nullable)]
     pub parent_turn_id: Option<String>,
     pub trigger_source: AgentTeamTriggerSource,
+    // Session permission mode selected by the caller; persisted on the thread and used as the
+    // fallback ceiling for targets without an explicit permission policy.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub targets: Vec<AgentTeamRunSpawnTarget>,
 }

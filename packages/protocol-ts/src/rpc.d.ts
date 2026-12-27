@@ -132,7 +132,7 @@ export type AgentTeamRunRetryParams = { thread_id: string, run_id: string, provi
 /**
  * Parameters for spawning one or more Agent Team child runs on a thread.
  */
-export type AgentTeamRunSpawnParams = { thread_id: string, parent_turn_id?: string | null, trigger_source: AgentTeamTriggerSource, targets: Array<AgentTeamRunSpawnTarget>, };
+export type AgentTeamRunSpawnParams = { thread_id: string, parent_turn_id?: string | null, trigger_source: AgentTeamTriggerSource, permission_mode?: PermissionMode | null, targets: Array<AgentTeamRunSpawnTarget>, };
 
 /**
  * Agent Team child run projections created by `agent_team_run_spawn`.

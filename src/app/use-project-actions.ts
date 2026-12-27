@@ -620,6 +620,7 @@ export function useProjectActions(input: {
             thread_id: selectedThread.thread_id,
             parent_turn_id: null,
             trigger_source: "user_mention",
+            permission_mode: draft.permissionMode,
             targets: agentTeamTargets,
           });
           if (isRejectedCommandResult(result)) {
@@ -727,6 +728,7 @@ export function useProjectActions(input: {
               thread_id: created.thread_id,
               parent_turn_id: null,
               trigger_source: "user_mention",
+              permission_mode: draft.permissionMode,
               targets: agentTeamTargets,
             })
           : await runCommand({

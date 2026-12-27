@@ -752,6 +752,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_agent_team_full_access_spawn_permission() {
+        match parse_agent_team(&[
+            "spawn",
+            "--thread",
+            "thread-1",
+            "--role",
+            "implementer",
+            "--goal",
+            "ship the change",
+            "--permission",
+            "full_access",
+        ]) {
+            AgentTeamAction::Spawn { permission, .. } => {
+                assert_eq!(permission.as_deref(), Some("full_access"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
     fn parses_agent_team_status_steer_cancel_merge_and_discard() {
         match parse_agent_team(&["status", "--thread", "thread-1", "--run", "run-1"]) {
             AgentTeamAction::Status {

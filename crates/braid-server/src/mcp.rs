@@ -2058,7 +2058,7 @@ async fn agent_team_spawn(
             Some(value) => Some(
                 serde_json::from_value::<AgentTeamPermissionPolicy>(value.clone()).map_err(
                     |_| {
-                        invalid("permission_policy must be read_only, auto_write or isolated_write")
+                        invalid("permission_policy must be read_only, auto_write, isolated_write or full_access")
                     },
                 )?,
             ),
@@ -2088,6 +2088,7 @@ async fn agent_team_spawn(
                 thread_id: thread_id.to_owned(),
                 parent_turn_id: token.turn_id.clone(),
                 trigger_source: AgentTeamTriggerSource::LeadMcp,
+                permission_mode: None,
                 targets,
             },
             token.agent_team_run_id.clone(),
@@ -2761,7 +2762,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                                 "reasoning_effort": { "type": "string" },
                                 "permission_policy": {
                                     "type": "string",
-                                    "enum": ["read_only", "auto_write", "isolated_write"]
+                                    "enum": ["read_only", "auto_write", "isolated_write", "full_access"]
                                 },
                                 "title": { "type": "string" },
                                 "goal": { "type": "string" },

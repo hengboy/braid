@@ -216,7 +216,7 @@ pub enum AgentTeamAction {
         effort: Option<String>,
         #[arg(
             long,
-            value_parser = ["read_only", "auto_write", "isolated_write"]
+            value_parser = ["read_only", "auto_write", "isolated_write", "full_access"]
         )]
         permission: Option<String>,
         #[arg(long)]

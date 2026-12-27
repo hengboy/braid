@@ -127,7 +127,7 @@ export function agentTeamPermissionPolicyForMode(
 ): AgentTeamPermissionPolicy {
   switch (mode) {
     case "full_access":
-      return "auto_write";
+      return "full_access";
     case "auto":
       return "auto_write";
     case "auto_accept_edits":
