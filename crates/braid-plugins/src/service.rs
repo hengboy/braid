@@ -37,9 +37,10 @@ use crate::sidecar::{
 };
 use crate::store::{
     InstallProvenance, LockedPlugin, PluginLockfile, ensure_plugin_data_dir, kv_delete, kv_get,
-    kv_list, kv_set, kv_used_bytes, load_lockfile, read_provenance, read_settings_overrides,
-    remove_plugin_data, remove_plugin_store, retain_versions, save_lockfile, stage_version_tree,
-    version_dir, write_current_pointer, write_provenance, write_settings_overrides,
+    kv_list, kv_set, kv_used_bytes, load_lockfile, plugin_data_dir, read_provenance,
+    read_settings_overrides, remove_plugin_data, remove_plugin_store, retain_versions,
+    save_lockfile, stage_version_tree, version_dir, write_current_pointer, write_provenance,
+    write_settings_overrides,
 };
 use crate::validate::{
     execution_privilege_rank, extract_archive_to, load_validated_manifest, read_package_readme,
@@ -307,6 +308,7 @@ impl PluginService {
 
     /// Seed official plugins on first run or reconcile and start enabled sidecars on later runs.
     pub async fn start(&self) -> PluginResult<()> {
+        self.migrate_legacy_official_plugins().await?;
         if !self.lockfile_existed {
             if self.config.bootstrap_official {
                 self.bootstrap_official_seed().await?;
@@ -316,6 +318,65 @@ impl PluginService {
             self.reconcile_core("startup", "host").await?;
         }
         Ok(())
+    }
+
+    /// Migrate renamed official plugins left in an existing lockfile.
+    ///
+    /// The Collaboration plugin was renamed to Agent Team, changing its qualified key. Older
+    /// lockfiles still hold the legacy key and its old sidecar, which calls retired host bridge
+    /// methods. Move its isolated data to the new key, drop the stale package, and install the
+    /// renamed official plugin from the current catalog when the legacy plugin was installed.
+    async fn migrate_legacy_official_plugins(&self) -> PluginResult<()> {
+        const LEGACY_PLUGIN_RENAMES: [(&str, &str); 1] =
+            [("braid.collaboration", "braid.agent-team")];
+        for (legacy_key, target_key) in LEGACY_PLUGIN_RENAMES {
+            let Some(legacy) = self.take_legacy_lock_entry(legacy_key).await? else {
+                continue;
+            };
+            remove_plugin_store(&self.config.data_dir, legacy_key)?;
+            let legacy_data = plugin_data_dir(&self.config.data_dir, legacy_key);
+            let target_data = plugin_data_dir(&self.config.data_dir, target_key);
+            if legacy_data.exists() {
+                if target_data.exists() {
+                    remove_plugin_data(&self.config.data_dir, legacy_key)?;
+                } else {
+                    if let Some(parent) = target_data.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::rename(&legacy_data, &target_data)?;
+                }
+            }
+            if legacy.dismissed || legacy.uninstalled {
+                continue;
+            }
+            let catalogs = self.load_catalogs()?;
+            if find_catalog_entry(&catalogs, target_key).is_none() {
+                continue;
+            }
+            let request = PluginInstallRequest {
+                source: PluginInstallSource {
+                    kind: PluginInstallSourceKind::Catalog,
+                    location: target_key.to_owned(),
+                },
+                approve_access_growth: true,
+            };
+            self.install_with_actor(request, "migration", "host")
+                .await?;
+            if !legacy.enabled {
+                self.disable(target_key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn take_legacy_lock_entry(&self, key: &str) -> PluginResult<Option<LockedPlugin>> {
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.lockfile.plugins.remove(key) else {
+            return Ok(None);
+        };
+        state.lockfile.revision = state.lockfile.revision.saturating_add(1);
+        save_lockfile(&self.config.data_dir, &state.lockfile)?;
+        Ok(Some(entry))
     }
 
     /// Current monotonic plugin revision.

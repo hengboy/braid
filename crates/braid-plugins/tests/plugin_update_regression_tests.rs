@@ -224,6 +224,112 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
 }
 
 #[tokio::test]
+async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+
+    let legacy_source = temp.path().join("legacy-collaboration");
+    let mut legacy_manifest = declarative_manifest("collaboration", "1.1.0");
+    legacy_manifest["publisher"] = json!("braid");
+    legacy_manifest["name"] = json!("Collaboration");
+    write_plugin(
+        &legacy_source,
+        &legacy_manifest,
+        &[("README.md", "# Collaboration\n")],
+    );
+
+    let old_service = PluginService::new(
+        PluginServiceConfig::new(&data_dir)
+            .with_catalog_paths(Vec::new())
+            .with_bootstrap_official(false),
+    )
+    .await
+    .expect("legacy service starts");
+    old_service
+        .install(local_request(&legacy_source))
+        .await
+        .expect("legacy plugin installs");
+    drop(old_service);
+
+    let legacy_kv = data_dir
+        .join("plugins-data")
+        .join("braid.collaboration")
+        .join("kv");
+    fs::create_dir_all(&legacy_kv).unwrap();
+    fs::write(legacy_kv.join("marker.txt"), "keep").unwrap();
+
+    let target_source = temp.path().join("agent-team-target");
+    let mut target_manifest = declarative_manifest("agent-team", "1.1.0");
+    target_manifest["publisher"] = json!("braid");
+    target_manifest["name"] = json!("Agent Team");
+    write_plugin(
+        &target_source,
+        &target_manifest,
+        &[("README.md", "# Agent Team\n")],
+    );
+    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
+    write_catalog(
+        &catalog_path,
+        vec![json!({
+            "id": AGENT_TEAM_KEY,
+            "name": "Agent Team",
+            "description": "Renamed official plugin",
+            "categories": ["agent-team"],
+            "official": true,
+            "source": {
+                "kind": "local-path",
+                "path": target_source.to_string_lossy()
+            },
+            "releases": [{
+                "version": "1.1.0",
+                "execution": "declarative",
+                "minimumBraid": "0.1.0",
+                "changelog": "Agent Team renamed",
+                "capabilities": ["settings:own"]
+            }]
+        })],
+    );
+
+    let migrated = PluginService::new(
+        PluginServiceConfig::new(&data_dir)
+            .with_catalog_paths(vec![catalog_path])
+            .with_bootstrap_official(false),
+    )
+    .await
+    .expect("migrated service starts");
+
+    let lockfile = load_lockfile(&data_dir).unwrap().0;
+    assert!(
+        !lockfile.plugins.contains_key("braid.collaboration"),
+        "legacy plugin key must be removed: {:?}",
+        lockfile.plugins.keys().collect::<Vec<_>>()
+    );
+    let entry = lockfile
+        .plugins
+        .get(AGENT_TEAM_KEY)
+        .expect("renamed plugin must be installed");
+    assert!(entry.enabled && entry.is_installed());
+    assert!(migrated.is_plugin_active(AGENT_TEAM_KEY));
+    assert!(
+        !data_dir
+            .join("plugins")
+            .join("braid.collaboration")
+            .exists()
+    );
+    assert_eq!(
+        fs::read_to_string(
+            data_dir
+                .join("plugins-data")
+                .join(AGENT_TEAM_KEY)
+                .join("kv")
+                .join("marker.txt")
+        )
+        .unwrap(),
+        "keep"
+    );
+}
+
+#[tokio::test]
 async fn same_version_content_hash_drift_reports_update() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
