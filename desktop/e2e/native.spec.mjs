@@ -350,6 +350,74 @@ export async function run({ appMain, sidecar, electronBinary, keepEnv }) {
       launched.pageErrors.length === 0,
       launched.pageErrors.join(" | "),
     );
+
+    // Quit guard: app.quit() (the Cmd+Q path) must prompt, re-prompt after
+    // Cancel, and exit once Quit is chosen.
+    await app.evaluate(({ dialog }) => {
+      globalThis.__braidQuitCalls = [];
+      globalThis.__braidQuitChoice = 1;
+      dialog.showMessageBoxSync = (...args) => {
+        const options = args.at(-1) ?? {};
+        globalThis.__braidQuitCalls.push({
+          title: options.title ?? null,
+          message: options.message ?? null,
+          detail: options.detail ?? null,
+          buttons: options.buttons ?? null,
+        });
+        return globalThis.__braidQuitChoice;
+      };
+    });
+    const waitForQuitCalls = async (expected) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const calls = await app
+          .evaluate(() => globalThis.__braidQuitCalls?.length ?? 0)
+          .catch(() => 0);
+        if (calls >= expected) {
+          return calls;
+        }
+        await delay(100);
+      }
+      return app
+        .evaluate(() => globalThis.__braidQuitCalls?.length ?? 0)
+        .catch(() => 0);
+    };
+    await app.evaluate(({ app: electronApp }) => {
+      electronApp.quit();
+    });
+    const firstQuitCalls = await waitForQuitCalls(1);
+    const firstQuitPrompt = await app.evaluate(
+      () => globalThis.__braidQuitCalls?.[0] ?? null,
+    );
+    addCheck(
+      checks,
+      "quit asks for confirmation",
+      firstQuitCalls === 1 &&
+        firstQuitPrompt?.buttons?.[0] === "Quit" &&
+        firstQuitPrompt?.buttons?.[1] === "Cancel",
+      JSON.stringify({ firstQuitCalls, firstQuitPrompt }),
+    );
+    await app.evaluate(({ app: electronApp }) => {
+      electronApp.quit();
+    });
+    const secondQuitCalls = await waitForQuitCalls(2);
+    addCheck(
+      checks,
+      "Cancel keeps the app running and the next quit re-prompts",
+      secondQuitCalls === 2,
+      String(secondQuitCalls),
+    );
+    const closed = new Promise((resolve) => {
+      app.once("close", () => resolve(true));
+    });
+    await app.evaluate(({ dialog, app: electronApp }) => {
+      globalThis.__braidQuitChoice = 0;
+      electronApp.quit();
+    });
+    const quitClosed = await Promise.race([
+      closed,
+      delay(15_000).then(() => false),
+    ]);
+    addCheck(checks, "choosing Quit exits the app", quitClosed === true);
   } finally {
     await closeElectron(app);
     await sandbox.cleanup();

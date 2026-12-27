@@ -452,10 +452,6 @@ app.on("before-quit", (event) => {
     return;
   }
   event.preventDefault();
-  if (quitState === "confirming") {
-    return;
-  }
-  quitState = "confirming";
   void handleQuitRequest();
 });
 
