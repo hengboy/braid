@@ -234,7 +234,7 @@ function parseMentions(value: unknown): ComposerMention[] | undefined {
     if (!raw) {
       continue;
     }
-    if (raw.kind !== "role") {
+    if (raw.kind !== "role" && raw.kind !== "agent") {
       continue;
     }
     const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
@@ -242,6 +242,24 @@ function parseMentions(value: unknown): ComposerMention[] | undefined {
       continue;
     }
     const provider = nonEmptyString(raw.provider, MAX_SHORT_STRING);
+    if (raw.kind === "agent") {
+      const token = nonEmptyString(raw.token, MAX_MODEL_STRING);
+      if (!token) {
+        continue;
+      }
+      const key = `agent:${token}`;
+      if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
+        continue;
+      }
+      seen.add(key);
+      mentions.push({
+        kind: "agent",
+        name,
+        token,
+        ...(provider ? { provider } : {}),
+      });
+      continue;
+    }
     const key = `role:${name}`;
     if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
       continue;

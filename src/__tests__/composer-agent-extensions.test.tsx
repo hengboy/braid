@@ -1,5 +1,7 @@
 import type {
   AgentExtensionList,
+  AgentTeamRunSummary,
+  FileSearchResponse,
   HostDescriptor,
   Thread,
   Workspace,
@@ -138,6 +140,8 @@ function renderComposer(
   overrides: {
     onSubmit?: (draft: { text: string }) => void;
     onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
+    agentTeamRuns?: readonly AgentTeamRunSummary[];
+    onSearchFiles?: (query: string) => Promise<FileSearchResponse>;
   } = {},
 ) {
   const onSubmit = overrides.onSubmit ?? vi.fn();
@@ -151,9 +155,57 @@ function renderComposer(
       onSubmit={onSubmit}
       workspace={workspaceFixture()}
       onLoadAgentExtensions={onLoadAgentExtensions}
+      agentTeamRuns={overrides.agentTeamRuns}
+      onSearchFiles={overrides.onSearchFiles}
     />,
   );
   return { onSubmit, onLoadAgentExtensions };
+}
+
+function agentTeamRunFixture(): AgentTeamRunSummary {
+  return {
+    run_id: "run-1",
+    parent_thread_id: "thread-1",
+    parent_turn_id: null,
+    trigger_source: "user_mention",
+    role_id: "reviewer",
+    title: "Review auth flow",
+    provider: "claude",
+    provider_session_id: null,
+    model: "claude-sonnet-4-20250514",
+    reasoning_effort: "high",
+    permission_policy: "read_only",
+    isolation_mode: "shared_read",
+    workspace_id: "ws-1",
+    worktree_branch: null,
+    worktree_merge_state: "none",
+    merge_conflict: null,
+    task_packet: {
+      goal: "Review auth",
+      read_scope: [],
+      write_scope: [],
+      anchor_refs: [],
+      verify_commands: [],
+      expected_verdict: null,
+    },
+    status: "running",
+    verdict: null,
+    result_summary: null,
+    error_code: null,
+    error_message: null,
+    usage: null,
+    changed_files: [],
+    review_round: 0,
+    summarized_to_lead: false,
+    item_count: 0,
+    last_sequence: 0,
+    created_at: 1_700_000_000_000,
+    started_at: 1_700_000_000_100,
+    finished_at: null,
+    parent_run_id: null,
+    depth: 0,
+    auto_feedback: false,
+  };
 }
 
 describe("matchExtensionTrigger", () => {
@@ -372,6 +424,82 @@ describe("composer agent extensions", () => {
     const options = within(list).getAllByRole("option");
     expect(options[0]).toHaveTextContent("@skill:bro");
     expect(options[1]).toHaveTextContent("@command:review");
+  });
+
+  it("lists existing Agent Team runs under Agents and inserts a reference pill", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamRuns: [agentTeamRunFixture()],
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@");
+
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    const agents = within(list).getByRole("group", { name: "Agents" });
+    const option = within(agents).getByRole("option", {
+      name: /@Review auth flow \(Agent Team run run-1\)/,
+    });
+    expect(option).toHaveTextContent("Review auth flow");
+    expect(option).toHaveTextContent(
+      "reviewer · Running · claude/claude-sonnet-4-20250514",
+    );
+    await user.click(option);
+
+    const pill = composer.querySelector(
+      '[data-token="@Review auth flow (Agent Team run run-1)"]',
+    );
+    expect(pill).not.toBeNull();
+    expect(pill).toHaveAttribute("data-extension-kind", "agent");
+    await user.keyboard("please{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "@Review auth flow (Agent Team run run-1) please",
+      }),
+    );
+  });
+
+  it("keeps Agents hidden until the thread has an existing Agent Team run", async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.type(screen.getByLabelText("Message"), "@");
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    expect(within(list).queryByRole("group", { name: "Agents" })).toBeNull();
+  });
+
+  it("searches files for the @ query and inserts the matched path", async () => {
+    const user = userEvent.setup();
+    const onSearchFiles = vi.fn(
+      async (query: string): Promise<FileSearchResponse> => ({
+        entries: query.includes("app")
+          ? [{ path: "src/app.ts", name: "app.ts" }]
+          : [],
+        truncated: false,
+      }),
+    );
+    const { onSubmit } = renderComposer({ onSearchFiles });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@app");
+
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    const files = await within(list).findByRole("group", { name: "Files" });
+    const option = within(files).getByRole("option", {
+      name: "@src/app.ts",
+    });
+    await user.click(option);
+    expect(onSearchFiles).toHaveBeenCalledWith("app");
+    expect(composer.textContent).toBe("@src/app.ts ");
+    await user.type(composer, "please{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "@src/app.ts please" }),
+    );
   });
 
   it("filters as the query grows and inserts the visible token in place", async () => {
