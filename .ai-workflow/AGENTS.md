@@ -8,7 +8,7 @@
 
 ## Routing
 - **Direct**: bounded fix with reproducible check.
-- **Planned**: new capability, cross-module, interface/format, or migration; default single-file `.ai-workflow/plans/<YYYYMMDD-slug>/plan.md` (opt-in strict bilingual six-file for `.gitmodules` workspaces, interface/format changes, or migrations).
+- **Planned**: new capability, cross-module, interface/format, or migration; single-file `.ai-workflow/plans/<YYYYMMDD-slug>/plan.md`.
 - **Mechanical**: typo, copy, formatting, or test-only cleanup.
 
 ## Routines & checks
