@@ -308,6 +308,8 @@ describe("composer agent extensions", () => {
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
+    expect(within(list).getByRole("group", { name: "Skills" })).toBeVisible();
+    expect(within(list).getByRole("group", { name: "Commands" })).toBeVisible();
     const rows = within(list).getAllByRole("option");
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("@skill:bro");
@@ -341,6 +343,35 @@ describe("composer agent extensions", () => {
 
     expect(rows[1]).not.toHaveAttribute("aria-selected", "true");
     expect(rows[1].className).not.toContain("ring-1");
+  });
+
+  it("groups mixed extension kinds as Skills before Commands", async () => {
+    const user = userEvent.setup();
+    const mixed: AgentExtensionList = {
+      supported: true,
+      extensions: [extensionList.extensions[1], extensionList.extensions[0]],
+    };
+    renderComposer({
+      onLoadAgentExtensions: vi.fn(async () => mixed),
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@");
+
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    const skills = within(list).getByRole("group", { name: "Skills" });
+    const commands = within(list).getByRole("group", { name: "Commands" });
+    expect(
+      within(skills).getByRole("option", { name: /@skill:bro/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(commands).getByRole("option", { name: /@command:review/ }),
+    ).toBeInTheDocument();
+    const options = within(list).getAllByRole("option");
+    expect(options[0]).toHaveTextContent("@skill:bro");
+    expect(options[1]).toHaveTextContent("@command:review");
   });
 
   it("filters as the query grows and inserts the visible token in place", async () => {

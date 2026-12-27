@@ -1013,10 +1013,17 @@ export function Composer({
   }
   const visibleRoles = rolePills.filter(matchesPill);
   const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
+  const visibleSkills = visibleExtensions.filter(
+    (entry) => entry.kind === "skill",
+  );
+  const visibleCommands = visibleExtensions.filter(
+    (entry) => entry.kind !== "skill",
+  );
   const visibleOptions: ComposerPill[] = [
     ...visibleRoles,
     ...visiblePluginMentions,
-    ...visibleExtensions,
+    ...visibleSkills,
+    ...visibleCommands,
   ];
   const activeExtensionIndex = Math.min(
     extensionActive,
@@ -2823,12 +2830,43 @@ export function Composer({
                     )}
                   </fieldset>
                 ) : null}
-                {visibleExtensions.map((entry, index) =>
-                  renderExtensionMenuOption(
-                    entry,
-                    visibleRoles.length + visiblePluginMentions.length + index,
-                  ),
-                )}
+                {visibleSkills.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Skills")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Skills")}
+                    </div>
+                    {visibleSkills.map((entry, index) =>
+                      renderExtensionMenuOption(
+                        entry,
+                        visibleRoles.length +
+                          visiblePluginMentions.length +
+                          index,
+                      ),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleCommands.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Commands")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Commands")}
+                    </div>
+                    {visibleCommands.map((entry, index) =>
+                      renderExtensionMenuOption(
+                        entry,
+                        visibleRoles.length +
+                          visiblePluginMentions.length +
+                          visibleSkills.length +
+                          index,
+                      ),
+                    )}
+                  </fieldset>
+                ) : null}
               </div>
             </div>
           ) : null}
