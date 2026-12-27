@@ -236,4 +236,59 @@ export const zhPlugins: Record<string, string> = {
   "Show notifications": "显示通知",
   "Read provider and model metadata": "读取服务商与模型元数据",
   "Unrecognized capability": "无法识别的能力",
+  "Multi-agent collaboration, role orchestration and thread-level automation.":
+    "多 Agent 协作、角色分工与线程级自动化。",
+  "Faster input, reusable instructions and prompt workflows.":
+    "更快的输入、可复用的指令与提示词工作流。",
+  "Bring documents, notes and workspace context into sessions.":
+    "把文档、笔记与工作区上下文带入会话。",
+  "Connect code hosting, issue tracking and browser verification.":
+    "连接代码托管、Issue 跟踪与浏览器验证。",
+  "Additional plugins that do not fit a fixed category.":
+    "其他扩展与工具插件。",
+  "Plugin changes apply to this host immediately; Skills, commands, roles and MCP servers follow their plugin's enabled state.":
+    "插件变更会立即热应用到当前主机；Skills、命令、角色与 MCP 服务器随所属插件统一启停。",
+  "Follows its plugin": "随所属插件启停",
+  "Viewing active contributions from all enabled plugins.":
+    "按内容类型查看全部已启用插件贡献",
+  "Quick mention": "快捷提及",
+  Copied: "已复制",
+  "Click to copy": "点击复制",
+  "Follows plugin state": "随插件启停挂载",
+  "Declared by the plugin package; mounted immediately when enabled and removed together on disable or uninstall.":
+    "以下内容全部由插件包声明；启用后立即挂载到工作台，停用或卸载时一并移除。",
+  "Type @ or the full token in the composer; only visible while the plugin is enabled.":
+    "在 Composer 输入框中键入 @ 或完整 token 即可调用；仅在插件已启用时出现。",
+  "Active after install": "安装后可用",
+  "Enable plugin to use": "启用后可用",
+  "Skills come from contributes.skills, distributed and validated with the plugin package; once enabled, the agent can select them or you can invoke them by slash name.":
+    "Skills 来自 contributes.skills，随插件包分发与校验；启用后可由 Agent 自动选择，或在对话中用斜杠名称调用。",
+  "Provided by the Braid host bridge without starting an external MCP process.":
+    "由 Braid 宿主桥接提供，不启动外部 MCP 进程。",
+  "MCP servers are registered with this host when the plugin is enabled and removed together on disable or uninstall; no MCP tools are exposed while disabled.":
+    "MCP 服务器在插件启用后注册到当前主机，停用或卸载时一并移除；插件未启用时不会暴露任何 MCP 工具。",
+  "{count} settings": "{count} 个设置项",
+  "{count} host capabilities": "{count} 项宿主能力",
+  "The plugin catalog only validates manifests and package integrity; it does not audit third-party plugin behavior. Confirm the source is trusted before installing; sidecar host.* calls are still checked per capability above, and calls beyond granted capabilities are rejected. Updates that add capabilities or raise the execution tier require fresh confirmation.":
+    "Braid 的目录校验只检查清单与包完整性，不审核第三方插件的实际行为。安装前请确认来源可信；sidecar 插件的每次 host.* 调用仍会按上述能力逐项校验，超出已授权能力时会拒绝执行。涉及新增能力或执行等级升级的更新必须重新确认。",
+  "Current v{version}": "当前 v{version}",
+  "Installed at": "安装时间",
+  "Enter a local plugin package directory, validate with the same rules as braid plugin validate, then install and enable it on this host.":
+    "输入插件包目录路径，先用与 braid plugin validate 相同的规则校验，再安装并热启用到当前主机。",
+  "A local directory containing braid-plugin.json at its root. You can also validate offline with braid plugin validate <path>.":
+    "目录根下需要包含 braid-plugin.json。也可以先用 braid plugin validate <path> 在终端离线校验。",
+  "Validating manifests and package integrity…": "正在校验清单与包完整性…",
+  "{count} failed": "{count} 项失败",
+  "Requires explicit confirmation before applying.": "需要你明确确认后才会应用",
+  "No new host capabilities.": "无新增宿主能力",
+  "This action will only be applied after you confirm. Nothing is changed while the dialog is open.":
+    "确认前不会写入任何变更。",
+  "Uninstalls apply immediately without restarting Braid.":
+    "卸载会立即热生效，无需重启 Braid。",
+  "Uninstalling removes this plugin's panels, commands, mentions, roles and MCP servers from this host immediately; existing session history is unaffected. Settings and plugin storage are kept by default and remain available if you reinstall.":
+    "卸载后，该插件提供的面板、命令、快捷提及、角色与 MCP 服务器会从当前主机立即移除；历史会话内容不受影响。设置与插件存储默认保留，之后重新安装仍可继续使用。",
+  "Includes plugin storage and settings. This cannot be undone.":
+    "包括插件存储与设置，清除后不可恢复。",
+  "{name} · {count} versions": "{name} · 共 {count} 个版本",
+  Scrollable: "可上下滚动",
 };

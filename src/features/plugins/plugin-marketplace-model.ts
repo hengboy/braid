@@ -82,6 +82,18 @@ export const CATEGORY_GROUP_LABEL_KEYS: Record<PluginCategoryGroup, string> = {
   other: "Other",
 };
 
+export const CATEGORY_GROUP_DESCRIPTION_KEYS: Record<
+  PluginCategoryGroup,
+  string
+> = {
+  collaboration:
+    "Multi-agent collaboration, role orchestration and thread-level automation.",
+  productivity: "Faster input, reusable instructions and prompt workflows.",
+  workspace: "Bring documents, notes and workspace context into sessions.",
+  development: "Connect code hosting, issue tracking and browser verification.",
+  other: "Additional plugins that do not fit a fixed category.",
+};
+
 export const DETAIL_SECTION_ORDER: readonly PluginDetailSection[] = [
   "overview",
   "contents",

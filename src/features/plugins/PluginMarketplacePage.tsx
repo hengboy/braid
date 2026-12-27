@@ -177,27 +177,35 @@ function ListHeader({
     { id: "market", label: t("Market") },
     { id: "installed", label: t("Installed") },
   ];
+  const infoText =
+    view === "market"
+      ? t("Changes apply to this host immediately; no restart needed.")
+      : t(
+          "Plugin changes apply to this host immediately; Skills, commands, roles and MCP servers follow their plugin's enabled state.",
+        );
   return (
-    <header className="flex flex-col gap-2 border-b border-border bg-surface px-4 py-3">
-      <div className="flex flex-wrap items-center gap-3">
-        {onBack ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={t("Back to workspace")}
-            onClick={onBack}
-            className="h-7 px-1.5"
-          >
-            <ArrowLeft aria-hidden="true" className="size-4" />
-          </Button>
-        ) : null}
-        <h1 className="text-base font-semibold text-foreground">
-          {t("Plugins")}
-        </h1>
+    <div className="flex flex-col">
+      <div className="mt-2 mb-3.5 flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {onBack ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={t("Back to workspace")}
+              onClick={onBack}
+              className="size-7 shrink-0 rounded-lg p-0"
+            >
+              <ArrowLeft aria-hidden="true" className="size-4" />
+            </Button>
+          ) : null}
+          <h1 className="text-[20px] leading-tight font-semibold tracking-[-0.015em] text-foreground">
+            {t("Plugins")}
+          </h1>
+        </div>
         <div
           role="tablist"
           aria-label={t("Plugin views")}
-          className="inline-flex rounded-md border border-border bg-surface-muted p-0.5"
+          className="inline-flex items-center gap-0.5 rounded-[10px] border border-border bg-surface-muted p-[3px]"
         >
           {segments.map((segment) => {
             const active = view === segment.id;
@@ -209,10 +217,10 @@ function ListHeader({
                 aria-selected={active}
                 onClick={() => onViewChange(segment.id)}
                 className={cn(
-                  "inline-flex cursor-pointer items-center rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  "inline-flex h-[27px] cursor-pointer items-center rounded-[7px] px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                   active
-                    ? "bg-surface-raised text-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground",
+                    ? "bg-surface-raised text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.16)]"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {segment.label}
@@ -220,25 +228,25 @@ function ListHeader({
             );
           })}
         </div>
-        <div className="relative ml-auto min-w-[220px] flex-1 sm:max-w-md">
-          <Search
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
-          />
-          <Input
-            aria-label={searchLabel}
-            placeholder={searchLabel}
-            value={query}
-            onChange={(event) => onQueryChange(event.currentTarget.value)}
-            className="h-8 pl-8 text-xs"
-          />
-        </div>
       </div>
-      <p className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+      <div className="relative">
+        <Search
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 left-[11px] size-4 -translate-y-1/2 text-muted-foreground/75"
+        />
+        <Input
+          aria-label={searchLabel}
+          placeholder={searchLabel}
+          value={query}
+          onChange={(event) => onQueryChange(event.currentTarget.value)}
+          className="h-9 rounded-[10px] border-border bg-surface pr-3 pl-[33px] text-[12.5px] focus-visible:border-accent/60 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-accent/15"
+        />
+      </div>
+      <p className="mt-2.5 mb-3 flex items-center gap-1.5 text-[11.5px] leading-snug text-muted-foreground/75">
         <Info aria-hidden="true" className="size-3.5 shrink-0" />
-        {t("Changes apply to this host immediately; no restart needed.")}
+        <span>{infoText}</span>
       </p>
-    </header>
+    </div>
   );
 }
 
@@ -777,6 +785,27 @@ export function PluginMarketplacePage({
     setInstalledFilter("all");
   };
 
+  const banners =
+    readOnly || feedback ? (
+      <div className="mb-3 flex flex-col gap-2">
+        {readOnly ? (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-[10px] border border-warning/30 bg-warning-surface px-2.5 py-2 text-xs leading-relaxed text-warning"
+          >
+            <ShieldAlert
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0"
+            />
+            <span>
+              {t("Read-only: plugin changes are disabled on this host.")}
+            </span>
+          </div>
+        ) : null}
+        {feedback ? <FeedbackBanner feedback={feedback} /> : null}
+      </div>
+    ) : null;
+
   return (
     <section
       className={cn(
@@ -785,131 +814,149 @@ export function PluginMarketplacePage({
       )}
       aria-label={t("Plugin marketplace")}
     >
-      {detailPlugin ? null : (
-        <ListHeader
-          view={view}
-          query={query}
-          onViewChange={switchView}
-          onQueryChange={setQuery}
-          onBack={onBack}
-        />
-      )}
-
-      {readOnly || feedback ? (
-        <div className="flex flex-col gap-2 px-4 pt-3">
-          {readOnly ? (
-            <div
-              role="status"
-              className="flex items-center gap-2 rounded-lg border border-warning/35 bg-warning-surface px-3 py-2 text-xs text-warning"
-            >
-              <ShieldAlert aria-hidden="true" className="size-4 shrink-0" />
-              <span>
-                {t("Read-only: plugin changes are disabled on this host.")}
-              </span>
-            </div>
-          ) : null}
-          {feedback ? <FeedbackBanner feedback={feedback} /> : null}
-        </div>
-      ) : null}
-
       <div
         ref={scrollRef}
         data-plugin-page-scroll
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
         {detailPlugin ? (
-          <DetailView
-            key={detailPlugin.qualified_key}
-            plugin={detailPlugin}
-            initialAnchor={detail?.anchor ?? null}
-            anchorNonce={detail?.nonce ?? 0}
-            scrollRootRef={scrollRef}
-            busy={busy}
-            readOnly={readOnly}
-            onBack={() => setDetail(null)}
-            onConfigurePlugin={onConfigurePlugin}
-            onOpenPanel={onOpenPanel}
-            onReviewGrowth={reviewGrowth}
-            onInstall={requestInstall}
-            onUpdate={requestUpdate}
-            onToggle={(plugin) => void handleToggle(plugin)}
-            onRollback={(plugin) => void handleRollback(plugin)}
-            onUninstall={openUninstall}
-          />
-        ) : isLoading ? (
-          <div
-            role="status"
-            aria-label={t("Loading plugins")}
-            className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3"
-          >
-            {[0, 1, 2, 3, 4, 5].map((index) => (
-              <div
-                key={index}
-                className="flex flex-col gap-2 rounded-card border border-border bg-surface-raised p-3"
-              >
-                <Skeleton className="h-4 w-1/2 rounded-md" />
-                <Skeleton className="h-3 w-3/4 rounded-md" />
-                <Skeleton className="h-10 w-full rounded-md" />
+          <>
+            {banners ? (
+              <div className="mx-auto w-full max-w-[840px] px-5 pt-3 min-[1040px]:px-7">
+                {banners}
               </div>
-            ))}
-          </div>
-        ) : loadError ? (
-          <div role="alert" className="p-4">
-            <div className="flex flex-col items-start gap-3 rounded-card border border-danger/35 bg-danger-surface p-4 text-xs text-danger">
-              <div className="flex items-start gap-2">
-                <AlertTriangle
-                  aria-hidden="true"
-                  className="mt-0.5 size-4 shrink-0"
-                />
-                <span className="min-w-0 [overflow-wrap:anywhere]">
-                  {loadError}
-                </span>
-              </div>
-              <Button size="sm" variant="secondary" onClick={refresh}>
-                {t("Retry")}
-              </Button>
-            </div>
-          </div>
-        ) : view === "market" ? (
-          <MarketView
-            items={items}
-            query={query}
-            category={marketCategory}
-            source={marketSource}
-            busy={busy}
-            readOnly={readOnly}
-            onCategoryChange={setMarketCategory}
-            onSourceChange={setMarketSource}
-            onClearFilters={clearMarketFilters}
-            onOpenPlugin={(key) => openDetail(key)}
-            onInstall={requestInstall}
-            onUpdate={requestUpdate}
-            onToggle={(plugin) => void handleToggle(plugin)}
-            onRollback={(plugin) => void handleRollback(plugin)}
-            onUninstall={openUninstall}
-          />
+            ) : null}
+            <DetailView
+              key={detailPlugin.qualified_key}
+              plugin={detailPlugin}
+              initialAnchor={detail?.anchor ?? null}
+              anchorNonce={detail?.nonce ?? 0}
+              scrollRootRef={scrollRef}
+              busy={busy}
+              readOnly={readOnly}
+              onBack={() => setDetail(null)}
+              onConfigurePlugin={onConfigurePlugin}
+              onOpenPanel={onOpenPanel}
+              onReviewGrowth={reviewGrowth}
+              onInstall={requestInstall}
+              onUpdate={requestUpdate}
+              onToggle={(plugin) => void handleToggle(plugin)}
+              onRollback={(plugin) => void handleRollback(plugin)}
+              onUninstall={openUninstall}
+            />
+          </>
         ) : (
-          <InstalledView
-            items={items}
-            query={query}
-            mode={installedMode}
-            filter={installedFilter}
-            busy={busy}
-            readOnly={readOnly}
-            onModeChange={setInstalledMode}
-            onFilterChange={setInstalledFilter}
-            onClearFilters={clearInstalledFilters}
-            onClearQuery={() => setQuery("")}
-            onOpenPlugin={(key) => openDetail(key)}
-            onOpenPluginSection={openDetailSection}
-            onOpenLocalInstall={() => setLocalInstallOpen(true)}
-            onConfigurePlugin={onConfigurePlugin}
-            onInstall={requestInstall}
-            onUpdate={requestUpdate}
-            onToggle={(plugin) => void handleToggle(plugin)}
-            onRollback={(plugin) => void handleRollback(plugin)}
-            onUninstall={openUninstall}
-          />
+          <div className="mx-auto w-full max-w-[840px] px-5 pt-2 pb-16 min-[1040px]:px-7">
+            <ListHeader
+              view={view}
+              query={query}
+              onViewChange={switchView}
+              onQueryChange={setQuery}
+              onBack={onBack}
+            />
+            {banners}
+            {isLoading ? (
+              <div
+                role="status"
+                aria-label={t("Loading plugins")}
+                className="grid grid-cols-1 gap-4 min-[860px]:grid-cols-[162px_minmax(0,1fr)] min-[860px]:gap-[22px]"
+              >
+                <div className="flex flex-col gap-2">
+                  {[0, 1, 2, 3, 4, 5].map((index) => (
+                    <Skeleton
+                      key={index}
+                      className="h-[26px] rounded-lg"
+                      style={{ width: index === 0 ? "92%" : "78%" }}
+                    />
+                  ))}
+                </div>
+                <div className="flex flex-col gap-4">
+                  <Skeleton className="h-[120px] w-full rounded-2xl" />
+                  <Skeleton className="h-3.5 w-28" />
+                  <div className="grid grid-cols-1 gap-2.5 min-[860px]:grid-cols-2">
+                    {[0, 1, 2, 3].map((index) => (
+                      <div
+                        key={index}
+                        className="flex h-16 items-center gap-3 rounded-xl border border-border bg-surface px-3"
+                      >
+                        <Skeleton className="size-9 shrink-0 rounded-[10px]" />
+                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                          <Skeleton className="h-3 w-1/2" />
+                          <Skeleton className="h-2.5 w-3/4" />
+                        </div>
+                        <Skeleton className="h-7 w-14 shrink-0 rounded-[7px]" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : loadError ? (
+              <div
+                role="alert"
+                className="mt-3 flex flex-col items-center justify-center gap-2 rounded-2xl border border-danger/30 bg-surface px-6 py-10 text-center"
+              >
+                <span className="flex size-[42px] items-center justify-center rounded-xl border border-transparent bg-danger-surface text-danger">
+                  <AlertTriangle aria-hidden="true" className="size-5" />
+                </span>
+                <p className="text-sm font-semibold text-foreground">
+                  {t("Could not load plugins.")}
+                </p>
+                <p className="max-w-[460px] text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                  {loadError}
+                </p>
+                <div className="mt-2">
+                  <Button
+                    size="sm"
+                    className="h-8 rounded-[9px] px-3 text-xs font-medium"
+                    onClick={refresh}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              </div>
+            ) : view === "market" ? (
+              <MarketView
+                items={items}
+                query={query}
+                category={marketCategory}
+                source={marketSource}
+                busy={busy}
+                readOnly={readOnly}
+                onCategoryChange={setMarketCategory}
+                onSourceChange={setMarketSource}
+                onClearFilters={clearMarketFilters}
+                onOpenPlugin={(key) => openDetail(key)}
+                onOpenLocalInstall={() => setLocalInstallOpen(true)}
+                onInstall={requestInstall}
+                onUpdate={requestUpdate}
+                onToggle={(plugin) => void handleToggle(plugin)}
+                onRollback={(plugin) => void handleRollback(plugin)}
+                onUninstall={openUninstall}
+              />
+            ) : (
+              <InstalledView
+                items={items}
+                query={query}
+                mode={installedMode}
+                filter={installedFilter}
+                busy={busy}
+                readOnly={readOnly}
+                onModeChange={setInstalledMode}
+                onFilterChange={setInstalledFilter}
+                onClearFilters={clearInstalledFilters}
+                onClearQuery={() => setQuery("")}
+                onOpenPlugin={(key) => openDetail(key)}
+                onOpenPluginSection={openDetailSection}
+                onOpenLocalInstall={() => setLocalInstallOpen(true)}
+                onConfigurePlugin={onConfigurePlugin}
+                onInstall={requestInstall}
+                onUpdate={requestUpdate}
+                onToggle={(plugin) => void handleToggle(plugin)}
+                onRollback={(plugin) => void handleRollback(plugin)}
+                onUninstall={openUninstall}
+              />
+            )}
+          </div>
         )}
       </div>
 

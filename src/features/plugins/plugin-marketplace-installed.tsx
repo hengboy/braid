@@ -1,14 +1,19 @@
 import type { PluginSummary } from "@braid/protocol-ts";
 import {
+  AtSign,
   Check,
   ChevronDown,
   Ellipsis,
-  FolderInput,
+  FolderPlus,
   Power,
   RefreshCw,
   RotateCcw,
+  Server,
   Settings2,
+  Sparkles,
+  Terminal,
   Trash2,
+  User,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -21,6 +26,7 @@ import {
   isPluginConfigurable,
   type PluginActionHandlers,
   type PluginContentGroupId,
+  type PluginContentItem,
   type PluginContentSection,
   type PluginInstalledFilter,
   type PluginInstalledMode,
@@ -33,6 +39,7 @@ import {
   ChangelogPopover,
   EmptyPanel,
   OriginBadge,
+  PLUGIN_UPDATE_BUTTON_CLASS,
   PluginTileArt,
   RowStatusBadges,
   ToggleSwitch,
@@ -51,10 +58,19 @@ const FILTER_CHIPS: readonly {
 ];
 
 const SEGMENT_CLASS =
-  "inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
-const SEGMENT_ACTIVE = "bg-surface-raised text-foreground shadow-sm";
+  "inline-flex h-[25px] cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
+const SEGMENT_ACTIVE =
+  "bg-surface-raised text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.16)]";
 const SEGMENT_IDLE =
-  "text-muted-foreground hover:text-foreground hover:bg-surface-muted/60";
+  "text-muted-foreground hover:bg-surface-muted/60 hover:text-foreground";
+
+const CONTENT_ITEM_ICONS: Record<PluginContentItem["kind"], typeof Sparkles> = {
+  skill: Sparkles,
+  command: Terminal,
+  mention: AtSign,
+  role: User,
+  mcp: Server,
+};
 
 function InstalledPluginRow({
   plugin,
@@ -73,38 +89,43 @@ function InstalledPluginRow({
   const updateBusy = handlers.busy === `update:${key}`;
   const actionsDisabled = handlers.readOnly || handlers.busy !== null;
   const configurable = isPluginConfigurable(plugin);
+  const latestVersion = plugin.latest_version ?? plugin.version;
   return (
     <article
       aria-label={plugin.name}
-      className="flex min-w-0 items-center gap-2 px-3 py-2.5"
+      className="flex min-w-0 items-center gap-2.5 border-t border-border px-3 py-2.5 transition-colors first:rounded-t-[11px] first:border-t-0 last:rounded-b-[11px] hover:bg-surface-muted"
     >
       <button
         type="button"
         aria-label={t("View details for {name}", { name: plugin.name })}
+        title={t("View details for {name}", { name: plugin.name })}
         onClick={() => onOpenPlugin(key)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
         <PluginTileArt plugin={plugin} size="sm" />
-        <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate text-sm font-medium text-foreground">
-              {plugin.name}
-            </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-px">
+          <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] leading-snug font-semibold">
+            <span className="truncate text-foreground">{plugin.name}</span>
             <OriginBadge origin={pluginOrigin(plugin)} />
             <RowStatusBadges plugin={plugin} />
           </span>
-          <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+          <span className="block truncate text-[11.5px] leading-normal text-muted-foreground">
             {plugin.description || t("No description.")}
           </span>
         </span>
       </button>
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="relative flex shrink-0 items-center gap-1">
         <ChangelogPopover plugin={plugin} />
         {updateAvailable ? (
           <Button
             size="sm"
             variant="secondary"
             disabled={actionsDisabled}
+            title={t("Update to v{version}", { version: latestVersion })}
+            className={cn(
+              "h-7 shrink-0 rounded-[7px] px-2 text-[11.5px] font-medium",
+              PLUGIN_UPDATE_BUTTON_CLASS,
+            )}
             onClick={() => handlers.onUpdate(plugin)}
           >
             {updateBusy ? (
@@ -124,6 +145,7 @@ function InstalledPluginRow({
           trigger={<Ellipsis aria-hidden="true" className="size-4" />}
           triggerLabel={t("More actions for {name}", { name: plugin.name })}
           align="end"
+          className="size-7 rounded-[7px] text-muted-foreground hover:bg-surface-raised hover:text-foreground"
         >
           <MenuItem onClick={() => onOpenPlugin(key)}>
             {t("View details")}
@@ -211,6 +233,7 @@ function ByContentView({
   if (activeCount === 0) {
     return (
       <EmptyPanel
+        icon={<Sparkles aria-hidden="true" className="size-5" />}
         title={t("No active plugins.")}
         description={t(
           "Enable an installed plugin to see its Skills, commands, roles and MCP servers.",
@@ -224,7 +247,12 @@ function ByContentView({
         title={t("No content matches your search.")}
         description={t("Try a different search or clear the search box.")}
         action={
-          <Button size="sm" variant="secondary" onClick={onClearQuery}>
+          <Button
+            size="sm"
+            variant="secondary"
+            className="h-8 rounded-[9px] px-3 text-xs"
+            onClick={onClearQuery}
+          >
             {t("Clear search")}
           </Button>
         }
@@ -232,8 +260,8 @@ function ByContentView({
     );
   }
   return (
-    <div className="flex flex-col gap-3">
-      {groups.map((group) => {
+    <div className="flex flex-col">
+      {groups.map((group, groupIndex) => {
         const isCollapsed = Boolean(collapsed[group.id]);
         const isExpanded = Boolean(expanded[group.id]);
         const limit =
@@ -249,7 +277,10 @@ function ByContentView({
             key={group.id}
             data-testid={`content-group-${group.id}`}
             aria-label={t(group.labelKey)}
-            className="overflow-hidden rounded-card border border-border bg-surface"
+            className={cn(
+              "border-t border-border pt-3.5",
+              groupIndex === 0 ? "mt-0 border-t-0 pt-0" : "mt-[22px]",
+            )}
           >
             <button
               type="button"
@@ -260,56 +291,63 @@ function ByContentView({
                   [group.id]: !current[group.id],
                 }))
               }
-              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-surface-muted/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className="flex w-full cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
             >
-              <span className="flex items-center gap-2">
-                <ChevronDown
-                  aria-hidden="true"
-                  className={cn(
-                    "size-3.5 text-muted-foreground transition-transform",
-                    isCollapsed && "-rotate-90",
-                  )}
-                />
-                <span className="text-xs font-semibold text-foreground">
-                  {t(group.labelKey)}
-                </span>
-                <span className="rounded-full bg-surface-muted px-1.5 text-2xs tabular-nums text-muted-foreground">
-                  {group.items.length}
-                </span>
+              <ChevronDown
+                aria-hidden="true"
+                className={cn(
+                  "size-3.5 text-muted-foreground/75 transition-transform",
+                  isCollapsed && "-rotate-90",
+                )}
+              />
+              <span className="text-[13px] font-semibold text-foreground">
+                {t(group.labelKey)}
+              </span>
+              <span className="text-[11.5px] font-medium text-muted-foreground/75 tabular-nums">
+                {group.items.length}
+              </span>
+              <span className="ml-auto text-[10.5px] font-normal text-muted-foreground/75">
+                {t("Follows its plugin")}
               </span>
             </button>
             {!isCollapsed ? (
-              <div className="border-t border-border">
+              <div className="mt-1 flex flex-col">
                 {group.items.length === 0 ? (
-                  <p className="px-3 py-2 text-xs text-muted-foreground">
+                  <p className="py-1 pr-0 pl-6 text-[11.5px] text-muted-foreground/75">
                     {t("No active content in this group.")}
                   </p>
                 ) : (
-                  <ul className="flex flex-col divide-y divide-border">
-                    {visibleItems.map((item) => (
-                      <li key={item.id}>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenPluginSection(
-                              item.owner.qualified_key,
-                              item.anchor,
-                            )
-                          }
-                          className="flex w-full cursor-pointer items-start gap-2 px-3 py-2 text-left transition-colors hover:bg-surface-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
-                        >
-                          <span
-                            role="img"
-                            aria-label={t("Active")}
-                            className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-success/30 bg-success-surface text-success"
-                          >
-                            <Check aria-hidden="true" className="size-2.5" />
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-1.5">
+                  <>
+                    <ul className="flex flex-col gap-0.5">
+                      {visibleItems.map((item) => {
+                        const Icon = CONTENT_ITEM_ICONS[item.kind];
+                        const description =
+                          item.description || item.detail || t("Quick mention");
+                        return (
+                          <li key={item.id}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenPluginSection(
+                                  item.owner.qualified_key,
+                                  item.anchor,
+                                )
+                              }
+                              className="-mx-2 flex w-[calc(100%+16px)] min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="inline-flex size-[15px] shrink-0 items-center justify-center rounded-[5px] border border-[#2f6fed] bg-[#2f6fed] text-white"
+                              >
+                                <Check className="size-2.5" strokeWidth={2.4} />
+                              </span>
+                              <Icon
+                                aria-hidden="true"
+                                className="size-3.5 shrink-0 text-muted-foreground/75"
+                              />
                               <span
                                 className={cn(
-                                  "truncate text-xs font-medium text-foreground",
+                                  "max-w-[42%] shrink-0 truncate text-xs font-medium text-foreground",
                                   (item.kind === "skill" ||
                                     item.kind === "mention") &&
                                     "font-mono",
@@ -317,41 +355,32 @@ function ByContentView({
                               >
                                 {item.name}
                               </span>
-                              {item.detail ? (
-                                <code className="truncate font-mono text-2xs text-muted-foreground">
-                                  {item.detail}
-                                </code>
-                              ) : null}
-                            </span>
-                            {item.description ? (
-                              <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                                {item.description}
+                              <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground">
+                                {description}
                               </span>
-                            ) : null}
-                          </span>
-                          <span className="shrink-0 rounded-full border border-border bg-surface-muted px-2 py-0.5 text-2xs text-muted-foreground">
-                            {item.owner.name}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
+                              <span className="shrink-0 text-[10.5px] whitespace-nowrap text-muted-foreground/75">
+                                {item.owner.name}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
                     {hiddenCount > 0 ? (
-                      <li>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpanded((current) => ({
-                              ...current,
-                              [group.id]: true,
-                            }))
-                          }
-                          className="flex w-full cursor-pointer items-center justify-center px-3 py-2 text-xs font-medium text-accent transition-colors hover:bg-surface-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
-                        >
-                          {t("Show {count} more", { count: hiddenCount })}
-                        </button>
-                      </li>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpanded((current) => ({
+                            ...current,
+                            [group.id]: true,
+                          }))
+                        }
+                        className="mt-1 ml-6 cursor-pointer self-start rounded-md px-0.5 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        {t("Show {count} more", { count: hiddenCount })}
+                      </button>
                     ) : null}
-                  </ul>
+                  </>
                 )}
               </div>
             ) : null}
@@ -427,13 +456,13 @@ export function InstalledView({
   );
   const filterActive = filter !== "all" || query.trim().length > 0;
   return (
-    <div className="mx-auto flex w-full max-w-[1240px] flex-col gap-3 p-4 min-[900px]:p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="flex flex-col gap-0">
+      <div className="mt-0.5 mb-2.5 flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
             aria-label={t("Installed view")}
-            className="inline-flex rounded-md border border-border bg-surface-muted p-0.5"
+            className="inline-flex rounded-[9px] border border-border bg-surface-muted p-[2px]"
           >
             <button
               type="button"
@@ -474,29 +503,35 @@ export function InstalledView({
                     aria-pressed={active}
                     onClick={() => onFilterChange(chip.id)}
                     className={cn(
-                      "inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-1 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      "inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                       active
-                        ? "border-accent/40 bg-accent/15 text-accent"
-                        : "border-border bg-surface text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                        ? "border-accent/45 bg-accent/15 text-accent"
+                        : "border-border bg-transparent text-muted-foreground hover:border-border-strong hover:text-foreground",
                     )}
                   >
                     {t(chip.labelKey)}
-                    <span className="rounded-full bg-surface-muted px-1.5 text-2xs tabular-nums text-muted-foreground">
+                    <span className="text-2xs tabular-nums opacity-75">
                       {counts[chip.id]}
                     </span>
                   </button>
                 );
               })}
             </fieldset>
-          ) : null}
+          ) : (
+            <span className="text-[11px] text-muted-foreground/75">
+              {t("Viewing active contributions from all enabled plugins.")}
+            </span>
+          )}
         </div>
+        <span className="min-w-1 flex-1" />
         <Button
           size="sm"
           variant="secondary"
           disabled={readOnly}
+          className="h-7 rounded-lg px-2.5 text-[11.5px] font-medium"
           onClick={onOpenLocalInstall}
         >
-          <FolderInput aria-hidden="true" className="size-3.5" />
+          <FolderPlus aria-hidden="true" className="size-3.5" />
           {t("Local install")}
         </Button>
       </div>
@@ -504,6 +539,7 @@ export function InstalledView({
       {mode === "plugin" ? (
         visible.length === 0 ? (
           <EmptyPanel
+            icon={<Sparkles aria-hidden="true" className="size-5" />}
             title={
               installed.length === 0
                 ? t("No plugins installed yet.")
@@ -518,7 +554,12 @@ export function InstalledView({
             }
             action={
               filterActive && installed.length > 0 ? (
-                <Button size="sm" variant="secondary" onClick={onClearFilters}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="h-8 rounded-[9px] px-3 text-xs"
+                  onClick={onClearFilters}
+                >
                   {t("Clear filters")}
                 </Button>
               ) : null
@@ -528,7 +569,7 @@ export function InstalledView({
           <section
             data-testid="installed-panel"
             aria-label={t("Installed plugins")}
-            className="flex flex-col divide-y divide-border rounded-card border border-border bg-surface"
+            className="flex flex-col rounded-xl border border-border bg-surface"
           >
             {visible.map((plugin) => (
               <InstalledPluginRow
