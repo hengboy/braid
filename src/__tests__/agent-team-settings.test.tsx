@@ -43,15 +43,15 @@ function contributions(
   };
 }
 
-function collaborationPlugin(
+function agentTeamPlugin(
   overrides: Partial<PluginSummary> = {},
 ): PluginSummary {
   return {
-    qualified_key: "braid.collaboration",
-    id: "collaboration",
+    qualified_key: "braid.agent-team",
+    id: "agent-team",
     publisher: "braid",
-    name: "Collaboration",
-    description: "Multi-agent thread collaboration.",
+    name: "Agent Team",
+    description: "Multi-agent Agent Team sessions.",
     version: "1.0.0",
     latest_version: null,
     previous_version: null,
@@ -60,9 +60,9 @@ function collaborationPlugin(
     installed: true,
     enabled: true,
     official: true,
-    categories: ["collaboration"],
-    content_hash: "collab-hash",
-    consent_fingerprint: "collab-fingerprint",
+    categories: ["agent-team"],
+    content_hash: "agent-team-hash",
+    consent_fingerprint: "agent-team-fingerprint",
     access_growth: false,
     capabilities: [
       "thread:read",
@@ -73,29 +73,29 @@ function collaborationPlugin(
     contributes: contributions({
       panels: [
         {
-          id: "collab-overview",
-          title: "Collaboration overview",
+          id: "agent-team-overview",
+          title: "Agent Team overview",
           ui: "components",
           entry: "ui/panel.json",
         },
         {
-          id: "collab-settings",
-          title: "Collaboration settings",
+          id: "agent-team-settings",
+          title: "Agent Team settings",
           ui: "components",
           entry: "ui/panel.json",
         },
       ],
       settings_sections: [
         {
-          id: "collaboration",
-          title: "Collaboration",
+          id: "agent-team",
+          title: "Agent Team",
           description:
             "Manage agent roles, model overrides and thread orchestration policies.",
           icon: "users",
           order: 10,
           parent_id: null,
           mode: "panel",
-          panel_id: "collab-settings",
+          panel_id: "agent-team-settings",
           setting_keys: [],
           scopes: ["global", "project", "thread"],
           keywords: [],
@@ -103,14 +103,14 @@ function collaborationPlugin(
       ],
       commands: [
         {
-          id: "collaboration.open_roles",
-          title: "Collaboration roles...",
-          description: "Open the Collaboration settings section.",
+          id: "agent-team.open_roles",
+          title: "Agent Team roles...",
+          description: "Open the Agent Team settings section.",
           icon: "users",
           surfaces: ["palette", "thread_actions", "session_context"],
           action: {
             kind: "open_settings_section",
-            section_id: "collaboration",
+            section_id: "agent-team",
             scope: "thread",
           },
         },
@@ -124,15 +124,15 @@ function collaborationPlugin(
         },
       ],
     }),
-    source: { kind: "catalog", location: "braid.collaboration" },
+    source: { kind: "catalog", location: "braid.agent-team" },
     release_notes: [],
     latest_capabilities: [],
     ...overrides,
   };
 }
 
-function disabledCollaborationPlugin(): PluginSummary {
-  return collaborationPlugin({
+function disabledAgentTeamPlugin(): PluginSummary {
+  return agentTeamPlugin({
     enabled: false,
     status: "disabled",
   });
@@ -145,7 +145,7 @@ function panelClient(
       _panelId: string,
       request?: PluginPanelRenderRequest,
     ): Promise<PluginPanelRenderResponse> => ({
-      title: "Collaboration settings",
+      title: "Agent Team settings",
       nodes: [
         {
           kind: "text",
@@ -200,7 +200,7 @@ function commandResponse(
   };
 }
 
-function installCollaborationHarness(plugins: PluginSummary[]) {
+function installAgentTeamHarness(plugins: PluginSummary[]) {
   const client = createFakeClient();
   const listPlugins = vi.fn(
     async (): Promise<PluginListResponse> => ({
@@ -222,7 +222,7 @@ function installCollaborationHarness(plugins: PluginSummary[]) {
       _panelId: string,
       request?: PluginPanelRenderRequest,
     ): Promise<PluginPanelRenderResponse> => ({
-      title: "Collaboration settings",
+      title: "Agent Team settings",
       nodes: [
         {
           kind: "text",
@@ -231,7 +231,7 @@ function installCollaborationHarness(plugins: PluginSummary[]) {
         },
         {
           kind: "text",
-          text: "Collab settings panel",
+          text: "Agent Team settings panel",
           children: [],
         },
       ],
@@ -293,8 +293,8 @@ beforeEach(() => {
   window.localStorage.clear();
 });
 
-describe("Collaboration plugin settings section", () => {
-  it("renders Collaboration under the Plugins group and forwards scope and context", async () => {
+describe("Agent Team plugin settings section", () => {
+  it("renders Agent Team under the Plugins group and forwards scope and context", async () => {
     const user = userEvent.setup();
     const panel = panelClient();
     render(
@@ -302,7 +302,7 @@ describe("Collaboration plugin settings section", () => {
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          plugins={[collaborationPlugin()]}
+          plugins={[agentTeamPlugin()]}
           pluginPanelClient={panel.client}
           initialSettingsContext={{
             projectId: "proj-1",
@@ -320,27 +320,27 @@ describe("Collaboration plugin settings section", () => {
       within(nav).getByRole("heading", { level: 3, name: "Plugins" }),
     ).toBeInTheDocument();
     expect(
-      within(nav).queryByRole("button", { name: "Collaboration" }),
+      within(nav).queryByRole("button", { name: "Agent Team" }),
     ).not.toBeNull();
-    const collaborationButton = within(nav).getByRole("button", {
-      name: "Collaboration",
+    const agentTeamButton = within(nav).getByRole("button", {
+      name: "Agent Team",
     });
-    expect(collaborationButton).toHaveAttribute("data-plugin-depth", "0");
+    expect(agentTeamButton).toHaveAttribute("data-plugin-depth", "0");
 
-    await user.click(collaborationButton);
+    await user.click(agentTeamButton);
 
     expect(
-      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
-    expect(collaborationButton).toHaveAttribute("aria-current", "page");
+    expect(agentTeamButton).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "Global" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
     await waitFor(() =>
       expect(panel.renderPluginPanel).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collab-settings",
+        "braid.agent-team",
+        "agent-team-settings",
         {
           thread_id: "thread-1",
           project_id: "proj-1",
@@ -354,8 +354,8 @@ describe("Collaboration plugin settings section", () => {
     await user.click(screen.getByRole("button", { name: "Project" }));
     await waitFor(() =>
       expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.collaboration",
-        "collab-settings",
+        "braid.agent-team",
+        "agent-team-settings",
         {
           thread_id: "thread-1",
           project_id: "proj-1",
@@ -369,8 +369,8 @@ describe("Collaboration plugin settings section", () => {
     await user.click(screen.getByRole("button", { name: "Thread" }));
     await waitFor(() =>
       expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.collaboration",
-        "collab-settings",
+        "braid.agent-team",
+        "agent-team-settings",
         {
           thread_id: "thread-1",
           project_id: "proj-1",
@@ -383,27 +383,27 @@ describe("Collaboration plugin settings section", () => {
   });
 });
 
-describe("Collaboration plugin hot-plug navigation", () => {
-  it("hides and restores the Collaboration settings entry and falls back to Appearance", async () => {
+describe("Agent Team plugin hot-plug navigation", () => {
+  it("hides and restores the Agent Team settings entry and falls back to Appearance", async () => {
     const user = userEvent.setup();
     const view = render(
       <I18nProvider language="en">
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          plugins={[collaborationPlugin()]}
-          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[agentTeamPlugin()]}
+          initialCategory="plugin:braid.agent-team:agent-team"
         />
       </I18nProvider>,
     );
     expect(
-      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
     const nav = screen.getByRole("navigation", {
       name: "Settings categories",
     });
     expect(
-      within(nav).getByRole("button", { name: "Collaboration" }),
+      within(nav).getByRole("button", { name: "Agent Team" }),
     ).toBeInTheDocument();
 
     view.rerender(
@@ -411,8 +411,8 @@ describe("Collaboration plugin hot-plug navigation", () => {
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          plugins={[disabledCollaborationPlugin()]}
-          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[disabledAgentTeamPlugin()]}
+          initialCategory="plugin:braid.agent-team:agent-team"
         />
       </I18nProvider>,
     );
@@ -422,7 +422,7 @@ describe("Collaboration plugin hot-plug navigation", () => {
     expect(
       within(
         screen.getByRole("navigation", { name: "Settings categories" }),
-      ).queryByRole("button", { name: "Collaboration" }),
+      ).queryByRole("button", { name: "Agent Team" }),
     ).toBeNull();
 
     view.rerender(
@@ -430,8 +430,8 @@ describe("Collaboration plugin hot-plug navigation", () => {
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          plugins={[collaborationPlugin()]}
-          initialCategory="plugin:braid.collaboration:collaboration"
+          plugins={[agentTeamPlugin()]}
+          initialCategory="plugin:braid.agent-team:agent-team"
         />
       </I18nProvider>,
     );
@@ -439,20 +439,20 @@ describe("Collaboration plugin hot-plug navigation", () => {
       name: "Settings categories",
     });
     const restoredButton = within(restoredNav).getByRole("button", {
-      name: "Collaboration",
+      name: "Agent Team",
     });
     await user.click(restoredButton);
     expect(
-      await screen.findByRole("heading", { level: 2, name: "Collaboration" }),
+      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
   });
 });
 
-describe("Collaboration plugin command slots", () => {
-  it("renders Collaboration roles... on thread actions, session context and palette and invokes the plugin command with thread context", async () => {
+describe("Agent Team plugin command slots", () => {
+  it("renders Agent Team roles... on thread actions, session context and palette and invokes the plugin command with thread context", async () => {
     const user = userEvent.setup();
-    const { client, invokePluginCommand } = installCollaborationHarness([
-      collaborationPlugin(),
+    const { client, invokePluginCommand } = installAgentTeamHarness([
+      agentTeamPlugin(),
     ]);
     renderApp(client);
     const sidebar = await screen.findByRole("complementary", {
@@ -468,14 +468,14 @@ describe("Collaboration plugin command slots", () => {
     const contextPanel = screen.getByTestId("session-context-panel");
     const commandButton = await within(
       screen.getByTestId("session-context-plugin-commands"),
-    ).findByRole("button", { name: "Collaboration roles..." });
+    ).findByRole("button", { name: "Agent Team roles..." });
     expect(commandButton).toBeInTheDocument();
     expect(within(contextPanel).getByText("Plugins")).toBeVisible();
     await user.click(commandButton);
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collaboration.open_roles",
+        "braid.agent-team",
+        "agent-team.open_roles",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -492,12 +492,12 @@ describe("Collaboration plugin command slots", () => {
       within(workspace).getByRole("button", { name: "Thread actions" }),
     );
     await user.click(
-      await screen.findByRole("menuitem", { name: "Collaboration roles..." }),
+      await screen.findByRole("menuitem", { name: "Agent Team roles..." }),
     );
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collaboration.open_roles",
+        "braid.agent-team",
+        "agent-team.open_roles",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -513,13 +513,13 @@ describe("Collaboration plugin command slots", () => {
     });
     await user.type(
       within(palette).getByRole("combobox", { name: "Search commands" }),
-      "Collaboration roles",
+      "Agent Team roles",
     );
     await user.keyboard("{Enter}");
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collaboration.open_roles",
+        "braid.agent-team",
+        "agent-team.open_roles",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -529,15 +529,15 @@ describe("Collaboration plugin command slots", () => {
     );
   });
 
-  it("opens plugin:braid.collaboration:collaboration on Thread scope from declarative navigation", async () => {
+  it("opens plugin:braid.agent-team:agent-team on Thread scope from declarative navigation", async () => {
     const user = userEvent.setup();
     const { client, invokePluginCommand, renderPluginPanel } =
-      installCollaborationHarness([collaborationPlugin()]);
+      installAgentTeamHarness([agentTeamPlugin()]);
     invokePluginCommand.mockResolvedValue(
       commandResponse({
         navigation: {
           kind: "open_settings_section",
-          section_id: "collaboration",
+          section_id: "agent-team",
           scope: "thread",
         },
       }),
@@ -555,13 +555,13 @@ describe("Collaboration plugin command slots", () => {
 
     const commandButton = await within(
       screen.getByTestId("session-context-plugin-commands"),
-    ).findByRole("button", { name: "Collaboration roles..." });
+    ).findByRole("button", { name: "Agent Team roles..." });
     await user.click(commandButton);
 
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collaboration.open_roles",
+        "braid.agent-team",
+        "agent-team.open_roles",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -573,22 +573,22 @@ describe("Collaboration plugin command slots", () => {
     expect(
       await within(dialog).findByRole("heading", {
         level: 2,
-        name: "Collaboration",
+        name: "Agent Team",
       }),
     ).toBeInTheDocument();
     const nav = within(dialog).getByRole("navigation", {
       name: "Settings categories",
     });
     expect(
-      within(nav).getByRole("button", { name: "Collaboration" }),
+      within(nav).getByRole("button", { name: "Agent Team" }),
     ).toHaveAttribute("aria-current", "page");
     expect(
       within(dialog).getByRole("button", { name: "Thread" }),
     ).toHaveAttribute("aria-pressed", "true");
     await waitFor(() =>
       expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collab-settings",
+        "braid.agent-team",
+        "agent-team-settings",
         {
           thread_id: "thread-1",
           project_id: "proj-1",
@@ -600,11 +600,11 @@ describe("Collaboration plugin command slots", () => {
   });
 });
 
-describe("Collaboration plugin marketplace Configure", () => {
+describe("Agent Team plugin marketplace Configure", () => {
   it("opens the plugin's primary settings section from Configure", async () => {
     const user = userEvent.setup();
-    const { client, renderPluginPanel } = installCollaborationHarness([
-      collaborationPlugin(),
+    const { client, renderPluginPanel } = installAgentTeamHarness([
+      agentTeamPlugin(),
     ]);
     renderApp(client);
     const sidebar = await screen.findByRole("complementary", {
@@ -622,7 +622,7 @@ describe("Collaboration plugin marketplace Configure", () => {
       name: "Plugin marketplace",
     });
     const card = await within(marketplace).findByRole("article", {
-      name: "Collaboration",
+      name: "Agent Team",
     });
     await user.click(card);
     await user.click(
@@ -633,19 +633,19 @@ describe("Collaboration plugin marketplace Configure", () => {
     expect(
       await within(dialog).findByRole("heading", {
         level: 2,
-        name: "Collaboration",
+        name: "Agent Team",
       }),
     ).toBeInTheDocument();
     const nav = within(dialog).getByRole("navigation", {
       name: "Settings categories",
     });
     expect(
-      within(nav).getByRole("button", { name: "Collaboration" }),
+      within(nav).getByRole("button", { name: "Agent Team" }),
     ).toHaveAttribute("aria-current", "page");
     await waitFor(() =>
       expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collab-settings",
+        "braid.agent-team",
+        "agent-team-settings",
         {
           thread_id: "thread-1",
           project_id: "proj-1",

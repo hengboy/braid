@@ -1,12 +1,12 @@
-//! Real Git repository tests for collaborative child worktrees, checkpoint-safe merges and diffs.
+//! Real Git repository tests for Agent Team child worktrees, checkpoint-safe merges and diffs.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use braid_core::ports::{
-    CollabWorktreeMergeRequest, GitWorkspacePort, WorktreeMergeRequest, WorktreeRequest,
-    collab_worktree_id,
+    AgentTeamWorktreeMergeRequest, GitWorkspacePort, WorktreeMergeRequest, WorktreeRequest,
+    agent_team_worktree_id,
 };
 use braid_git::{GitWorkspace, GitWorkspaceConfig, WorktreeDiffRequest, worktree_diff};
 use braid_protocol::error::ErrorCode;
@@ -26,7 +26,7 @@ struct Repo {
 impl Repo {
     fn init(tag: &str) -> Self {
         let base = std::env::temp_dir().join(format!(
-            "braid-collab-wt-{tag}-{}-{}",
+            "braid-agent-team-wt-{tag}-{}-{}",
             std::process::id(),
             nanos()
         ));
@@ -109,7 +109,7 @@ impl Repo {
 
 fn workspace_for(tag: &str) -> GitWorkspace {
     let root = std::env::temp_dir().join(format!(
-        "braid-collab-roots-{tag}-{}-{}",
+        "braid-agent-team-roots-{tag}-{}-{}",
         std::process::id(),
         nanos()
     ));
@@ -120,12 +120,12 @@ fn workspace_for(tag: &str) -> GitWorkspace {
     })
 }
 
-fn collab_request(repo: &Repo, run_id: &str, workspace_id: &str) -> WorktreeRequest {
+fn agent_team_request(repo: &Repo, run_id: &str, workspace_id: &str) -> WorktreeRequest {
     WorktreeRequest {
         project_id: format!("project-{workspace_id}"),
         repository_root: repo.root.clone(),
         base_branch: Some("main".to_owned()),
-        thread_id: collab_worktree_id(run_id),
+        thread_id: agent_team_worktree_id(run_id),
         workspace_id: workspace_id.to_owned(),
     }
 }
@@ -138,21 +138,21 @@ fn init_base(tag: &str) -> (Repo, GitWorkspace) {
 }
 
 #[tokio::test]
-async fn collab_worktree_uses_distinct_branch_directory_and_lock() {
+async fn agent_team_worktree_uses_distinct_branch_directory_and_lock() {
     let (repo, ws) = init_base("layout");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-1", "ws-collab-1"))
+        .create_worktree(agent_team_request(&repo, "run-1", "ws-agent-team-1"))
         .await
-        .expect("create collab worktree");
+        .expect("create agent_team worktree");
 
-    assert_eq!(checkout.branch_name, "braid/collab-run-1");
+    assert_eq!(checkout.branch_name, "braid/agent-team-run-1");
     assert_eq!(
         checkout
             .worktree_path
             .file_name()
             .expect("worktree name")
             .to_string_lossy(),
-        "braid-collab-run-1"
+        "braid-agent-team-run-1"
     );
     assert!(checkout.worktree_path.join("f.txt").exists());
     assert!(repo.is_clean());
@@ -164,20 +164,20 @@ async fn collab_worktree_uses_distinct_branch_directory_and_lock() {
         .expect("registered worktree");
     assert!(
         block.lines().any(|line| line.starts_with("locked")),
-        "managed collab worktree must stay locked: {block}"
+        "managed agent_team worktree must stay locked: {block}"
     );
 }
 
 #[tokio::test]
-async fn collab_worktree_reads_committed_and_working_tree_diff_against_base() {
+async fn agent_team_worktree_reads_committed_and_working_tree_diff_against_base() {
     let (repo, ws) = init_base("diff");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-diff", "ws-collab-diff"))
+        .create_worktree(agent_team_request(&repo, "run-diff", "ws-agent-team-diff"))
         .await
-        .expect("create collab worktree");
+        .expect("create agent_team worktree");
 
     repo.write_at(&checkout.worktree_path, "committed.txt", "committed\n");
-    repo.commit_at(&checkout.worktree_path, "collab commit");
+    repo.commit_at(&checkout.worktree_path, "agent_team commit");
     repo.write_at(
         &checkout.worktree_path,
         "f.txt",
@@ -195,7 +195,7 @@ async fn collab_worktree_reads_committed_and_working_tree_diff_against_base() {
         include_patches: true,
     })
     .await
-    .expect("collab diff");
+    .expect("agent_team diff");
     let paths: Vec<&str> = page.files.iter().map(|file| file.path.as_str()).collect();
     assert!(paths.contains(&"committed.txt"), "{paths:?}");
     assert!(paths.contains(&"f.txt"), "{paths:?}");
@@ -213,19 +213,23 @@ async fn collab_worktree_reads_committed_and_working_tree_diff_against_base() {
 }
 
 #[tokio::test]
-async fn clean_collab_merge_updates_main_and_removes_worktree() {
+async fn clean_agent_team_merge_updates_main_and_removes_worktree() {
     let (repo, ws) = init_base("clean-merge");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-clean", "ws-collab-clean"))
+        .create_worktree(agent_team_request(
+            &repo,
+            "run-clean",
+            "ws-agent-team-clean",
+        ))
         .await
-        .expect("create collab worktree");
-    repo.write_at(&checkout.worktree_path, "f.txt", "collab change\n");
-    repo.commit_at(&checkout.worktree_path, "collab work");
+        .expect("create agent_team worktree");
+    repo.write_at(&checkout.worktree_path, "f.txt", "agent_team change\n");
+    repo.commit_at(&checkout.worktree_path, "agent_team work");
     let source_branch = checkout.branch_name.clone();
 
     let merged = ws
         .merge_worktree(WorktreeMergeRequest {
-            project_id: "project-ws-collab-clean".to_owned(),
+            project_id: "project-ws-agent-team-clean".to_owned(),
             worktree_path: checkout.worktree_path.clone(),
             merge_target_branch: "main".to_owned(),
         })
@@ -234,7 +238,7 @@ async fn clean_collab_merge_updates_main_and_removes_worktree() {
     assert!(!merged.merged_commit_sha.is_empty());
     assert_eq!(
         std::fs::read_to_string(repo.root.join("f.txt")).expect("main file"),
-        "collab change\n"
+        "agent_team change\n"
     );
     assert!(repo.is_clean());
     assert!(
@@ -243,27 +247,31 @@ async fn clean_collab_merge_updates_main_and_removes_worktree() {
         "source branch remains after a merge"
     );
 
-    ws.remove_worktree("project-ws-collab-clean", &checkout.worktree_path, true)
+    ws.remove_worktree("project-ws-agent-team-clean", &checkout.worktree_path, true)
         .await
         .expect("remove merged worktree");
     assert!(!checkout.worktree_path.exists());
 }
 
 #[tokio::test]
-async fn conflicting_collab_merge_aborts_and_preserves_parent_and_source() {
+async fn conflicting_agent_team_merge_aborts_and_preserves_parent_and_source() {
     let (repo, ws) = init_base("conflict");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-conflict", "ws-collab-conflict"))
+        .create_worktree(agent_team_request(
+            &repo,
+            "run-conflict",
+            "ws-agent-team-conflict",
+        ))
         .await
-        .expect("create collab worktree");
-    repo.write_at(&checkout.worktree_path, "f.txt", "collab side\n");
-    repo.commit_at(&checkout.worktree_path, "collab change");
+        .expect("create agent_team worktree");
+    repo.write_at(&checkout.worktree_path, "f.txt", "agent_team side\n");
+    repo.commit_at(&checkout.worktree_path, "agent_team change");
     repo.write("f.txt", "main side\n");
     repo.commit("main change");
 
     let result = ws
         .merge_worktree(WorktreeMergeRequest {
-            project_id: "project-ws-collab-conflict".to_owned(),
+            project_id: "project-ws-agent-team-conflict".to_owned(),
             worktree_path: checkout.worktree_path.clone(),
             merge_target_branch: "main".to_owned(),
         })
@@ -287,22 +295,30 @@ async fn conflicting_collab_merge_aborts_and_preserves_parent_and_source() {
     );
     assert_eq!(
         std::fs::read_to_string(checkout.worktree_path.join("f.txt")).expect("source file"),
-        "collab side\n"
+        "agent_team side\n"
     );
 }
 
 #[tokio::test]
-async fn force_discard_removes_dirty_collab_worktree_and_registration() {
+async fn force_discard_removes_dirty_agent_team_worktree_and_registration() {
     let (repo, ws) = init_base("discard");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-discard", "ws-collab-discard"))
+        .create_worktree(agent_team_request(
+            &repo,
+            "run-discard",
+            "ws-agent-team-discard",
+        ))
         .await
-        .expect("create collab worktree");
+        .expect("create agent_team worktree");
     repo.write_at(&checkout.worktree_path, "f.txt", "dirty work\n");
     repo.write_at(&checkout.worktree_path, "extra.txt", "untracked\n");
 
     let refused = ws
-        .remove_worktree("project-ws-collab-discard", &checkout.worktree_path, false)
+        .remove_worktree(
+            "project-ws-agent-team-discard",
+            &checkout.worktree_path,
+            false,
+        )
         .await;
     let refused = refused.expect_err("dirty worktree requires force");
     assert_eq!(
@@ -313,9 +329,13 @@ async fn force_discard_removes_dirty_collab_worktree_and_registration() {
     );
     assert!(checkout.worktree_path.exists());
 
-    ws.remove_worktree("project-ws-collab-discard", &checkout.worktree_path, true)
-        .await
-        .expect("force discard");
+    ws.remove_worktree(
+        "project-ws-agent-team-discard",
+        &checkout.worktree_path,
+        true,
+    )
+    .await
+    .expect("force discard");
     assert!(!checkout.worktree_path.exists());
     let listing = repo.stdout(&["worktree", "list", "--porcelain"]);
     assert!(
@@ -325,18 +345,22 @@ async fn force_discard_removes_dirty_collab_worktree_and_registration() {
 }
 
 #[tokio::test]
-async fn collab_merge_snapshots_uncommitted_child_changes_before_merging() {
-    let (repo, ws) = init_base("collab-dirty");
+async fn agent_team_merge_snapshots_uncommitted_child_changes_before_merging() {
+    let (repo, ws) = init_base("agent-team-dirty");
     let checkout = ws
-        .create_worktree(collab_request(&repo, "run-dirty", "ws-collab-dirty"))
+        .create_worktree(agent_team_request(
+            &repo,
+            "run-dirty",
+            "ws-agent-team-dirty",
+        ))
         .await
-        .expect("create collab worktree");
+        .expect("create agent_team worktree");
     repo.write_at(&checkout.worktree_path, "f.txt", "edge change\n");
     repo.write_at(&checkout.worktree_path, "added.txt", "new file\n");
 
     let merged = ws
-        .merge_collab_worktree(CollabWorktreeMergeRequest {
-            project_id: "project-ws-collab-dirty".to_owned(),
+        .merge_agent_team_worktree(AgentTeamWorktreeMergeRequest {
+            project_id: "project-ws-agent-team-dirty".to_owned(),
             worktree_path: checkout.worktree_path.clone(),
             target_worktree_path: repo.root.clone(),
             merge_target_branch: "main".to_owned(),
@@ -355,13 +379,13 @@ async fn collab_merge_snapshots_uncommitted_child_changes_before_merging() {
     assert!(repo.is_clean(), "main checkout is clean after merge");
     assert_eq!(
         repo.stdout(&["log", "-1", "--pretty=%s", &checkout.branch_name]),
-        "chore(collab): snapshot child run changes"
+        "chore(agent_team): snapshot child run changes"
     );
 }
 
 #[tokio::test]
-async fn collab_merge_targets_isolated_parent_worktree() {
-    let (repo, ws) = init_base("collab-parent-wt");
+async fn agent_team_merge_targets_isolated_parent_worktree() {
+    let (repo, ws) = init_base("agent-team-parent-wt");
     let parent = ws
         .create_worktree(WorktreeRequest {
             project_id: "project-parent".to_owned(),
@@ -377,7 +401,7 @@ async fn collab_merge_targets_isolated_parent_worktree() {
             project_id: "project-parent".to_owned(),
             repository_root: repo.root.clone(),
             base_branch: Some(parent.branch_name.clone()),
-            thread_id: collab_worktree_id("run-parent-child"),
+            thread_id: agent_team_worktree_id("run-parent-child"),
             workspace_id: "ws-parent-child".to_owned(),
         })
         .await
@@ -386,7 +410,7 @@ async fn collab_merge_targets_isolated_parent_worktree() {
     repo.commit_at(&child.worktree_path, "child work");
 
     let merged = ws
-        .merge_collab_worktree(CollabWorktreeMergeRequest {
+        .merge_agent_team_worktree(AgentTeamWorktreeMergeRequest {
             project_id: "project-parent".to_owned(),
             worktree_path: child.worktree_path.clone(),
             target_worktree_path: parent.worktree_path.clone(),
@@ -416,8 +440,8 @@ async fn collab_merge_targets_isolated_parent_worktree() {
 }
 
 #[tokio::test]
-async fn conflicting_collab_merge_into_isolated_parent_worktree_aborts_cleanly() {
-    let (repo, ws) = init_base("collab-parent-wt-conflict");
+async fn conflicting_agent_team_merge_into_isolated_parent_worktree_aborts_cleanly() {
+    let (repo, ws) = init_base("agent-team-parent-wt-conflict");
     let parent = ws
         .create_worktree(WorktreeRequest {
             project_id: "project-parent-conflict".to_owned(),
@@ -433,7 +457,7 @@ async fn conflicting_collab_merge_into_isolated_parent_worktree_aborts_cleanly()
             project_id: "project-parent-conflict".to_owned(),
             repository_root: repo.root.clone(),
             base_branch: Some(parent.branch_name.clone()),
-            thread_id: collab_worktree_id("run-parent-conflict"),
+            thread_id: agent_team_worktree_id("run-parent-conflict"),
             workspace_id: "ws-parent-conflict-child".to_owned(),
         })
         .await
@@ -444,7 +468,7 @@ async fn conflicting_collab_merge_into_isolated_parent_worktree_aborts_cleanly()
     repo.commit_at(&parent.worktree_path, "parent side");
 
     let error = ws
-        .merge_collab_worktree(CollabWorktreeMergeRequest {
+        .merge_agent_team_worktree(AgentTeamWorktreeMergeRequest {
             project_id: "project-parent-conflict".to_owned(),
             worktree_path: child.worktree_path.clone(),
             target_worktree_path: parent.worktree_path.clone(),

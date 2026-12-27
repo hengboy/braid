@@ -16,14 +16,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { browserStorage } from "@/lib/storage";
 import { getActivePluginPanels } from "../features/plugins";
 import {
+  agentTeamDiffTabId,
+  agentTeamTabId,
   attachmentTabId,
   type BrowserTab,
   backgroundTaskTabId,
   blobTabId,
   boundScopedTabs,
   browserTabId,
-  collabDiffTabId,
-  collabTabId,
   diffTabId,
   EMPTY_TAB_STATE,
   type FilesSource,
@@ -164,21 +164,21 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
       }
       return { id, kind: "subagent", threadId, subagentId, title };
     }
-    case "collab": {
+    case "agent_team": {
       const threadId = nonEmptyString(value.threadId);
       const runId = nonEmptyString(value.runId);
       if (!threadId || !runId) {
         return null;
       }
-      return { id, kind: "collab", threadId, runId, title };
+      return { id, kind: "agent_team", threadId, runId, title };
     }
-    case "collab_diff": {
+    case "agent_team_diff": {
       const threadId = nonEmptyString(value.threadId);
       const runId = nonEmptyString(value.runId);
       if (!threadId || !runId) {
         return null;
       }
-      return { id, kind: "collab_diff", threadId, runId, title };
+      return { id, kind: "agent_team_diff", threadId, runId, title };
     }
     case "plugin_panel": {
       const pluginKey = nonEmptyString(value.pluginKey);
@@ -488,10 +488,10 @@ export type ReviewDrawer = {
   openFile: (path: string, line?: number | null) => void;
   /** Opens or focuses a subagent run tab without replacing the main timeline. */
   openSubagent: (subagentId: string, title?: string) => void;
-  /** Opens or focuses a collaborative child run trace tab. */
-  openCollab: (runId: string, title?: string, threadId?: string) => void;
-  /** Opens or focuses a collaborative child run worktree diff tab. */
-  openCollabDiff: (runId: string, title?: string, threadId?: string) => void;
+  /** Opens or focuses an Agent Team child run trace tab. */
+  openAgentTeam: (runId: string, title?: string, threadId?: string) => void;
+  /** Opens or focuses an Agent Team child run worktree diff tab. */
+  openAgentTeamDiff: (runId: string, title?: string, threadId?: string) => void;
   /** Opens or focuses a generic plugin-contributed panel tab. */
   openPluginPanel: (pluginKey: string, panelId: string, title?: string) => void;
   openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
@@ -537,8 +537,8 @@ export function useReviewDrawer(input: {
   selectedProjectId: string | null;
   workspace: Workspace | null | undefined;
   knownProjects: Project[];
-  /** Whether the Collaboration plugin is active; false closes collab tabs. */
-  collabPluginActive?: boolean;
+  /** Whether the Agent Team plugin is active; false closes agent_team tabs. */
+  agentTeamPluginActive?: boolean;
   /**
    * Loaded plugin summaries. Once provided, open `plugin_panel` tabs whose
    * plugin/panel is no longer active close immediately; omitted keeps them.
@@ -552,7 +552,7 @@ export function useReviewDrawer(input: {
 }): ReviewDrawer {
   const {
     client,
-    collabPluginActive = true,
+    agentTeamPluginActive = true,
     drawerPanelRef,
     drawerSizeForRegion,
     knownProjects,
@@ -574,10 +574,10 @@ export function useReviewDrawer(input: {
     persistScopedTabs(tabsByScope);
   }, [tabsByScope]);
 
-  // Disabling or uninstalling the Collaboration plugin closes its open
-  // trace/diff tabs immediately, so no stale collaboration surface survives.
+  // Disabling or uninstalling the Agent Team plugin closes its open
+  // trace/diff tabs immediately, so no stale agent-team surface survives.
   useEffect(() => {
-    if (collabPluginActive) {
+    if (agentTeamPluginActive) {
       return;
     }
     setTabsByScope((previous) => {
@@ -585,7 +585,7 @@ export function useReviewDrawer(input: {
       const next: Record<string, ScopedTabState> = {};
       for (const [key, state] of Object.entries(previous)) {
         const tabs = state.tabs.filter(
-          (tab) => tab.kind !== "collab" && tab.kind !== "collab_diff",
+          (tab) => tab.kind !== "agent_team" && tab.kind !== "agent_team_diff",
         );
         if (tabs.length === state.tabs.length) {
           next[key] = state;
@@ -602,10 +602,10 @@ export function useReviewDrawer(input: {
       }
       return changed ? next : previous;
     });
-  }, [collabPluginActive]);
+  }, [agentTeamPluginActive]);
 
   // Disabling, uninstalling or removing a plugin closes its open generic
-  // plugin_panel tabs immediately, mirroring the collaboration cleanup above.
+  // plugin_panel tabs immediately, mirroring the agent-team cleanup above.
   useEffect(() => {
     if (!plugins) {
       return;
@@ -1000,9 +1000,9 @@ export function useReviewDrawer(input: {
     [hostKey, scopeKey, updateScopeKey],
   );
 
-  const openCollab = useCallback(
+  const openAgentTeam = useCallback(
     (runId: string, title?: string, threadId?: string) => {
-      if (!collabPluginActive) {
+      if (!agentTeamPluginActive) {
         return;
       }
       const targetThreadId = threadId ?? selectedThread?.thread_id;
@@ -1011,20 +1011,20 @@ export function useReviewDrawer(input: {
       }
       updateThreadScope(threadId, (current) =>
         upsertTab(current, {
-          id: collabTabId(targetThreadId, runId),
-          kind: "collab",
+          id: agentTeamTabId(targetThreadId, runId),
+          kind: "agent_team",
           threadId: targetThreadId,
           runId,
           title: title?.trim() || runId,
         }),
       );
     },
-    [collabPluginActive, selectedThread, updateThreadScope],
+    [agentTeamPluginActive, selectedThread, updateThreadScope],
   );
 
-  const openCollabDiff = useCallback(
+  const openAgentTeamDiff = useCallback(
     (runId: string, title?: string, threadId?: string) => {
-      if (!collabPluginActive) {
+      if (!agentTeamPluginActive) {
         return;
       }
       const targetThreadId = threadId ?? selectedThread?.thread_id;
@@ -1033,15 +1033,15 @@ export function useReviewDrawer(input: {
       }
       updateThreadScope(threadId, (current) =>
         upsertTab(current, {
-          id: collabDiffTabId(targetThreadId, runId),
-          kind: "collab_diff",
+          id: agentTeamDiffTabId(targetThreadId, runId),
+          kind: "agent_team_diff",
           threadId: targetThreadId,
           runId,
           title: title?.trim() || runId,
         }),
       );
     },
-    [collabPluginActive, selectedThread, updateThreadScope],
+    [agentTeamPluginActive, selectedThread, updateThreadScope],
   );
 
   const openPluginPanel = useCallback(
@@ -1378,8 +1378,8 @@ export function useReviewDrawer(input: {
     openFiles,
     openFile,
     openSubagent,
-    openCollab,
-    openCollabDiff,
+    openAgentTeam,
+    openAgentTeamDiff,
     openPluginPanel,
     openBackgroundTask,
     openToolCall,

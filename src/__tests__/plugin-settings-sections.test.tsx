@@ -227,20 +227,20 @@ describe("HostSettingsDialog plugin settings navigation", () => {
         ],
       }),
     });
-    const collab = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
+    const agent_team = plugin({
+      qualified_key: "braid.agent-team",
+      id: "agent-team",
       publisher: "braid",
-      name: "Collaboration",
+      name: "Agent Team",
       official: true,
       contributes: contributions({
         settings_sections: [
           section({
-            id: "collab-section",
-            title: "Collab Dynamic",
+            id: "agent-team-section",
+            title: "Agent Team Dynamic",
             order: 1,
             mode: "panel",
-            panel_id: "collab-panel",
+            panel_id: "agent-team-panel",
           }),
         ],
       }),
@@ -275,7 +275,7 @@ describe("HostSettingsDialog plugin settings navigation", () => {
       note_style: "plain",
     });
     renderDialog({
-      plugins: [alpha, beta, collab, disabled, notes],
+      plugins: [alpha, beta, agent_team, disabled, notes],
       pluginSettingsClient: client,
     });
 
@@ -293,7 +293,7 @@ describe("HostSettingsDialog plugin settings navigation", () => {
       .map((button) => button.textContent?.trim());
     expect(labels.slice(0, BUILTIN_LABELS.length)).toEqual(BUILTIN_LABELS);
     expect(labels.slice(BUILTIN_LABELS.length)).toEqual([
-      "Collab Dynamic",
+      "Agent Team Dynamic",
       "Alpha First",
       "Beta Top",
       "Alpha General",
@@ -311,12 +311,12 @@ describe("HostSettingsDialog plugin settings navigation", () => {
     expect(firstButton.className).not.toContain("pl-6");
     expect(advancedButton).toHaveAttribute("data-plugin-depth", "1");
     expect(advancedButton.className).toContain("pl-6");
-    // Every enabled plugin section, including the Collaboration plugin's,
+    // Every enabled plugin section, including the Agent Team plugin's,
     // renders generically under Plugins; disabled plugins never render.
-    const collabButton = within(nav).getByRole("button", {
-      name: "Collab Dynamic",
+    const agentTeamButton = within(nav).getByRole("button", {
+      name: "Agent Team Dynamic",
     });
-    expect(collabButton).toHaveAttribute("data-plugin-depth", "0");
+    expect(agentTeamButton).toHaveAttribute("data-plugin-depth", "0");
     expect(
       within(nav).queryByRole("button", { name: "Disabled Plugin" }),
     ).toBeNull();

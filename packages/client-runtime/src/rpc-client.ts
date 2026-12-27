@@ -1,32 +1,32 @@
 import type {
   ActionApprovalOutcome,
   ActionApprovalRespondResult,
+  AgentTeamPolicy,
+  AgentTeamRoleDeleteParams,
+  AgentTeamRoleListParams,
+  AgentTeamRoleListResult,
+  AgentTeamRolePreviewPromptParams,
+  AgentTeamRolePreviewPromptResult,
+  AgentTeamRoleResetParams,
+  AgentTeamRoleResetResult,
+  AgentTeamRoleUpsertParams,
+  AgentTeamRoleUpsertResult,
+  AgentTeamRunCancelParams,
+  AgentTeamRunFollowupParams,
+  AgentTeamRunHandoffParams,
+  AgentTeamRunHistoryParams,
+  AgentTeamRunHistoryResult,
+  AgentTeamRunRetryParams,
+  AgentTeamRunSpawnParams,
+  AgentTeamRunSpawnResult,
+  AgentTeamRunSteerParams,
+  AgentTeamRunSummary,
+  AgentTeamWorktreeDiscardParams,
+  AgentTeamWorktreeMergeParams,
+  AgentTeamWorktreeMergeResult,
   ApprovalDecision,
   CheckpointRestoreResult,
   CheckpointUndoResult,
-  CollabPolicy,
-  CollabRoleDeleteParams,
-  CollabRoleListParams,
-  CollabRoleListResult,
-  CollabRolePreviewPromptParams,
-  CollabRolePreviewPromptResult,
-  CollabRoleResetParams,
-  CollabRoleResetResult,
-  CollabRoleUpsertParams,
-  CollabRoleUpsertResult,
-  CollabRunCancelParams,
-  CollabRunFollowupParams,
-  CollabRunHandoffParams,
-  CollabRunHistoryParams,
-  CollabRunHistoryResult,
-  CollabRunRetryParams,
-  CollabRunSpawnParams,
-  CollabRunSpawnResult,
-  CollabRunSteerParams,
-  CollabRunSummary,
-  CollabWorktreeDiscardParams,
-  CollabWorktreeMergeParams,
-  CollabWorktreeMergeResult,
   GlobalSubscribeResult,
   HelloParams,
   HelloResult,
@@ -63,9 +63,9 @@ export type RpcConnectionStatus =
   | "closed";
 
 /** Protocol version this client speaks. */
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 /** Oldest host protocol this client can still interoperate with. */
-const MIN_COMPATIBLE_PROTOCOL = 3;
+const MIN_COMPATIBLE_PROTOCOL = 4;
 const CLIENT_NAME = "braid-client-runtime";
 const SUBPROTOCOL = "braid.v1";
 const SOCKET_OPEN = 1;
@@ -398,39 +398,39 @@ export class RpcClient {
     });
   }
 
-  /** Lists effective collaborative role profiles for an optional scope. */
-  collabRoleList(
-    params: CollabRoleListParams = {},
-  ): Promise<CollabRoleListResult> {
-    return this.request("collab_role_list", {
+  /** Lists effective Agent Team role profiles for an optional scope. */
+  agentTeamRoleList(
+    params: AgentTeamRoleListParams = {},
+  ): Promise<AgentTeamRoleListResult> {
+    return this.request("agent_team_role_list", {
       project_id: params.project_id ?? null,
       thread_id: params.thread_id ?? null,
     });
   }
 
-  /** Creates or updates one collaborative role profile override. */
-  collabRoleUpsert(
-    params: CollabRoleUpsertParams,
-  ): Promise<CollabRoleUpsertResult> {
-    return this.request("collab_role_upsert", { input: params.input });
+  /** Creates or updates one Agent Team role profile override. */
+  agentTeamRoleUpsert(
+    params: AgentTeamRoleUpsertParams,
+  ): Promise<AgentTeamRoleUpsertResult> {
+    return this.request("agent_team_role_upsert", { input: params.input });
   }
 
-  /** Resets collaborative role overrides at one scope. */
-  collabRoleReset(
-    params: CollabRoleResetParams,
-  ): Promise<CollabRoleResetResult> {
-    return this.request("collab_role_reset", {
+  /** Resets Agent Team role overrides at one scope. */
+  agentTeamRoleReset(
+    params: AgentTeamRoleResetParams,
+  ): Promise<AgentTeamRoleResetResult> {
+    return this.request("agent_team_role_reset", {
       scope_kind: params.scope_kind,
       scope_id: params.scope_id ?? null,
       role_id: params.role_id ?? null,
     });
   }
 
-  /** Deletes one custom collaborative role profile. */
-  collabRoleDelete(
-    params: CollabRoleDeleteParams,
+  /** Deletes one custom Agent Team role profile. */
+  agentTeamRoleDelete(
+    params: AgentTeamRoleDeleteParams,
   ): Promise<{ role_id: string; deleted: boolean; deleted_count: number }> {
-    return this.request("collab_role_delete", {
+    return this.request("agent_team_role_delete", {
       scope_kind: params.scope_kind,
       scope_id: params.scope_id ?? null,
       role_id: params.role_id,
@@ -438,10 +438,10 @@ export class RpcClient {
   }
 
   /** Previews the composed prompt and host guardrails of one role. */
-  collabRolePreviewPrompt(
-    params: CollabRolePreviewPromptParams,
-  ): Promise<CollabRolePreviewPromptResult> {
-    return this.request("collab_role_preview_prompt", {
+  agentTeamRolePreviewPrompt(
+    params: AgentTeamRolePreviewPromptParams,
+  ): Promise<AgentTeamRolePreviewPromptResult> {
+    return this.request("agent_team_role_preview_prompt", {
       project_id: params.project_id ?? null,
       thread_id: params.thread_id ?? null,
       role_id: params.role_id,
@@ -450,9 +450,11 @@ export class RpcClient {
     });
   }
 
-  /** Spawns one or more collaborative child runs attached to a thread. */
-  collabRunSpawn(params: CollabRunSpawnParams): Promise<CollabRunSpawnResult> {
-    return this.request("collab_run_spawn", {
+  /** Spawns one or more Agent Team child runs attached to a thread. */
+  agentTeamRunSpawn(
+    params: AgentTeamRunSpawnParams,
+  ): Promise<AgentTeamRunSpawnResult> {
+    return this.request("agent_team_run_spawn", {
       thread_id: params.thread_id,
       parent_turn_id: params.parent_turn_id ?? null,
       trigger_source: params.trigger_source,
@@ -460,11 +462,11 @@ export class RpcClient {
     });
   }
 
-  /** Reads one page of trace items for a collaborative child run. */
-  collabRunHistory(
-    params: CollabRunHistoryParams,
-  ): Promise<CollabRunHistoryResult> {
-    return this.request("collab_run_history", {
+  /** Reads one page of trace items for an Agent Team child run. */
+  agentTeamRunHistory(
+    params: AgentTeamRunHistoryParams,
+  ): Promise<AgentTeamRunHistoryResult> {
+    return this.request("agent_team_run_history", {
       thread_id: params.thread_id,
       run_id: params.run_id,
       after_sequence: params.after_sequence,
@@ -472,37 +474,43 @@ export class RpcClient {
     });
   }
 
-  /** Sends a steering instruction to an active collaborative child run. */
-  collabRunSteer(params: CollabRunSteerParams): Promise<CollabRunSummary> {
-    return this.request("collab_run_steer", {
+  /** Sends a steering instruction to an active Agent Team child run. */
+  agentTeamRunSteer(
+    params: AgentTeamRunSteerParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_run_steer", {
       thread_id: params.thread_id,
       run_id: params.run_id,
       text: params.text,
     });
   }
 
-  /** Sends a follow-up prompt to a finished collaborative child run. */
-  collabRunFollowup(
-    params: CollabRunFollowupParams,
-  ): Promise<CollabRunSummary> {
-    return this.request("collab_run_followup", {
+  /** Sends a follow-up prompt to a finished Agent Team child run. */
+  agentTeamRunFollowup(
+    params: AgentTeamRunFollowupParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_run_followup", {
       thread_id: params.thread_id,
       run_id: params.run_id,
       text: params.text,
     });
   }
 
-  /** Cancels an active or queued collaborative child run. */
-  collabRunCancel(params: CollabRunCancelParams): Promise<CollabRunSummary> {
-    return this.request("collab_run_cancel", {
+  /** Cancels an active or queued Agent Team child run. */
+  agentTeamRunCancel(
+    params: AgentTeamRunCancelParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_run_cancel", {
       thread_id: params.thread_id,
       run_id: params.run_id,
     });
   }
 
-  /** Retries a finished collaborative child run with optional overrides. */
-  collabRunRetry(params: CollabRunRetryParams): Promise<CollabRunSummary> {
-    return this.request("collab_run_retry", {
+  /** Retries a finished Agent Team child run with optional overrides. */
+  agentTeamRunRetry(
+    params: AgentTeamRunRetryParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_run_retry", {
       thread_id: params.thread_id,
       run_id: params.run_id,
       provider: params.provider ?? null,
@@ -511,43 +519,45 @@ export class RpcClient {
     });
   }
 
-  /** Hands a collaborative child run's result back to the lead thread. */
-  collabRunHandoff(params: CollabRunHandoffParams): Promise<CollabRunSummary> {
-    return this.request("collab_run_handoff", {
+  /** Hands an Agent Team child run's result back to the lead thread. */
+  agentTeamRunHandoff(
+    params: AgentTeamRunHandoffParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_run_handoff", {
       thread_id: params.thread_id,
       run_id: params.run_id,
       note: params.note ?? null,
     });
   }
 
-  /** Merges an isolated collaborative child run worktree back into the workspace. */
-  collabWorktreeMerge(
-    params: CollabWorktreeMergeParams,
-  ): Promise<CollabWorktreeMergeResult> {
-    return this.request("collab_worktree_merge", {
+  /** Merges an isolated Agent Team child run worktree back into the workspace. */
+  agentTeamWorktreeMerge(
+    params: AgentTeamWorktreeMergeParams,
+  ): Promise<AgentTeamWorktreeMergeResult> {
+    return this.request("agent_team_worktree_merge", {
       thread_id: params.thread_id,
       run_id: params.run_id,
     });
   }
 
-  /** Discards an isolated collaborative child run worktree. */
-  collabWorktreeDiscard(
-    params: CollabWorktreeDiscardParams,
-  ): Promise<CollabRunSummary> {
-    return this.request("collab_worktree_discard", {
+  /** Discards an isolated Agent Team child run worktree. */
+  agentTeamWorktreeDiscard(
+    params: AgentTeamWorktreeDiscardParams,
+  ): Promise<AgentTeamRunSummary> {
+    return this.request("agent_team_worktree_discard", {
       thread_id: params.thread_id,
       run_id: params.run_id,
     });
   }
 
-  /** Updates one thread's collaboration scheduling and review policy. */
-  collabPolicyUpdate(params: {
+  /** Updates one thread's agent-team scheduling and review policy. */
+  agentTeamPolicyUpdate(params: {
     thread_id: string;
     max_concurrency?: number | null;
     auto_merge_if_clean?: boolean | null;
     review_rounds_limit?: number | null;
-  }): Promise<{ thread_id: string; policy: CollabPolicy }> {
-    return this.request("collab_policy_update", {
+  }): Promise<{ thread_id: string; policy: AgentTeamPolicy }> {
+    return this.request("agent_team_policy_update", {
       thread_id: params.thread_id,
       max_concurrency: params.max_concurrency ?? null,
       auto_merge_if_clean: params.auto_merge_if_clean ?? null,

@@ -141,7 +141,7 @@ impl Rig {
         thread_id: Option<&str>,
         turn_id: Option<&str>,
         space_id: Option<&str>,
-        collab_leaf: bool,
+        agent_team_leaf: bool,
     ) -> String {
         self.mint(ScopedTokenBinding {
             actor: "agent".to_owned(),
@@ -152,11 +152,11 @@ impl Rig {
             space_id: space_id.map(str::to_owned),
             session_ids: Vec::new(),
             role: role.to_owned(),
-            collab_leaf,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
             ttl_ms: 600_000,
         })
     }
@@ -177,11 +177,11 @@ impl Rig {
             space_id: space_id.map(str::to_owned),
             session_ids: session_ids.into_iter().map(str::to_owned).collect(),
             role: role.to_owned(),
-            collab_leaf: false,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
             ttl_ms: 600_000,
         })
     }
@@ -437,7 +437,7 @@ async fn read_only_event_tools_are_listed_only_for_scoped_observation_tokens() {
     assert_eq!(denied["isError"], json!(true), "{denied}");
     assert!(error_text(&denied).contains("policy_denied"), "{denied}");
 
-    let collab_leaf = rig.mint_scoped(
+    let agent_team_leaf = rig.mint_scoped(
         "controller",
         Some(&rig.project_a),
         Some(&rig.thread_a),
@@ -445,7 +445,7 @@ async fn read_only_event_tools_are_listed_only_for_scoped_observation_tokens() {
         None,
         true,
     );
-    let names = tool_names(&rig, &collab_leaf).await;
+    let names = tool_names(&rig, &agent_team_leaf).await;
     assert!(
         !names.contains(&"hooks_events_list".to_owned()),
         "{names:?}"
@@ -454,7 +454,7 @@ async fn read_only_event_tools_are_listed_only_for_scoped_observation_tokens() {
         !names.contains(&"hooks_events_follow".to_owned()),
         "{names:?}"
     );
-    let denied = call_tool(&rig, &collab_leaf, "hooks_events_list", json!({})).await;
+    let denied = call_tool(&rig, &agent_team_leaf, "hooks_events_list", json!({})).await;
     assert_eq!(denied["isError"], json!(true), "{denied}");
     assert!(error_text(&denied).contains("policy_denied"), "{denied}");
 

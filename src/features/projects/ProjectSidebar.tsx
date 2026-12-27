@@ -1,6 +1,6 @@
 import type {
   Activity,
-  CollabRunSummary,
+  AgentTeamRunSummary,
   CreateProjectRequest,
   HostCapabilities,
   HostKind,
@@ -51,10 +51,12 @@ export type ProjectSidebarProps = {
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
   /** Loaded turns keyed by thread id, used to derive involved agents. */
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
-  /** Collaborative child runs keyed by parent thread id. */
-  collabRunsByThread?: Readonly<Record<string, readonly CollabRunSummary[]>>;
-  /** Opens a collaborative child run's dynamic trace tab. */
-  onOpenCollabRun?: (
+  /** Agent Team child runs keyed by parent thread id. */
+  agentTeamRunsByThread?: Readonly<
+    Record<string, readonly AgentTeamRunSummary[]>
+  >;
+  /** Opens an Agent Team child run's dynamic trace tab. */
+  onOpenAgentTeamRun?: (
     threadId: string,
     runId: string,
     title?: string,
@@ -157,8 +159,8 @@ export function ProjectSidebar({
   workspacesById,
   activitiesByThread,
   turnsByThread,
-  collabRunsByThread,
-  onOpenCollabRun,
+  agentTeamRunsByThread,
+  onOpenAgentTeamRun,
   capabilities,
   remoteFs,
   onSelectRemotePath,
@@ -374,8 +376,8 @@ export function ProjectSidebar({
         workspacesById={workspacesById}
         activitiesByThread={activitiesByThread}
         turnsByThread={turnsByThread}
-        collabRunsByThread={collabRunsByThread}
-        onOpenCollabRun={onOpenCollabRun}
+        agentTeamRunsByThread={agentTeamRunsByThread}
+        onOpenAgentTeamRun={onOpenAgentTeamRun}
         onSelectProject={onSelectProject}
         onSelectThread={onSelectThread}
         onNewThread={onNewThread}

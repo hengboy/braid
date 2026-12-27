@@ -83,7 +83,7 @@ impl PluginServiceConfig {
             data_dir: data_dir.into(),
             catalog_paths,
             bootstrap_official: true,
-            official_seed_plugins: vec!["braid.collaboration".into()],
+            official_seed_plugins: vec!["braid.agent-team".into()],
             host_bridge: None,
         }
     }
@@ -2695,27 +2695,30 @@ impl PluginService {
                     ),
                 }
             }
-            "host.collab.roles.list" => {
-                self.bridge_host_call(method, self.host_bridge.collab_roles_list(params))
+            "host.agent_team.roles.list" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_roles_list(params))
                     .await
             }
-            "host.collab.roles.upsert" => {
-                self.bridge_host_call(method, self.host_bridge.collab_roles_upsert(params))
+            "host.agent_team.roles.upsert" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_roles_upsert(params))
                     .await
             }
-            "host.collab.roles.reset" => {
-                self.bridge_host_call(method, self.host_bridge.collab_roles_reset(params))
+            "host.agent_team.roles.reset" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_roles_reset(params))
                     .await
             }
-            "host.collab.roles.delete" => {
-                self.bridge_host_call(method, self.host_bridge.collab_roles_delete(params))
+            "host.agent_team.roles.delete" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_roles_delete(params))
                     .await
             }
-            "host.collab.roles.preview_prompt" => {
-                self.bridge_host_call(method, self.host_bridge.collab_roles_preview_prompt(params))
-                    .await
+            "host.agent_team.roles.preview_prompt" => {
+                self.bridge_host_call(
+                    method,
+                    self.host_bridge.agent_team_roles_preview_prompt(params),
+                )
+                .await
             }
-            "host.collab.policy.get" => {
+            "host.agent_team.policy.get" => {
                 let thread_id = params
                     .get("thread_id")
                     .and_then(Value::as_str)
@@ -2723,11 +2726,11 @@ impl PluginService {
                 let Some(thread_id) = thread_id else {
                     return bridge_invalid_params(method, "thread_id is required");
                 };
-                self.bridge_host_call(method, self.host_bridge.collab_policy_get(thread_id))
+                self.bridge_host_call(method, self.host_bridge.agent_team_policy_get(thread_id))
                     .await
             }
-            "host.collab.policy.update" => {
-                self.bridge_host_call(method, self.host_bridge.collab_policy_update(params))
+            "host.agent_team.policy.update" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_policy_update(params))
                     .await
             }
             "host.ui.invalidate" => {

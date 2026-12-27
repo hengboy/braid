@@ -40,10 +40,10 @@ pub enum ClientAction {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Manage collaborative child runs on a running-host thread.
-    Collab {
+    /// Manage Agent Team child runs on a running-host thread.
+    AgentTeam {
         #[command(subcommand)]
-        action: CollabAction,
+        action: AgentTeamAction,
     },
 }
 
@@ -184,8 +184,8 @@ pub enum CheckpointAction {
 }
 
 #[derive(Debug, clap::Subcommand)]
-pub enum CollabAction {
-    /// List effective collaborative roles for a project or thread.
+pub enum AgentTeamAction {
+    /// List effective Agent Team roles for a project or thread.
     Roles {
         #[arg(long)]
         project: Option<String>,
@@ -194,7 +194,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Spawn one collaborative child run on a thread.
+    /// Spawn one Agent Team child run on a thread.
     Spawn {
         #[arg(long)]
         thread: String,
@@ -224,7 +224,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Show collaborative child runs of a thread.
+    /// Show Agent Team child runs of a thread.
     Status {
         #[arg(long)]
         thread: String,
@@ -233,7 +233,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Send a live steering message to a collaborative child run.
+    /// Send a live steering message to an Agent Team child run.
     Steer {
         #[arg(long)]
         thread: String,
@@ -244,7 +244,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a collaborative child run.
+    /// Cancel an Agent Team child run.
     Cancel {
         #[arg(long)]
         thread: String,
@@ -253,7 +253,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Merge an isolated collaborative child run worktree.
+    /// Merge an isolated Agent Team child run worktree.
     Merge {
         #[arg(long)]
         thread: String,
@@ -262,7 +262,7 @@ pub enum CollabAction {
         #[arg(long)]
         json: bool,
     },
-    /// Discard an isolated collaborative child run worktree.
+    /// Discard an isolated Agent Team child run worktree.
     Discard {
         #[arg(long)]
         thread: String,
@@ -297,14 +297,14 @@ fn wants_json(action: &ClientAction) -> bool {
             action: CheckpointAction::List { json, .. },
         } => *json,
         ClientAction::Skills { action } => skills::wants_json(action),
-        ClientAction::Collab { action } => match action {
-            CollabAction::Roles { json, .. }
-            | CollabAction::Spawn { json, .. }
-            | CollabAction::Status { json, .. }
-            | CollabAction::Steer { json, .. }
-            | CollabAction::Cancel { json, .. }
-            | CollabAction::Merge { json, .. }
-            | CollabAction::Discard { json, .. } => *json,
+        ClientAction::AgentTeam { action } => match action {
+            AgentTeamAction::Roles { json, .. }
+            | AgentTeamAction::Spawn { json, .. }
+            | AgentTeamAction::Status { json, .. }
+            | AgentTeamAction::Steer { json, .. }
+            | AgentTeamAction::Cancel { json, .. }
+            | AgentTeamAction::Merge { json, .. }
+            | AgentTeamAction::Discard { json, .. } => *json,
         },
     }
 }
@@ -395,7 +395,7 @@ async fn run_inner(action: ClientAction, data_dir: &Path) -> Result<Value, CliEr
             Ok(response.get("checkpoints").cloned().unwrap_or(json!([])))
         }
         ClientAction::Skills { action } => skills::run(action),
-        ClientAction::Collab { action } => run_collab(action, data_dir).await,
+        ClientAction::AgentTeam { action } => run_agent_team(action, data_dir).await,
     }
 }
 
@@ -639,10 +639,10 @@ async fn run_thread(action: ThreadAction, data_dir: &Path) -> Result<Value, CliE
     }
 }
 
-async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliError> {
+async fn run_agent_team(action: AgentTeamAction, data_dir: &Path) -> Result<Value, CliError> {
     let endpoint = HostEndpoint::discover(data_dir)?;
     match action {
-        CollabAction::Roles {
+        AgentTeamAction::Roles {
             project, thread, ..
         } => {
             let mut query = Vec::new();
@@ -653,15 +653,15 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
                 query.push(format!("thread_id={}", segment(&thread)));
             }
             let path = if query.is_empty() {
-                "/api/collab/roles".to_owned()
+                "/api/agent_team/roles".to_owned()
             } else {
-                format!("/api/collab/roles?{}", query.join("&"))
+                format!("/api/agent_team/roles?{}", query.join("&"))
             };
             let http = Http::new(endpoint)?;
             let response = http.get(&path).await?;
             Ok(response.get("roles").cloned().unwrap_or(json!([])))
         }
-        CollabAction::Spawn {
+        AgentTeamAction::Spawn {
             thread,
             role,
             provider,
@@ -685,7 +685,7 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
             });
             let mut result = rpc
                 .request(
-                    "collab_run_spawn",
+                    "agent_team_run_spawn",
                     json!({
                         "thread_id": thread,
                         "parent_turn_id": null,
@@ -706,15 +706,19 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
                     })
                     .unwrap_or_default();
                 let waited =
-                    wait_collab_runs(&mut rpc, &thread, &run_ids, Duration::from_secs(300)).await?;
+                    wait_agent_team_runs(&mut rpc, &thread, &run_ids, Duration::from_secs(300))
+                        .await?;
                 result["runs"] = waited;
             }
             Ok(result)
         }
-        CollabAction::Status { thread, run, .. } => {
+        AgentTeamAction::Status { thread, run, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             let snapshot = rpc.subscribe_snapshot(&thread).await?;
-            let runs = snapshot.get("collab_runs").cloned().unwrap_or(json!([]));
+            let runs = snapshot
+                .get("agent_team_runs")
+                .cloned()
+                .unwrap_or(json!([]));
             if let Some(run_id) = run {
                 let selected = runs
                     .as_array()
@@ -727,7 +731,7 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
                     .ok_or_else(|| {
                         CliError::new(
                             "not_found",
-                            format!("collab run `{run_id}` was not found on thread `{thread}`"),
+                            format!("agent_team run `{run_id}` was not found on thread `{thread}`"),
                         )
                     })?;
                 Ok(selected)
@@ -735,36 +739,36 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
                 Ok(json!({ "thread_id": thread, "runs": runs }))
             }
         }
-        CollabAction::Steer {
+        AgentTeamAction::Steer {
             thread, run, text, ..
         } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "collab_run_steer",
+                "agent_team_run_steer",
                 json!({ "thread_id": thread, "run_id": run, "text": text }),
             )
             .await
         }
-        CollabAction::Cancel { thread, run, .. } => {
+        AgentTeamAction::Cancel { thread, run, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "collab_run_cancel",
+                "agent_team_run_cancel",
                 json!({ "thread_id": thread, "run_id": run }),
             )
             .await
         }
-        CollabAction::Merge { thread, run, .. } => {
+        AgentTeamAction::Merge { thread, run, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "collab_worktree_merge",
+                "agent_team_worktree_merge",
                 json!({ "thread_id": thread, "run_id": run }),
             )
             .await
         }
-        CollabAction::Discard { thread, run, .. } => {
+        AgentTeamAction::Discard { thread, run, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "collab_worktree_discard",
+                "agent_team_worktree_discard",
                 json!({ "thread_id": thread, "run_id": run }),
             )
             .await
@@ -772,7 +776,7 @@ async fn run_collab(action: CollabAction, data_dir: &Path) -> Result<Value, CliE
     }
 }
 
-async fn wait_collab_runs(
+async fn wait_agent_team_runs(
     rpc: &mut RpcSession,
     thread_id: &str,
     run_ids: &[String],
@@ -785,7 +789,7 @@ async fn wait_collab_runs(
     loop {
         let snapshot = rpc.subscribe_snapshot(thread_id).await?;
         let rows = snapshot
-            .get("collab_runs")
+            .get("agent_team_runs")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
@@ -811,7 +815,7 @@ async fn wait_collab_runs(
             return Err(CliError::new(
                 "timeout",
                 format!(
-                    "collaborative runs on thread `{thread_id}` did not finish before the timeout"
+                    "Agent Team runs on thread `{thread_id}` did not finish before the timeout"
                 ),
             ));
         }

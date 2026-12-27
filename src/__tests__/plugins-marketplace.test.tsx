@@ -77,11 +77,11 @@ function contributions(
 
 function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
   const merged: PluginSummary = {
-    qualified_key: "braid.collaboration",
-    id: "collaboration",
+    qualified_key: "braid.agent-team",
+    id: "agent-team",
     publisher: "braid",
-    name: "Collaboration",
-    description: "Multi-agent collaboration.",
+    name: "Agent Team",
+    description: "Multi-agent Agent Team.",
     version: "1.0.0",
     latest_version: null,
     previous_version: null,
@@ -90,13 +90,13 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     installed: true,
     enabled: true,
     official: true,
-    categories: ["collaboration"],
-    content_hash: "hash-collaboration",
+    categories: ["agent-team"],
+    content_hash: "hash-agent-team",
     latest_content_hash: null,
     access_growth: false,
     capabilities: ["thread:read", "thread:wakeup"],
     contributes: contributions(),
-    source: { kind: "catalog", location: "braid.collaboration" },
+    source: { kind: "catalog", location: "braid.agent-team" },
     readme: null,
     release_notes: [],
     latest_execution: null,
@@ -262,12 +262,12 @@ function makeClient(
 describe("plugin registry helpers", () => {
   it("derives active plugins, panels, settings plugins and counts", () => {
     const active = plugin({
-      qualified_key: "braid.collaboration",
+      qualified_key: "braid.agent-team",
       contributes: contributions({
         panels: [
           {
-            id: "collab-overview",
-            title: "Collaboration",
+            id: "agent-team-overview",
+            title: "Agent Team",
             ui: "components",
             entry: "ui/panel.json",
           },
@@ -319,7 +319,7 @@ describe("plugin registry helpers", () => {
     });
     const plugins = [active, disabled, available, updatable];
 
-    expect(isPluginActive(plugins, "braid.collaboration")).toBe(true);
+    expect(isPluginActive(plugins, "braid.agent-team")).toBe(true);
     expect(isPluginActive(plugins, "braid.disabled")).toBe(false);
     expect(isPluginActive(plugins, "braid.available")).toBe(false);
     expect(isPluginActive(plugins, "braid.missing", false)).toBe(true);
@@ -330,13 +330,13 @@ describe("plugin registry helpers", () => {
 
     const panels = getActivePluginPanels(plugins);
     expect(panels).toHaveLength(1);
-    expect(panels[0]?.plugin.qualified_key).toBe("braid.collaboration");
-    expect(panels[0]?.panel.id).toBe("collab-overview");
+    expect(panels[0]?.plugin.qualified_key).toBe("braid.agent-team");
+    expect(panels[0]?.panel.id).toBe("agent-team-overview");
     expect(
       getActiveDeclarativeSettingsPlugins(plugins).map(
         (item) => item.qualified_key,
       ),
-    ).toEqual(["braid.collaboration"]);
+    ).toEqual(["braid.agent-team"]);
     expect(isPluginUpdateAvailable(updatable)).toBe(true);
     expect(countAvailablePluginUpdates(plugins)).toBe(1);
     expect(countInstalledPlugins(plugins)).toBe(3);
@@ -724,7 +724,7 @@ describe("plugin marketplace model helpers", () => {
     expect(formatPluginDate(0)).toBeNull();
 
     expect(marketCategoryCounts([official, local, community])).toEqual({
-      collaboration: 0,
+      "agent-team": 0,
       productivity: 1,
       workspace: 1,
       development: 0,
@@ -799,15 +799,15 @@ describe("plugin marketplace model helpers", () => {
 describe("PluginMarketplacePage", () => {
   it("renders the market rail, recommended plugin, origin tags, card actions and detail navigation", async () => {
     const user = userEvent.setup();
-    const collab = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
-      name: "Collaboration",
-      description: "Multi-agent thread collaboration.",
-      categories: ["collaboration"],
+    const agent_team = plugin({
+      qualified_key: "braid.agent-team",
+      id: "agent-team",
+      name: "Agent Team",
+      description: "Multi-agent Agent Team sessions.",
+      categories: ["agent-team"],
       readme: "# Working together\n\nCoordinate agents.",
       release_notes: [{ version: "1.0.0", changelog: "Initial" }],
-      source: { kind: "catalog", location: "braid.collaboration" },
+      source: { kind: "catalog", location: "braid.agent-team" },
     });
     const notes = plugin({
       qualified_key: "braid.workspace-notes",
@@ -861,7 +861,7 @@ describe("PluginMarketplacePage", () => {
       listPlugins: vi.fn(
         async (): Promise<PluginListResponse> => ({
           revision: 1,
-          plugins: [collab, notes, community, local],
+          plugins: [agent_team, notes, community, local],
           catalog_sources: ["bundled"],
         }),
       ),
@@ -936,7 +936,7 @@ describe("PluginMarketplacePage", () => {
     expect(
       screen.getByRole("article", { name: "Workspace Notes" }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("article", { name: "Collaboration" })).toBeNull();
+    expect(screen.queryByRole("article", { name: "Agent Team" })).toBeNull();
     await user.clear(search);
 
     await user.click(
@@ -952,9 +952,9 @@ describe("PluginMarketplacePage", () => {
     );
     expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    await user.click(screen.getByRole("article", { name: "Agent Team" }));
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Collaboration" }),
+      await screen.findByRole("heading", { level: 1, name: "Agent Team" }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole("heading", { name: "Working together" }),
@@ -972,10 +972,10 @@ describe("PluginMarketplacePage", () => {
   it("renders a documentation-style detail page with anchors, contents, callbacks and actions", async () => {
     const user = userEvent.setup();
     const rich = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
-      name: "Collaboration",
-      description: "Multi-agent thread collaboration.",
+      qualified_key: "braid.agent-team",
+      id: "agent-team",
+      name: "Agent Team",
+      description: "Multi-agent Agent Team sessions.",
       previous_version: "0.9.0",
       readme: "# Working together\n\nCoordinate **agents**.",
       capabilities: [
@@ -992,8 +992,8 @@ describe("PluginMarketplacePage", () => {
       contributes: contributions({
         panels: [
           {
-            id: "collab-overview",
-            title: "Collaboration",
+            id: "agent-team-overview",
+            title: "Agent Team",
             ui: "components",
             entry: "ui/panel.json",
           },
@@ -1007,20 +1007,20 @@ describe("PluginMarketplacePage", () => {
         ],
         settings_sections: [
           settingsSection({
-            id: "collaboration",
-            title: "Collaboration",
+            id: "agent-team",
+            title: "Agent Team",
             description: "Manage roles.",
             order: 10,
             mode: "panel",
-            panel_id: "collab-overview",
+            panel_id: "agent-team-overview",
             scopes: ["global"],
           }),
         ],
         composer_mentions: ["@agent", "@role:scout"],
         commands: [
           {
-            id: "collaboration.open_roles",
-            title: "Collaboration roles...",
+            id: "agent-team.open_roles",
+            title: "Agent Team roles...",
             description: "Open roles.",
             surfaces: ["palette"],
           },
@@ -1035,7 +1035,7 @@ describe("PluginMarketplacePage", () => {
         ],
         mcp_servers: [
           {
-            name: "braid-collab",
+            name: "braid-agent-team",
             transport: "host-bridge",
             command: "node",
             args: ["server.mjs"],
@@ -1065,18 +1065,18 @@ describe("PluginMarketplacePage", () => {
         onOpenPanel={onOpenPanel}
       />,
     );
-    await screen.findByRole("article", { name: "Collaboration" });
-    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    await screen.findByRole("article", { name: "Agent Team" });
+    await user.click(screen.getByRole("article", { name: "Agent Team" }));
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Collaboration" }),
+      await screen.findByRole("heading", { level: 1, name: "Agent Team" }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole("heading", { name: "Working together" }),
     ).toBeInTheDocument();
     expect(screen.getByText("agents")).toBeInTheDocument();
     expect(
-      screen.getByText(/braid\.collaboration · braid · Sidecar · v1\.0\.0/),
+      screen.getByText(/braid\.agent-team · braid · Sidecar · v1\.0\.0/),
     ).toBeInTheDocument();
 
     for (const id of [
@@ -1110,7 +1110,7 @@ describe("PluginMarketplacePage", () => {
       "plugin-detail-commands",
     ) as HTMLElement;
     expect(
-      within(commandsSection).getByText("Collaboration roles..."),
+      within(commandsSection).getByText("Agent Team roles..."),
     ).toBeInTheDocument();
     expect(
       within(commandsSection).getByText("@role:scout"),
@@ -1128,7 +1128,9 @@ describe("PluginMarketplacePage", () => {
     const mcpSection = document.getElementById(
       "plugin-detail-mcp",
     ) as HTMLElement;
-    expect(within(mcpSection).getByText("braid-collab")).toBeInTheDocument();
+    expect(
+      within(mcpSection).getByText("braid-agent-team"),
+    ).toBeInTheDocument();
     expect(within(mcpSection).getByText("host-bridge")).toBeInTheDocument();
     expect(within(mcpSection).getByText("node server.mjs")).toBeInTheDocument();
     const extensionsSection = document.getElementById(
@@ -1144,16 +1146,16 @@ describe("PluginMarketplacePage", () => {
       within(extensionsSection).getByRole("button", { name: "Open panel" }),
     );
     expect(onOpenPanel).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "braid.collaboration" }),
-      expect.objectContaining({ id: "collab-overview" }),
+      expect.objectContaining({ qualified_key: "braid.agent-team" }),
+      expect.objectContaining({ id: "agent-team-overview" }),
     );
     await user.click(
       within(extensionsSection).getByRole("button", {
-        name: "Configure Collaboration",
+        name: "Configure Agent Team",
       }),
     );
     expect(onConfigurePlugin).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "braid.collaboration" }),
+      expect.objectContaining({ qualified_key: "braid.agent-team" }),
     );
     await user.click(screen.getByRole("button", { name: "Configure" }));
     expect(onConfigurePlugin).toHaveBeenCalledTimes(2);
@@ -1166,31 +1168,29 @@ describe("PluginMarketplacePage", () => {
     ).toBeInTheDocument();
     expect(within(changelogSection).getByText("Current")).toBeInTheDocument();
     expect(
-      within(changelogSection).getByText("braid.collaboration"),
+      within(changelogSection).getByText("braid.agent-team"),
     ).toBeInTheDocument();
 
     const toggle = screen.getByRole("switch", {
-      name: "Toggle Collaboration",
+      name: "Toggle Agent Team",
     });
     expect(toggle).toHaveAttribute("aria-checked", "true");
     await user.click(toggle);
     await waitFor(() =>
-      expect(client.disablePlugin).toHaveBeenCalledWith("braid.collaboration"),
+      expect(client.disablePlugin).toHaveBeenCalledWith("braid.agent-team"),
     );
     await waitFor(() =>
       expect(
-        screen.getByRole("switch", { name: "Toggle Collaboration" }),
+        screen.getByRole("switch", { name: "Toggle Agent Team" }),
       ).toHaveAttribute("aria-checked", "false"),
     );
-    await user.click(
-      screen.getByRole("switch", { name: "Toggle Collaboration" }),
-    );
+    await user.click(screen.getByRole("switch", { name: "Toggle Agent Team" }));
     await waitFor(() =>
-      expect(client.enablePlugin).toHaveBeenCalledWith("braid.collaboration"),
+      expect(client.enablePlugin).toHaveBeenCalledWith("braid.agent-team"),
     );
 
     await user.click(
-      screen.getByRole("button", { name: "More actions for Collaboration" }),
+      screen.getByRole("button", { name: "More actions for Agent Team" }),
     );
     expect(
       screen.getByRole("menuitem", { name: "Rollback" }),
@@ -1200,7 +1200,7 @@ describe("PluginMarketplacePage", () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "Rollback" }));
     await waitFor(() =>
-      expect(client.rollbackPlugin).toHaveBeenCalledWith("braid.collaboration"),
+      expect(client.rollbackPlugin).toHaveBeenCalledWith("braid.agent-team"),
     );
     await waitFor(() =>
       expect(screen.getAllByText("v0.9.0").length).toBeGreaterThan(0),
@@ -1288,10 +1288,10 @@ describe("PluginMarketplacePage", () => {
       qualified_key: "acme.active",
       id: "active",
       publisher: "acme",
-      name: "Collab Active",
-      description: "Team collaboration.",
+      name: "Agent Team Active",
+      description: "Agent Team workflows.",
       official: false,
-      categories: ["collaboration"],
+      categories: ["agent-team"],
       release_notes: [{ version: "1.0.0", changelog: "Initial" }],
       contributes: contributions({
         skills: [{ name: "/active-skill", description: "Active skill" }],
@@ -1384,7 +1384,7 @@ describe("PluginMarketplacePage", () => {
     const panel = await screen.findByTestId("installed-panel");
     expect(panel).toBeInTheDocument();
     for (const name of [
-      "Collab Active",
+      "Agent Team Active",
       "Disabled Tool",
       "Updatable",
       "Broken",
@@ -1413,7 +1413,7 @@ describe("PluginMarketplacePage", () => {
       within(panel).getByRole("article", { name: "Disabled Tool" }),
     ).toBeInTheDocument();
     expect(
-      within(panel).queryByRole("article", { name: "Collab Active" }),
+      within(panel).queryByRole("article", { name: "Agent Team Active" }),
     ).toBeNull();
     await user.click(screen.getByRole("button", { name: /^Updates/ }));
     expect(
@@ -1431,7 +1431,7 @@ describe("PluginMarketplacePage", () => {
     });
     await user.type(search, "active-skill");
     expect(
-      within(panel).getByRole("article", { name: "Collab Active" }),
+      within(panel).getByRole("article", { name: "Agent Team Active" }),
     ).toBeInTheDocument();
     expect(
       within(panel).queryByRole("article", { name: "Disabled Tool" }),
@@ -1445,7 +1445,7 @@ describe("PluginMarketplacePage", () => {
     expect(search).toHaveValue("");
     const clearedPanel = await screen.findByTestId("installed-panel");
     expect(
-      within(clearedPanel).getByRole("article", { name: "Collab Active" }),
+      within(clearedPanel).getByRole("article", { name: "Agent Team Active" }),
     ).toBeInTheDocument();
 
     const updatableRow = within(clearedPanel).getByRole("article", {
@@ -1476,11 +1476,14 @@ describe("PluginMarketplacePage", () => {
 
     await user.click(
       within(screen.getByTestId("installed-panel")).getByRole("button", {
-        name: "View details for Collab Active",
+        name: "View details for Agent Team Active",
       }),
     );
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Collab Active" }),
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Agent Team Active",
+      }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
     expect(
@@ -1792,7 +1795,7 @@ describe("PluginMarketplacePage", () => {
       .mockResolvedValueOnce(validReport);
     const { client } = makeClient({ validatePlugin });
     render(<PluginMarketplacePage client={client} />);
-    await screen.findByRole("article", { name: "Collaboration" });
+    await screen.findByRole("article", { name: "Agent Team" });
     await user.click(screen.getByRole("tab", { name: "Installed" }));
     await user.click(
       await screen.findByRole("button", { name: "Local install" }),
@@ -1870,7 +1873,7 @@ describe("PluginMarketplacePage", () => {
       );
     const { client } = makeClient({ installPlugin });
     render(<PluginMarketplacePage client={client} />);
-    await screen.findByRole("article", { name: "Collaboration" });
+    await screen.findByRole("article", { name: "Agent Team" });
     await user.click(screen.getByRole("tab", { name: "Installed" }));
     await user.click(
       await screen.findByRole("button", { name: "Local install" }),
@@ -1990,7 +1993,7 @@ describe("PluginMarketplacePage", () => {
       );
     const { client } = makeClient({ installPlugin });
     render(<PluginMarketplacePage client={client} />);
-    await screen.findByRole("article", { name: "Collaboration" });
+    await screen.findByRole("article", { name: "Agent Team" });
     await user.click(screen.getByRole("tab", { name: "Installed" }));
     await user.click(
       await screen.findByRole("button", { name: "Local install" }),
@@ -2336,7 +2339,7 @@ describe("PluginMarketplacePage", () => {
     expect(await screen.findByText("Host unavailable")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(
-      await screen.findByRole("article", { name: "Collaboration" }),
+      await screen.findByRole("article", { name: "Agent Team" }),
     ).toBeInTheDocument();
     expect(retryClient.listPlugins).toHaveBeenCalledTimes(2);
     errorView.unmount();
@@ -2437,12 +2440,12 @@ describe("PluginMarketplacePage", () => {
   it("renders key Chinese labels under the zh catalog", async () => {
     const user = userEvent.setup();
     const zh = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
-      name: "Collaboration",
-      description: "Multi-agent collaboration.",
+      qualified_key: "braid.agent-team",
+      id: "agent-team",
+      name: "Agent Team",
+      description: "Multi-agent Agent Team.",
       latest_version: "1.1.0",
-      categories: ["collaboration"],
+      categories: ["agent-team"],
       release_notes: [{ version: "1.0.0", changelog: "Initial" }],
       contributes: contributions({
         skills: [{ name: "/orchestrate", description: "Delegate." }],
@@ -2479,7 +2482,7 @@ describe("PluginMarketplacePage", () => {
       screen.getByText("更改会立即应用到当前主机，无需重启。"),
     ).toBeInTheDocument();
     expect(
-      within(screen.getByRole("article", { name: "Collaboration" })).getByText(
+      within(screen.getByRole("article", { name: "Agent Team" })).getByText(
         "官方",
       ),
     ).toBeInTheDocument();
@@ -2493,7 +2496,7 @@ describe("PluginMarketplacePage", () => {
     expect(screen.getByRole("button", { name: /^全部/ })).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "市场" }));
-    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    await user.click(screen.getByRole("article", { name: "Agent Team" }));
     expect(
       await screen.findByRole("button", { name: "概览" }),
     ).toBeInTheDocument();
@@ -2508,11 +2511,11 @@ describe("PluginMarketplacePage", () => {
       screen.getByRole("button", { name: "更新到 v1.1.0" }),
     ).toBeInTheDocument();
     await user.click(
-      screen.getByRole("button", { name: "Collaboration 的更多操作" }),
+      screen.getByRole("button", { name: "Agent Team 的更多操作" }),
     );
     await user.click(screen.getByRole("menuitem", { name: "卸载…" }));
     expect(
-      await screen.findByRole("dialog", { name: "卸载 Collaboration？" }),
+      await screen.findByRole("dialog", { name: "卸载 Agent Team？" }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "取消" }));
   });
@@ -2654,24 +2657,24 @@ describe("PluginMarketplacePage Configure", () => {
       source: { kind: "catalog", location: "acme.off" },
     });
     const sectioned = plugin({
-      qualified_key: "braid.collaboration",
-      id: "collaboration",
+      qualified_key: "braid.agent-team",
+      id: "agent-team",
       publisher: "braid",
-      name: "Collaboration",
+      name: "Agent Team",
       official: true,
       contributes: contributions({
         settings_sections: [
           settingsSection({
-            id: "collaboration",
-            title: "Collaboration",
+            id: "agent-team",
+            title: "Agent Team",
             order: 10,
             mode: "panel",
-            panel_id: "collab-settings",
+            panel_id: "agent-team-settings",
             scopes: ["global", "project", "thread"],
           }),
         ],
       }),
-      source: { kind: "catalog", location: "braid.collaboration" },
+      source: { kind: "catalog", location: "braid.agent-team" },
     });
     const { client } = makeClient({
       listPlugins: vi.fn(
@@ -2716,16 +2719,16 @@ describe("PluginMarketplacePage Configure", () => {
     expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Back to Plugins" }));
-    await user.click(screen.getByRole("article", { name: "Collaboration" }));
+    await user.click(screen.getByRole("article", { name: "Agent Team" }));
     expect(
       await screen.findByRole("heading", {
         level: 1,
-        name: "Collaboration",
+        name: "Agent Team",
       }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Configure" }));
     expect(onConfigurePlugin).toHaveBeenCalledWith(
-      expect.objectContaining({ qualified_key: "braid.collaboration" }),
+      expect.objectContaining({ qualified_key: "braid.agent-team" }),
     );
   });
 
@@ -2863,7 +2866,7 @@ describe("PluginPanelView", () => {
         _panelId: string,
         _request?: PluginPanelRenderRequest,
       ) => ({
-        title: "Collaboration",
+        title: "Agent Team",
         nodes: [
           { kind: "text", text: "Panel body", children: [] },
           {
@@ -2891,22 +2894,22 @@ describe("PluginPanelView", () => {
     render(
       <PluginPanelView
         client={{ renderPluginPanel, invokePluginPanelAction }}
-        pluginKey="braid.collaboration"
-        panelId="collab-overview"
+        pluginKey="braid.agent-team"
+        panelId="agent-team-overview"
       />,
     );
 
     expect(await screen.findByText("Panel body")).toBeInTheDocument();
     expect(renderPluginPanel).toHaveBeenCalledWith(
-      "braid.collaboration",
-      "collab-overview",
+      "braid.agent-team",
+      "agent-team-overview",
       { thread_id: null, project_id: null, surface: null, scope: null },
     );
     await user.click(screen.getByRole("button", { name: "Ping" }));
     await waitFor(() =>
       expect(invokePluginPanelAction).toHaveBeenCalledWith(
-        "braid.collaboration",
-        "collab-overview",
+        "braid.agent-team",
+        "agent-team-overview",
         {
           action_id: "ping",
           payload: {},
@@ -2931,7 +2934,7 @@ describe("PluginPanelView", () => {
       ) => {
         renderCount += 1;
         return {
-          title: "Collaboration",
+          title: "Agent Team",
           nodes: [
             {
               kind: "text",
@@ -2998,7 +3001,7 @@ describe("PluginPanelView", () => {
       ) => {
         renderCount += 1;
         return {
-          title: "Collaboration",
+          title: "Agent Team",
           nodes: [
             {
               kind: "text",
@@ -3045,8 +3048,8 @@ describe("PluginPanelView", () => {
     const view = render(
       <PluginPanelView
         client={client}
-        pluginKey="braid.collaboration"
-        panelId="collab-overview"
+        pluginKey="braid.agent-team"
+        panelId="agent-team-overview"
         revision={1}
       />,
     );
@@ -3063,8 +3066,8 @@ describe("PluginPanelView", () => {
     view.rerender(
       <PluginPanelView
         client={client}
-        pluginKey="braid.collaboration"
-        panelId="collab-overview"
+        pluginKey="braid.agent-team"
+        panelId="agent-team-overview"
         revision={1}
       />,
     );
@@ -3078,8 +3081,8 @@ describe("PluginPanelView", () => {
     view.rerender(
       <PluginPanelView
         client={client}
-        pluginKey="braid.collaboration"
-        panelId="collab-overview"
+        pluginKey="braid.agent-team"
+        panelId="agent-team-overview"
         revision={2}
       />,
     );
@@ -3097,8 +3100,8 @@ describe("PluginPanelView", () => {
     view.rerender(
       <PluginPanelView
         client={client}
-        pluginKey="braid.collaboration"
-        panelId="collab-overview"
+        pluginKey="braid.agent-team"
+        panelId="agent-team-overview"
         revision={2}
       />,
     );
@@ -3162,7 +3165,7 @@ describe("PluginSettingsForm", () => {
     render(
       <PluginSettingsForm
         client={client}
-        pluginKey="braid.collaboration"
+        pluginKey="braid.agent-team"
         settings={settings}
       />,
     );
@@ -3183,7 +3186,7 @@ describe("PluginSettingsForm", () => {
     await user.click(screen.getByRole("button", { name: "Save settings" }));
 
     await waitFor(() =>
-      expect(updatePluginSettings).toHaveBeenCalledWith("braid.collaboration", {
+      expect(updatePluginSettings).toHaveBeenCalledWith("braid.agent-team", {
         values: {
           auto_feedback_to_lead: false,
           mode: "slow",

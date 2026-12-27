@@ -1,4 +1,4 @@
-//! Runtime integration tests for collaborative child runs (U3).
+//! Runtime integration tests for Agent Team child runs (U3).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
 use braid_core::ports::{
-    COLLAB_PLUGIN_KEY, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    AGENT_TEAM_PLUGIN_KEY, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
     CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PluginRuntimeGate, PortError,
     ProviderAdapter, ProviderRegistry, WorktreeCheckout, WorktreeFinishOutcome,
     WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
@@ -19,10 +19,10 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
-use braid_protocol::collab::{
-    CollabIsolationMode, CollabItemKind, CollabPermissionPolicy, CollabRoleScopeKind,
-    CollabRoleUpsertInput, CollabRunStatus, CollabRunSummary, CollabTaskPacket,
-    CollabTriggerSource, CollabWorktreeMergeState,
+use braid_protocol::agent_team::{
+    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamRoleScopeKind,
+    AgentTeamRoleUpsertInput, AgentTeamRunStatus, AgentTeamRunSummary, AgentTeamTaskPacket,
+    AgentTeamTriggerSource, AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -32,13 +32,13 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    CollabPolicyUpdateParams, CollabRoleDeleteParams, CollabRoleListParams,
-    CollabRolePreviewPromptParams, CollabRoleResetParams, CollabRoleUpsertParams,
-    CollabRunCancelParams, CollabRunFollowupParams, CollabRunHandoffParams, CollabRunHistoryParams,
-    CollabRunHistoryResult, CollabRunRetryParams, CollabRunSpawnParams, CollabRunSpawnResult,
-    CollabRunSpawnTarget, CollabRunSteerParams, CollabWorktreeDiscardParams,
-    CollabWorktreeMergeParams, Command, CommandEnvelope, CommandStatus, MessageSubmitParams,
-    ThreadCreateParams,
+    AgentTeamPolicyUpdateParams, AgentTeamRoleDeleteParams, AgentTeamRoleListParams,
+    AgentTeamRolePreviewPromptParams, AgentTeamRoleResetParams, AgentTeamRoleUpsertParams,
+    AgentTeamRunCancelParams, AgentTeamRunFollowupParams, AgentTeamRunHandoffParams,
+    AgentTeamRunHistoryParams, AgentTeamRunHistoryResult, AgentTeamRunRetryParams,
+    AgentTeamRunSpawnParams, AgentTeamRunSpawnResult, AgentTeamRunSpawnTarget,
+    AgentTeamRunSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams, Command,
+    CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -98,9 +98,9 @@ impl GitWorkspacePort for MemoryGit {
             .map_err(|error| PortError::new(ErrorCode::Internal, error.to_string()))?;
         let branch_name = if let Some(run_id) = request
             .thread_id
-            .strip_prefix(braid_core::ports::COLLAB_WORKTREE_ID_PREFIX)
+            .strip_prefix(braid_core::ports::AGENT_TEAM_WORKTREE_ID_PREFIX)
         {
-            format!("braid/collab-{run_id}")
+            format!("braid/agent-team-{run_id}")
         } else {
             format!("braid/thread-{}", request.thread_id)
         };
@@ -216,7 +216,11 @@ impl Rig {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).expect("project root");
         let project_id = storage
-            .create_project("Collab Runtime", root.to_str().expect("root path"), "main")
+            .create_project(
+                "Agent Team Runtime",
+                root.to_str().expect("root path"),
+                "main",
+            )
             .await
             .expect("project should be created")
             .project_id;
@@ -229,7 +233,7 @@ impl Rig {
                 "cmd-thread-create",
                 Command::ThreadCreate(ThreadCreateParams {
                     project_id: project_id.clone(),
-                    title: "Collab Parent".to_owned(),
+                    title: "Agent Team Parent".to_owned(),
                     provider: provider_id,
                     model: "model-a".to_owned(),
                     reasoning_effort: None,
@@ -249,7 +253,7 @@ impl Rig {
         let disable_feedback = handle
             .submit(envelope(
                 "cmd-policy-default-feedback",
-                Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                     thread_id: thread_id.clone(),
                     max_concurrency: None,
                     auto_merge_if_clean: None,
@@ -298,7 +302,7 @@ impl Rig {
         let response = self
             .submit(
                 "cmd-policy",
-                Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+                Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                     thread_id: self.thread_id.clone(),
                     max_concurrency: Some(max_concurrency),
                     auto_merge_if_clean: None,
@@ -315,10 +319,10 @@ fn target(
     role_id: Option<&str>,
     provider_id: Option<&str>,
     model: Option<&str>,
-    permission: Option<CollabPermissionPolicy>,
+    permission: Option<AgentTeamPermissionPolicy>,
     goal: &str,
-) -> CollabRunSpawnTarget {
-    CollabRunSpawnTarget {
+) -> AgentTeamRunSpawnTarget {
+    AgentTeamRunSpawnTarget {
         role_id: role_id.map(str::to_owned),
         provider: provider_id.map(str::to_owned),
         model: model.map(str::to_owned),
@@ -326,7 +330,7 @@ fn target(
         permission_policy: permission,
         title: None,
         auto_feedback: None,
-        task_packet: CollabTaskPacket {
+        task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
             read_scope: vec!["crates/braid-core".to_owned()],
             write_scope: Vec::new(),
@@ -337,20 +341,20 @@ fn target(
     }
 }
 
-fn spawn_params(thread_id: &str, targets: Vec<CollabRunSpawnTarget>) -> CollabRunSpawnParams {
-    CollabRunSpawnParams {
+fn spawn_params(thread_id: &str, targets: Vec<AgentTeamRunSpawnTarget>) -> AgentTeamRunSpawnParams {
+    AgentTeamRunSpawnParams {
         thread_id: thread_id.to_owned(),
         parent_turn_id: None,
-        trigger_source: CollabTriggerSource::LeadMcp,
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
         targets,
     }
 }
 
-fn spawn_command(thread_id: &str, targets: Vec<CollabRunSpawnTarget>) -> Command {
-    Command::CollabRunSpawn(spawn_params(thread_id, targets))
+fn spawn_command(thread_id: &str, targets: Vec<AgentTeamRunSpawnTarget>) -> Command {
+    Command::AgentTeamRunSpawn(spawn_params(thread_id, targets))
 }
 
-fn spawn_result(response: &braid_protocol::rpc::CommandResponse) -> CollabRunSpawnResult {
+fn spawn_result(response: &braid_protocol::rpc::CommandResponse) -> AgentTeamRunSpawnResult {
     serde_json::from_value(response.data.clone()).expect("spawn result")
 }
 
@@ -415,21 +419,21 @@ async fn concurrent_heterogeneous_providers_use_independent_sessions_and_leaf_en
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].provider, "beta");
     assert_eq!(runs[1].provider, "alpha");
-    assert_eq!(runs[0].status, CollabRunStatus::Preparing);
-    assert_eq!(runs[1].status, CollabRunStatus::Preparing);
+    assert_eq!(runs[0].status, AgentTeamRunStatus::Preparing);
+    assert_eq!(runs[1].status, AgentTeamRunStatus::Preparing);
 
     alpha.release_start();
     beta.release_start();
     let run_ids: Vec<String> = runs.iter().map(|run| run.run_id.clone()).collect();
     let finished = rig
         .handle
-        .wait_collab_runs(&rig.thread_id, &run_ids, Duration::from_secs(5))
+        .wait_agent_team_runs(&rig.thread_id, &run_ids, Duration::from_secs(5))
         .await
         .expect("runs should finish");
     assert!(
         finished
             .iter()
-            .all(|run| run.status == CollabRunStatus::Completed)
+            .all(|run| run.status == AgentTeamRunStatus::Completed)
     );
     assert_ne!(
         finished[0].provider_session_id,
@@ -449,7 +453,7 @@ async fn concurrent_heterogeneous_providers_use_independent_sessions_and_leaf_en
         .find(|context| context.turn_id == runs[1].run_id)
         .expect("alpha worker context");
     for context in [&beta_context, &alpha_context] {
-        assert!(context.collab_leaf);
+        assert!(context.agent_team_leaf);
         assert_eq!(context.permission_mode, PermissionMode::Supervised);
         assert_eq!(context.interaction_mode, InteractionMode::Normal);
         assert!(
@@ -461,7 +465,7 @@ async fn concurrent_heterogeneous_providers_use_independent_sessions_and_leaf_en
         assert!(
             context
                 .env
-                .contains(&("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned()))
+                .contains(&("BRAID_AGENT_TEAM_LEAF".to_owned(), "1".to_owned()))
         );
         assert!(!context.env.iter().any(|(key, _)| key == "BRAID_TOKEN"));
         assert!(!context.env.iter().any(|(key, _)| key == "BRAID_HOST_URL"));
@@ -494,21 +498,21 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "one",
                     ),
                     target(
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "two",
                     ),
                     target(
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "three",
                     ),
                 ],
@@ -517,9 +521,9 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
         .await;
     assert_eq!(response.status, CommandStatus::Accepted);
     let runs = spawn_result(&response).runs;
-    assert_eq!(runs[0].status, CollabRunStatus::Preparing);
-    assert_eq!(runs[1].status, CollabRunStatus::Queued);
-    assert_eq!(runs[2].status, CollabRunStatus::Queued);
+    assert_eq!(runs[0].status, AgentTeamRunStatus::Preparing);
+    assert_eq!(runs[1].status, AgentTeamRunStatus::Queued);
+    assert_eq!(runs[2].status, AgentTeamRunStatus::Queued);
 
     assert!(
         wait_until(|| {
@@ -531,7 +535,7 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
     let steer = rig
         .submit(
             "steer-one",
-            Command::CollabRunSteer(CollabRunSteerParams {
+            Command::AgentTeamRunSteer(AgentTeamRunSteerParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: runs[0].run_id.clone(),
                 text: "focus on the scheduler".to_owned(),
@@ -555,7 +559,7 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
     let cancel_first = rig
         .submit(
             "cancel-one",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: runs[0].run_id.clone(),
             }),
@@ -573,26 +577,26 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
     );
     let second = rig
         .storage
-        .get_collab_run(&runs[1].run_id)
+        .get_agent_team_run(&runs[1].run_id)
         .await
         .expect("lookup")
         .expect("run");
     assert!(matches!(
         second.status,
-        CollabRunStatus::Preparing | CollabRunStatus::Running
+        AgentTeamRunStatus::Preparing | AgentTeamRunStatus::Running
     ));
     let third = rig
         .storage
-        .get_collab_run(&runs[2].run_id)
+        .get_agent_team_run(&runs[2].run_id)
         .await
         .expect("lookup")
         .expect("run");
-    assert_eq!(third.status, CollabRunStatus::Queued);
+    assert_eq!(third.status, AgentTeamRunStatus::Queued);
 
     let cancel_second = rig
         .submit(
             "cancel-two",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: runs[1].run_id.clone(),
             }),
@@ -601,14 +605,14 @@ async fn concurrency_cap_queues_fifo_and_cancel_promotes_next() {
     assert_eq!(cancel_second.status, CommandStatus::Accepted);
     let completed = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             &[runs[2].run_id.clone()],
             Duration::from_secs(5),
         )
         .await
         .expect("third run completes");
-    assert_eq!(completed[0].status, CollabRunStatus::Completed);
+    assert_eq!(completed[0].status, AgentTeamRunStatus::Completed);
 
     let started_turn_ids: Vec<String> = alpha
         .contexts()
@@ -663,14 +667,14 @@ async fn read_only_guardrail_auto_denies_write_approval_without_persisting_it() 
     let run = spawn_result(&response).runs.remove(0);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("guardrail run finishes");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
 
     let decisions = alpha.approval_decisions();
     assert_eq!(decisions.len(), 1);
@@ -684,37 +688,40 @@ async fn read_only_guardrail_auto_denies_write_approval_without_persisting_it() 
         pending.is_empty(),
         "guardrail denials must not wait for a human"
     );
-    let collab_approval_count = rig
+    let agent_team_approval_count = rig
         .storage
         .read_string_column(&format!(
-            "SELECT approval_id FROM proj_approvals WHERE collab_run_id = '{}'",
+            "SELECT approval_id FROM proj_approvals WHERE agent_team_run_id = '{}'",
             run.run_id
         ))
         .await
         .expect("approval query");
-    assert!(collab_approval_count.is_empty());
+    assert!(agent_team_approval_count.is_empty());
     let (items, _) = rig
         .storage
-        .list_collab_items(&run.run_id, 0, 100)
+        .list_agent_team_items(&run.run_id, 0, 100)
         .await
         .expect("history");
     assert!(
         items
             .iter()
-            .any(|item| item.kind == CollabItemKind::GuardrailBlocked)
+            .any(|item| item.kind == AgentTeamItemKind::GuardrailBlocked)
     );
     let event = recv_matching_event(&mut rx, |event| {
         matches!(
             event,
-            ServerEvent::CollabGuardrailBlocked { run_id, .. } if run_id == &run.run_id
+            ServerEvent::AgentTeamGuardrailBlocked { run_id, .. } if run_id == &run.run_id
         )
     })
     .await;
-    assert!(matches!(event, ServerEvent::CollabGuardrailBlocked { .. }));
+    assert!(matches!(
+        event,
+        ServerEvent::AgentTeamGuardrailBlocked { .. }
+    ));
 
     let context = alpha.contexts().remove(0);
     assert_eq!(context.permission_mode, PermissionMode::Supervised);
-    assert!(context.collab_leaf);
+    assert!(context.agent_team_leaf);
     rig.handle.shutdown().await;
 }
 
@@ -774,16 +781,16 @@ async fn normal_child_approval_round_trips_to_provider() {
         .expect("pending approvals");
     assert_eq!(pending.len(), 1);
     assert_eq!(
-        pending[0].collab_run_id.as_deref(),
+        pending[0].agent_team_run_id.as_deref(),
         Some(run.run_id.as_str())
     );
     let waiting = rig
         .storage
-        .get_collab_run(&run.run_id)
+        .get_agent_team_run(&run.run_id)
         .await
         .expect("lookup")
         .expect("run");
-    assert_eq!(waiting.status, CollabRunStatus::WaitingApproval);
+    assert_eq!(waiting.status, AgentTeamRunStatus::WaitingApproval);
 
     let responded = rig
         .submit(
@@ -799,14 +806,14 @@ async fn normal_child_approval_round_trips_to_provider() {
     assert_eq!(responded.status, CommandStatus::Accepted);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("approved run finishes");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
     let decisions = alpha.approval_decisions();
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].outcome, ApprovalOutcome::Approved);
@@ -824,7 +831,7 @@ async fn normal_child_approval_round_trips_to_provider() {
         .expect("events");
     assert!(events.iter().any(|entry| matches!(
         &entry.event,
-        ServerEvent::CollabRunUpdated { run } if run.run_id == finished[0].run_id && run.status == CollabRunStatus::Completed
+        ServerEvent::AgentTeamRunUpdated { run } if run.run_id == finished[0].run_id && run.status == AgentTeamRunStatus::Completed
     )));
     rig.handle.shutdown().await;
 }
@@ -868,7 +875,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
                     None,
                     Some("alpha"),
                     Some("alpha-m"),
-                    Some(CollabPermissionPolicy::ReadOnly),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
                     "inspect code",
                 )],
             ),
@@ -877,7 +884,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     let run = spawn_result(&response).runs.remove(0);
     let completed = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -894,7 +901,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     let followup = rig
         .submit(
             "followup-run",
-            Command::CollabRunFollowup(CollabRunFollowupParams {
+            Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 text: "please continue".to_owned(),
@@ -904,7 +911,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     assert_eq!(followup.status, CommandStatus::Accepted);
     let followup_done = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -923,7 +930,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     let history = rig
         .submit(
             "history-run",
-            Command::CollabRunHistory(CollabRunHistoryParams {
+            Command::AgentTeamRunHistory(AgentTeamRunHistoryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 after_sequence: 0,
@@ -932,17 +939,20 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
         )
         .await;
     assert_eq!(history.status, CommandStatus::Accepted);
-    let history: CollabRunHistoryResult =
+    let history: AgentTeamRunHistoryResult =
         serde_json::from_value(history.data).expect("history result");
-    assert!(history
-        .items
-        .iter()
-        .any(|item| item.kind == CollabItemKind::UserFollowup && item.text == "please continue"));
+    assert!(
+        history
+            .items
+            .iter()
+            .any(|item| item.kind == AgentTeamItemKind::UserFollowup
+                && item.text == "please continue")
+    );
 
     let handoff = rig
         .submit(
             "handoff-run",
-            Command::CollabRunHandoff(CollabRunHandoffParams {
+            Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 note: Some("ready for lead".to_owned()),
@@ -953,7 +963,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     assert_eq!(handoff.data["summarized_to_lead"], json!(true));
     let handed = rig
         .storage
-        .get_collab_run(&run.run_id)
+        .get_agent_team_run(&run.run_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -966,7 +976,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     let retry = rig
         .submit(
             "retry-run",
-            Command::CollabRunRetry(CollabRunRetryParams {
+            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 provider: Some("beta".to_owned()),
@@ -978,7 +988,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     assert_eq!(retry.status, CommandStatus::Accepted);
     let retried = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -995,7 +1005,7 @@ async fn followup_retry_switches_tool_and_handoff_quotes_result_to_lead() {
     assert_eq!(beta_context.provider_session_id, None);
     assert_eq!(beta_context.model, "beta-m");
     assert_eq!(beta_context.reasoning_effort.as_deref(), Some("high"));
-    assert!(beta_context.collab_leaf);
+    assert!(beta_context.agent_team_leaf);
     rig.handle.shutdown().await;
 }
 
@@ -1006,7 +1016,7 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
     let updated = rig
         .submit(
             "set-review-limit",
-            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+            Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                 thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: None,
@@ -1055,7 +1065,7 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
     assert_eq!(second_run.review_round, 2);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             &[first_run.run_id.clone(), second_run.run_id.clone()],
             Duration::from_secs(5),
@@ -1065,7 +1075,7 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
     assert!(
         finished
             .iter()
-            .all(|run| run.status == CollabRunStatus::Completed)
+            .all(|run| run.status == AgentTeamRunStatus::Completed)
     );
 
     let third = rig
@@ -1093,13 +1103,13 @@ async fn review_rounds_limit_rejects_third_reviewer_with_review_budget_exhausted
     );
     let runs = rig
         .storage
-        .list_collab_runs(&rig.thread_id)
+        .list_agent_team_runs(&rig.thread_id)
         .await
         .expect("runs");
     assert_eq!(runs.len(), 2);
     let policy = rig
         .storage
-        .get_thread_collab_policy(&rig.thread_id)
+        .get_thread_agent_team_policy(&rig.thread_id)
         .await
         .expect("policy");
     assert_eq!(policy.review_rounds_used, 2);
@@ -1111,26 +1121,26 @@ fn seeded_run(
     run_id: &str,
     thread_id: &str,
     workspace_id: &str,
-    status: CollabRunStatus,
-) -> CollabRunSummary {
-    CollabRunSummary {
+    status: AgentTeamRunStatus,
+) -> AgentTeamRunSummary {
+    AgentTeamRunSummary {
         run_id: run_id.to_owned(),
         parent_thread_id: thread_id.to_owned(),
         parent_turn_id: None,
-        trigger_source: CollabTriggerSource::LeadMcp,
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
         role_id: Some("scout".to_owned()),
         title: "Seeded".to_owned(),
         provider: "alpha".to_owned(),
         provider_session_id: Some("sess-keep".to_owned()),
         model: "m".to_owned(),
         reasoning_effort: None,
-        permission_policy: CollabPermissionPolicy::ReadOnly,
-        isolation_mode: CollabIsolationMode::SharedRead,
+        permission_policy: AgentTeamPermissionPolicy::ReadOnly,
+        isolation_mode: AgentTeamIsolationMode::SharedRead,
         workspace_id: workspace_id.to_owned(),
         worktree_branch: None,
-        worktree_merge_state: CollabWorktreeMergeState::None,
+        worktree_merge_state: AgentTeamWorktreeMergeState::None,
         merge_conflict: None,
-        task_packet: CollabTaskPacket {
+        task_packet: AgentTeamTaskPacket {
             goal: "seeded".to_owned(),
             ..Default::default()
         },
@@ -1155,7 +1165,7 @@ fn seeded_run(
 }
 
 #[tokio::test]
-async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
+async fn startup_reconcile_archive_cascade_and_wait_agent_team_runs() {
     // Startup reconciliation syncs active child runs and cancels their pending approvals.
     let reconcile_dir = tempfile::tempdir().expect("tempdir");
     let storage = open_storage(reconcile_dir.path()).await;
@@ -1189,7 +1199,7 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
         "run-active",
         "reconcile-thread",
         &workspace_id,
-        CollabRunStatus::Running,
+        AgentTeamRunStatus::Running,
     );
     let archived_thread_seed = storage
         .execute_write(&format!(
@@ -1206,30 +1216,30 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
         "run-queued",
         "reconcile-thread",
         &workspace_id,
-        CollabRunStatus::Queued,
+        AgentTeamRunStatus::Queued,
     );
     let archived_queued = seeded_run(
         "run-archived-queued",
         "archived-reconcile-thread",
         &workspace_id,
-        CollabRunStatus::Queued,
+        AgentTeamRunStatus::Queued,
     );
     storage
-        .insert_collab_run(&active)
+        .insert_agent_team_run(&active)
         .await
         .expect("active run");
     storage
-        .insert_collab_run(&queued)
+        .insert_agent_team_run(&queued)
         .await
         .expect("queued run");
     storage
-        .insert_collab_run(&archived_queued)
+        .insert_agent_team_run(&archived_queued)
         .await
         .expect("archived queued run");
     storage
         .execute_write(
             "INSERT INTO proj_approvals \
-             (approval_id, thread_id, turn_id, collab_run_id, kind, status, request_json, created_at) \
+             (approval_id, thread_id, turn_id, agent_team_run_id, kind, status, request_json, created_at) \
              VALUES ('run-active:req', 'reconcile-thread', 'run-active', 'run-active', \
              'tool_approval', 'pending', '{}', 100)",
         )
@@ -1253,11 +1263,11 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
         .expect("reconcile and resume");
     assert!(report.approvals_cancelled >= 1);
     let reconciled = storage
-        .get_collab_run("run-active")
+        .get_agent_team_run("run-active")
         .await
         .expect("lookup")
         .expect("run");
-    assert_eq!(reconciled.status, CollabRunStatus::Interrupted);
+    assert_eq!(reconciled.status, AgentTeamRunStatus::Interrupted);
     assert_eq!(
         reconciled.provider_session_id.as_deref(),
         Some("sess-keep"),
@@ -1265,30 +1275,30 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
     );
     assert!(reconciled.finished_at.is_some());
     let scheduled = reconcile_handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             "reconcile-thread",
             &["run-queued".to_owned()],
             Duration::from_secs(5),
         )
         .await
         .expect("queued run should be scheduled after startup reconcile");
-    assert_eq!(scheduled[0].status, CollabRunStatus::Completed);
+    assert_eq!(scheduled[0].status, AgentTeamRunStatus::Completed);
     assert!(
         reconcile_alpha
             .contexts()
             .iter()
             .any(|context| context.turn_id == "run-queued"),
-        "the queued unarchived collab run must reach the provider"
+        "the queued unarchived agent_team run must reach the provider"
     );
     let archived_still_queued = storage
-        .get_collab_run("run-archived-queued")
+        .get_agent_team_run("run-archived-queued")
         .await
         .expect("lookup")
         .expect("run");
     assert_eq!(
         archived_still_queued.status,
-        CollabRunStatus::Queued,
-        "archived threads must not wake queued collab runs at startup"
+        AgentTeamRunStatus::Queued,
+        "archived threads must not wake queued agent_team runs at startup"
     );
     let approval = storage
         .get_approval("run-active:req")
@@ -1311,7 +1321,7 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::ReadOnly),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
                     "quick",
                 )],
             ),
@@ -1320,7 +1330,7 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
     let wait_run = spawn_result(&waited).runs.remove(0);
     let waited_runs = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&wait_run.run_id),
             Duration::from_secs(5),
@@ -1328,7 +1338,7 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
         .await
         .expect("wait returns");
     assert_eq!(waited_runs.len(), 1);
-    assert_eq!(waited_runs[0].status, CollabRunStatus::Completed);
+    assert_eq!(waited_runs[0].status, AgentTeamRunStatus::Completed);
 
     rig.set_max_concurrency(1).await;
     alpha.queue_turn(MockTurnScript {
@@ -1349,14 +1359,14 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "active",
                     ),
                     target(
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "queued",
                     ),
                 ],
@@ -1383,11 +1393,11 @@ async fn startup_reconcile_archive_cascade_and_wait_collab_runs() {
     for run in &archive_runs {
         let cancelled = rig
             .storage
-            .get_collab_run(&run.run_id)
+            .get_agent_team_run(&run.run_id)
             .await
             .expect("lookup")
             .expect("run");
-        assert_eq!(cancelled.status, CollabRunStatus::Cancelled);
+        assert_eq!(cancelled.status, AgentTeamRunStatus::Cancelled);
     }
     let thread = rig
         .storage
@@ -1440,7 +1450,7 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "read-only guardrail",
                     )],
                 ),
@@ -1450,23 +1460,23 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
         let run = spawn_result(&response).runs.remove(0);
         let finished = rig
             .handle
-            .wait_collab_runs(
+            .wait_agent_team_runs(
                 &rig.thread_id,
                 std::slice::from_ref(&run.run_id),
                 Duration::from_secs(5),
             )
             .await
             .expect("blocked run finishes");
-        assert_eq!(finished[0].status, CollabRunStatus::Completed);
+        assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
         let (items, _) = rig
             .storage
-            .list_collab_items(&run.run_id, 0, 100)
+            .list_agent_team_items(&run.run_id, 0, 100)
             .await
             .expect("history");
         assert!(
             items
                 .iter()
-                .any(|item| item.kind == CollabItemKind::GuardrailBlocked),
+                .any(|item| item.kind == AgentTeamItemKind::GuardrailBlocked),
             "command `{command}` must be blocked by the read-only guardrail"
         );
     }
@@ -1501,7 +1511,7 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "read-only allowed",
                     )],
                 ),
@@ -1530,7 +1540,10 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
             .await
             .expect("pending approvals");
         let approval = pending.last().expect("pending approval");
-        assert_eq!(approval.collab_run_id.as_deref(), Some(run.run_id.as_str()));
+        assert_eq!(
+            approval.agent_team_run_id.as_deref(),
+            Some(run.run_id.as_str())
+        );
         let responded = rig
             .submit(
                 &format!("approve-allowed-{index}"),
@@ -1545,23 +1558,23 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
         assert_eq!(responded.status, CommandStatus::Accepted);
         let finished = rig
             .handle
-            .wait_collab_runs(
+            .wait_agent_team_runs(
                 &rig.thread_id,
                 std::slice::from_ref(&run.run_id),
                 Duration::from_secs(5),
             )
             .await
             .expect("allowed run finishes");
-        assert_eq!(finished[0].status, CollabRunStatus::Completed);
+        assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
         let (items, _) = rig
             .storage
-            .list_collab_items(&run.run_id, 0, 100)
+            .list_agent_team_items(&run.run_id, 0, 100)
             .await
             .expect("history");
         assert!(
             items
                 .iter()
-                .all(|item| item.kind != CollabItemKind::GuardrailBlocked),
+                .all(|item| item.kind != AgentTeamItemKind::GuardrailBlocked),
             "read-only command `{command}` must not be blocked"
         );
     }
@@ -1593,14 +1606,14 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "hold one",
                     ),
                     target(
                         None,
                         Some("alpha"),
                         Some("m"),
-                        Some(CollabPermissionPolicy::ReadOnly),
+                        Some(AgentTeamPermissionPolicy::ReadOnly),
                         "hold two",
                     ),
                 ],
@@ -1628,7 +1641,7 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::AutoWrite),
+                    Some(AgentTeamPermissionPolicy::AutoWrite),
                     "queued writer one",
                 )],
             ),
@@ -1636,8 +1649,11 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
         .await;
     assert_eq!(first.status, CommandStatus::Accepted);
     let first_run = spawn_result(&first).runs.remove(0);
-    assert_eq!(first_run.status, CollabRunStatus::Queued);
-    assert_eq!(first_run.isolation_mode, CollabIsolationMode::SharedWrite);
+    assert_eq!(first_run.status, AgentTeamRunStatus::Queued);
+    assert_eq!(
+        first_run.isolation_mode,
+        AgentTeamIsolationMode::SharedWrite
+    );
 
     let second = rig
         .submit(
@@ -1648,7 +1664,7 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::AutoWrite),
+                    Some(AgentTeamPermissionPolicy::AutoWrite),
                     "queued writer two",
                 )],
             ),
@@ -1656,10 +1672,10 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
         .await;
     assert_eq!(second.status, CommandStatus::Accepted);
     let second_run = spawn_result(&second).runs.remove(0);
-    assert_eq!(second_run.status, CollabRunStatus::Queued);
+    assert_eq!(second_run.status, AgentTeamRunStatus::Queued);
     assert_eq!(
         second_run.isolation_mode,
-        CollabIsolationMode::IsolatedWorktree,
+        AgentTeamIsolationMode::IsolatedWorktree,
         "a queued sibling write must force the next AutoWrite target into isolation"
     );
 
@@ -1669,7 +1685,7 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
         let cancelled = rig
             .submit(
                 &format!("cancel-slot-{index}"),
-                Command::CollabRunCancel(CollabRunCancelParams {
+                Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                     thread_id: rig.thread_id.clone(),
                     run_id: run.run_id.clone(),
                 }),
@@ -1679,7 +1695,7 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
     }
     let completed = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             &[first_run.run_id.clone(), second_run.run_id.clone()],
             Duration::from_secs(5),
@@ -1689,11 +1705,11 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
     assert!(
         completed
             .iter()
-            .all(|run| run.status == CollabRunStatus::Completed)
+            .all(|run| run.status == AgentTeamRunStatus::Completed)
     );
     let shared_write_count = completed
         .iter()
-        .filter(|run| run.isolation_mode == CollabIsolationMode::SharedWrite)
+        .filter(|run| run.isolation_mode == AgentTeamIsolationMode::SharedWrite)
         .count();
     assert!(
         shared_write_count <= 1,
@@ -1702,14 +1718,14 @@ async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
     assert!(
         completed
             .iter()
-            .any(|run| run.isolation_mode == CollabIsolationMode::IsolatedWorktree),
+            .any(|run| run.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree),
         "at least one queued writer must be isolated: {completed:?}"
     );
     rig.handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn archived_thread_rejects_collab_followup_and_retry() {
+async fn archived_thread_rejects_agent_team_followup_and_retry() {
     let alpha = provider();
     alpha.queue_turn(MockTurnScript::default());
     let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
@@ -1722,7 +1738,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::ReadOnly),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
                     "complete before archive",
                 )],
             ),
@@ -1732,14 +1748,14 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
     let run = spawn_result(&response).runs.remove(0);
     let completed = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("initial run completes");
-    assert_eq!(completed[0].status, CollabRunStatus::Completed);
+    assert_eq!(completed[0].status, AgentTeamRunStatus::Completed);
 
     let archived = rig
         .submit(
@@ -1755,7 +1771,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
         .handle
         .submit(envelope(
             "followup-archived",
-            Command::CollabRunFollowup(CollabRunFollowupParams {
+            Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 text: "continue".to_owned(),
@@ -1767,7 +1783,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
         matches!(
             error,
             CoreError::InvalidRequest(ref message)
-                if message == "cannot resume collab run on archived thread"
+                if message == "cannot resume agent_team run on archived thread"
         ),
         "unexpected error: {error:?}"
     );
@@ -1776,7 +1792,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
         .handle
         .submit(envelope(
             "retry-archived",
-            Command::CollabRunRetry(CollabRunRetryParams {
+            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 provider: None,
@@ -1790,7 +1806,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
         matches!(
             error,
             CoreError::InvalidRequest(ref message)
-                if message == "cannot resume collab run on archived thread"
+                if message == "cannot resume agent_team run on archived thread"
         ),
         "unexpected error: {error:?}"
     );
@@ -1798,7 +1814,7 @@ async fn archived_thread_rejects_collab_followup_and_retry() {
 }
 
 #[tokio::test]
-async fn thread_delete_rejects_active_collab_runs() {
+async fn thread_delete_rejects_active_agent_team_runs() {
     let alpha = provider();
     alpha.queue_turn(MockTurnScript {
         hold_until_cancel: true,
@@ -1814,7 +1830,7 @@ async fn thread_delete_rejects_active_collab_runs() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::ReadOnly),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
                     "still running",
                 )],
             ),
@@ -1841,7 +1857,7 @@ async fn thread_delete_rejects_active_collab_runs() {
     let error = deleted.error.expect("rejection error");
     assert_eq!(error.code, ErrorCode::InvalidState);
     assert!(
-        error.message.contains("collaborative"),
+        error.message.contains("Agent Team"),
         "unexpected message: {}",
         error.message
     );
@@ -1856,7 +1872,7 @@ async fn thread_delete_rejects_active_collab_runs() {
     let _ = rig
         .submit(
             "cancel-before-shutdown",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id,
             }),
@@ -1865,11 +1881,11 @@ async fn thread_delete_rejects_active_collab_runs() {
     rig.handle.shutdown().await;
 }
 
-struct ToggleCollabGate(Arc<AtomicBool>);
+struct ToggleAgentTeamGate(Arc<AtomicBool>);
 
-impl PluginRuntimeGate for ToggleCollabGate {
+impl PluginRuntimeGate for ToggleAgentTeamGate {
     fn is_plugin_active(&self, plugin_key: &str) -> bool {
-        plugin_key == COLLAB_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
+        plugin_key == AGENT_TEAM_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -1877,7 +1893,7 @@ async fn enable_auto_feedback(rig: &Rig) {
     let response = rig
         .submit(
             "enable-auto-feedback",
-            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+            Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                 thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: None,
@@ -1900,10 +1916,10 @@ async fn directed_wake_turns(rig: &Rig) -> Vec<braid_protocol::domain::Turn> {
 }
 
 #[tokio::test]
-async fn plugin_gate_disabled_rejects_all_collab_commands_and_enabling_restores_them() {
+async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_restores_them() {
     let open = Arc::new(AtomicBool::new(true));
     let config = RuntimeConfig {
-        plugin_gate: Arc::new(ToggleCollabGate(open.clone())),
+        plugin_gate: Arc::new(ToggleAgentTeamGate(open.clone())),
         ..Default::default()
     };
     let rig = Rig::with_config(
@@ -1916,80 +1932,80 @@ async fn plugin_gate_disabled_rejects_all_collab_commands_and_enabling_restores_
 
     let thread_id = rig.thread_id.clone();
     let commands: Vec<Command> = vec![
-        Command::CollabRoleList(CollabRoleListParams {
+        Command::AgentTeamRoleList(AgentTeamRoleListParams {
             project_id: None,
             thread_id: Some(thread_id.clone()),
         }),
-        Command::CollabRolePreviewPrompt(CollabRolePreviewPromptParams {
+        Command::AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams {
             thread_id: Some(thread_id.clone()),
             role_id: "scout".to_owned(),
             ..Default::default()
         }),
-        Command::CollabRunHistory(CollabRunHistoryParams {
+        Command::AgentTeamRunHistory(AgentTeamRunHistoryParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
             after_sequence: 0,
             limit: None,
         }),
-        Command::CollabRoleUpsert(CollabRoleUpsertParams {
-            input: CollabRoleUpsertInput {
-                scope_kind: CollabRoleScopeKind::Global,
+        Command::AgentTeamRoleUpsert(AgentTeamRoleUpsertParams {
+            input: AgentTeamRoleUpsertInput {
+                scope_kind: AgentTeamRoleScopeKind::Global,
                 role_id: "custom_bot".to_owned(),
                 ..Default::default()
             },
         }),
-        Command::CollabRoleReset(CollabRoleResetParams {
-            scope_kind: CollabRoleScopeKind::Global,
+        Command::AgentTeamRoleReset(AgentTeamRoleResetParams {
+            scope_kind: AgentTeamRoleScopeKind::Global,
             scope_id: None,
             role_id: None,
         }),
-        Command::CollabRoleDelete(CollabRoleDeleteParams {
-            scope_kind: CollabRoleScopeKind::Global,
+        Command::AgentTeamRoleDelete(AgentTeamRoleDeleteParams {
+            scope_kind: AgentTeamRoleScopeKind::Global,
             scope_id: None,
             role_id: "custom_bot".to_owned(),
         }),
-        Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+        Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
             thread_id: thread_id.clone(),
             max_concurrency: Some(2),
             auto_merge_if_clean: None,
             review_rounds_limit: None,
             auto_feedback_to_lead: None,
         }),
-        Command::CollabRunSpawn(spawn_params(
+        Command::AgentTeamRunSpawn(spawn_params(
             &thread_id,
             vec![target(Some("scout"), None, None, None, "blocked")],
         )),
-        Command::CollabRunSteer(CollabRunSteerParams {
+        Command::AgentTeamRunSteer(AgentTeamRunSteerParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
             text: "go".to_owned(),
         }),
-        Command::CollabRunFollowup(CollabRunFollowupParams {
+        Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
             text: "go".to_owned(),
         }),
-        Command::CollabRunCancel(CollabRunCancelParams {
+        Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
         }),
-        Command::CollabRunRetry(CollabRunRetryParams {
+        Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
             provider: None,
             model: None,
             reasoning_effort: None,
         }),
-        Command::CollabRunHandoff(CollabRunHandoffParams {
+        Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
             note: None,
         }),
-        Command::CollabWorktreeMerge(CollabWorktreeMergeParams {
+        Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
         }),
-        Command::CollabWorktreeDiscard(CollabWorktreeDiscardParams {
+        Command::AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams {
             thread_id: thread_id.clone(),
             run_id: "missing".to_owned(),
         }),
@@ -2002,36 +2018,39 @@ async fn plugin_gate_disabled_rejects_all_collab_commands_and_enabling_restores_
         assert!(
             error
                 .message
-                .contains("plugin_disabled: Collaboration plugin is disabled or not installed"),
+                .contains("plugin_disabled: Agent Team plugin is disabled or not installed"),
             "explicit plugin_disabled message expected: {}",
             error.message
         );
     }
     let runs = rig
         .storage
-        .list_collab_runs(&rig.thread_id)
+        .list_agent_team_runs(&rig.thread_id)
         .await
         .expect("runs");
-    assert!(runs.is_empty(), "disabled gate must not touch collab state");
+    assert!(
+        runs.is_empty(),
+        "disabled gate must not touch agent_team state"
+    );
 
     open.store(true, Ordering::SeqCst);
     let response = rig
         .submit(
             "allowed-role-list",
-            Command::CollabRoleList(CollabRoleListParams {
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {
                 project_id: None,
                 thread_id: Some(rig.thread_id.clone()),
             }),
         )
         .await;
     assert_eq!(response.status, CommandStatus::Accepted);
-    let list: braid_protocol::rpc::CollabRoleListResult =
+    let list: braid_protocol::rpc::AgentTeamRoleListResult =
         serde_json::from_value(response.data).expect("role list");
     assert_eq!(list.roles.len(), 4);
     let policy = rig
         .submit(
             "allowed-policy",
-            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+            Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                 thread_id: rig.thread_id.clone(),
                 max_concurrency: Some(2),
                 auto_merge_if_clean: None,
@@ -2122,19 +2141,19 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
 
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("run completes");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
     assert_eq!(finished[0].result_summary.as_deref(), Some("ok"));
 
     let stored = rig
         .storage
-        .get_collab_run(&run.run_id)
+        .get_agent_team_run(&run.run_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -2150,11 +2169,16 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
             .turn_wake_key(&wake_turn.turn_id)
             .await
             .expect("wake key"),
-        Some(format!("collab-feedback:{}", run.run_id))
+        Some(format!("agent-team-feedback:{}", run.run_id))
     );
     assert_eq!(wake_turn.provider, "alpha");
     assert_eq!(wake_turn.model, "model-a");
-    assert!(wake_turn.user_message.text.contains("[Collab feedback:"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("[Agent Team feedback:")
+    );
     assert!(wake_turn.user_message.text.contains("Role: scout"));
     assert!(wake_turn.user_message.text.contains("Provider: alpha / m"));
     assert!(wake_turn.user_message.text.contains("Status: completed"));
@@ -2170,14 +2194,17 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
         wake_turn
             .user_message
             .text
-            .contains("Review this collaborative result and continue processing the parent thread")
+            .contains("Review this Agent Team result and continue processing the parent thread")
     );
 
     let run_updated = recv_matching_event(&mut events, |event| {
-        matches!(event, ServerEvent::CollabRunUpdated { run } if run.run_id == finished[0].run_id && run.summarized_to_lead)
+        matches!(event, ServerEvent::AgentTeamRunUpdated { run } if run.run_id == finished[0].run_id && run.summarized_to_lead)
     })
     .await;
-    assert!(matches!(run_updated, ServerEvent::CollabRunUpdated { .. }));
+    assert!(matches!(
+        run_updated,
+        ServerEvent::AgentTeamRunUpdated { .. }
+    ));
     let turn_started = recv_matching_event(&mut events, |event| {
         matches!(event, ServerEvent::TurnStarted { turn } if turn.origin == Some(TurnOrigin::DirectedWake))
     })
@@ -2185,7 +2212,7 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
     match turn_started {
         ServerEvent::TurnStarted { turn } => {
             assert_eq!(turn.turn_id, wake_turn.turn_id);
-            assert!(turn.user_message.text.contains("[Collab feedback:"));
+            assert!(turn.user_message.text.contains("[Agent Team feedback:"));
         }
         other => panic!("expected TurnStarted, got {other:?}"),
     }
@@ -2266,14 +2293,14 @@ async fn busy_parent_queues_auto_feedback_wake_at_tail_without_preempting() {
     let run = spawn_result(&response).runs.remove(0);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("child completes");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
 
     let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
     let active_turn = turns
@@ -2296,7 +2323,7 @@ async fn busy_parent_queues_auto_feedback_wake_at_tail_without_preempting() {
             .turn_wake_key(&wake_turn.turn_id)
             .await
             .expect("wake key"),
-        Some(format!("collab-feedback:{}", run.run_id))
+        Some(format!("agent-team-feedback:{}", run.run_id))
     );
     assert!(wake_turn.user_message.text.contains("Goal: busy goal"));
     assert_eq!(beta.start_calls(), 1, "child provider started once");
@@ -2346,7 +2373,7 @@ async fn retry_and_repeated_terminal_do_not_duplicate_auto_feedback_wake() {
     assert_eq!(response.status, CommandStatus::Accepted);
     let run = spawn_result(&response).runs.remove(0);
     rig.handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -2367,7 +2394,7 @@ async fn retry_and_repeated_terminal_do_not_duplicate_auto_feedback_wake() {
     let retry = rig
         .submit(
             "retry-feedback-run",
-            Command::CollabRunRetry(CollabRunRetryParams {
+            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 provider: Some("alpha".to_owned()),
@@ -2379,14 +2406,14 @@ async fn retry_and_repeated_terminal_do_not_duplicate_auto_feedback_wake() {
     assert_eq!(retry.status, CommandStatus::Accepted);
     let retried = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("retry completion");
-    assert_eq!(retried[0].status, CollabRunStatus::Completed);
+    assert_eq!(retried[0].status, AgentTeamRunStatus::Completed);
     tokio::time::sleep(Duration::from_millis(120)).await;
     let wakes_after = directed_wake_turns(&rig).await;
     assert_eq!(wakes_after.len(), 1);
@@ -2398,7 +2425,7 @@ async fn retry_and_repeated_terminal_do_not_duplicate_auto_feedback_wake() {
     assert_eq!(turns_after.len(), turns_before);
     let stored = rig
         .storage
-        .get_collab_run(&run.run_id)
+        .get_agent_team_run(&run.run_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -2430,7 +2457,7 @@ async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
     let run = spawn_result(&response).runs.remove(0);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -2442,7 +2469,7 @@ async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
     let handoff = rig
         .submit(
             "manual-handoff-policy-off",
-            Command::CollabRunHandoff(CollabRunHandoffParams {
+            Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 note: Some("manual review".to_owned()),
@@ -2466,7 +2493,7 @@ async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
     assert!(!run.auto_feedback);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
@@ -2478,7 +2505,7 @@ async fn disabled_auto_feedback_preserves_manual_handoff_in_both_toggles() {
     let handoff = rig
         .submit(
             "manual-handoff-target-off",
-            Command::CollabRunHandoff(CollabRunHandoffParams {
+            Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: run.run_id.clone(),
                 note: None,
@@ -2517,14 +2544,14 @@ async fn failed_root_run_triggers_auto_feedback_with_error_details() {
     let run = spawn_result(&response).runs.remove(0);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("failed run terminal");
-    assert_eq!(finished[0].status, CollabRunStatus::Failed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Failed);
     assert_eq!(finished[0].error_code.as_deref(), Some("child_boom"));
     let wake_turn = directed_wake_turns(&rig)
         .await
@@ -2547,7 +2574,7 @@ async fn failed_root_run_triggers_auto_feedback_with_error_details() {
     assert!(wake_turn.user_message.text.contains("Goal: fail goal"));
     let stored = rig
         .storage
-        .get_collab_run(&run.run_id)
+        .get_agent_team_run(&run.run_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -2593,7 +2620,7 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
     child_target.auto_feedback = Some(true);
     let child_response = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(&rig.thread_id, vec![child_target]),
             Some(root.run_id.clone()),
         )
@@ -2610,10 +2637,10 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
     assert!(!child.auto_feedback, "child runs never auto-feedback");
     assert_eq!(
         child.permission_policy,
-        CollabPermissionPolicy::ReadOnly,
+        AgentTeamPermissionPolicy::ReadOnly,
         "read-only orchestrator clamps an implementer child to read-only"
     );
-    assert_eq!(child.isolation_mode, CollabIsolationMode::SharedRead);
+    assert_eq!(child.isolation_mode, AgentTeamIsolationMode::SharedRead);
 
     let wait_contexts = wait_until(|| async { alpha.contexts().len() >= 2 }).await;
     assert!(
@@ -2625,18 +2652,18 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
         .iter()
         .find(|context| context.turn_id == root.run_id)
         .expect("root context");
-    assert!(!root_context.collab_leaf);
+    assert!(!root_context.agent_team_leaf);
     assert_eq!(
-        root_context.collab_run_id.as_deref(),
+        root_context.agent_team_run_id.as_deref(),
         Some(root.run_id.as_str())
     );
-    assert_eq!(root_context.collab_depth, 0);
-    assert!(root_context.collab_can_delegate);
-    assert_eq!(root_context.collab_max_child_depth, 1);
+    assert_eq!(root_context.agent_team_depth, 0);
+    assert!(root_context.agent_team_can_delegate);
+    assert_eq!(root_context.agent_team_max_child_depth, 1);
     assert!(
         !root_context
             .env
-            .contains(&("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned())),
+            .contains(&("BRAID_AGENT_TEAM_LEAF".to_owned(), "1".to_owned())),
         "orchestrator root keeps delegation enabled"
     );
     assert!(
@@ -2644,50 +2671,50 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
             .env
             .iter()
             .any(|(key, _)| key == "BRAID_HOST_URL" || key == "BRAID_TOKEN"),
-        "collab runs never receive host admin tokens"
+        "agent_team runs never receive host admin tokens"
     );
     let child_context = contexts
         .iter()
         .find(|context| context.turn_id == child.run_id)
         .expect("child context");
-    assert!(child_context.collab_leaf);
+    assert!(child_context.agent_team_leaf);
     assert_eq!(
-        child_context.collab_run_id.as_deref(),
+        child_context.agent_team_run_id.as_deref(),
         Some(child.run_id.as_str())
     );
-    assert_eq!(child_context.collab_depth, 1);
-    assert!(!child_context.collab_can_delegate);
+    assert_eq!(child_context.agent_team_depth, 1);
+    assert!(!child_context.agent_team_can_delegate);
     assert!(
         child_context
             .env
-            .contains(&("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned())),
-        "leaf child receives BRAID_COLLAB_LEAF=1"
+            .contains(&("BRAID_AGENT_TEAM_LEAF".to_owned(), "1".to_owned())),
+        "leaf child receives BRAID_AGENT_TEAM_LEAF=1"
     );
 
     let scoped = rig
         .handle
-        .list_collab_runs_scoped(&rig.thread_id, Some(&root.run_id))
+        .list_agent_team_runs_scoped(&rig.thread_id, Some(&root.run_id))
         .await
         .expect("scoped list");
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].run_id, child.run_id);
     assert!(
         rig.handle
-            .get_collab_run_scoped(&rig.thread_id, &root.run_id, Some(&root.run_id))
+            .get_agent_team_run_scoped(&rig.thread_id, &root.run_id, Some(&root.run_id))
             .await
             .expect("scoped root lookup")
             .is_none()
     );
     let scoped_child = rig
         .handle
-        .get_collab_run_scoped(&rig.thread_id, &child.run_id, Some(&root.run_id))
+        .get_agent_team_run_scoped(&rig.thread_id, &child.run_id, Some(&root.run_id))
         .await
         .expect("scoped child lookup")
         .expect("child in scope");
     assert_eq!(scoped_child.run_id, child.run_id);
     assert!(
         rig.handle
-            .list_collab_runs_scoped(&rig.thread_id, Some("outside-run"))
+            .list_agent_team_runs_scoped(&rig.thread_id, Some("outside-run"))
             .await
             .expect("outside scoped list")
             .is_empty()
@@ -2695,7 +2722,7 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
 
     let nested = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2721,7 +2748,7 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
 
     let sibling_response = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2740,7 +2767,7 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
     let sibling = spawn_result(&sibling_response).runs.remove(0);
     let waited = rig
         .handle
-        .wait_collab_runs_scoped(
+        .wait_agent_team_runs_scoped(
             &rig.thread_id,
             std::slice::from_ref(&sibling.run_id),
             Some(&root.run_id),
@@ -2751,7 +2778,7 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
     assert_eq!(waited[0].run_id, sibling.run_id);
     assert!(
         rig.handle
-            .wait_collab_runs_scoped(
+            .wait_agent_team_runs_scoped(
                 &rig.thread_id,
                 std::slice::from_ref(&sibling.run_id),
                 Some(&child.run_id),
@@ -2790,7 +2817,7 @@ async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_de
     let root = spawn_result(&response).runs.remove(0);
     let child_response = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2811,7 +2838,7 @@ async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_de
 
     let too_deep = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2837,7 +2864,7 @@ async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_de
     let cancel = rig
         .submit(
             "cancel-depth-parent",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: child.run_id.clone(),
             }),
@@ -2846,7 +2873,7 @@ async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_de
     assert_eq!(cancel.status, CommandStatus::Accepted);
     let inactive = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2901,15 +2928,15 @@ async fn orchestrator_depth_limit_and_inactive_or_cross_thread_parents_reject_de
         "foreign-parent-run",
         &other_thread_id,
         &current_thread.workspace_id,
-        CollabRunStatus::Running,
+        AgentTeamRunStatus::Running,
     );
     rig.storage
-        .insert_collab_run(&foreign)
+        .insert_agent_team_run(&foreign)
         .await
         .expect("foreign run inserted");
     let cross_thread = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -2959,7 +2986,7 @@ async fn non_delegating_parent_rejects_caller_spawn() {
     let root = spawn_result(&response).runs.remove(0);
     let rejection = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -3035,7 +3062,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
                     None,
                     Some("alpha"),
                     Some("m"),
-                    Some(CollabPermissionPolicy::IsolatedWrite),
+                    Some(AgentTeamPermissionPolicy::IsolatedWrite),
                     "isolated outside",
                 )],
             ),
@@ -3045,28 +3072,28 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let isolated = spawn_result(&isolated_response).runs.remove(0);
     let finished = rig
         .handle
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&isolated.run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("isolated run completes");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
     assert_eq!(
         finished[0].isolation_mode,
-        CollabIsolationMode::IsolatedWorktree
+        AgentTeamIsolationMode::IsolatedWorktree
     );
     assert_eq!(
         finished[0].worktree_merge_state,
-        CollabWorktreeMergeState::Pending
+        AgentTeamWorktreeMergeState::Pending
     );
     let caller_id = Some(caller.run_id.as_str());
 
     let history = rig
         .submit_with_caller(
             "scope-history-outside",
-            Command::CollabRunHistory(CollabRunHistoryParams {
+            Command::AgentTeamRunHistory(AgentTeamRunHistoryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
                 after_sequence: 0,
@@ -3091,7 +3118,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let steer = rig
         .submit_with_caller(
             "scope-steer-outside",
-            Command::CollabRunSteer(CollabRunSteerParams {
+            Command::AgentTeamRunSteer(AgentTeamRunSteerParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
                 text: "hijack".to_owned(),
@@ -3108,7 +3135,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let followup = rig
         .submit_with_caller(
             "scope-followup-outside",
-            Command::CollabRunFollowup(CollabRunFollowupParams {
+            Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
                 text: "hijack".to_owned(),
@@ -3125,7 +3152,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let cancel = rig
         .submit_with_caller(
             "scope-cancel-outside",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
             }),
@@ -3141,7 +3168,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let retry = rig
         .submit_with_caller(
             "scope-retry-outside",
-            Command::CollabRunRetry(CollabRunRetryParams {
+            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
                 provider: Some("alpha".to_owned()),
@@ -3160,7 +3187,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let handoff = rig
         .submit_with_caller(
             "scope-handoff-outside",
-            Command::CollabRunHandoff(CollabRunHandoffParams {
+            Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: outside.run_id.clone(),
                 note: Some("hijack".to_owned()),
@@ -3177,7 +3204,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let merge = rig
         .submit_with_caller(
             "scope-merge-outside",
-            Command::CollabWorktreeMerge(CollabWorktreeMergeParams {
+            Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: isolated.run_id.clone(),
             }),
@@ -3193,7 +3220,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     let discard = rig
         .submit_with_caller(
             "scope-discard-outside",
-            Command::CollabWorktreeDiscard(CollabWorktreeDiscardParams {
+            Command::AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: isolated.run_id.clone(),
             }),
@@ -3209,7 +3236,7 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     // Every rejected command left the outside target state untouched.
     let outside_after = rig
         .storage
-        .get_collab_run(&outside.run_id)
+        .get_agent_team_run(&outside.run_id)
         .await
         .expect("outside lookup")
         .expect("outside run");
@@ -3221,20 +3248,20 @@ async fn scoped_caller_cannot_operate_outside_direct_child_subtree() {
     assert!(!outside_after.summarized_to_lead);
     let items = rig
         .storage
-        .list_collab_items(&outside.run_id, 0, 20)
+        .list_agent_team_items(&outside.run_id, 0, 20)
         .await
         .expect("outside items")
         .0;
     assert!(items.is_empty(), "rejected steer/followup added no items");
     let isolated_after = rig
         .storage
-        .get_collab_run(&isolated.run_id)
+        .get_agent_team_run(&isolated.run_id)
         .await
         .expect("isolated lookup")
         .expect("isolated run");
     assert_eq!(
         isolated_after.worktree_merge_state,
-        CollabWorktreeMergeState::Pending
+        AgentTeamWorktreeMergeState::Pending
     );
     let workspace = rig
         .storage
@@ -3281,7 +3308,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     let caller = spawn_result(&caller_response).runs.remove(0);
     let child_response = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -3304,7 +3331,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     let history = rig
         .submit_with_caller(
             "scope-history-child",
-            Command::CollabRunHistory(CollabRunHistoryParams {
+            Command::AgentTeamRunHistory(AgentTeamRunHistoryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: child.run_id.clone(),
                 after_sequence: 0,
@@ -3318,7 +3345,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     let steer = rig
         .submit_with_caller(
             "scope-steer-child",
-            Command::CollabRunSteer(CollabRunSteerParams {
+            Command::AgentTeamRunSteer(AgentTeamRunSteerParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: child.run_id.clone(),
                 text: "scoped steer".to_owned(),
@@ -3329,20 +3356,20 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     assert_eq!(steer.status, CommandStatus::Accepted);
     let items = rig
         .storage
-        .list_collab_items(&child.run_id, 0, 20)
+        .list_agent_team_items(&child.run_id, 0, 20)
         .await
         .expect("child items")
         .0;
     assert!(
         items
             .iter()
-            .any(|item| item.kind == CollabItemKind::UserSteer && item.text == "scoped steer")
+            .any(|item| item.kind == AgentTeamItemKind::UserSteer && item.text == "scoped steer")
     );
 
     let cancel = rig
         .submit_with_caller(
             "scope-cancel-child",
-            Command::CollabRunCancel(CollabRunCancelParams {
+            Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: child.run_id.clone(),
             }),
@@ -3352,15 +3379,15 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     assert_eq!(cancel.status, CommandStatus::Accepted);
     let cancelled = rig
         .storage
-        .get_collab_run(&child.run_id)
+        .get_agent_team_run(&child.run_id)
         .await
         .expect("lookup")
         .expect("child");
-    assert_eq!(cancelled.status, CollabRunStatus::Cancelled);
+    assert_eq!(cancelled.status, AgentTeamRunStatus::Cancelled);
 
     let terminal_response = rig
         .handle
-        .spawn_collab_runs_for_caller(
+        .spawn_agent_team_runs_for_caller(
             spawn_params(
                 &rig.thread_id,
                 vec![target(
@@ -3378,7 +3405,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     assert_eq!(terminal_response.status, CommandStatus::Accepted);
     let terminal = spawn_result(&terminal_response).runs.remove(0);
     rig.handle
-        .wait_collab_runs_scoped(
+        .wait_agent_team_runs_scoped(
             &rig.thread_id,
             std::slice::from_ref(&terminal.run_id),
             caller_id,
@@ -3390,7 +3417,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     let retry = rig
         .submit_with_caller(
             "scope-retry-child",
-            Command::CollabRunRetry(CollabRunRetryParams {
+            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: terminal.run_id.clone(),
                 provider: Some("alpha".to_owned()),
@@ -3403,7 +3430,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     assert_eq!(retry.status, CommandStatus::Accepted);
     let retried = rig
         .handle
-        .wait_collab_runs_scoped(
+        .wait_agent_team_runs_scoped(
             &rig.thread_id,
             std::slice::from_ref(&terminal.run_id),
             caller_id,
@@ -3416,7 +3443,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
     let followup = rig
         .submit_with_caller(
             "scope-followup-child",
-            Command::CollabRunFollowup(CollabRunFollowupParams {
+            Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: terminal.run_id.clone(),
                 text: "scoped followup".to_owned(),
@@ -3426,7 +3453,7 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
         .await;
     assert_eq!(followup.status, CommandStatus::Accepted);
     rig.handle
-        .wait_collab_runs_scoped(
+        .wait_agent_team_runs_scoped(
             &rig.thread_id,
             std::slice::from_ref(&terminal.run_id),
             caller_id,
@@ -3436,20 +3463,21 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
         .expect("followed-up child completes");
     let items = rig
         .storage
-        .list_collab_items(&terminal.run_id, 0, 20)
+        .list_agent_team_items(&terminal.run_id, 0, 20)
         .await
         .expect("terminal items")
         .0;
     assert!(
         items
             .iter()
-            .any(|item| item.kind == CollabItemKind::UserFollowup && item.text == "scoped followup")
+            .any(|item| item.kind == AgentTeamItemKind::UserFollowup
+                && item.text == "scoped followup")
     );
 
     let handoff = rig
         .submit_with_caller(
             "scope-handoff-child",
-            Command::CollabRunHandoff(CollabRunHandoffParams {
+            Command::AgentTeamRunHandoff(AgentTeamRunHandoffParams {
                 thread_id: rig.thread_id.clone(),
                 run_id: terminal.run_id.clone(),
                 note: Some("scoped handoff".to_owned()),

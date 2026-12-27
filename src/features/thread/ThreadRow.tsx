@@ -1,5 +1,5 @@
 import type {
-  CollabRunSummary,
+  AgentTeamRunSummary,
   MergeConflict,
   Thread,
 } from "@braid/protocol-ts";
@@ -33,7 +33,7 @@ import { PreviewCard } from "@/components/ui/preview-card";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { ActivePluginCommand } from "../plugins";
-import { collabStatusMeta, shortCollabModel } from "./collab-runs";
+import { agentTeamStatusMeta, shortAgentTeamModel } from "./agent-team-runs";
 import {
   ThreadActionsMenu,
   type ThreadCopyTarget,
@@ -240,10 +240,14 @@ export type ThreadRowProps = {
   handedOffFromLabel?: string | null;
   /** Agents involved in this conversation, current provider last. */
   involvedAgents?: readonly ThreadRowAgent[];
-  /** Collaborative child runs attached to this conversation. */
-  collabRuns?: readonly CollabRunSummary[];
-  /** Opens the dynamic trace tab of one collaborative child run. */
-  onOpenCollabRun?: (threadId: string, runId: string, title?: string) => void;
+  /** Agent Team child runs attached to this conversation. */
+  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  /** Opens the dynamic trace tab of one Agent Team child run. */
+  onOpenAgentTeamRun?: (
+    threadId: string,
+    runId: string,
+    title?: string,
+  ) => void;
   /** Title of the source thread when this thread was forked. */
   forkSourceTitle?: string | null;
   /** Suppresses the hover detail card while another overlay owns the row. */
@@ -310,8 +314,8 @@ export function ThreadRow({
   handedOffFromProvider,
   handedOffFromLabel,
   involvedAgents,
-  collabRuns,
-  onOpenCollabRun,
+  agentTeamRuns,
+  onOpenAgentTeamRun,
   forkSourceTitle,
   previewDisabled = false,
   selected,
@@ -482,28 +486,28 @@ export function ThreadRow({
           current: providerId === thread.provider,
         }));
   const multiAgent = agents.length > 1;
-  // Collaborative child runs can involve providers beyond the parent turns;
+  // Agent Team child runs can involve providers beyond the parent turns;
   // include them in the archived card's icon stack and hover detail so no
   // participating tool disappears when the per-run rows are folded away.
-  const collabOnlyAgents: ThreadRowAgent[] = [];
-  for (const run of collabRuns ?? []) {
+  const agentTeamOnlyAgents: ThreadRowAgent[] = [];
+  for (const run of agentTeamRuns ?? []) {
     if (
       agents.some((agent) => agent.providerId === run.provider) ||
-      collabOnlyAgents.some((agent) => agent.providerId === run.provider)
+      agentTeamOnlyAgents.some((agent) => agent.providerId === run.provider)
     ) {
       continue;
     }
     const displayName = providerDisplayName(run.provider);
-    collabOnlyAgents.push({
+    agentTeamOnlyAgents.push({
       providerId: run.provider,
-      modelLabel: shortCollabModel(run.model) || displayName,
+      modelLabel: shortAgentTeamModel(run.model) || displayName,
       displayName,
       current: false,
     });
   }
   const detailAgents: readonly ThreadRowAgent[] = [
     ...agents,
-    ...collabOnlyAgents,
+    ...agentTeamOnlyAgents,
   ];
   const detailMultiAgent = detailAgents.length > 1;
   // Archived cards lead with the current agent, then fold the rest to three
@@ -1038,10 +1042,13 @@ export function ThreadRow({
               data-agent-lines
               className="flex flex-col gap-1 px-2.5 pt-1 pb-2 pl-[31px]"
             >
-              {collabRuns && collabRuns.length > 0 ? (
-                <div data-collab-agent-lines className="flex flex-col gap-1">
+              {agentTeamRuns && agentTeamRuns.length > 0 ? (
+                <div
+                  data-agent-team-agent-lines
+                  className="flex flex-col gap-1"
+                >
                   <span
-                    data-collab-agent-line="main"
+                    data-agent-team-agent-line="main"
                     data-agent-line={thread.provider}
                     className="flex min-h-[18px] w-full items-center gap-1.5 text-[10.5px] leading-snug text-muted-foreground"
                   >
@@ -1067,8 +1074,8 @@ export function ThreadRow({
                         .join(" · ")}
                     </span>
                   </span>
-                  {collabRuns.map((run) => {
-                    const runStatus = collabStatusMeta(run.status);
+                  {agentTeamRuns.map((run) => {
+                    const runStatus = agentTeamStatusMeta(run.status);
                     const runTitle =
                       run.title.trim() ||
                       run.role_id ||
@@ -1079,7 +1086,7 @@ export function ThreadRow({
                       runTime < MIN_ACTIVITY_MS
                         ? ""
                         : formatRelativeActivity(runTime, nowMs, t);
-                    const runModel = shortCollabModel(run.model);
+                    const runModel = shortAgentTeamModel(run.model);
                     const meta = [runModel, runActivity]
                       .filter(Boolean)
                       .join(" · ");
@@ -1087,12 +1094,12 @@ export function ThreadRow({
                       <button
                         key={run.run_id}
                         type="button"
-                        data-collab-agent-line={run.run_id}
-                        data-collab-run-id={run.run_id}
+                        data-agent-team-agent-line={run.run_id}
+                        data-agent-team-run-id={run.run_id}
                         title={runTitle}
                         onClick={(event) => {
                           event.stopPropagation();
-                          onOpenCollabRun?.(
+                          onOpenAgentTeamRun?.(
                             thread.thread_id,
                             run.run_id,
                             runTitle,

@@ -1,15 +1,15 @@
 import type { BrowserClient } from "@braid/client-runtime";
 import type {
+  AgentTeamPolicy,
+  AgentTeamRoleProfile,
+  AgentTeamRunItem,
+  AgentTeamRunStatus,
+  AgentTeamRunSummary,
   Approval,
   AttachmentInfo,
   BackgroundTaskSummary,
   BrowserSession,
   CheckpointRecord,
-  CollabPolicy,
-  CollabRoleProfile,
-  CollabRunItem,
-  CollabRunStatus,
-  CollabRunSummary,
   CommitMessageResponse,
   PluginUiNavigation,
   SubagentStatus,
@@ -51,7 +51,7 @@ import {
   SiteFavicon,
 } from "../browser";
 import { type PluginPanelClient, PluginPanelView } from "../plugins";
-import { CollabDiffPanel, CollabRunPanel } from "../thread";
+import { AgentTeamDiffPanel, AgentTeamRunPanel } from "../thread";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
@@ -65,10 +65,10 @@ import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 import type { SubagentTab, WorkbenchTab } from "./tabs";
 import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
 
-export type CollabTabMeta = {
+export type AgentTeamTabMeta = {
   title?: string;
   provider?: string;
-  status?: CollabRunStatus;
+  status?: AgentTeamRunStatus;
   hasPendingApproval?: boolean;
 };
 
@@ -145,20 +145,20 @@ export type WorkbenchPanelProps = {
   resolveAttachment?: (attachmentId: string) => AttachmentInfo | undefined;
   /** Resolves live subagent header metadata (title, provider, status) for tab pills. */
   resolveSubagentMeta?: (subagentId: string) => SubagentTabMeta | undefined;
-  /** Resolves live collaborative run header metadata for tab pills. */
-  resolveCollabMeta?: (runId: string) => CollabTabMeta | undefined;
-  /** Collaborative child runs available to the open trace tabs. */
-  collabRuns?: CollabRunSummary[];
-  /** Trace items already loaded for each collaborative child run. */
-  collabItemsByRun?: Record<string, CollabRunItem[]>;
-  /** Thread approvals, including collaborative child approvals. */
-  collabApprovals?: Approval[];
-  /** Effective collaboration role profiles for switch-agent controls. */
-  collabRoles?: CollabRoleProfile[];
-  /** Collaboration policy of the thread whose run is open. */
-  collabPolicy?: CollabPolicy | null;
-  /** Whether the Collaboration plugin is active; false degrades collab tabs. */
-  collabPluginActive?: boolean;
+  /** Resolves live Agent Team run header metadata for tab pills. */
+  resolveAgentTeamMeta?: (runId: string) => AgentTeamTabMeta | undefined;
+  /** Agent Team child runs available to the open trace tabs. */
+  agentTeamRuns?: AgentTeamRunSummary[];
+  /** Trace items already loaded for each Agent Team child run. */
+  agentTeamItemsByRun?: Record<string, AgentTeamRunItem[]>;
+  /** Thread approvals, including agent-team child approvals. */
+  agentTeamApprovals?: Approval[];
+  /** Effective Agent Team role profiles for switch-agent controls. */
+  agentTeamRoles?: AgentTeamRoleProfile[];
+  /** Agent Team policy of the thread whose run is open. */
+  agentTeamPolicy?: AgentTeamPolicy | null;
+  /** Whether the Agent Team plugin is active; false degrades agent_team tabs. */
+  agentTeamPluginActive?: boolean;
   /** Client used to render generic plugin-contributed panels. */
   pluginPanelClient?: PluginPanelClient | null;
   /** Host plugin revision; a change refreshes open plugin panels in place. */
@@ -169,10 +169,17 @@ export type WorkbenchPanelProps = {
     navigation: PluginUiNavigation,
     context: { projectId: string | null; threadId: string | null },
   ) => void;
-  /** Reads a collaborative run's paginated trace history. */
-  onLoadCollabHistory?: (threadId: string, runId: string) => Promise<unknown>;
-  /** Opens one collaborative worktree diff tab. */
-  onOpenCollabDiff?: (threadId: string, runId: string, title?: string) => void;
+  /** Reads an Agent Team run's paginated trace history. */
+  onLoadAgentTeamHistory?: (
+    threadId: string,
+    runId: string,
+  ) => Promise<unknown>;
+  /** Opens one Agent Team worktree diff tab. */
+  onOpenAgentTeamDiff?: (
+    threadId: string,
+    runId: string,
+    title?: string,
+  ) => void;
   /** Resolves the latest background task projection for a tab. */
   resolveBackgroundTask?: (taskId: string) => BackgroundTaskSummary | undefined;
   /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
@@ -221,12 +228,12 @@ function tabTooltip(tab: WorkbenchTab, resolvedTitle: string): string {
 function TabLeadingIcon({
   tab,
   subagentMeta,
-  collabMeta,
+  agentTeamMeta,
   backgroundTask,
 }: {
   tab: WorkbenchTab;
   subagentMeta?: SubagentTabMeta;
-  collabMeta?: CollabTabMeta;
+  agentTeamMeta?: AgentTeamTabMeta;
   backgroundTask?: BackgroundTaskSummary;
 }) {
   switch (tab.kind) {
@@ -263,10 +270,10 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
-    case "collab":
-      return collabMeta?.provider ? (
+    case "agent_team":
+      return agentTeamMeta?.provider ? (
         <AgentLogo
-          providerId={collabMeta.provider}
+          providerId={agentTeamMeta.provider}
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       ) : (
@@ -275,7 +282,7 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
-    case "collab_diff":
+    case "agent_team_diff":
       return (
         <FileDiff
           aria-hidden="true"
@@ -379,18 +386,18 @@ export function WorkbenchPanel({
   resolveTool,
   resolveAttachment,
   resolveSubagentMeta,
-  resolveCollabMeta,
-  collabRuns = [],
-  collabItemsByRun = {},
-  collabApprovals = [],
-  collabRoles = [],
-  collabPolicy = null,
-  collabPluginActive = true,
+  resolveAgentTeamMeta,
+  agentTeamRuns = [],
+  agentTeamItemsByRun = {},
+  agentTeamApprovals = [],
+  agentTeamRoles = [],
+  agentTeamPolicy = null,
+  agentTeamPluginActive = true,
   pluginPanelClient = null,
   pluginRevision,
   onPluginNavigation,
-  onLoadCollabHistory,
-  onOpenCollabDiff,
+  onLoadAgentTeamHistory,
+  onOpenAgentTeamDiff,
   resolveBackgroundTask,
   renderSubagent,
   browserClient,
@@ -824,9 +831,9 @@ export function WorkbenchPanel({
               tab.kind === "subagent"
                 ? resolveSubagentMeta?.(tab.subagentId)
                 : undefined;
-            const collabMeta =
-              tab.kind === "collab"
-                ? resolveCollabMeta?.(tab.runId)
+            const agentTeamMeta =
+              tab.kind === "agent_team"
+                ? resolveAgentTeamMeta?.(tab.runId)
                 : undefined;
             const backgroundTask =
               tab.kind === "background_task"
@@ -841,7 +848,8 @@ export function WorkbenchPanel({
                     ? t("Output")
                     : (tab.kind === "subagent" &&
                         subagentMeta?.title?.trim()) ||
-                      (tab.kind === "collab" && collabMeta?.title?.trim()) ||
+                      (tab.kind === "agent_team" &&
+                        agentTeamMeta?.title?.trim()) ||
                       (tab.kind === "background_task" &&
                         backgroundTask?.title.trim()) ||
                       tab.title;
@@ -851,13 +859,13 @@ export function WorkbenchPanel({
             const subagentApproval =
               (tab.kind === "subagent" &&
                 Boolean(subagentMeta?.hasPendingApproval)) ||
-              (tab.kind === "collab" &&
-                Boolean(collabMeta?.hasPendingApproval));
-            const collabRunning =
-              tab.kind === "collab" &&
-              (collabMeta?.status === "running" ||
-                collabMeta?.status === "preparing" ||
-                collabMeta?.status === "queued");
+              (tab.kind === "agent_team" &&
+                Boolean(agentTeamMeta?.hasPendingApproval));
+            const agentTeamRunning =
+              tab.kind === "agent_team" &&
+              (agentTeamMeta?.status === "running" ||
+                agentTeamMeta?.status === "preparing" ||
+                agentTeamMeta?.status === "queued");
             return (
               <div
                 key={tab.id}
@@ -902,7 +910,7 @@ export function WorkbenchPanel({
                   <TabLeadingIcon
                     tab={tab}
                     subagentMeta={subagentMeta}
-                    collabMeta={collabMeta}
+                    agentTeamMeta={agentTeamMeta}
                     backgroundTask={backgroundTask}
                   />
                   <span className="max-w-32 truncate">{label}</span>
@@ -928,7 +936,7 @@ export function WorkbenchPanel({
                       title={t("Running")}
                       data-running-marker=""
                     />
-                  ) : collabRunning ? (
+                  ) : agentTeamRunning ? (
                     <StatusIcon
                       kind="running"
                       size="xs"
@@ -1118,37 +1126,37 @@ export function WorkbenchPanel({
           )
         ) : null}
 
-        {activeTab.kind === "collab" ? (
-          collabPluginActive ? (
-            <CollabRunPanel
+        {activeTab.kind === "agent_team" ? (
+          agentTeamPluginActive ? (
+            <AgentTeamRunPanel
               key={activeTab.id}
               embedded
               threadId={activeTab.threadId}
               runId={activeTab.runId}
-              run={collabRuns.find((run) => run.run_id === activeTab.runId)}
-              items={collabItemsByRun[activeTab.runId] ?? []}
-              approvals={collabApprovals}
-              roles={collabRoles}
-              policy={collabPolicy}
+              run={agentTeamRuns.find((run) => run.run_id === activeTab.runId)}
+              items={agentTeamItemsByRun[activeTab.runId] ?? []}
+              approvals={agentTeamApprovals}
+              roles={agentTeamRoles}
+              policy={agentTeamPolicy}
               onCommand={onCommand ?? (() => undefined)}
-              onLoadHistory={onLoadCollabHistory}
+              onLoadHistory={onLoadAgentTeamHistory}
               onOpenDiff={
-                onOpenCollabDiff
+                onOpenAgentTeamDiff
                   ? (runId, title) =>
-                      onOpenCollabDiff(activeTab.threadId, runId, title)
+                      onOpenAgentTeamDiff(activeTab.threadId, runId, title)
                   : undefined
               }
             />
           ) : (
             <p className="px-3 pt-2 text-xs text-muted-foreground">
-              {t("The Collaboration plugin is disabled.")}
+              {t("The Agent Team plugin is disabled.")}
             </p>
           )
         ) : null}
 
-        {activeTab.kind === "collab_diff" ? (
-          collabPluginActive ? (
-            <CollabDiffPanel
+        {activeTab.kind === "agent_team_diff" ? (
+          agentTeamPluginActive ? (
+            <AgentTeamDiffPanel
               key={activeTab.id}
               threadId={activeTab.threadId}
               runId={activeTab.runId}
@@ -1158,7 +1166,7 @@ export function WorkbenchPanel({
             />
           ) : (
             <p className="px-3 pt-2 text-xs text-muted-foreground">
-              {t("The Collaboration plugin is disabled.")}
+              {t("The Agent Team plugin is disabled.")}
             </p>
           )
         ) : null}

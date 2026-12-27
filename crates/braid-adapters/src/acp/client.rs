@@ -502,11 +502,11 @@ impl AcpClientEngine {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf: ctx.collab_leaf,
-            collab_run_id: ctx.collab_run_id.clone(),
-            collab_depth: ctx.collab_depth,
-            collab_can_delegate: ctx.collab_can_delegate,
-            collab_max_child_depth: ctx.collab_max_child_depth,
+            agent_team_leaf: ctx.agent_team_leaf,
+            agent_team_run_id: ctx.agent_team_run_id.clone(),
+            agent_team_depth: ctx.agent_team_depth,
+            agent_team_can_delegate: ctx.agent_team_can_delegate,
+            agent_team_max_child_depth: ctx.agent_team_max_child_depth,
         };
         browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
         let browser_access = browser_mcp::resolve_access(&browser_binding).await;

@@ -7,13 +7,13 @@
 //! [`assembly`] additionally owns the startup sequence both entry points share, so neither
 //! restates configuration projection, provider registration, runtime ports or workspace bridging.
 
+mod api_agent_team;
 mod api_archived_session_cleanup;
 mod api_attachments;
 mod api_auth;
 mod api_blobs;
 mod api_browser;
 mod api_cli_control;
-mod api_collab;
 mod api_diagnostics;
 mod api_extensions;
 mod api_files;

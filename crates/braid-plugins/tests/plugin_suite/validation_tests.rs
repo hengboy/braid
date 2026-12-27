@@ -31,7 +31,7 @@ fn official_packages_validate_and_catalog_hashes_match() {
     assert_eq!(catalog.plugins.len(), 3);
 
     for (name, execution) in [
-        ("collaboration", PluginExecutionProfile::Sidecar),
+        ("agent-team", PluginExecutionProfile::Sidecar),
         ("quick-prompts", PluginExecutionProfile::Declarative),
         ("workspace-notes", PluginExecutionProfile::SandboxedUi),
     ] {
@@ -82,14 +82,14 @@ fn official_packages_validate_and_catalog_hashes_match() {
         assert_eq!(entry.source.location, format!("plugins/{name}"));
     }
 
-    let collaboration = validate_plugin_directory(&official_plugin_dir("collaboration"));
+    let agent_team = validate_plugin_directory(&official_plugin_dir("agent-team"));
     let catalog_entry = catalog
         .plugins
         .iter()
-        .find(|entry| entry.id == "braid.collaboration")
+        .find(|entry| entry.id == "braid.agent-team")
         .unwrap();
     assert!(
-        collaboration.checks.len() >= 12,
+        agent_team.checks.len() >= 12,
         "validation must report itemized checks"
     );
     let latest_release = catalog_entry

@@ -1,6 +1,6 @@
 # Project memory
 
-Braid is a local orchestration tool for cross-harness collaboration. One Rust host drives installed coding-agent harnesses, carries work across them with portable handoffs, persists everything in a single SQLite database, federates peer hosts and serves a React workbench over a loopback HTTP and WebSocket surface; the headless binary can carry that workbench inside itself.
+Braid is a local orchestration tool for cross-harness Agent Team workflows. One Rust host drives installed coding-agent harnesses, carries work across them with portable handoffs, persists everything in a single SQLite database, federates peer hosts and serves a React workbench over a loopback HTTP and WebSocket surface; the headless binary can carry that workbench inside itself.
 
 
 Read this file first: it is the map. Layer ownership, boundaries, commands, conventions and the one check that enforces each recurring rule live here. Detail behind the map lives in on-demand documents and is not repeated.

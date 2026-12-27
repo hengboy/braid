@@ -26,7 +26,7 @@ export const zhPlugins: Record<string, string> = {
   Official: "官方",
   Community: "社区",
   "Self-developed": "自研",
-  "Collaboration & orchestration": "协作与编排",
+  "Agent Team & orchestration": "Agent Team 与编排",
   "Productivity & prompts": "效率与提示词",
   "Workspace & knowledge": "工作区与知识",
   "Development & integrations": "开发与集成",
@@ -236,8 +236,8 @@ export const zhPlugins: Record<string, string> = {
   "Show notifications": "显示通知",
   "Read provider and model metadata": "读取服务商与模型元数据",
   "Unrecognized capability": "无法识别的能力",
-  "Multi-agent collaboration, role orchestration and thread-level automation.":
-    "多 Agent 协作、角色分工与线程级自动化。",
+  "Multi-agent Agent Team, role orchestration and thread-level automation.":
+    "多 Agent 团队、角色分工与线程级自动化。",
   "Faster input, reusable instructions and prompt workflows.":
     "更快的输入、可复用的指令与提示词工作流。",
   "Bring documents, notes and workspace context into sessions.":

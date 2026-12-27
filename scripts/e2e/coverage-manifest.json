@@ -9,7 +9,7 @@
     "src/features/agent-setup": ["S15"],
     "src/features/approval-popover": ["S13"],
     "src/features/browser": ["S14"],
-    "src/features/collab": ["S07", "S13"],
+    "src/features/agent_team": ["S07", "S13"],
     "src/features/command-palette": ["S11"],
     "src/features/host-status": ["S13"],
     "src/features/hosts": ["S13"],

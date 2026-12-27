@@ -4,21 +4,24 @@ import type {
   AgentExtensionSource,
 } from "@braid/protocol-ts";
 
-/** One inline composer pill: a skill/command extension or an agent/role mention. */
+/** One inline composer pill: a skill/command extension or a role mention. */
 export type ComposerPill = {
-  kind: AgentExtensionKind | "agent" | "role" | "mention";
+  kind: AgentExtensionKind | "role" | "mention";
   name: string;
   description?: string;
   source?: AgentExtensionSource;
   invocation?: string;
   /** Raw token inserted verbatim, used by plugin-contributed mentions. */
   token?: string;
+  /** Agent tool bound to an Agent Team role, shown as the role's icon. */
+  provider?: string;
 };
 
 /** Mention pills persisted with a draft, separate from provider extensions. */
 export type ComposerMention = {
-  kind: "agent" | "role";
+  kind: "role";
   name: string;
+  provider?: string;
 };
 
 /**

@@ -900,14 +900,14 @@ async fn ws_hello_returns_persisted_host_descriptor() {
         "session.hello",
         json!({
             "client_name": "test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
     assert_eq!(result["host"]["host_id"], json!(identity.host_id));
-    assert_eq!(result["host"]["protocol_version"], json!(3));
-    assert_eq!(result["host"]["min_compatible_protocol"], json!(3));
+    assert_eq!(result["host"]["protocol_version"], json!(4));
+    assert_eq!(result["host"]["min_compatible_protocol"], json!(4));
     let providers = result["host"]["available_providers"]
         .as_array()
         .expect("provider summaries");
@@ -1526,11 +1526,11 @@ async fn ws_session_hello_rejects_incompatible_protocol_versions() {
     for (id, params) in [
         (
             30,
-            json!({ "client_name": "old", "protocol_version": 1, "min_compatible_protocol": 3 }),
+            json!({ "client_name": "old", "protocol_version": 1, "min_compatible_protocol": 4 }),
         ),
         (
             31,
-            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 4 }),
+            json!({ "client_name": "future", "protocol_version": 99, "min_compatible_protocol": 5 }),
         ),
     ] {
         let reply = rpc_frame(&mut ws, id, "session.hello", params).await;
@@ -1572,8 +1572,8 @@ async fn ws_session_hello_reports_configured_host_kind() {
             "session.hello",
             json!({
                 "client_name": "test",
-                "protocol_version": 3,
-                "min_compatible_protocol": 3,
+                "protocol_version": 4,
+                "min_compatible_protocol": 4,
             }),
         )
         .await;
@@ -1996,8 +1996,8 @@ async fn ws_background_task_subscribe_carries_snapshot_and_live_update() {
         "session.hello",
         json!({
             "client_name": "background-task-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2050,8 +2050,8 @@ async fn ws_hello_advertises_pty_diff_and_attachment_capabilities() {
         "session.hello",
         json!({
             "client_name": "capability-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2199,8 +2199,8 @@ async fn global_and_thread_frames_carry_stable_hook_event_ids_without_progress_n
         "session.hello",
         json!({
             "client_name": "hook-id-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2278,8 +2278,8 @@ async fn global_and_thread_frames_carry_stable_hook_event_ids_without_progress_n
         "session.hello",
         json!({
             "client_name": "hook-id-replay",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2330,7 +2330,7 @@ async fn global_and_thread_frames_carry_stable_hook_event_ids_without_progress_n
     r.runtime
         .publish_observer_event(
             &host_stream,
-            ServerEvent::CollabGuardrailBlocked {
+            ServerEvent::AgentTeamGuardrailBlocked {
                 run_id: "run-ws".to_owned(),
                 reason: "policy".to_owned(),
                 detail: "blocked".to_owned(),
@@ -2339,13 +2339,13 @@ async fn global_and_thread_frames_carry_stable_hook_event_ids_without_progress_n
         .await;
     let guardrail = ws
         .wait_for_event_value(Duration::from_secs(6), |frame| {
-            ws_event_type(frame) == Some("collab_guardrail_blocked")
+            ws_event_type(frame) == Some("agent_team_guardrail_blocked")
         })
         .await
         .expect("guardrail block must reach the global stream");
     assert_eq!(
         guardrail["hook_event_id"].as_str(),
-        Some("collab.guardrail_blocked:run-ws:policy:0")
+        Some("agent_team.guardrail_blocked:run-ws:policy:0")
     );
     handle.shutdown().await;
 }
@@ -2384,8 +2384,8 @@ async fn global_subscribe_returns_snapshot_and_survives_thread_switches() {
         "session.hello",
         json!({
             "client_name": "global-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2522,8 +2522,8 @@ async fn session_ping_returns_server_time() {
         "session.hello",
         json!({
             "client_name": "ping-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2554,8 +2554,8 @@ async fn thread_rename_sets_title_and_emits_global_event() {
         "session.hello",
         json!({
             "client_name": "rename-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -2641,8 +2641,8 @@ async fn hello_capabilities_advertise_new_host_features() {
             "session.hello",
             json!({
                 "client_name": "capabilities-test",
-                "protocol_version": 3,
-                "min_compatible_protocol": 3,
+                "protocol_version": 4,
+                "min_compatible_protocol": 4,
             }),
         )
         .await;
@@ -3699,8 +3699,8 @@ async fn provider_refresh_returns_registry_summaries_off_the_command_path() {
         "session.hello",
         json!({
             "client_name": "provider-refresh-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -4048,7 +4048,7 @@ async fn provider_update_check_does_not_block_later_socket_requests() {
         &mut ws,
         12,
         "session.hello",
-        json!({ "protocol_version": 3, "min_compatible_protocol": 1 }),
+        json!({ "protocol_version": 4, "min_compatible_protocol": 1 }),
     )
     .await;
     assert!(hello["session_id"].is_string(), "{hello}");
@@ -5290,8 +5290,8 @@ async fn agent_sessions_scan_and_import_round_trip_is_idempotent() {
         "session.hello",
         json!({
             "client_name": "agent-sessions-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -5460,8 +5460,8 @@ async fn agent_sessions_history_scan_and_adopt_backfills_and_is_idempotent() {
         "session.hello",
         json!({
             "client_name": "agent-history-adopt-test",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;

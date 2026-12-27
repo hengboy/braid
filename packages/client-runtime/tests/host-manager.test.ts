@@ -37,7 +37,7 @@ type SocketConfig = {
 function descriptor(
   hostId: string,
   kind: HostKind,
-  minCompatible = 3,
+  minCompatible = 4,
 ): HostDescriptor {
   return {
     host_id: hostId,
@@ -46,7 +46,7 @@ function descriptor(
     os: "linux",
     arch: "x86_64",
     server_version: "0.1.0",
-    protocol_version: 3,
+    protocol_version: 4,
     min_compatible_protocol: minCompatible,
     available_providers: [],
     capabilities: {
@@ -344,8 +344,8 @@ function createHarness(options: HarnessOptions) {
   for (const [hostId, skew] of Object.entries(options.hello ?? {})) {
     descriptors[hostId] = {
       ...descriptors[hostId],
-      protocol_version: skew.protocolVersion ?? 3,
-      min_compatible_protocol: skew.minCompatible ?? 3,
+      protocol_version: skew.protocolVersion ?? 4,
+      min_compatible_protocol: skew.minCompatible ?? 4,
     };
   }
   const hostIdOf = (url: string): string =>
@@ -530,7 +530,7 @@ describe("HostManager connection pool", () => {
     try {
       const h = createHarness({
         platformMode: "desktop",
-        hello: { "remote-1": { minCompatible: 4 } },
+        hello: { "remote-1": { minCompatible: 5 } },
       });
       await h.start().catch(() => undefined);
       expect(h.manager.get("remote-1")?.status).toBe("incompatible");

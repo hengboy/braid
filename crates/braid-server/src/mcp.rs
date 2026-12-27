@@ -30,16 +30,19 @@ use braid_browser::{
 use braid_core::error::CoreError;
 use braid_core::runtime::RuntimeHandle;
 use braid_core::storage::{ObservationEventRecord, Storage};
+use braid_protocol::agent_team::{
+    AgentTeamPermissionPolicy, AgentTeamTaskPacket, AgentTeamTriggerSource,
+};
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserReleaseControlRequest,
     BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserUploadStageRequest, LeaseOwnerKind,
     LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
 };
-use braid_protocol::collab::{CollabPermissionPolicy, CollabTaskPacket, CollabTriggerSource};
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::rpc::{
-    CollabRoleListParams, CollabRunCancelParams, CollabRunSpawnParams, CollabRunSpawnTarget,
-    CollabRunSteerParams, CollabWorktreeMergeParams, Command, CommandEnvelope, CommandStatus,
+    AgentTeamRoleListParams, AgentTeamRunCancelParams, AgentTeamRunSpawnParams,
+    AgentTeamRunSpawnTarget, AgentTeamRunSteerParams, AgentTeamWorktreeMergeParams, Command,
+    CommandEnvelope, CommandStatus,
 };
 use serde_json::{Value, json};
 
@@ -96,11 +99,11 @@ pub struct ScopedTokenBinding {
     pub space_id: Option<String>,
     pub session_ids: Vec<String>,
     pub role: String,
-    pub collab_leaf: bool,
-    pub collab_run_id: Option<String>,
-    pub collab_depth: u32,
-    pub collab_can_delegate: bool,
-    pub collab_max_child_depth: u32,
+    pub agent_team_leaf: bool,
+    pub agent_team_run_id: Option<String>,
+    pub agent_team_depth: u32,
+    pub agent_team_can_delegate: bool,
+    pub agent_team_max_child_depth: u32,
     pub ttl_ms: i64,
 }
 
@@ -115,11 +118,11 @@ impl Default for ScopedTokenBinding {
             space_id: None,
             session_ids: Vec::new(),
             role: "controller".to_owned(),
-            collab_leaf: false,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
             ttl_ms: AGENT_TOKEN_TTL_MS,
         }
     }
@@ -137,11 +140,11 @@ pub struct ScopedToken {
     pub space_id: Option<String>,
     pub session_ids: Vec<String>,
     pub role: String,
-    pub collab_leaf: bool,
-    pub collab_run_id: Option<String>,
-    pub collab_depth: u32,
-    pub collab_can_delegate: bool,
-    pub collab_max_child_depth: u32,
+    pub agent_team_leaf: bool,
+    pub agent_team_run_id: Option<String>,
+    pub agent_team_depth: u32,
+    pub agent_team_can_delegate: bool,
+    pub agent_team_max_child_depth: u32,
     pub expires_at: i64,
 }
 
@@ -175,11 +178,11 @@ impl ScopedTokenStore {
             space_id: binding.space_id,
             session_ids: binding.session_ids,
             role: binding.role,
-            collab_leaf: binding.collab_leaf,
-            collab_run_id: binding.collab_run_id,
-            collab_depth: binding.collab_depth,
-            collab_can_delegate: binding.collab_can_delegate,
-            collab_max_child_depth: binding.collab_max_child_depth,
+            agent_team_leaf: binding.agent_team_leaf,
+            agent_team_run_id: binding.agent_team_run_id,
+            agent_team_depth: binding.agent_team_depth,
+            agent_team_can_delegate: binding.agent_team_can_delegate,
+            agent_team_max_child_depth: binding.agent_team_max_child_depth,
             expires_at: now.saturating_add(ttl_ms),
         };
         let mut records = self.records.lock_or_recover();
@@ -383,13 +386,13 @@ impl BrowserGateway {
         self.tokens.mint(binding)
     }
 
-    /// Whether the Collaboration plugin is active on this host.
+    /// Whether the Agent Team plugin is active on this host.
     ///
     /// A gateway assembled without a host plugin service (embedder and test fallback) treats the
     /// plugin as active so its scoped MCP surface keeps working.
-    fn collab_plugin_active(&self) -> bool {
+    fn agent_team_plugin_active(&self) -> bool {
         match self.plugin_service.as_ref() {
-            Some(service) => service.is_plugin_active(braid_core::ports::COLLAB_PLUGIN_KEY),
+            Some(service) => service.is_plugin_active(braid_core::ports::AGENT_TEAM_PLUGIN_KEY),
             None => true,
         }
     }
@@ -500,13 +503,13 @@ impl BrowserMcpProvider for BrowserGateway {
                 binding.actor.clone()
             };
             let session_ids = binding.session_ids.clone();
-            let collab_leaf = binding.collab_leaf;
-            let collab_run_id = binding.collab_run_id.clone();
-            let collab_depth = binding.collab_depth;
-            let collab_can_delegate = binding.collab_can_delegate;
-            let collab_max_child_depth = binding.collab_max_child_depth;
-            let role = if collab_leaf {
-                "collab_leaf".to_owned()
+            let agent_team_leaf = binding.agent_team_leaf;
+            let agent_team_run_id = binding.agent_team_run_id.clone();
+            let agent_team_depth = binding.agent_team_depth;
+            let agent_team_can_delegate = binding.agent_team_can_delegate;
+            let agent_team_max_child_depth = binding.agent_team_max_child_depth;
+            let role = if agent_team_leaf {
+                "agent_team_leaf".to_owned()
             } else if restricted {
                 "browser_subagent".to_owned()
             } else {
@@ -521,11 +524,11 @@ impl BrowserMcpProvider for BrowserGateway {
                 space_id: None,
                 session_ids,
                 role,
-                collab_leaf,
-                collab_run_id,
-                collab_depth,
-                collab_can_delegate,
-                collab_max_child_depth,
+                agent_team_leaf,
+                agent_team_run_id,
+                agent_team_depth,
+                agent_team_can_delegate,
+                agent_team_max_child_depth,
                 ttl_ms: AGENT_TOKEN_TTL_MS,
             });
             Some(BrowserMcpAccess {
@@ -673,7 +676,7 @@ async fn dispatch_rpc(
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": tool_definitions_for_token(token, gateway.collab_plugin_active()),
+            "tools": tool_definitions_for_token(token, gateway.agent_team_plugin_active()),
         })),
         "tools/call" => {
             let name = params
@@ -822,7 +825,8 @@ async fn call_tool(
     arguments: Value,
 ) -> Result<Value, ToolFailure> {
     if name == "background_task_notify" {
-        if token.collab_leaf || token.role != "controller" || token.collab_run_id.is_some() {
+        if token.agent_team_leaf || token.role != "controller" || token.agent_team_run_id.is_some()
+        {
             return Err(forbidden(
                 "background_task_notify is available only to a main-session controller token",
             ));
@@ -840,28 +844,28 @@ async fn call_tool(
             "turn_id": turn_id,
         }));
     }
-    if name.starts_with("collab_") {
-        if token.collab_leaf || token.role != "controller" {
+    if name.starts_with("agent_team_") {
+        if token.agent_team_leaf || token.role != "controller" {
             return Err(forbidden(
-                "collab tools are available only to a main-session controller token; nested \
+                "agent_team tools are available only to a main-session controller token; nested \
                  delegation is forbidden",
             ));
         }
         let orchestrator = is_orchestrator_token(token);
-        if token.collab_run_id.is_some() && !orchestrator {
+        if token.agent_team_run_id.is_some() && !orchestrator {
             return Err(forbidden(
-                "collab tools are available only to the lead or an orchestrator token",
+                "agent_team tools are available only to the lead or an orchestrator token",
             ));
         }
-        if !gateway.collab_plugin_active() {
+        if !gateway.agent_team_plugin_active() {
             return Err(plugin_disabled());
         }
-        if orchestrator && name == "collab_merge_worktree" {
+        if orchestrator && name == "agent_team_merge_worktree" {
             return Err(forbidden(
-                "collab_merge_worktree is available only to the lead controller token",
+                "agent_team_merge_worktree is available only to the lead controller token",
             ));
         }
-        return call_collab_tool(gateway, token, name, arguments).await;
+        return call_agent_team_tool(gateway, token, name, arguments).await;
     }
     if matches!(name, "hooks_events_list" | "hooks_events_follow") {
         return call_hooks_events_tool(gateway, token, name, &arguments).await;
@@ -1576,7 +1580,8 @@ async fn call_hooks_events_tool(
 }
 
 fn token_may_observe_events(token: &ScopedToken) -> bool {
-    if token.collab_leaf || token.role == "collab_leaf" || token.role == "browser_subagent" {
+    if token.agent_team_leaf || token.role == "agent_team_leaf" || token.role == "browser_subagent"
+    {
         return false;
     }
     if token.role != "controller" && token.role != "readonly" {
@@ -1804,7 +1809,7 @@ fn observation_event_data(event: &ServerEvent) -> Value {
                 "updated_at": task.updated_at,
             })
         }
-        ServerEvent::CollabGuardrailBlocked {
+        ServerEvent::AgentTeamGuardrailBlocked {
             run_id,
             reason,
             detail,
@@ -1872,7 +1877,7 @@ fn validation_failed(message: impl Into<String>) -> ToolFailure {
     }
 }
 
-async fn call_collab_tool(
+async fn call_agent_team_tool(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     name: &str,
@@ -1880,13 +1885,15 @@ async fn call_collab_tool(
 ) -> Result<Value, ToolFailure> {
     let thread_id = token_thread(token)?.to_owned();
     match name {
-        "collab_list_roles" => collab_list_roles(gateway, &thread_id).await,
-        "collab_spawn" => collab_spawn(gateway, token, &thread_id, &arguments).await,
-        "collab_wait" => collab_wait(gateway, token, &thread_id, &arguments).await,
-        "collab_status" => collab_status(gateway, token, &thread_id, &arguments).await,
-        "collab_steer" => collab_steer(gateway, token, &thread_id, &arguments).await,
-        "collab_cancel" => collab_cancel(gateway, token, &thread_id, &arguments).await,
-        "collab_merge_worktree" => collab_merge_worktree(gateway, &thread_id, &arguments).await,
+        "agent_team_list_roles" => agent_team_list_roles(gateway, &thread_id).await,
+        "agent_team_spawn" => agent_team_spawn(gateway, token, &thread_id, &arguments).await,
+        "agent_team_wait" => agent_team_wait(gateway, token, &thread_id, &arguments).await,
+        "agent_team_status" => agent_team_status(gateway, token, &thread_id, &arguments).await,
+        "agent_team_steer" => agent_team_steer(gateway, token, &thread_id, &arguments).await,
+        "agent_team_cancel" => agent_team_cancel(gateway, token, &thread_id, &arguments).await,
+        "agent_team_merge_worktree" => {
+            agent_team_merge_worktree(gateway, &thread_id, &arguments).await
+        }
         other => Err(invalid(format!("unknown MCP tool `{other}`"))),
     }
 }
@@ -1993,13 +2000,13 @@ fn optional_string_array(arguments: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-async fn collab_list_roles(
+async fn agent_team_list_roles(
     gateway: &BrowserGateway,
     thread_id: &str,
 ) -> Result<Value, ToolFailure> {
     let roles = submit_command(
         gateway,
-        Command::CollabRoleList(CollabRoleListParams {
+        Command::AgentTeamRoleList(AgentTeamRoleListParams {
             project_id: None,
             thread_id: Some(thread_id.to_owned()),
         }),
@@ -2007,12 +2014,12 @@ async fn collab_list_roles(
     .await?;
     let policy = gateway
         .storage
-        .get_thread_collab_policy(thread_id)
+        .get_thread_agent_team_policy(thread_id)
         .await
         .map_err(ToolFailure::from)?;
     let active_runs = gateway
         .storage
-        .list_active_collab_runs(thread_id)
+        .list_active_agent_team_runs(thread_id)
         .await
         .map_err(ToolFailure::from)?;
     let active_slots = u32::try_from(active_runs.len()).unwrap_or(u32::MAX);
@@ -2027,7 +2034,7 @@ async fn collab_list_roles(
     }))
 }
 
-async fn collab_spawn(
+async fn agent_team_spawn(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     thread_id: &str,
@@ -2036,9 +2043,9 @@ async fn collab_spawn(
     let raw_targets = arguments
         .get("targets")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid("collab_spawn requires a `targets` array"))?;
+        .ok_or_else(|| invalid("agent_team_spawn requires a `targets` array"))?;
     if raw_targets.is_empty() {
-        return Err(invalid("collab_spawn requires at least one target"));
+        return Err(invalid("agent_team_spawn requires at least one target"));
     }
     let mut targets = Vec::with_capacity(raw_targets.len());
     for raw in raw_targets {
@@ -2049,12 +2056,14 @@ async fn collab_spawn(
         let permission_policy = match raw.get("permission_policy") {
             None | Some(Value::Null) => None,
             Some(value) => Some(
-                serde_json::from_value::<CollabPermissionPolicy>(value.clone()).map_err(|_| {
-                    invalid("permission_policy must be read_only, auto_write or isolated_write")
-                })?,
+                serde_json::from_value::<AgentTeamPermissionPolicy>(value.clone()).map_err(
+                    |_| {
+                        invalid("permission_policy must be read_only, auto_write or isolated_write")
+                    },
+                )?,
             ),
         };
-        targets.push(CollabRunSpawnTarget {
+        targets.push(AgentTeamRunSpawnTarget {
             role_id: optional_string(raw, "role_id"),
             provider: optional_string(raw, "provider"),
             model: optional_string(raw, "model"),
@@ -2062,7 +2071,7 @@ async fn collab_spawn(
             permission_policy,
             title: optional_string(raw, "title"),
             auto_feedback: raw.get("auto_feedback").and_then(Value::as_bool),
-            task_packet: CollabTaskPacket {
+            task_packet: AgentTeamTaskPacket {
                 goal: optional_string(packet, "goal").unwrap_or_default(),
                 read_scope: string_array_field(packet, "read_scope"),
                 write_scope: string_array_field(packet, "write_scope"),
@@ -2074,40 +2083,40 @@ async fn collab_spawn(
     }
     let runtime = gateway_runtime(gateway)?;
     let response = runtime
-        .spawn_collab_runs_for_caller(
-            CollabRunSpawnParams {
+        .spawn_agent_team_runs_for_caller(
+            AgentTeamRunSpawnParams {
                 thread_id: thread_id.to_owned(),
                 parent_turn_id: token.turn_id.clone(),
-                trigger_source: CollabTriggerSource::LeadMcp,
+                trigger_source: AgentTeamTriggerSource::LeadMcp,
                 targets,
             },
-            token.collab_run_id.clone(),
+            token.agent_team_run_id.clone(),
         )
         .await
         .map_err(ToolFailure::from)?;
     accept_command_response(response)
 }
 
-async fn collab_wait(
+async fn agent_team_wait(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
     let run_ids = optional_string_array(arguments, "run_ids")
-        .ok_or_else(|| invalid("collab_wait requires a `run_ids` array"))?;
+        .ok_or_else(|| invalid("agent_team_wait requires a `run_ids` array"))?;
     if run_ids.is_empty() {
-        return Err(invalid("collab_wait requires at least one run id"));
+        return Err(invalid("agent_team_wait requires at least one run id"));
     }
     let timeout_ms = optional_u64(arguments, "timeout_ms")
         .unwrap_or(300_000)
         .min(1_800_000);
     let runtime = gateway_runtime(gateway)?;
     let runs = runtime
-        .wait_collab_runs_scoped(
+        .wait_agent_team_runs_scoped(
             thread_id,
             &run_ids,
-            token.collab_run_id.as_deref(),
+            token.agent_team_run_id.as_deref(),
             std::time::Duration::from_millis(timeout_ms),
         )
         .await
@@ -2121,7 +2130,7 @@ async fn collab_wait(
     Ok(json!({ "thread_id": thread_id, "runs": runs }))
 }
 
-async fn collab_status(
+async fn agent_team_status(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     thread_id: &str,
@@ -2134,31 +2143,31 @@ async fn collab_status(
         requested = Some(vec![run_id]);
     }
     let runtime = gateway_runtime(gateway)?;
-    let caller_run_id = token.collab_run_id.as_deref();
+    let caller_run_id = token.agent_team_run_id.as_deref();
     let runs = if let Some(run_ids) = requested {
         let mut runs = Vec::with_capacity(run_ids.len());
         for run_id in run_ids {
             let run = runtime
-                .get_collab_run_scoped(thread_id, &run_id, caller_run_id)
+                .get_agent_team_run_scoped(thread_id, &run_id, caller_run_id)
                 .await
                 .map_err(ToolFailure::from)?
                 .ok_or_else(|| ToolFailure {
                     code: "not_found".to_owned(),
-                    message: format!("collab run `{run_id}` not found"),
+                    message: format!("agent_team run `{run_id}` not found"),
                 })?;
             runs.push(run);
         }
         runs
     } else {
         runtime
-            .list_collab_runs_scoped(thread_id, caller_run_id)
+            .list_agent_team_runs_scoped(thread_id, caller_run_id)
             .await
             .map_err(ToolFailure::from)?
     };
     Ok(json!({ "thread_id": thread_id, "runs": runs }))
 }
 
-async fn collab_steer(
+async fn agent_team_steer(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     thread_id: &str,
@@ -2168,18 +2177,18 @@ async fn collab_steer(
     let text = require_string(arguments, "text")?;
     let run = submit_command_with_caller(
         gateway,
-        Command::CollabRunSteer(CollabRunSteerParams {
+        Command::AgentTeamRunSteer(AgentTeamRunSteerParams {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
             text: text.to_owned(),
         }),
-        token.collab_run_id.clone(),
+        token.agent_team_run_id.clone(),
     )
     .await?;
     Ok(json!({ "run": run }))
 }
 
-async fn collab_cancel(
+async fn agent_team_cancel(
     gateway: &BrowserGateway,
     token: &ScopedToken,
     thread_id: &str,
@@ -2188,17 +2197,17 @@ async fn collab_cancel(
     let run_id = require_string(arguments, "run_id")?;
     let run = submit_command_with_caller(
         gateway,
-        Command::CollabRunCancel(CollabRunCancelParams {
+        Command::AgentTeamRunCancel(AgentTeamRunCancelParams {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
         }),
-        token.collab_run_id.clone(),
+        token.agent_team_run_id.clone(),
     )
     .await?;
     Ok(json!({ "run": run }))
 }
 
-async fn collab_merge_worktree(
+async fn agent_team_merge_worktree(
     gateway: &BrowserGateway,
     thread_id: &str,
     arguments: &Value,
@@ -2206,19 +2215,19 @@ async fn collab_merge_worktree(
     let run_id = require_string(arguments, "run_id")?;
     let policy = gateway
         .storage
-        .get_thread_collab_policy(thread_id)
+        .get_thread_agent_team_policy(thread_id)
         .await
         .map_err(ToolFailure::from)?;
     if !policy.auto_merge_if_clean {
         let run = gateway
             .storage
-            .get_collab_run(run_id)
+            .get_agent_team_run(run_id)
             .await
             .map_err(ToolFailure::from)?
             .filter(|run| run.parent_thread_id == thread_id)
             .ok_or_else(|| ToolFailure {
                 code: "not_found".to_owned(),
-                message: format!("collab run `{run_id}` not found"),
+                message: format!("agent_team run `{run_id}` not found"),
             })?;
         return Ok(json!({
             "merged": false,
@@ -2230,7 +2239,7 @@ async fn collab_merge_worktree(
     }
     let mut result = submit_command(
         gateway,
-        Command::CollabWorktreeMerge(CollabWorktreeMergeParams {
+        Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
         }),
@@ -2345,25 +2354,30 @@ fn subagent_summary_json(run: &BrowserSubagentRun) -> Value {
     })
 }
 
-fn tool_definitions_for_token(token: &ScopedToken, collab_active: bool) -> Vec<Value> {
+fn tool_definitions_for_token(token: &ScopedToken, agent_team_active: bool) -> Vec<Value> {
     let mut tools = tool_definitions();
     let orchestrator = is_orchestrator_token(token);
-    if collab_active
+    if agent_team_active
         && token.role == "controller"
-        && !token.collab_leaf
+        && !token.agent_team_leaf
         && token.thread_id.is_some()
     {
         if orchestrator {
-            tools.extend(collab_tool_definitions().into_iter().filter(|definition| {
-                definition.get("name").and_then(Value::as_str) != Some("collab_merge_worktree")
-            }));
-        } else if token.collab_run_id.is_none() {
-            tools.extend(collab_tool_definitions());
+            tools.extend(
+                agent_team_tool_definitions()
+                    .into_iter()
+                    .filter(|definition| {
+                        definition.get("name").and_then(Value::as_str)
+                            != Some("agent_team_merge_worktree")
+                    }),
+            );
+        } else if token.agent_team_run_id.is_none() {
+            tools.extend(agent_team_tool_definitions());
         }
     }
     if token.role == "controller"
-        && !token.collab_leaf
-        && token.collab_run_id.is_none()
+        && !token.agent_team_leaf
+        && token.agent_team_run_id.is_none()
         && token_has_scope(token.thread_id.as_deref())
         && token_has_scope(token.turn_id.as_deref())
     {
@@ -2375,20 +2389,20 @@ fn tool_definitions_for_token(token: &ScopedToken, collab_active: bool) -> Vec<V
     tools
 }
 
-/// Whether a controller token belongs to a delegating collaborative child run.
+/// Whether a controller token belongs to a delegating Agent Team child run.
 fn is_orchestrator_token(token: &ScopedToken) -> bool {
     token.role == "controller"
-        && !token.collab_leaf
-        && token.collab_can_delegate
-        && token.collab_run_id.is_some()
-        && token.collab_depth < token.collab_max_child_depth
+        && !token.agent_team_leaf
+        && token.agent_team_can_delegate
+        && token.agent_team_run_id.is_some()
+        && token.agent_team_depth < token.agent_team_max_child_depth
 }
 
-/// Failure returned when a collaborative tool is called while its plugin is inactive.
+/// Failure returned when an Agent Team tool is called while its plugin is inactive.
 fn plugin_disabled() -> ToolFailure {
     ToolFailure {
         code: "plugin_disabled".to_owned(),
-        message: "plugin_disabled: Collaboration plugin is disabled or not installed".to_owned(),
+        message: "plugin_disabled: Agent Team plugin is disabled or not installed".to_owned(),
     }
 }
 
@@ -2401,7 +2415,7 @@ fn token_has_scope(value: Option<&str>) -> bool {
 /// These tools never mutate state: they read committed observation events inside the token's
 /// project/thread/turn scope and return a bounded cursor page. They are listed only for
 /// project/thread/turn scoped controller and readonly tokens and are never offered to
-/// `browser_subagent`, `collab_leaf`, space/session scoped or unscoped tokens.
+/// `browser_subagent`, `agent_team_leaf`, space/session scoped or unscoped tokens.
 pub fn hooks_event_tool_definitions() -> Vec<Value> {
     let schema = json!({
         "type": "object",
@@ -2721,17 +2735,17 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Compact definitions of the collaborative delegation tools exposed to main-session controllers.
-pub fn collab_tool_definitions() -> Vec<Value> {
+/// Compact definitions of the Agent Team delegation tools exposed to main-session controllers.
+pub fn agent_team_tool_definitions() -> Vec<Value> {
     vec![
         tool(
-            "collab_list_roles",
-            "List effective collaborative roles, the thread collaboration policy and remaining concurrency slots.",
+            "agent_team_list_roles",
+            "List effective Agent Team roles, the thread Agent Team policy and remaining concurrency slots.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
-            "collab_spawn",
-            "Spawn one or more collaborative child runs on the current thread using roles or explicit providers.",
+            "agent_team_spawn",
+            "Spawn one or more Agent Team child runs on the current thread using roles or explicit providers.",
             json!({
                 "type": "object",
                 "required": ["targets"],
@@ -2763,8 +2777,8 @@ pub fn collab_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "collab_wait",
-            "Wait for one or more collaborative child runs to reach a terminal status.",
+            "agent_team_wait",
+            "Wait for one or more Agent Team child runs to reach a terminal status.",
             json!({
                 "type": "object",
                 "required": ["run_ids"],
@@ -2775,8 +2789,8 @@ pub fn collab_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "collab_status",
-            "Read the latest collab run summaries of the current thread, optionally filtered by run ids.",
+            "agent_team_status",
+            "Read the latest agent_team run summaries of the current thread, optionally filtered by run ids.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2786,8 +2800,8 @@ pub fn collab_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "collab_steer",
-            "Send a live steering message to a running collaborative child run.",
+            "agent_team_steer",
+            "Send a live steering message to a running Agent Team child run.",
             json!({
                 "type": "object",
                 "required": ["run_id", "text"],
@@ -2798,8 +2812,8 @@ pub fn collab_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "collab_cancel",
-            "Cancel one active or queued collaborative child run.",
+            "agent_team_cancel",
+            "Cancel one active or queued Agent Team child run.",
             json!({
                 "type": "object",
                 "required": ["run_id"],
@@ -2807,8 +2821,8 @@ pub fn collab_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
-            "collab_merge_worktree",
-            "Merge an isolated collaborative child run worktree when policy allows, or report that user confirmation is required.",
+            "agent_team_merge_worktree",
+            "Merge an isolated Agent Team child run worktree when policy allows, or report that user confirmation is required.",
             json!({
                 "type": "object",
                 "required": ["run_id"],

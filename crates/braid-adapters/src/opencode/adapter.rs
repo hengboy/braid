@@ -1515,11 +1515,11 @@ impl OpenCodeAdapter {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf: ctx.is_some_and(|ctx| ctx.collab_leaf),
-            collab_run_id: ctx.and_then(|ctx| ctx.collab_run_id.clone()),
-            collab_depth: ctx.map_or(0, |ctx| ctx.collab_depth),
-            collab_can_delegate: ctx.is_some_and(|ctx| ctx.collab_can_delegate),
-            collab_max_child_depth: ctx.map_or(0, |ctx| ctx.collab_max_child_depth),
+            agent_team_leaf: ctx.is_some_and(|ctx| ctx.agent_team_leaf),
+            agent_team_run_id: ctx.and_then(|ctx| ctx.agent_team_run_id.clone()),
+            agent_team_depth: ctx.map_or(0, |ctx| ctx.agent_team_depth),
+            agent_team_can_delegate: ctx.is_some_and(|ctx| ctx.agent_team_can_delegate),
+            agent_team_max_child_depth: ctx.map_or(0, |ctx| ctx.agent_team_max_child_depth),
         };
         if let Some(ctx) = ctx {
             browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);

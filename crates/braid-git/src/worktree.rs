@@ -23,8 +23,8 @@ use crate::lock::{RepoLock, with_lock_retry};
 use crate::{args, git_capture, git_failure_message, git_succeeds, git_text, identity_overrides};
 use async_trait::async_trait;
 use braid_core::ports::{
-    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, CollabWorktreeMergeRequest, GitWorkspacePort, PortError,
+    AgentTeamWorktreeMergeRequest, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PortError,
     WorkspaceCommitOutcome, WorkspaceCommitRequest, WorkspacePushOutcome, WorkspacePushRequest,
     WorktreeBootstrapOutcome, WorktreeBootstrapRequest, WorktreeCheckout, WorktreeFinishOutcome,
     WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeRenameOutcome,
@@ -308,7 +308,7 @@ impl GitWorkspace {
             })?,
         };
         // Thread worktrees use the deterministic placeholder branch until a readable name is
-        // generated; collaborative run worktrees use the distinct `braid/collab-*` namespace so
+        // generated; Agent Team run worktrees use the distinct `braid/agent-team-*` namespace so
         // they never collide with thread worktrees.
         let (branch_name, directory_base) = managed_worktree_names(&request.thread_id)?;
         let common = common_dir(&repository_root)?;
@@ -1169,14 +1169,14 @@ impl GitWorkspace {
             .await
     }
 
-    /// Merge a collaborative child worktree into the parent thread's explicit checkout.
+    /// Merge an Agent Team child worktree into the parent thread's explicit checkout.
     ///
     /// The child working tree is snapshotted on its own branch first so an uncommitted change
     /// still reaches the parent. The target may be the main checkout or the parent thread's own
     /// isolated worktree as long as it is checked out on the requested target branch.
-    async fn merge_collab_worktree_inner(
+    async fn merge_agent_team_worktree_inner(
         &self,
-        request: CollabWorktreeMergeRequest,
+        request: AgentTeamWorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, GitError> {
         let _guard = self.locks.acquire(&request.project_id).await;
         self.validate_roots()?;
@@ -1240,7 +1240,7 @@ impl GitWorkspace {
                     "user.email=braid@local",
                     "commit",
                     "-m",
-                    "chore(collab): snapshot child run changes",
+                    "chore(agent_team): snapshot child run changes",
                 ]);
                 with_lock_retry(|| {
                     let output = git_capture(&source_path, &commit)?;
@@ -1256,7 +1256,7 @@ impl GitWorkspace {
             }
         }
 
-        validate_collab_merge_target(&target_path, &request.merge_target_branch)?;
+        validate_agent_team_merge_target(&target_path, &request.merge_target_branch)?;
 
         let already_contained = git_succeeds(
             &source_path,
@@ -1580,12 +1580,12 @@ fn validate_merge_target(main_root: &Path, merge_target_branch: &str) -> Result<
     Ok(())
 }
 
-/// Validate that an explicit target checkout is ready to receive a collaborative merge.
+/// Validate that an explicit target checkout is ready to receive an Agent Team merge.
 ///
 /// Unlike [`validate_merge_target`], this accepts any linked or main checkout that sits on the
 /// requested branch, so a parent thread running in its own isolated worktree can receive its
 /// child's changes while the repository's main checkout stays on another branch.
-fn validate_collab_merge_target(
+fn validate_agent_team_merge_target(
     target_worktree: &Path,
     merge_target_branch: &str,
 ) -> Result<(), GitError> {
@@ -2048,11 +2048,11 @@ impl GitWorkspacePort for GitWorkspace {
         Ok(self.merge_worktree_inner(request).await?)
     }
 
-    async fn merge_collab_worktree(
+    async fn merge_agent_team_worktree(
         &self,
-        request: CollabWorktreeMergeRequest,
+        request: AgentTeamWorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
-        Ok(self.merge_collab_worktree_inner(request).await?)
+        Ok(self.merge_agent_team_worktree_inner(request).await?)
     }
 
     async fn finish_worktree(
@@ -2844,13 +2844,14 @@ fn looks_like_conflict(message: &str) -> bool {
 
 /// Derive the branch and managed directory name for one worktree request identifier.
 fn managed_worktree_names(request_id: &str) -> Result<(String, String), GitError> {
-    let branch_name = match request_id.strip_prefix(braid_core::ports::COLLAB_WORKTREE_ID_PREFIX) {
-        Some(run_id) => format!("braid/collab-{}", thread_ref_component(run_id)?),
-        None => {
-            let _ = thread_ref_component(request_id)?;
-            placeholder_branch_name(request_id)
-        }
-    };
+    let branch_name =
+        match request_id.strip_prefix(braid_core::ports::AGENT_TEAM_WORKTREE_ID_PREFIX) {
+            Some(run_id) => format!("braid/agent-team-{}", thread_ref_component(run_id)?),
+            None => {
+                let _ = thread_ref_component(request_id)?;
+                placeholder_branch_name(request_id)
+            }
+        };
     let directory_base = worktree_directory_name(&branch_name);
     Ok((branch_name, directory_base))
 }

@@ -1,4 +1,4 @@
-//! End-to-end coverage for the plugin marketplace HTTP surface, hot-plug collaboration gating
+//! End-to-end coverage for the plugin marketplace HTTP surface, hot-plug agent-team gating
 //! and orchestrator MCP token scoping.
 
 use std::path::{Path, PathBuf};
@@ -23,13 +23,14 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_plugins::host_version;
-use braid_protocol::collab::{CollabPermissionPolicy, CollabTaskPacket};
+use braid_protocol::agent_team::{AgentTeamPermissionPolicy, AgentTeamTaskPacket};
 use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    CollabRoleListParams, CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget,
-    Command, CommandEnvelope, CommandStatus, EventEnvelope, ThreadCreateParams,
+    AgentTeamRoleListParams, AgentTeamRunSpawnParams, AgentTeamRunSpawnResult,
+    AgentTeamRunSpawnTarget, Command, CommandEnvelope, CommandStatus, EventEnvelope,
+    ThreadCreateParams,
 };
 use braid_server::assembly::{
     PluginServiceGate, build_plugin_service_with_bridge, plugin_host_bridge,
@@ -42,7 +43,7 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 const DEVICE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const COLLAB_KEY: &str = "braid.collaboration";
+const AGENT_TEAM_KEY: &str = "braid.agent-team";
 
 fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
     CommandEnvelope {
@@ -397,11 +398,11 @@ fn main_token_binding(rig: &Rig, turn_id: &str) -> BrowserMcpBinding {
         subagent_id: None,
         restricted_browser_only: false,
         session_ids: Vec::new(),
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     }
 }
 
@@ -458,12 +459,12 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
     assert!(initial_revision >= 1);
     assert_eq!(listed["catalog_sources"].as_array().map(Vec::len), Some(1));
     let plugins = listed["plugins"].as_array().expect("plugins");
-    let collaboration = plugins
+    let agent_team = plugins
         .iter()
-        .find(|plugin| plugin["qualified_key"] == json!(COLLAB_KEY))
-        .expect("collaboration listed");
-    assert_eq!(collaboration["status"], json!("active"));
-    assert_eq!(collaboration["installed"], json!(true));
+        .find(|plugin| plugin["qualified_key"] == json!(AGENT_TEAM_KEY))
+        .expect("agent-team listed");
+    assert_eq!(agent_team["status"], json!("active"));
+    assert_eq!(agent_team["installed"], json!(true));
     assert!(plugins.iter().any(
         |plugin| plugin["qualified_key"] == json!("braid.workspace-notes")
             && plugin["status"] == json!("available")
@@ -606,36 +607,41 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
     assert_eq!(status, StatusCode::OK, "{acted}");
     assert_eq!(acted["ok"], json!(true), "{acted}");
 
-    // Collaboration sidecar panel renders and acts through its running sidecar.
-    let (status, collab_panel) = rig
+    // Agent Team sidecar panel renders and acts through its running sidecar.
+    let (status, agent_team_panel) = rig
         .http(
             "POST",
-            "/api/plugins/braid.collaboration/panels/collab-overview/render",
+            "/api/plugins/braid.agent-team/panels/agent-team-overview/render",
             Some(json!({
                 "thread_id": rig.thread_id,
                 "project_id": rig.project_id
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{collab_panel}");
+    assert_eq!(status, StatusCode::OK, "{agent_team_panel}");
     assert_eq!(
-        collab_panel["title"],
-        json!("Collaboration"),
-        "{collab_panel}"
+        agent_team_panel["title"],
+        json!("Agent Team"),
+        "{agent_team_panel}"
     );
-    assert!(!collab_panel["nodes"].as_array().expect("nodes").is_empty());
-    let (status, collab_acted) = rig
+    assert!(
+        !agent_team_panel["nodes"]
+            .as_array()
+            .expect("nodes")
+            .is_empty()
+    );
+    let (status, agent_team_acted) = rig
         .http(
             "POST",
-            "/api/plugins/braid.collaboration/panels/collab-overview/action",
+            "/api/plugins/braid.agent-team/panels/agent-team-overview/action",
             Some(json!({
-                "action_id": "collaboration.refresh_roles",
+                "action_id": "agent-team.refresh_roles",
                 "thread_id": rig.thread_id
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{collab_acted}");
-    assert_eq!(collab_acted["ok"], json!(true), "{collab_acted}");
+    assert_eq!(status, StatusCode::OK, "{agent_team_acted}");
+    assert_eq!(agent_team_acted["ok"], json!(true), "{agent_team_acted}");
 
     // Audit includes the lifecycle entries recorded so far.
     let (status, audit) = rig.http("GET", "/api/plugins/audit?limit=50", None).await;
@@ -796,7 +802,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
 }
 
 #[tokio::test]
-async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
+async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
     let rig = Rig::new().await;
     let (status, listed) = rig.http("GET", "/api/plugins", None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
@@ -810,12 +816,16 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
         tool_names(&rig, &controller_token)
             .await
             .iter()
-            .any(|name| name == "collab_list_roles"),
-        "active plugin must list collab tools"
+            .any(|name| name == "agent_team_list_roles"),
+        "active plugin must list agent_team tools"
     );
 
     let (status, disabled) = rig
-        .http("POST", &format!("/api/plugins/{COLLAB_KEY}/disable"), None)
+        .http(
+            "POST",
+            &format!("/api/plugins/{AGENT_TEAM_KEY}/disable"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{disabled}");
     let disabled_revision = disabled["revision"].as_u64().expect("revision");
@@ -827,8 +837,8 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
     let rpc = rig
         .runtime
         .submit(envelope(
-            "collab-role-list-disabled",
-            Command::CollabRoleList(CollabRoleListParams {
+            "agent-team-role-list-disabled",
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {
                 project_id: None,
                 thread_id: Some(rig.thread_id.clone()),
             }),
@@ -847,7 +857,7 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
     let (status, roles_body) = rig
         .http(
             "GET",
-            &format!("/api/collab/roles?thread_id={}", rig.thread_id),
+            &format!("/api/agent_team/roles?thread_id={}", rig.thread_id),
             None,
         )
         .await;
@@ -862,15 +872,19 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
 
     let names = tool_names(&rig, &controller_token).await;
     assert!(
-        !names.iter().any(|name| name.starts_with("collab_")),
-        "disabled plugin must hide every collab tool: {names:?}"
+        !names.iter().any(|name| name.starts_with("agent_team_")),
+        "disabled plugin must hide every agent_team tool: {names:?}"
     );
-    let denied = call_tool(&rig, &controller_token, "collab_list_roles", json!({})).await;
+    let denied = call_tool(&rig, &controller_token, "agent_team_list_roles", json!({})).await;
     assert_eq!(denied["isError"], json!(true), "{denied}");
     assert!(result_text(&denied).contains("plugin_disabled"), "{denied}");
 
     let (status, enabled) = rig
-        .http("POST", &format!("/api/plugins/{COLLAB_KEY}/enable"), None)
+        .http(
+            "POST",
+            &format!("/api/plugins/{AGENT_TEAM_KEY}/enable"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{enabled}");
     let enabled_revision = enabled["revision"].as_u64().expect("revision");
@@ -882,8 +896,8 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
     let rpc = rig
         .runtime
         .submit(envelope(
-            "collab-role-list-enabled",
-            Command::CollabRoleList(CollabRoleListParams {
+            "agent-team-role-list-enabled",
+            Command::AgentTeamRoleList(AgentTeamRoleListParams {
                 project_id: None,
                 thread_id: Some(rig.thread_id.clone()),
             }),
@@ -895,7 +909,7 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
     let (status, roles_body) = rig
         .http(
             "GET",
-            &format!("/api/collab/roles?thread_id={}", rig.thread_id),
+            &format!("/api/agent_team/roles?thread_id={}", rig.thread_id),
             None,
         )
         .await;
@@ -908,25 +922,25 @@ async fn disabling_collaboration_hot_gates_rpc_http_and_mcp_then_restores() {
 
     let names = tool_names(&rig, &controller_token).await;
     assert!(
-        names.iter().any(|name| name == "collab_list_roles"),
-        "re-enabled plugin must restore collab tool listing: {names:?}"
+        names.iter().any(|name| name == "agent_team_list_roles"),
+        "re-enabled plugin must restore agent_team tool listing: {names:?}"
     );
-    let listed = call_tool(&rig, &controller_token, "collab_list_roles", json!({})).await;
+    let listed = call_tool(&rig, &controller_token, "agent_team_list_roles", json!({})).await;
     assert_eq!(listed["isError"], json!(false), "{listed}");
 
     rig.runtime.shutdown().await;
 }
 
-fn orchestrator_target() -> CollabRunSpawnTarget {
-    CollabRunSpawnTarget {
+fn orchestrator_target() -> AgentTeamRunSpawnTarget {
+    AgentTeamRunSpawnTarget {
         role_id: Some("orchestrator".to_owned()),
         provider: Some("alpha".to_owned()),
         model: Some("model-a".to_owned()),
         reasoning_effort: None,
-        permission_policy: Some(CollabPermissionPolicy::ReadOnly),
+        permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
         title: Some("Root orchestrator".to_owned()),
         auto_feedback: None,
-        task_packet: CollabTaskPacket {
+        task_packet: AgentTeamTaskPacket {
             goal: "coordinate child work".to_owned(),
             read_scope: vec!["crates/braid-server".to_owned()],
             write_scope: Vec::new(),
@@ -937,16 +951,16 @@ fn orchestrator_target() -> CollabRunSpawnTarget {
     }
 }
 
-fn scout_target(goal: &str) -> CollabRunSpawnTarget {
-    CollabRunSpawnTarget {
+fn scout_target(goal: &str) -> AgentTeamRunSpawnTarget {
+    AgentTeamRunSpawnTarget {
         role_id: Some("scout".to_owned()),
         provider: Some("alpha".to_owned()),
         model: Some("model-a".to_owned()),
         reasoning_effort: None,
-        permission_policy: Some(CollabPermissionPolicy::ReadOnly),
+        permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
         title: None,
         auto_feedback: None,
-        task_packet: CollabTaskPacket {
+        task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
             read_scope: Vec::new(),
             write_scope: Vec::new(),
@@ -960,23 +974,23 @@ fn scout_target(goal: &str) -> CollabRunSpawnTarget {
 async fn spawn_run(
     rig: &Rig,
     command_id: &str,
-    target: CollabRunSpawnTarget,
-) -> braid_protocol::collab::CollabRunSummary {
+    target: AgentTeamRunSpawnTarget,
+) -> braid_protocol::agent_team::AgentTeamRunSummary {
     let response = rig
         .runtime
         .submit(envelope(
             command_id,
-            Command::CollabRunSpawn(CollabRunSpawnParams {
+            Command::AgentTeamRunSpawn(AgentTeamRunSpawnParams {
                 thread_id: rig.thread_id.clone(),
                 parent_turn_id: None,
-                trigger_source: braid_protocol::collab::CollabTriggerSource::LeadMcp,
+                trigger_source: braid_protocol::agent_team::AgentTeamTriggerSource::LeadMcp,
                 targets: vec![target],
             }),
         ))
         .await
         .expect("spawn answered");
     assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
-    let mut result: CollabRunSpawnResult =
+    let mut result: AgentTeamRunSpawnResult =
         serde_json::from_value(response.data).expect("spawn result");
     result.runs.remove(0)
 }
@@ -987,19 +1001,21 @@ async fn wait_run_running(rig: &Rig, run_id: &str) {
         let run_id = run_id.to_owned();
         async move {
             storage
-                .get_collab_run(&run_id)
+                .get_agent_team_run(&run_id)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|run| run.status == braid_protocol::collab::CollabRunStatus::Running)
+                .is_some_and(|run| {
+                    run.status == braid_protocol::agent_team::AgentTeamRunStatus::Running
+                })
         }
     })
     .await;
-    assert!(running, "collab run {run_id} must become running");
+    assert!(running, "agent_team run {run_id} must become running");
 }
 
 #[tokio::test]
-async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
+async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
     let rig = Rig::new().await;
     let held = || MockTurnScript {
         hold_until_cancel: true,
@@ -1023,22 +1039,22 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf: false,
-            collab_run_id: Some(root.run_id.clone()),
-            collab_depth: 0,
-            collab_can_delegate: true,
-            collab_max_child_depth: 1,
+            agent_team_leaf: false,
+            agent_team_run_id: Some(root.run_id.clone()),
+            agent_team_depth: 0,
+            agent_team_can_delegate: true,
+            agent_team_max_child_depth: 1,
         })
         .await;
 
     let names = tool_names(&rig, &orchestrator_token).await;
     for expected in [
-        "collab_list_roles",
-        "collab_spawn",
-        "collab_wait",
-        "collab_status",
-        "collab_steer",
-        "collab_cancel",
+        "agent_team_list_roles",
+        "agent_team_spawn",
+        "agent_team_wait",
+        "agent_team_status",
+        "agent_team_steer",
+        "agent_team_cancel",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
@@ -1046,8 +1062,8 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
         );
     }
     assert!(
-        !names.iter().any(|name| name == "collab_merge_worktree"),
-        "orchestrator must not list collab_merge_worktree: {names:?}"
+        !names.iter().any(|name| name == "agent_team_merge_worktree"),
+        "orchestrator must not list agent_team_merge_worktree: {names:?}"
     );
     assert!(
         !names.iter().any(|name| name == "background_task_notify"),
@@ -1057,7 +1073,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let merge = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_merge_worktree",
+        "agent_team_merge_worktree",
         json!({ "run_id": root.run_id }),
     )
     .await;
@@ -1078,7 +1094,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let spawned = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_spawn",
+        "agent_team_spawn",
         json!({
             "targets": [{
                 "role_id": "scout",
@@ -1110,7 +1126,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let outside_status = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_status",
+        "agent_team_status",
         json!({ "run_ids": [outside.run_id.clone()] }),
     )
     .await;
@@ -1120,7 +1136,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
         "{outside_status}"
     );
 
-    let scoped_status = call_tool(&rig, &orchestrator_token, "collab_status", json!({})).await;
+    let scoped_status = call_tool(&rig, &orchestrator_token, "agent_team_status", json!({})).await;
     assert_eq!(scoped_status["isError"], json!(false), "{scoped_status}");
     let runs = scoped_status["structuredContent"]["runs"]
         .as_array()
@@ -1135,7 +1151,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let steered = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_steer",
+        "agent_team_steer",
         json!({ "run_id": child_id, "text": "scoped steer" }),
     )
     .await;
@@ -1144,7 +1160,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let cancelled = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_cancel",
+        "agent_team_cancel",
         json!({ "run_id": child_id }),
     )
     .await;
@@ -1153,7 +1169,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let waited = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_wait",
+        "agent_team_wait",
         json!({ "run_ids": [child_id], "timeout_ms": 10_000 }),
     )
     .await;
@@ -1167,7 +1183,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let outside_cancel = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_cancel",
+        "agent_team_cancel",
         json!({ "run_id": outside.run_id }),
     )
     .await;
@@ -1179,7 +1195,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
     let outside_wait = call_tool(
         &rig,
         &orchestrator_token,
-        "collab_wait",
+        "agent_team_wait",
         json!({ "run_ids": [outside.run_id], "timeout_ms": 500 }),
     )
     .await;
@@ -1189,7 +1205,7 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
         "{outside_wait}"
     );
 
-    // A leaf child token has no collab tooling at all.
+    // A leaf child token has no agent_team tooling at all.
     let leaf_token = rig
         .issue_mcp_token(BrowserMcpBinding {
             provider: "alpha".to_owned(),
@@ -1200,24 +1216,26 @@ async fn orchestrator_mcp_token_scopes_collab_tools_to_its_child_subtree() {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf: true,
-            collab_run_id: Some(child_id.clone()),
-            collab_depth: 1,
-            collab_can_delegate: false,
-            collab_max_child_depth: 1,
+            agent_team_leaf: true,
+            agent_team_run_id: Some(child_id.clone()),
+            agent_team_depth: 1,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 1,
         })
         .await;
     let record = rig
         .gateway
         .verify_token(&leaf_token)
         .expect("leaf token stored");
-    assert_eq!(record.role, "collab_leaf");
+    assert_eq!(record.role, "agent_team_leaf");
     let leaf_names = tool_names(&rig, &leaf_token).await;
     assert!(
-        !leaf_names.iter().any(|name| name.starts_with("collab_")),
-        "leaf token must not list collab tools: {leaf_names:?}"
+        !leaf_names
+            .iter()
+            .any(|name| name.starts_with("agent_team_")),
+        "leaf token must not list agent_team tools: {leaf_names:?}"
     );
-    let leaf_denied = call_tool(&rig, &leaf_token, "collab_list_roles", json!({})).await;
+    let leaf_denied = call_tool(&rig, &leaf_token, "agent_team_list_roles", json!({})).await;
     assert_eq!(leaf_denied["isError"], json!(true), "{leaf_denied}");
     assert!(
         result_text(&leaf_denied).contains("policy_denied"),
@@ -1360,26 +1378,26 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // Declarative commands resolve in the host and return navigation without a sidecar round-trip.
-    let (status, collab) = rig
+    let (status, agent_team) = rig
         .http(
             "POST",
-            &format!("/api/plugins/{COLLAB_KEY}/commands/collaboration.open_roles"),
+            &format!("/api/plugins/{AGENT_TEAM_KEY}/commands/agent-team.open_roles"),
             Some(json!({})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{collab}");
-    assert_eq!(collab["ok"], json!(true), "{collab}");
-    assert_eq!(collab["close_dialog"], json!(false), "{collab}");
-    assert_eq!(collab["result"], json!(null), "{collab}");
+    assert_eq!(status, StatusCode::OK, "{agent_team}");
+    assert_eq!(agent_team["ok"], json!(true), "{agent_team}");
+    assert_eq!(agent_team["close_dialog"], json!(false), "{agent_team}");
+    assert_eq!(agent_team["result"], json!(null), "{agent_team}");
     assert_eq!(
-        collab["navigation"],
+        agent_team["navigation"],
         json!({
             "kind": "open_settings_section",
-            "section_id": "collaboration",
+            "section_id": "agent-team",
             "panel_id": null,
             "scope": "thread"
         }),
-        "{collab}"
+        "{agent_team}"
     );
 
     rig.runtime.shutdown().await;

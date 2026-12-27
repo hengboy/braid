@@ -23,20 +23,20 @@ module.exports = async function afterPack(context) {
       `after-pack: missing bundled official plugin catalog ${bundledCatalog}`,
     );
   }
-  const bundledCollabSidecar = path.join(
+  const bundledAgentTeamSidecar = path.join(
     resourcesDir,
     "plugins",
-    "collaboration",
+    "agent-team",
     "bin",
-    "collab-sidecar.mjs",
+    "agent-team-sidecar.mjs",
   );
-  if (!fs.existsSync(bundledCollabSidecar)) {
+  if (!fs.existsSync(bundledAgentTeamSidecar)) {
     throw new Error(
-      `after-pack: missing bundled collaboration sidecar ${bundledCollabSidecar}`,
+      `after-pack: missing bundled agent-team sidecar ${bundledAgentTeamSidecar}`,
     );
   }
   if (context.electronPlatformName !== "win32") {
-    fs.chmodSync(bundledCollabSidecar, 0o755);
+    fs.chmodSync(bundledAgentTeamSidecar, 0o755);
   }
 
   const { flipFuses, FuseVersion, FuseV1Options } = await import(

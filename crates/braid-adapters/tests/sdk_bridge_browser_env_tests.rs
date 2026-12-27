@@ -83,11 +83,11 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         env: vec![("CLAUDE_CONFIG_DIR".to_owned(), "/isolated".to_owned())],
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: Some("run-bridge".to_owned()),
-        collab_depth: 1,
-        collab_can_delegate: true,
-        collab_max_child_depth: 2,
+        agent_team_leaf: false,
+        agent_team_run_id: Some("run-bridge".to_owned()),
+        agent_team_depth: 1,
+        agent_team_can_delegate: true,
+        agent_team_max_child_depth: 2,
     };
     let (tx, mut rx) = mpsc::channel(32);
     let handle = adapter
@@ -144,11 +144,14 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
             .iter()
             .find(|binding| binding.turn_id.as_deref() == Some("turn-browser-env"))
             .expect("bridge binding captured");
-        assert_eq!(bridge_binding.collab_run_id.as_deref(), Some("run-bridge"));
-        assert_eq!(bridge_binding.collab_depth, 1);
-        assert!(bridge_binding.collab_can_delegate);
-        assert_eq!(bridge_binding.collab_max_child_depth, 2);
-        assert!(!bridge_binding.collab_leaf);
+        assert_eq!(
+            bridge_binding.agent_team_run_id.as_deref(),
+            Some("run-bridge")
+        );
+        assert_eq!(bridge_binding.agent_team_depth, 1);
+        assert!(bridge_binding.agent_team_can_delegate);
+        assert_eq!(bridge_binding.agent_team_max_child_depth, 2);
+        assert!(!bridge_binding.agent_team_leaf);
     }
 
     let restricted_ctx = TurnContext {
@@ -175,11 +178,11 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         ],
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     };
     let (restricted_tx, mut restricted_rx) = mpsc::channel(32);
     let restricted_handle = adapter

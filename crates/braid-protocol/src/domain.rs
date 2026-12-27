@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::agent_team::{AgentTeamPolicy, AgentTeamRunItem, AgentTeamRunSummary};
 use crate::browser::{
     BrowserActionKind, BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession,
     BrowserSpace, BrowserSubagentRun, BrowserSubagentStep, ControlLease,
 };
-use crate::collab::{CollabPolicy, CollabRunItem, CollabRunSummary};
 use crate::host::ProviderSummary;
 use crate::http::{PullRequestRecord, RemoteHostSummary};
 use crate::rpc::TurnHotSnapshot;
@@ -594,10 +594,10 @@ pub struct Approval {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub subagent_id: Option<String>,
-    /// Collaborative child run the approval belongs to, when a collab worker raised it.
+    /// Agent Team child run the approval belongs to, when a agent_team worker raised it.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub collab_run_id: Option<String>,
+    pub agent_team_run_id: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub request: ApprovalRequest,
@@ -1706,20 +1706,20 @@ pub enum ServerEvent {
         label: Option<String>,
         timestamp_ms: i64,
     },
-    CollabRunUpdated {
-        run: CollabRunSummary,
+    AgentTeamRunUpdated {
+        run: AgentTeamRunSummary,
     },
-    CollabRunItemAppended {
-        item: CollabRunItem,
+    AgentTeamRunItemAppended {
+        item: AgentTeamRunItem,
     },
-    CollabGuardrailBlocked {
+    AgentTeamGuardrailBlocked {
         run_id: String,
         reason: String,
         detail: String,
     },
-    CollabPolicyUpdated {
+    AgentTeamPolicyUpdated {
         thread_id: String,
-        policy: CollabPolicy,
+        policy: AgentTeamPolicy,
     },
     /// The host's installed plugin set, settings or catalog state changed.
     PluginsChanged {
@@ -1781,10 +1781,10 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "browser_subagent_updated",
     "browser_subagent_step_recorded",
     "browser_agent_cursor",
-    "collab_run_updated",
-    "collab_run_item_appended",
-    "collab_guardrail_blocked",
-    "collab_policy_updated",
+    "agent_team_run_updated",
+    "agent_team_run_item_appended",
+    "agent_team_guardrail_blocked",
+    "agent_team_policy_updated",
     "plugins_changed",
 ];
 
@@ -1979,20 +1979,20 @@ enum KnownServerEvent {
         label: Option<String>,
         timestamp_ms: i64,
     },
-    CollabRunUpdated {
-        run: CollabRunSummary,
+    AgentTeamRunUpdated {
+        run: AgentTeamRunSummary,
     },
-    CollabRunItemAppended {
-        item: CollabRunItem,
+    AgentTeamRunItemAppended {
+        item: AgentTeamRunItem,
     },
-    CollabGuardrailBlocked {
+    AgentTeamGuardrailBlocked {
         run_id: String,
         reason: String,
         detail: String,
     },
-    CollabPolicyUpdated {
+    AgentTeamPolicyUpdated {
         thread_id: String,
-        policy: CollabPolicy,
+        policy: AgentTeamPolicy,
     },
     PluginsChanged {
         #[serde(default)]
@@ -2211,21 +2211,21 @@ impl From<KnownServerEvent> for ServerEvent {
                 label,
                 timestamp_ms,
             },
-            KnownServerEvent::CollabRunUpdated { run } => Self::CollabRunUpdated { run },
-            KnownServerEvent::CollabRunItemAppended { item } => {
-                Self::CollabRunItemAppended { item }
+            KnownServerEvent::AgentTeamRunUpdated { run } => Self::AgentTeamRunUpdated { run },
+            KnownServerEvent::AgentTeamRunItemAppended { item } => {
+                Self::AgentTeamRunItemAppended { item }
             }
-            KnownServerEvent::CollabGuardrailBlocked {
+            KnownServerEvent::AgentTeamGuardrailBlocked {
                 run_id,
                 reason,
                 detail,
-            } => Self::CollabGuardrailBlocked {
+            } => Self::AgentTeamGuardrailBlocked {
                 run_id,
                 reason,
                 detail,
             },
-            KnownServerEvent::CollabPolicyUpdated { thread_id, policy } => {
-                Self::CollabPolicyUpdated { thread_id, policy }
+            KnownServerEvent::AgentTeamPolicyUpdated { thread_id, policy } => {
+                Self::AgentTeamPolicyUpdated { thread_id, policy }
             }
             KnownServerEvent::PluginsChanged { revision, reason } => {
                 Self::PluginsChanged { revision, reason }

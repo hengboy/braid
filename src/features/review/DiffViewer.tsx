@@ -59,7 +59,7 @@ export type ReviewClient = {
       params?: DiffQueryParams,
     ) => Promise<PaginatedDiffResponse>;
     listReviewNotes?: (workspaceId: string) => Promise<unknown>;
-    getCollabRunDiff?: (
+    getAgentTeamRunDiff?: (
       threadId: string,
       runId: string,
     ) => Promise<PaginatedDiffResponse>;

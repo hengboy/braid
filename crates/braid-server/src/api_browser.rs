@@ -1096,11 +1096,11 @@ pub(crate) async fn mint_token(
         space_id: request.space_id,
         session_ids,
         role,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
         ttl_ms: request.ttl_ms.unwrap_or(600_000),
     };
     let (token, record) = gateway.mint_token(binding);

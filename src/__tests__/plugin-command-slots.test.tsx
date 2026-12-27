@@ -401,7 +401,7 @@ describe("plugin command slot components", () => {
 
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     expect(
-      screen.queryByRole("menuitem", { name: "Collaboration roles..." }),
+      screen.queryByRole("menuitem", { name: "Agent Team roles..." }),
     ).toBeNull();
     const item = await screen.findByRole("menuitem", {
       name: "Open quick settings",

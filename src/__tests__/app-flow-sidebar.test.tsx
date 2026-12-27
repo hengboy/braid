@@ -1570,7 +1570,7 @@ describe("global archived sidebar section", () => {
     );
     expect(card.querySelector("[data-compact-branch]")).not.toBeNull();
     expect(card.querySelector("[data-agent-line]")).toBeNull();
-    expect(card.querySelector("[data-collab-agent-lines]")).toBeNull();
+    expect(card.querySelector("[data-agent-team-agent-lines]")).toBeNull();
     expect(
       card.querySelector(
         '[data-compact-agent="codex"] [data-agent-logo="codex"]',

@@ -64,7 +64,7 @@ type HostCall = { method: string; params: Record<string, unknown> };
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const sidecarPath = resolve(
   repoRoot,
-  "plugins/collaboration/bin/collab-sidecar.mjs",
+  "plugins/agent-team/bin/agent-team-sidecar.mjs",
 );
 const TEST_TIMEOUT = 15_000;
 
@@ -254,15 +254,14 @@ function scoutFormValues(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
-    "collab-role-scout-provider": "claude",
-    "collab-role-scout-model": "claude-sonnet",
-    "collab-role-scout-reasoning": "high",
-    "collab-role-scout-permission": "read_only",
+    "agent-team-role-scout-provider": "claude",
+    "agent-team-role-scout-model": "claude-sonnet",
+    "agent-team-role-scout-reasoning": "high",
     ...overrides,
   };
 }
 
-class CollabSidecarHarness {
+class AgentTeamSidecarHarness {
   private child: ChildProcessWithoutNullStreams;
   private buffer = "";
   private nextHostRequestId = 1;
@@ -278,7 +277,6 @@ class CollabSidecarHarness {
 
   private settings: Record<string, unknown> = {
     auto_feedback_to_lead: true,
-    default_permission_policy: "isolated_write",
   };
   private roles: RoleProfile[] = hostRoles();
   private policy = {
@@ -401,22 +399,22 @@ class CollabSidecarHarness {
     switch (method) {
       case "host.settings.get":
         return {
-          plugin_key: "braid.collaboration",
+          plugin_key: "braid.agent-team",
           values: { ...this.settings },
         };
       case "host.settings.set": {
         const values = asRecord(params.values);
         this.settings = { ...this.settings, ...values };
         return {
-          plugin_key: "braid.collaboration",
+          plugin_key: "braid.agent-team",
           values: { ...this.settings },
         };
       }
       case "host.providers.list":
         return { providers: hostProviders() };
-      case "host.collab.roles.list":
+      case "host.agent_team.roles.list":
         return { roles: this.roles.map((role) => ({ ...role })) };
-      case "host.collab.roles.upsert": {
+      case "host.agent_team.roles.upsert": {
         const input = asRecord(params.input);
         const roleId = String(input.role_id ?? "");
         const existing = this.roles.find((role) => role.role_id === roleId);
@@ -459,13 +457,13 @@ class CollabSidecarHarness {
         ];
         return { role: updated };
       }
-      case "host.collab.roles.reset": {
+      case "host.agent_team.roles.reset": {
         if (!params.role_id) {
           this.roles = hostRoles();
         }
         return { roles: this.roles.map((role) => ({ ...role })) };
       }
-      case "host.collab.roles.delete": {
+      case "host.agent_team.roles.delete": {
         const roleId = String(params.role_id ?? "");
         const before = this.roles.length;
         this.roles = this.roles.filter(
@@ -477,7 +475,7 @@ class CollabSidecarHarness {
           deleted_count: before - this.roles.length,
         };
       }
-      case "host.collab.roles.preview_prompt": {
+      case "host.agent_team.roles.preview_prompt": {
         const roleId = String(params.role_id ?? "");
         const role = this.roles.find(
           (candidate) => candidate.role_id === roleId,
@@ -495,12 +493,12 @@ class CollabSidecarHarness {
           composed_prompt: `[Braid Host Guardrails]\n${guardrails}\n\n[Role System Prompt]\n${effective}\n\n[Task Packet]\nGoal: preview`,
         };
       }
-      case "host.collab.policy.get":
+      case "host.agent_team.policy.get":
         return {
           thread_id: String(params.thread_id ?? ""),
           policy: { ...this.policy },
         };
-      case "host.collab.policy.update": {
+      case "host.agent_team.policy.update": {
         const maxConcurrency = Number(params.max_concurrency);
         const reviewRounds = Number(params.review_rounds_limit);
         this.policy = {
@@ -552,10 +550,10 @@ class CollabSidecarHarness {
       ok?: boolean;
       capabilities_ack?: string[];
     }>("activate", {
-      plugin_key: "braid.collaboration",
+      plugin_key: "braid.agent-team",
       version: "1.0.0",
       settings: { ...this.settings },
-      data_dir: resolve(repoRoot, ".tmp-collab-sidecar-test"),
+      data_dir: resolve(repoRoot, ".tmp-agent-team-sidecar-test"),
     });
     expect(result.ok).toBe(true);
     expect(result.capabilities_ack).toContain("providers:read");
@@ -628,10 +626,10 @@ class CollabSidecarHarness {
   }
 }
 
-let harness: CollabSidecarHarness;
+let harness: AgentTeamSidecarHarness;
 
 beforeEach(async () => {
-  harness = new CollabSidecarHarness();
+  harness = new AgentTeamSidecarHarness();
   await harness.start();
 }, TEST_TIMEOUT);
 
@@ -639,26 +637,29 @@ afterEach(async () => {
   await harness.close();
 });
 
-describe("collaboration sidecar overview panel", () => {
+describe("agent-team sidecar overview panel", () => {
   it(
     "renders host roles and settings, toggles auto-feedback and refreshes roles",
     async () => {
       const context = overviewContext();
-      const rendered = await harness.renderPanel("collab-overview", context);
+      const rendered = await harness.renderPanel(
+        "agent-team-overview",
+        context,
+      );
       expect(Array.isArray(rendered.nodes)).toBe(true);
       const text = collectNodeText(rendered.nodes).toLowerCase();
       expect(text).toContain("scout");
       expect(harness.callsFor("host.settings.get").length).toBeGreaterThan(0);
-      expect(harness.callsFor("host.collab.roles.list").length).toBeGreaterThan(
-        0,
-      );
+      expect(
+        harness.callsFor("host.agent_team.roles.list").length,
+      ).toBeGreaterThan(0);
       const actionIds = collectActionIds(rendered.nodes);
-      expect(actionIds).toContain("collaboration.toggle_auto_feedback");
-      expect(actionIds).toContain("collaboration.refresh_roles");
+      expect(actionIds).toContain("agent-team.toggle_auto_feedback");
+      expect(actionIds).toContain("agent-team.refresh_roles");
 
       const toggled = await harness.panelAction(
-        "collab-overview",
-        "collaboration.toggle_auto_feedback",
+        "agent-team-overview",
+        "agent-team.toggle_auto_feedback",
         {},
         context,
       );
@@ -669,127 +670,129 @@ describe("collaboration sidecar overview panel", () => {
         auto_feedback_to_lead: false,
       });
 
-      const rolesListBefore = harness.callsFor("host.collab.roles.list").length;
+      const rolesListBefore = harness.callsFor(
+        "host.agent_team.roles.list",
+      ).length;
       const refreshed = await harness.panelAction(
-        "collab-overview",
-        "collaboration.refresh_roles",
+        "agent-team-overview",
+        "agent-team.refresh_roles",
         {},
         context,
       );
       expect(refreshed.ok).toBe(true);
-      expect(harness.callsFor("host.collab.roles.list").length).toBeGreaterThan(
-        rolesListBefore,
-      );
+      expect(
+        harness.callsFor("host.agent_team.roles.list").length,
+      ).toBeGreaterThan(rolesListBefore);
     },
     TEST_TIMEOUT,
   );
 });
 
-describe("collaboration sidecar settings panel", () => {
+describe("agent-team sidecar settings panel", () => {
   it(
     "renders role controls for global, project and thread scopes with context",
     async () => {
       const globalContext = settingsContext("global");
       harness.clearCalls();
       const globalRender = await harness.renderPanel(
-        "collab-settings",
+        "agent-team-settings",
         globalContext,
       );
       expect(
-        findNode(globalRender.nodes, "collab-settings-root"),
+        findNode(globalRender.nodes, "agent-team-settings-root"),
       ).toBeDefined();
       const inheritance = findNode(
         globalRender.nodes,
-        "collab-inheritance-chain",
+        "agent-team-inheritance-chain",
       );
       expect(inheritance?.text).toBe("builtin <- global <- project <- thread");
-      expect(findNode(globalRender.nodes, "collab-role-scout")).toBeDefined();
+      expect(
+        findNode(globalRender.nodes, "agent-team-role-scout"),
+      ).toBeDefined();
       const provider = findNode(
         globalRender.nodes,
-        "collab-role-scout-provider",
+        "agent-team-role-scout-provider",
       );
       expect(provider?.kind).toBe("select");
       expect(provider?.on_change_action_id).toBe(
-        "collab.role.provider_changed",
+        "agent_team.role.provider_changed",
       );
       expect(provider?.value).toBe("claude");
-      const model = findNode(globalRender.nodes, "collab-role-scout-model");
-      expect(model?.on_change_action_id).toBe("collab.role.model_changed");
+      const model = findNode(globalRender.nodes, "agent-team-role-scout-model");
+      expect(model?.on_change_action_id).toBe("agent_team.role.model_changed");
       expect(model?.value).toBe("claude-sonnet");
       const reasoning = findNode(
         globalRender.nodes,
-        "collab-role-scout-reasoning",
+        "agent-team-role-scout-reasoning",
       );
       expect(reasoning?.on_change_action_id).toBe(
-        "collab.role.reasoning_changed",
+        "agent_team.role.reasoning_changed",
       );
       expect(reasoning?.value).toBe("high");
-      const permission = findNode(
-        globalRender.nodes,
-        "collab-role-scout-permission",
-      );
-      expect(permission?.kind).toBe("select");
-      expect(permission?.value).toBe("read_only");
+      expect(
+        findNode(globalRender.nodes, "agent-team-role-scout-permission"),
+      ).toBeUndefined();
 
       const actionIds = collectActionIds(globalRender.nodes);
-      expect(actionIds).toContain("collab.role.save.scout");
-      expect(actionIds).toContain("collab.role.reset.scout");
-      expect(actionIds).toContain("collab.role.preview.scout");
-      expect(actionIds).toContain("collab.role.delete.docs");
-      expect(actionIds).toContain("collab.role.create_open");
+      expect(actionIds).toContain("agent_team.role.save.scout");
+      expect(actionIds).toContain("agent_team.role.reset.scout");
+      expect(actionIds).toContain("agent_team.role.preview.scout");
+      expect(actionIds).toContain("agent_team.role.delete.docs");
+      expect(actionIds).toContain("agent_team.role.create_open");
       const deleteButton = findByAction(
         globalRender.nodes,
-        "collab.role.delete.docs",
+        "agent_team.role.delete.docs",
       );
       expect(deleteButton?.confirm).toBeTruthy();
       expect(
-        findNode(globalRender.nodes, "collab-policy-section"),
+        findNode(globalRender.nodes, "agent-team-policy-section"),
       ).toBeUndefined();
-      const globalRolesList = harness.lastCall("host.collab.roles.list");
+      const globalRolesList = harness.lastCall("host.agent_team.roles.list");
       expect(globalRolesList?.params.project_id ?? null).toBeNull();
       expect(globalRolesList?.params.thread_id ?? null).toBeNull();
 
       const projectContext = settingsContext("project");
       harness.clearCalls();
       const projectRender = await harness.renderPanel(
-        "collab-settings",
+        "agent-team-settings",
         projectContext,
       );
       expect(
-        findNode(projectRender.nodes, "collab-policy-section"),
+        findNode(projectRender.nodes, "agent-team-policy-section"),
       ).toBeUndefined();
-      const projectRolesList = harness.lastCall("host.collab.roles.list");
+      const projectRolesList = harness.lastCall("host.agent_team.roles.list");
       expect(projectRolesList?.params.project_id).toBe("proj-1");
 
       const threadContext = settingsContext("thread");
       harness.clearCalls();
       const threadRender = await harness.renderPanel(
-        "collab-settings",
+        "agent-team-settings",
         threadContext,
       );
-      const threadRolesList = harness.lastCall("host.collab.roles.list");
+      const threadRolesList = harness.lastCall("host.agent_team.roles.list");
       expect(threadRolesList?.params.thread_id).toBe("thread-1");
       expect(
-        findNode(threadRender.nodes, "collab-policy-section"),
+        findNode(threadRender.nodes, "agent-team-policy-section"),
       ).toBeDefined();
       expect(
-        findNode(threadRender.nodes, "collab-policy-max-concurrency"),
+        findNode(threadRender.nodes, "agent-team-policy-max-concurrency"),
       ).toBeDefined();
       expect(
-        findNode(threadRender.nodes, "collab-policy-review-rounds"),
+        findNode(threadRender.nodes, "agent-team-policy-review-rounds"),
       ).toBeDefined();
       expect(
-        findNode(threadRender.nodes, "collab-policy-auto-merge")?.checked,
+        findNode(threadRender.nodes, "agent-team-policy-auto-merge")?.checked,
       ).toBe(false);
       expect(
-        findNode(threadRender.nodes, "collab-policy-auto-feedback")?.checked,
+        findNode(threadRender.nodes, "agent-team-policy-auto-feedback")
+          ?.checked,
       ).toBe(true);
       expect(collectActionIds(threadRender.nodes)).toContain(
-        "collab.policy.save",
+        "agent_team.policy.save",
       );
-      expect(harness.callsFor("host.collab.policy.get").length).toBeGreaterThan(
-        0,
-      );
+      expect(
+        harness.callsFor("host.agent_team.policy.get").length,
+      ).toBeGreaterThan(0);
     },
     TEST_TIMEOUT,
   );
@@ -799,25 +802,25 @@ describe("collaboration sidecar settings panel", () => {
     async () => {
       const context = settingsContext("global");
       const result = await harness.panelAction(
-        "collab-settings",
-        "collab.role.provider_changed",
+        "agent-team-settings",
+        "agent_team.role.provider_changed",
         {
-          field_id: "collab-role-scout-provider",
+          field_id: "agent-team-role-scout-provider",
           value: "codex",
           form_values: scoutFormValues({
-            "collab-role-scout-provider": "codex",
+            "agent-team-role-scout-provider": "codex",
           }),
         },
         context,
       );
       expect(result.ok).toBe(true);
       const nodes = result.nodes ?? [];
-      const model = findNode(nodes, "collab-role-scout-model");
+      const model = findNode(nodes, "agent-team-role-scout-model");
       const modelValues = (model?.options ?? []).map((option) => option.value);
       expect(modelValues).toContain("codex-max");
       expect(modelValues).not.toContain("claude-sonnet");
       expect(model?.value).toBe("codex-max");
-      const reasoning = findNode(nodes, "collab-role-scout-reasoning");
+      const reasoning = findNode(nodes, "agent-team-role-scout-reasoning");
       const reasoningValues = (reasoning?.options ?? []).map(
         (option) => option.value,
       );
@@ -831,23 +834,25 @@ describe("collaboration sidecar settings panel", () => {
     "saves, resets and deletes roles through the host bridge with scoped input",
     async () => {
       const context = settingsContext("project");
-      const rendered = await harness.renderPanel("collab-settings", context);
-      expect(findNode(rendered.nodes, "collab-role-scout")).toBeDefined();
+      const rendered = await harness.renderPanel(
+        "agent-team-settings",
+        context,
+      );
+      expect(findNode(rendered.nodes, "agent-team-role-scout")).toBeDefined();
 
       const saved = await harness.panelAction(
-        "collab-settings",
-        "collab.role.save.scout",
+        "agent-team-settings",
+        "agent_team.role.save.scout",
         scoutFormValues({
-          "collab-role-scout-provider": "codex",
-          "collab-role-scout-model": "codex-max",
-          "collab-role-scout-reasoning": "medium",
-          "collab-role-scout-permission": "isolated_write",
+          "agent-team-role-scout-provider": "codex",
+          "agent-team-role-scout-model": "codex-max",
+          "agent-team-role-scout-reasoning": "medium",
         }),
         context,
       );
       expect(saved.ok).toBe(true);
       expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
-      const upsert = harness.lastCall("host.collab.roles.upsert");
+      const upsert = harness.lastCall("host.agent_team.roles.upsert");
       expect(upsert).toBeDefined();
       expect(asRecord(upsert?.params.input)).toMatchObject({
         scope_kind: "project",
@@ -856,17 +861,17 @@ describe("collaboration sidecar settings panel", () => {
         provider: "codex",
         model: "codex-max",
         reasoning_effort: "medium",
-        permission_policy: "isolated_write",
       });
+      expect(asRecord(upsert?.params.input).permission_policy).toBeUndefined();
 
       const reset = await harness.panelAction(
-        "collab-settings",
-        "collab.role.reset.scout",
+        "agent-team-settings",
+        "agent_team.role.reset.scout",
         scoutFormValues(),
         context,
       );
       expect(reset.ok).toBe(true);
-      const resetCall = harness.lastCall("host.collab.roles.reset");
+      const resetCall = harness.lastCall("host.agent_team.roles.reset");
       expect(resetCall).toBeDefined();
       expect(resetCall?.params).toMatchObject({
         scope_kind: "project",
@@ -875,13 +880,13 @@ describe("collaboration sidecar settings panel", () => {
       });
 
       const deleted = await harness.panelAction(
-        "collab-settings",
-        "collab.role.delete.docs",
+        "agent-team-settings",
+        "agent_team.role.delete.docs",
         {},
         context,
       );
       expect(deleted.ok).toBe(true);
-      const deleteCall = harness.lastCall("host.collab.roles.delete");
+      const deleteCall = harness.lastCall("host.agent_team.roles.delete");
       expect(deleteCall).toBeDefined();
       expect(deleteCall?.params).toMatchObject({
         scope_kind: "project",
@@ -897,48 +902,48 @@ describe("collaboration sidecar settings panel", () => {
     async () => {
       const context = settingsContext("global");
       const opened = await harness.panelAction(
-        "collab-settings",
-        "collab.role.create_open",
+        "agent-team-settings",
+        "agent_team.role.create_open",
         scoutFormValues(),
         context,
       );
       expect(opened.dialog).toBeTruthy();
       const dialogNodes = opened.dialog?.nodes ?? [];
       for (const id of [
-        "collab-create-role-id",
-        "collab-create-display-name",
-        "collab-create-provider",
-        "collab-create-model",
-        "collab-create-effort",
-        "collab-create-policy",
-        "collab-create-system-prompt",
+        "agent-team-create-role-id",
+        "agent-team-create-display-name",
+        "agent-team-create-provider",
+        "agent-team-create-model",
+        "agent-team-create-effort",
+        "agent-team-create-system-prompt",
       ]) {
         expect(findNode(dialogNodes, id)).toBeDefined();
       }
       expect(collectActionIds(dialogNodes)).toContain(
-        "collab.role.create_submit",
+        "agent_team.role.create_submit",
       );
 
       const invalidPayload = {
-        "collab-create-role-id": "Bad Role!",
-        "collab-create-display-name": "Docs",
-        "collab-create-provider": "claude",
-        "collab-create-model": "claude-sonnet",
-        "collab-create-effort": "high",
-        "collab-create-policy": "read_only",
-        "collab-create-system-prompt": "Write the docs.",
+        "agent-team-create-role-id": "Bad Role!",
+        "agent-team-create-display-name": "Docs",
+        "agent-team-create-provider": "claude",
+        "agent-team-create-model": "claude-sonnet",
+        "agent-team-create-effort": "high",
+        "agent-team-create-system-prompt": "Write the docs.",
       };
-      const upsertsBefore = harness.callsFor("host.collab.roles.upsert").length;
+      const upsertsBefore = harness.callsFor(
+        "host.agent_team.roles.upsert",
+      ).length;
       const invalid = await harness.panelAction(
-        "collab-settings",
-        "collab.role.create_submit",
+        "agent-team-settings",
+        "agent_team.role.create_submit",
         invalidPayload,
         context,
       );
       expect(invalid.dialog).toBeTruthy();
       const roleIdNode = findNode(
         invalid.dialog?.nodes ?? [],
-        "collab-create-role-id",
+        "agent-team-create-role-id",
       );
       const invalidText = collectNodeText(
         invalid.dialog?.nodes ?? [],
@@ -949,19 +954,19 @@ describe("collaboration sidecar settings panel", () => {
           invalidText.includes("role_id") ||
           invalidText.includes("role id"),
       ).toBe(true);
-      expect(harness.callsFor("host.collab.roles.upsert").length).toBe(
+      expect(harness.callsFor("host.agent_team.roles.upsert").length).toBe(
         upsertsBefore,
       );
 
       const valid = await harness.panelAction(
-        "collab-settings",
-        "collab.role.create_submit",
-        { ...invalidPayload, "collab-create-role-id": "docs" },
+        "agent-team-settings",
+        "agent_team.role.create_submit",
+        { ...invalidPayload, "agent-team-create-role-id": "docs" },
         context,
       );
       expect(valid.close_dialog).toBe(true);
       expect(valid.toast).toBeTruthy();
-      const upsert = harness.lastCall("host.collab.roles.upsert");
+      const upsert = harness.lastCall("host.agent_team.roles.upsert");
       expect(asRecord(upsert?.params.input)).toMatchObject({
         scope_kind: "global",
         scope_id: null,
@@ -970,9 +975,9 @@ describe("collaboration sidecar settings panel", () => {
         provider: "claude",
         model: "claude-sonnet",
         reasoning_effort: "high",
-        permission_policy: "read_only",
         system_prompt: "Write the docs.",
       });
+      expect(asRecord(upsert?.params.input).permission_policy).toBeUndefined();
     },
     TEST_TIMEOUT,
   );
@@ -981,14 +986,16 @@ describe("collaboration sidecar settings panel", () => {
     "previews the composed prompt with host guardrails in a three-section dialog",
     async () => {
       const context = settingsContext("global");
-      await harness.renderPanel("collab-settings", context);
+      await harness.renderPanel("agent-team-settings", context);
       const result = await harness.panelAction(
-        "collab-settings",
-        "collab.role.preview.scout",
+        "agent-team-settings",
+        "agent_team.role.preview.scout",
         scoutFormValues(),
         context,
       );
-      const previewCall = harness.lastCall("host.collab.roles.preview_prompt");
+      const previewCall = harness.lastCall(
+        "host.agent_team.roles.preview_prompt",
+      );
       expect(previewCall).toBeDefined();
       expect(previewCall?.params).toMatchObject({ role_id: "scout" });
       expect(result.dialog).toBeTruthy();
@@ -997,7 +1004,7 @@ describe("collaboration sidecar settings panel", () => {
       expect(text).toContain("host guardrails");
       expect(text).toContain("effective role prompt");
       expect(text).toContain("composed prompt");
-      const composed = findNode(dialogNodes, "collab-composed-prompt");
+      const composed = findNode(dialogNodes, "agent-team-composed-prompt");
       expect(composed).toBeDefined();
       expect(composed?.text ?? composed?.value ?? "").toContain(
         "Immutable host guardrails.",
@@ -1010,25 +1017,30 @@ describe("collaboration sidecar settings panel", () => {
   );
 
   it(
-    "saves thread collaboration policy with clamped values through the host bridge",
+    "saves thread Agent Team policy with clamped values through the host bridge",
     async () => {
       const context = settingsContext("thread");
-      const rendered = await harness.renderPanel("collab-settings", context);
-      expect(findNode(rendered.nodes, "collab-policy-section")).toBeDefined();
+      const rendered = await harness.renderPanel(
+        "agent-team-settings",
+        context,
+      );
+      expect(
+        findNode(rendered.nodes, "agent-team-policy-section"),
+      ).toBeDefined();
       const saved = await harness.panelAction(
-        "collab-settings",
-        "collab.policy.save",
+        "agent-team-settings",
+        "agent_team.policy.save",
         {
-          "collab-policy-max-concurrency": "99",
-          "collab-policy-review-rounds": "50",
-          "collab-policy-auto-merge": true,
-          "collab-policy-auto-feedback": false,
+          "agent-team-policy-max-concurrency": "99",
+          "agent-team-policy-review-rounds": "50",
+          "agent-team-policy-auto-merge": true,
+          "agent-team-policy-auto-feedback": false,
         },
         context,
       );
       expect(saved.ok).toBe(true);
       expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
-      const updateCall = harness.lastCall("host.collab.policy.update");
+      const updateCall = harness.lastCall("host.agent_team.policy.update");
       expect(updateCall?.params).toMatchObject({
         thread_id: "thread-1",
         max_concurrency: 16,
@@ -1038,14 +1050,14 @@ describe("collaboration sidecar settings panel", () => {
       });
 
       const partial = await harness.panelAction(
-        "collab-settings",
-        "collab.policy.save",
-        { "collab-policy-max-concurrency": "8" },
+        "agent-team-settings",
+        "agent_team.policy.save",
+        { "agent-team-policy-max-concurrency": "8" },
         context,
       );
       expect(partial.ok).toBe(true);
       expect(
-        harness.lastCall("host.collab.policy.update")?.params,
+        harness.lastCall("host.agent_team.policy.update")?.params,
       ).toMatchObject({
         thread_id: "thread-1",
         max_concurrency: 8,

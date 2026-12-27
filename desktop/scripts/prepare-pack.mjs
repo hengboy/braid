@@ -92,18 +92,18 @@ const catalogPath = path.join(pluginsDir, "catalog", "braid-catalog.json");
 if (!existsSync(catalogPath)) {
   throw new Error(`prepare-pack: missing official plugin catalog ${catalogPath}`);
 }
-const collabSidecar = path.join(
+const agentTeamSidecar = path.join(
   pluginsDir,
-  "collaboration",
+  "agent-team",
   "bin",
-  "collab-sidecar.mjs",
+  "agent-team-sidecar.mjs",
 );
-if (!existsSync(collabSidecar)) {
+if (!existsSync(agentTeamSidecar)) {
   throw new Error(
-    `prepare-pack: missing collaboration plugin sidecar ${collabSidecar}`,
+    `prepare-pack: missing agent-team plugin sidecar ${agentTeamSidecar}`,
   );
 }
 if (process.platform !== "win32") {
-  chmodSync(collabSidecar, 0o755);
+  chmodSync(agentTeamSidecar, 0o755);
 }
 console.log(`prepare-pack: verified official plugins at ${pluginsDir}`);

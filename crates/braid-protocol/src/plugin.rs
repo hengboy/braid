@@ -358,7 +358,7 @@ pub struct PluginMcpServerContribution {
     pub args: Vec<String>,
 }
 
-/// One collaborative role a plugin contributes.
+/// One Agent Team role a plugin contributes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]

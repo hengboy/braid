@@ -435,11 +435,11 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
 async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismissed() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let source = temp.path().join("collaboration");
-    let manifest = declarative_manifest("collaboration", "1.0.0");
+    let source = temp.path().join("agent-team");
+    let manifest = declarative_manifest("agent-team", "1.0.0");
     let mut manifest = manifest;
     manifest["publisher"] = json!("braid");
-    manifest["name"] = json!("Collaboration");
+    manifest["name"] = json!("Agent Team");
     write_plugin(&source, &manifest, &[("README.md", "# Seed\n")]);
 
     let catalog_dir = temp.path().join("catalog");
@@ -450,10 +450,10 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
         "name": "Temp Catalog",
         "owner": "braid",
         "plugins": [{
-            "id": "braid.collaboration",
-            "name": "Collaboration",
+            "id": "braid.agent-team",
+            "name": "Agent Team",
             "description": "Seed plugin",
-            "categories": ["collaboration"],
+            "categories": ["agent-team"],
             "official": true,
             "source": { "kind": "local-path", "path": source.to_string_lossy() },
             "releases": [{
@@ -478,7 +478,7 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
     let service = PluginService::new(config.clone()).await.unwrap();
     let listed = service.list_plugins().await.unwrap();
     assert_eq!(listed.plugins.len(), 1);
-    assert_eq!(listed.plugins[0].qualified_key, "braid.collaboration");
+    assert_eq!(listed.plugins[0].qualified_key, "braid.agent-team");
     assert_eq!(listed.plugins[0].status, PluginStatus::Active);
     assert!(listed.plugins[0].installed);
     assert!(lockfile_path(&data_dir).is_file());
@@ -490,12 +490,9 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
             .any(|entry| entry.actor == "bootstrap" && entry.outcome == "ok")
     );
 
-    service
-        .uninstall("braid.collaboration", false)
-        .await
-        .unwrap();
+    service.uninstall("braid.agent-team", false).await.unwrap();
     let (lockfile, _) = load_lockfile(&data_dir).unwrap();
-    let entry = &lockfile.plugins["braid.collaboration"];
+    let entry = &lockfile.plugins["braid.agent-team"];
     assert!(entry.dismissed && entry.uninstalled && !entry.installed);
 
     // A later restart with the same lockfile must not force-reinstall the seed.
@@ -504,8 +501,8 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
     assert_eq!(listed.plugins.len(), 1);
     assert!(!listed.plugins[0].installed);
     assert_eq!(listed.plugins[0].status, PluginStatus::Available);
-    assert!(!plugin_store_dir(&data_dir, "braid.collaboration").exists());
-    assert!(!restarted.is_plugin_active("braid.collaboration"));
+    assert!(!plugin_store_dir(&data_dir, "braid.agent-team").exists());
+    assert!(!restarted.is_plugin_active("braid.agent-team"));
 }
 
 #[tokio::test]

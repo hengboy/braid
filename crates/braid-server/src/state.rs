@@ -307,10 +307,10 @@ impl ServerState {
         })
     }
 
-    /// Whether the Collaboration plugin is installed and active on this host.
-    pub fn collab_plugin_active(&self) -> bool {
+    /// Whether the Agent Team plugin is installed and active on this host.
+    pub fn agent_team_plugin_active(&self) -> bool {
         self.plugin_service
-            .is_plugin_active(braid_core::ports::COLLAB_PLUGIN_KEY)
+            .is_plugin_active(braid_core::ports::AGENT_TEAM_PLUGIN_KEY)
     }
 
     /// Return the lazily started loopback preview listener, binding it on first use.

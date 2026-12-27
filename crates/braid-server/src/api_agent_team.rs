@@ -1,4 +1,4 @@
-//! Authenticated read-only HTTP endpoints for collaborative role profiles and run worktrees.
+//! Authenticated read-only HTTP endpoints for Agent Team role profiles and run worktrees.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,33 +9,33 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use braid_core::auth::AuthContext;
-use braid_core::runtime::collab_roles;
+use braid_core::runtime::agent_team_roles;
 use braid_git::{WorktreeDiffRequest, worktree_diff};
 use braid_protocol::domain::{WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::PaginatedDiffResponse;
-use braid_protocol::rpc::CollabRoleListResult;
+use braid_protocol::rpc::AgentTeamRoleListResult;
 
 use crate::api_git;
 use crate::router::{ApiError, RateLimitClass, RateLimiter};
 use crate::state::ServerState;
 
-fn ensure_collab_plugin_active(state: &ServerState) -> Result<(), ApiError> {
-    if state.collab_plugin_active() {
+fn ensure_agent_team_plugin_active(state: &ServerState) -> Result<(), ApiError> {
+    if state.agent_team_plugin_active() {
         return Ok(());
     }
     Err(ApiError::new(
         StatusCode::CONFLICT,
         ErrorCode::InvalidState,
-        "plugin_disabled: Collaboration plugin is disabled or not installed",
+        "plugin_disabled: Agent Team plugin is disabled or not installed",
     ))
 }
 
 pub(crate) async fn list_roles(
     State(state): State<Arc<ServerState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<CollabRoleListResult>, ApiError> {
-    ensure_collab_plugin_active(&state)?;
+) -> Result<Json<AgentTeamRoleListResult>, ApiError> {
+    ensure_agent_team_plugin_active(&state)?;
     let scope_kind = params
         .get("scope_kind")
         .map(String::as_str)
@@ -95,7 +95,7 @@ pub(crate) async fn list_roles(
         }
     };
 
-    let roles = collab_roles::load_effective_roles(
+    let roles = agent_team_roles::load_effective_roles(
         &state.storage,
         state.providers.as_ref(),
         effective_project_id,
@@ -103,18 +103,18 @@ pub(crate) async fn list_roles(
     )
     .await?;
 
-    Ok(Json(CollabRoleListResult { roles }))
+    Ok(Json(AgentTeamRoleListResult { roles }))
 }
 
-/// Read the changed files and unified patches of one collaborative child run's worktree.
-pub(crate) async fn collab_run_diff(
+/// Read the changed files and unified patches of one Agent Team child run's worktree.
+pub(crate) async fn agent_team_run_diff(
     State(state): State<Arc<ServerState>>,
     Extension(context): Extension<AuthContext>,
     Extension(limiter): Extension<Arc<RateLimiter>>,
     UrlPath((thread_id, run_id)): UrlPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<PaginatedDiffResponse>, ApiError> {
-    ensure_collab_plugin_active(&state)?;
+    ensure_agent_team_plugin_active(&state)?;
     limiter.check(RateLimitClass::Diff, &context)?;
     let thread = state
         .storage
@@ -123,26 +123,26 @@ pub(crate) async fn collab_run_diff(
         .ok_or_else(|| ApiError::not_found("thread not found"))?;
     let run = state
         .storage
-        .get_collab_run(&run_id)
+        .get_agent_team_run(&run_id)
         .await?
         .filter(|run| run.parent_thread_id == thread.thread_id)
-        .ok_or_else(|| ApiError::not_found("collab run not found"))?;
+        .ok_or_else(|| ApiError::not_found("agent_team run not found"))?;
     let workspace = state
         .storage
         .get_workspace(&run.workspace_id)
         .await?
-        .ok_or_else(|| ApiError::not_found("collab worktree workspace not found"))?;
+        .ok_or_else(|| ApiError::not_found("agent_team worktree workspace not found"))?;
     if workspace.project_id != thread.project_id {
         return Err(ApiError::bad_request(
             ErrorCode::ValidationFailed,
-            "collab worktree does not belong to this thread's project",
+            "agent_team worktree does not belong to this thread's project",
         ));
     }
     if workspace.kind != WorkspaceKind::Worktree || workspace.status != WorkspaceStatus::Active {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidState,
-            "a collab worktree diff requires an active isolated worktree",
+            "a agent_team worktree diff requires an active isolated worktree",
         ));
     }
     let worktree_path = PathBuf::from(&workspace.worktree_path);
@@ -150,7 +150,7 @@ pub(crate) async fn collab_run_diff(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidState,
-            "the collab worktree directory no longer exists",
+            "the agent_team worktree directory no longer exists",
         ));
     }
     let project = state

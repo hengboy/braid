@@ -4,22 +4,22 @@
   "owner": "braid",
   "plugins": [
     {
-      "id": "braid.collaboration",
-      "name": "Collaboration",
-      "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
-      "categories": ["collaboration", "agents"],
+      "id": "braid.agent-team",
+      "name": "Agent Team",
+      "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
+      "categories": ["agent-team", "agents"],
       "official": true,
       "source": {
         "kind": "local-path",
-        "path": "plugins/collaboration"
+        "path": "plugins/agent-team"
       },
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "73a050e5b402378e49db97d95db3ed6be781045af2c595aae3133814a9d68d17",
+          "contentHash": "ca11ff8e454a6a5a0ee06a8e78d19b608754b921902af583b9bf0bb595d8faa0",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Add Collaboration settings panel, provider catalog access and declarative roles command.",
+          "changelog": "Add Agent Team settings panel, provider catalog access and declarative roles command.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
@@ -59,7 +59,7 @@
           "version": "0.9.0",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial collaboration sidecar with role mentions and host bridge.",
+          "changelog": "Initial Agent Team sidecar with role mentions and host bridge.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",

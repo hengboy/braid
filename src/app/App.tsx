@@ -6,13 +6,13 @@ import type {
   TurnsQuery,
 } from "@braid/client-runtime";
 import {
+  agentTeamKeys,
   asRecord,
   type BraidState,
   type BraidStoreApi,
   BrowserClient,
   type ComposerDefaultPreferences,
   checkpointKeys,
-  collabKeys,
   DEFAULT_NEW_THREAD_SHORTCUT,
   diffKeys,
   EMPTY_PLUGIN_STATE,
@@ -34,6 +34,23 @@ import type {
   AgentSessionPreviewMessage,
   AgentSessionsHistoryAdoptResult,
   AgentSessionsHistoryScanResult,
+  AgentTeamPolicy,
+  AgentTeamPolicyUpdateParams,
+  AgentTeamRoleDeleteParams,
+  AgentTeamRoleListParams,
+  AgentTeamRoleListResult,
+  AgentTeamRolePreviewPromptParams,
+  AgentTeamRolePreviewPromptResult,
+  AgentTeamRoleProfile,
+  AgentTeamRoleResetParams,
+  AgentTeamRoleResetResult,
+  AgentTeamRoleScopeKind,
+  AgentTeamRoleUpsertParams,
+  AgentTeamRoleUpsertResult,
+  AgentTeamRunHistoryParams,
+  AgentTeamRunHistoryResult,
+  AgentTeamRunItem,
+  AgentTeamRunSummary,
   Approval,
   ApprovalDecision,
   ArchivedSessionCleanupResponse,
@@ -43,23 +60,6 @@ import type {
   BackgroundTaskSummary,
   CheckpointRecord,
   CliControlStatus,
-  CollabPolicy,
-  CollabPolicyUpdateParams,
-  CollabRoleDeleteParams,
-  CollabRoleListParams,
-  CollabRoleListResult,
-  CollabRolePreviewPromptParams,
-  CollabRolePreviewPromptResult,
-  CollabRoleProfile,
-  CollabRoleResetParams,
-  CollabRoleResetResult,
-  CollabRoleScopeKind,
-  CollabRoleUpsertParams,
-  CollabRoleUpsertResult,
-  CollabRunHistoryParams,
-  CollabRunHistoryResult,
-  CollabRunItem,
-  CollabRunSummary,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -432,12 +432,12 @@ export type AppHttp = {
     provider: string,
     projectId: string,
   ) => Promise<AgentExtensionList>;
-  /** Effective collaborative role profiles resolved for a scope. */
-  listCollabRoles?: (
-    params?: CollabRoleListParams & { scope_kind?: CollabRoleScopeKind },
-  ) => Promise<CollabRoleProfile[]>;
-  /** Changed files and patches of one collaborative run's isolated worktree. */
-  getCollabRunDiff?: (
+  /** Effective Agent Team role profiles resolved for a scope. */
+  listAgentTeamRoles?: (
+    params?: AgentTeamRoleListParams & { scope_kind?: AgentTeamRoleScopeKind },
+  ) => Promise<AgentTeamRoleProfile[]>;
+  /** Changed files and patches of one Agent Team run's isolated worktree. */
+  getAgentTeamRunDiff?: (
     threadId: string,
     runId: string,
   ) => Promise<PaginatedDiffResponse>;
@@ -471,36 +471,36 @@ export type BraidClient = {
     subagentId: string,
     afterSequence?: number,
   ) => Promise<SubagentHistoryResult>;
-  /** Reads one collaborative child run's trace history. */
-  collabRunHistory?: (
-    params: CollabRunHistoryParams,
-  ) => Promise<CollabRunHistoryResult>;
-  /** Lists effective collaborative role profiles for a scope. */
-  collabRoleList?: (
-    params?: CollabRoleListParams,
-  ) => Promise<CollabRoleListResult>;
-  /** Creates or updates one collaborative role profile override. */
-  collabRoleUpsert?: (
-    params: CollabRoleUpsertParams,
-  ) => Promise<CollabRoleUpsertResult>;
-  /** Resets collaborative role overrides at one scope. */
-  collabRoleReset?: (
-    params: CollabRoleResetParams,
-  ) => Promise<CollabRoleResetResult>;
-  /** Deletes one custom collaborative role profile. */
-  collabRoleDelete?: (params: CollabRoleDeleteParams) => Promise<{
+  /** Reads one Agent Team child run's trace history. */
+  agentTeamRunHistory?: (
+    params: AgentTeamRunHistoryParams,
+  ) => Promise<AgentTeamRunHistoryResult>;
+  /** Lists effective Agent Team role profiles for a scope. */
+  agentTeamRoleList?: (
+    params?: AgentTeamRoleListParams,
+  ) => Promise<AgentTeamRoleListResult>;
+  /** Creates or updates one Agent Team role profile override. */
+  agentTeamRoleUpsert?: (
+    params: AgentTeamRoleUpsertParams,
+  ) => Promise<AgentTeamRoleUpsertResult>;
+  /** Resets Agent Team role overrides at one scope. */
+  agentTeamRoleReset?: (
+    params: AgentTeamRoleResetParams,
+  ) => Promise<AgentTeamRoleResetResult>;
+  /** Deletes one custom Agent Team role profile. */
+  agentTeamRoleDelete?: (params: AgentTeamRoleDeleteParams) => Promise<{
     role_id: string;
     deleted: boolean;
     deleted_count: number;
   }>;
   /** Previews the composed prompt and host guardrails of one role. */
-  collabRolePreviewPrompt?: (
-    params: CollabRolePreviewPromptParams,
-  ) => Promise<CollabRolePreviewPromptResult>;
-  /** Updates one thread's collaboration scheduling and review policy. */
-  collabPolicyUpdate?: (
-    params: CollabPolicyUpdateParams,
-  ) => Promise<{ thread_id: string; policy: CollabPolicy }>;
+  agentTeamRolePreviewPrompt?: (
+    params: AgentTeamRolePreviewPromptParams,
+  ) => Promise<AgentTeamRolePreviewPromptResult>;
+  /** Updates one thread's agent-team scheduling and review policy. */
+  agentTeamPolicyUpdate?: (
+    params: AgentTeamPolicyUpdateParams,
+  ) => Promise<{ thread_id: string; policy: AgentTeamPolicy }>;
   /** Re-establishes the RPC session, honouring a freshly set session cookie. */
   reconnect?: () => Promise<unknown>;
   /** Websocket origin of the host; the PTY channel is derived from it. */
@@ -925,8 +925,8 @@ function preloadLazyPanels(): void {
 preloadLazyPanels();
 
 /** Stable empty references so missing slices never jitter memoized children. */
-/** Qualified key of the hot-pluggable Collaboration plugin used for runtime gating. */
-const COLLAB_PLUGIN_KEY = "braid.collaboration";
+/** Qualified key of the hot-pluggable Agent Team plugin used for runtime gating. */
+const AGENT_TEAM_PLUGIN_KEY = "braid.agent-team";
 /** Host-wide tool pages the workspace pane can replace itself with. */
 type AppToolPage = SidebarTool | "plugins";
 
@@ -938,11 +938,12 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
-const EMPTY_COLLAB_RUNS: CollabRunSummary[] = [];
-const EMPTY_COLLAB_ITEMS: Record<string, CollabRunItem[]> = {};
-const EMPTY_COLLAB_ROLES: CollabRoleProfile[] = [];
-const EMPTY_COLLAB_POLICY_BY_THREAD: Record<string, CollabPolicy> = {};
-const EMPTY_COLLAB_RUNS_BY_THREAD: Record<string, CollabRunSummary[]> = {};
+const EMPTY_AGENT_TEAM_RUNS: AgentTeamRunSummary[] = [];
+const EMPTY_AGENT_TEAM_ITEMS: Record<string, AgentTeamRunItem[]> = {};
+const EMPTY_AGENT_TEAM_ROLES: AgentTeamRoleProfile[] = [];
+const EMPTY_AGENT_TEAM_POLICY_BY_THREAD: Record<string, AgentTeamPolicy> = {};
+const EMPTY_AGENT_TEAM_RUNS_BY_THREAD: Record<string, AgentTeamRunSummary[]> =
+  {};
 const EMPTY_BACKGROUND_TASKS: BackgroundTaskSummary[] = [];
 const EMPTY_BACKGROUND_RUNNING_THREAD_IDS: ReadonlySet<string> = new Set();
 const EMPTY_SUBAGENT_ITEMS: Record<string, SubagentItem[]> = {};
@@ -1048,7 +1049,7 @@ type HostSidebarSlice = {
   archivedThreads: Record<string, Thread>;
   workspacesByProject: Record<string, Workspace[]>;
   backgroundRunningThreadIds: ReadonlySet<string>;
-  collabRunsByThread: Record<string, CollabRunSummary[]>;
+  agentTeamRunsByThread: Record<string, AgentTeamRunSummary[]>;
 };
 
 const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
@@ -1057,7 +1058,7 @@ const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
   archivedThreads: EMPTY_ARCHIVED_THREADS,
   workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
   backgroundRunningThreadIds: EMPTY_BACKGROUND_RUNNING_THREAD_IDS,
-  collabRunsByThread: EMPTY_COLLAB_RUNS_BY_THREAD,
+  agentTeamRunsByThread: EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
 };
 
 /** Localized catalog keys for each pooled host status label. */
@@ -1087,8 +1088,8 @@ function selectHostSidebarSlices(
           backgroundRunningThreadIds: runningBackgroundThreadIds(
             host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
           ),
-          collabRunsByThread:
-            host.collabRunsByThread ?? EMPTY_COLLAB_RUNS_BY_THREAD,
+          agentTeamRunsByThread:
+            host.agentTeamRunsByThread ?? EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
         }
       : EMPTY_HOST_SIDEBAR_SLICE;
   }
@@ -1116,7 +1117,7 @@ function sameHostSidebarSlices(
       leftSlice.threads !== rightSlice.threads ||
       leftSlice.archivedThreads !== rightSlice.archivedThreads ||
       leftSlice.workspacesByProject !== rightSlice.workspacesByProject ||
-      leftSlice.collabRunsByThread !== rightSlice.collabRunsByThread ||
+      leftSlice.agentTeamRunsByThread !== rightSlice.agentTeamRunsByThread ||
       !sameStringSets(
         leftSlice.backgroundRunningThreadIds,
         rightSlice.backgroundRunningThreadIds,
@@ -1272,9 +1273,9 @@ function AppContent({
     (state) => state.hosts[hostId]?.plugins ?? EMPTY_PLUGIN_STATE,
   );
   const supportsPlugins = descriptor?.capabilities.supports_plugins === true;
-  const collabPluginActive =
+  const agentTeamPluginActive =
     supportsPlugins && pluginsState.loaded
-      ? isPluginActive(pluginsState.items, COLLAB_PLUGIN_KEY)
+      ? isPluginActive(pluginsState.items, AGENT_TEAM_PLUGIN_KEY)
       : true;
   const pluginsQuery = useQuery({
     queryKey: [
@@ -1433,20 +1434,22 @@ function AppContent({
       ),
     sameStringSets,
   );
-  const collabRunsByThread = useBraidSlice(
+  const agentTeamRunsByThread = useBraidSlice(
     store,
     (state) =>
-      state.hosts[hostId]?.collabRunsByThread ?? EMPTY_COLLAB_RUNS_BY_THREAD,
+      state.hosts[hostId]?.agentTeamRunsByThread ??
+      EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
   );
-  const collabItemsByRun = useBraidSlice(
-    store,
-    (state) => state.hosts[hostId]?.collabItemsByRun ?? EMPTY_COLLAB_ITEMS,
-  );
-  const collabPolicyByThread = useBraidSlice(
+  const agentTeamItemsByRun = useBraidSlice(
     store,
     (state) =>
-      state.hosts[hostId]?.collabPolicyByThread ??
-      EMPTY_COLLAB_POLICY_BY_THREAD,
+      state.hosts[hostId]?.agentTeamItemsByRun ?? EMPTY_AGENT_TEAM_ITEMS,
+  );
+  const agentTeamPolicyByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.agentTeamPolicyByThread ??
+      EMPTY_AGENT_TEAM_POLICY_BY_THREAD,
   );
   // An archived row never reaches the visible groups or the implicit selection
   // fallback, but an explicit selection may still name one: opening an archived
@@ -2053,11 +2056,11 @@ function AppContent({
     },
     sameSubagentHistoryCompleteByRun,
   );
-  const collabRuns: CollabRunSummary[] = selectedThreadId
-    ? (collabRunsByThread[selectedThreadId] ?? EMPTY_COLLAB_RUNS)
-    : EMPTY_COLLAB_RUNS;
-  const collabPolicy: CollabPolicy | null = selectedThreadId
-    ? (collabPolicyByThread[selectedThreadId] ?? null)
+  const agentTeamRuns: AgentTeamRunSummary[] = selectedThreadId
+    ? (agentTeamRunsByThread[selectedThreadId] ?? EMPTY_AGENT_TEAM_RUNS)
+    : EMPTY_AGENT_TEAM_RUNS;
+  const agentTeamPolicy: AgentTeamPolicy | null = selectedThreadId
+    ? (agentTeamPolicyByThread[selectedThreadId] ?? null)
     : null;
   // Only the selected thread's background task array reaches the workbench
   // root, so another thread's progress updates never re-render it.
@@ -2067,24 +2070,24 @@ function AppContent({
         EMPTY_BACKGROUND_TASKS)
       : EMPTY_BACKGROUND_TASKS,
   );
-  const collabRoleParams: CollabRoleListParams = {
+  const agentTeamRoleParams: AgentTeamRoleListParams = {
     project_id: selectedThread?.project_id ?? null,
     thread_id: selectedThread?.thread_id ?? null,
   };
-  const collabRolesQuery = useQuery<CollabRoleProfile[]>({
-    queryKey: collabKeys.roles(client.hostId, collabRoleParams).queryKey,
+  const agentTeamRolesQuery = useQuery<AgentTeamRoleProfile[]>({
+    queryKey: agentTeamKeys.roles(client.hostId, agentTeamRoleParams).queryKey,
     queryFn: async () => {
-      const listRoles = client.http.listCollabRoles;
+      const listRoles = client.http.listAgentTeamRoles;
       if (!listRoles) {
         return [];
       }
-      return await listRoles(collabRoleParams);
+      return await listRoles(agentTeamRoleParams);
     },
-    enabled: collabPluginActive && Boolean(client.http.listCollabRoles),
+    enabled: agentTeamPluginActive && Boolean(client.http.listAgentTeamRoles),
   });
-  const collabRoles = collabPluginActive
-    ? (collabRolesQuery.data ?? EMPTY_COLLAB_ROLES)
-    : EMPTY_COLLAB_ROLES;
+  const agentTeamRoles = agentTeamPluginActive
+    ? (agentTeamRolesQuery.data ?? EMPTY_AGENT_TEAM_ROLES)
+    : EMPTY_AGENT_TEAM_ROLES;
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -2229,7 +2232,7 @@ function AppContent({
           : flattenWorkspacesById(slice.workspacesByProject),
         activitiesByThread: isActive ? activitiesByThread : undefined,
         turnsByThread: isActive ? turnsByThread : undefined,
-        collabRunsByThread: slice.collabRunsByThread,
+        agentTeamRunsByThread: slice.agentTeamRunsByThread,
         doneThreadTimes: isActive
           ? hostCompletionMarks
           : marksByHost[groupHostId],
@@ -2549,8 +2552,8 @@ function AppContent({
     canOpenDiff,
     openFile: openFileInTab,
     openSubagent,
-    openCollab,
-    openCollabDiff,
+    openAgentTeam,
+    openAgentTeamDiff,
     openPluginPanel,
     openBackgroundTask,
     openToolCall,
@@ -2570,7 +2573,7 @@ function AppContent({
     selectedProjectId,
     workspace,
     knownProjects,
-    collabPluginActive,
+    agentTeamPluginActive,
     plugins:
       supportsPlugins && pluginsState.loaded ? pluginsState.items : undefined,
     drawerSizeForRegion,
@@ -3564,30 +3567,30 @@ function AppContent({
     [client],
   );
 
-  const loadCollabHistory = useCallback(
+  const loadAgentTeamHistory = useCallback(
     async (threadId: string, runId: string): Promise<unknown> => {
-      const result = client.collabRunHistory
-        ? await client.collabRunHistory({
+      const result = client.agentTeamRunHistory
+        ? await client.agentTeamRunHistory({
             thread_id: threadId,
             run_id: runId,
             after_sequence: 0,
           })
         : ((await client.submit({
-            method: "collab_run_history",
+            method: "agent_team_run_history",
             thread_id: threadId,
             run_id: runId,
             after_sequence: 0,
             limit: null,
             command_id: nextCommandId(),
-          })) as CollabRunHistoryResult);
+          })) as AgentTeamRunHistoryResult);
       if (
         result &&
         typeof result === "object" &&
-        Array.isArray((result as CollabRunHistoryResult).items)
+        Array.isArray((result as AgentTeamRunHistoryResult).items)
       ) {
-        client.store.applyCollabHistory(
+        client.store.applyAgentTeamHistory(
           client.hostId,
-          result as CollabRunHistoryResult,
+          result as AgentTeamRunHistoryResult,
         );
       }
       return result;
@@ -4995,13 +4998,13 @@ function AppContent({
             providers={descriptor?.available_providers}
             workspacesById={sidebarWorkspacesById}
             activitiesByThread={activitiesByThread}
-            collabRunsByThread={
-              collabPluginActive
-                ? collabRunsByThread
-                : EMPTY_COLLAB_RUNS_BY_THREAD
+            agentTeamRunsByThread={
+              agentTeamPluginActive
+                ? agentTeamRunsByThread
+                : EMPTY_AGENT_TEAM_RUNS_BY_THREAD
             }
-            onOpenCollabRun={(threadId, runId, title, targetHostId) => {
-              if (!hostActionAllowed(targetHostId) || !collabPluginActive) {
+            onOpenAgentTeamRun={(threadId, runId, title, targetHostId) => {
+              if (!hostActionAllowed(targetHostId) || !agentTeamPluginActive) {
                 return;
               }
               const target = knownThreadRows.find(
@@ -5014,7 +5017,7 @@ function AppContent({
                   targetHostId,
                 );
               }
-              openCollab(runId, title, threadId);
+              openAgentTeam(runId, title, threadId);
             }}
             capabilities={descriptor?.capabilities}
             remoteFs={remoteFs}
@@ -5334,18 +5337,25 @@ function AppContent({
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
-        collabPluginActive={collabPluginActive}
-        collabRuns={collabPluginActive ? collabRuns : EMPTY_COLLAB_RUNS}
-        collabItemsByRun={
-          collabPluginActive ? collabItemsByRun : EMPTY_COLLAB_ITEMS
+        agentTeamPluginActive={agentTeamPluginActive}
+        agentTeamRuns={
+          agentTeamPluginActive ? agentTeamRuns : EMPTY_AGENT_TEAM_RUNS
         }
-        collabPolicy={collabPluginActive ? collabPolicy : null}
-        collabRoles={collabPluginActive ? collabRoles : EMPTY_COLLAB_ROLES}
-        onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
-        onOpenCollabRun={collabPluginActive ? openCollab : undefined}
-        onOpenCollabDiff={
-          collabPluginActive
-            ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
+        agentTeamItemsByRun={
+          agentTeamPluginActive ? agentTeamItemsByRun : EMPTY_AGENT_TEAM_ITEMS
+        }
+        agentTeamPolicy={agentTeamPluginActive ? agentTeamPolicy : null}
+        agentTeamRoles={
+          agentTeamPluginActive ? agentTeamRoles : EMPTY_AGENT_TEAM_ROLES
+        }
+        onLoadAgentTeamHistory={
+          agentTeamPluginActive ? loadAgentTeamHistory : undefined
+        }
+        onOpenAgentTeamRun={agentTeamPluginActive ? openAgentTeam : undefined}
+        onOpenAgentTeamDiff={
+          agentTeamPluginActive
+            ? (threadId, runId, title) =>
+                openAgentTeamDiff(runId, title, threadId)
             : undefined
         }
         plugins={pluginsState.items}
@@ -5497,12 +5507,12 @@ function AppContent({
     [approvals, subagents],
   );
 
-  const resolveCollabMeta = useCallback(
+  const resolveAgentTeamMeta = useCallback(
     (runId: string) => {
-      const run = collabRuns.find((candidate) => candidate.run_id === runId);
+      const run = agentTeamRuns.find((candidate) => candidate.run_id === runId);
       const hasPendingApproval = approvals.some(
         (approval) =>
-          approval.collab_run_id === runId && approval.status === "pending",
+          approval.agent_team_run_id === runId && approval.status === "pending",
       );
       if (!run && !hasPendingApproval) {
         return undefined;
@@ -5514,7 +5524,7 @@ function AppContent({
         hasPendingApproval,
       };
     },
-    [approvals, collabRuns],
+    [approvals, agentTeamRuns],
   );
 
   const resolveBackgroundTask = useCallback(
@@ -5577,22 +5587,29 @@ function AppContent({
         resolveTool={resolveOpenTool}
         resolveAttachment={resolveOpenAttachment}
         resolveSubagentMeta={resolveSubagentMeta}
-        resolveCollabMeta={resolveCollabMeta}
-        collabRuns={collabPluginActive ? collabRuns : EMPTY_COLLAB_RUNS}
-        collabItemsByRun={
-          collabPluginActive ? collabItemsByRun : EMPTY_COLLAB_ITEMS
+        resolveAgentTeamMeta={resolveAgentTeamMeta}
+        agentTeamRuns={
+          agentTeamPluginActive ? agentTeamRuns : EMPTY_AGENT_TEAM_RUNS
         }
-        collabApprovals={approvals}
-        collabRoles={collabPluginActive ? collabRoles : EMPTY_COLLAB_ROLES}
-        collabPolicy={collabPluginActive ? collabPolicy : null}
-        collabPluginActive={collabPluginActive}
+        agentTeamItemsByRun={
+          agentTeamPluginActive ? agentTeamItemsByRun : EMPTY_AGENT_TEAM_ITEMS
+        }
+        agentTeamApprovals={approvals}
+        agentTeamRoles={
+          agentTeamPluginActive ? agentTeamRoles : EMPTY_AGENT_TEAM_ROLES
+        }
+        agentTeamPolicy={agentTeamPluginActive ? agentTeamPolicy : null}
+        agentTeamPluginActive={agentTeamPluginActive}
         pluginPanelClient={pluginPanelClient}
         pluginRevision={pluginsState.revision}
         onPluginNavigation={handlePluginNavigation}
-        onLoadCollabHistory={collabPluginActive ? loadCollabHistory : undefined}
-        onOpenCollabDiff={
-          collabPluginActive
-            ? (threadId, runId, title) => openCollabDiff(runId, title, threadId)
+        onLoadAgentTeamHistory={
+          agentTeamPluginActive ? loadAgentTeamHistory : undefined
+        }
+        onOpenAgentTeamDiff={
+          agentTeamPluginActive
+            ? (threadId, runId, title) =>
+                openAgentTeamDiff(runId, title, threadId)
             : undefined
         }
         resolveBackgroundTask={resolveBackgroundTask}

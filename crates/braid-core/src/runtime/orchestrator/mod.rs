@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::collab::{CollabRunStatus, CollabRunSummary};
+use braid_protocol::agent_team::{AgentTeamRunStatus, AgentTeamRunSummary};
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
@@ -33,8 +33,9 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
-    CollabRunSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus, EventEnvelope,
-    MessageSubmitParams, SubagentHistoryResult, ThreadCreateParams, ThreadSubscribeResult,
+    AgentTeamRunSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus,
+    EventEnvelope, MessageSubmitParams, SubagentHistoryResult, ThreadCreateParams,
+    ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
@@ -86,8 +87,8 @@ mod support;
 use effects::*;
 use support::*;
 
+mod agent_team;
 mod approvals;
-mod collab;
 mod fork;
 mod messages;
 mod projects;
@@ -551,14 +552,14 @@ async fn run_metrics_loop(mut stop: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Whether a collaborative child run already reached a terminal lifecycle state.
-pub(crate) fn collab_run_is_terminal(status: CollabRunStatus) -> bool {
+/// Whether an Agent Team child run already reached a terminal lifecycle state.
+pub(crate) fn agent_team_run_is_terminal(status: AgentTeamRunStatus) -> bool {
     matches!(
         status,
-        CollabRunStatus::Completed
-            | CollabRunStatus::Failed
-            | CollabRunStatus::Cancelled
-            | CollabRunStatus::Interrupted
+        AgentTeamRunStatus::Completed
+            | AgentTeamRunStatus::Failed
+            | AgentTeamRunStatus::Cancelled
+            | AgentTeamRunStatus::Interrupted
     )
 }
 
@@ -582,7 +583,7 @@ impl RuntimeHandle {
         self.submit_with_caller(envelope, None).await
     }
 
-    /// Apply one command issued by a collaborative child run through a scoped surface.
+    /// Apply one command issued by an Agent Team child run through a scoped surface.
     pub async fn submit_with_caller(
         &self,
         envelope: CommandEnvelope,
@@ -630,46 +631,46 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
     }
 
-    /// Spawn collaborative child runs on behalf of a delegating child run, or the lead when `None`.
-    pub async fn spawn_collab_runs_for_caller(
+    /// Spawn Agent Team child runs on behalf of a delegating child run, or the lead when `None`.
+    pub async fn spawn_agent_team_runs_for_caller(
         &self,
-        params: CollabRunSpawnParams,
+        params: AgentTeamRunSpawnParams,
         caller_run_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         self.submit_with_caller(
             CommandEnvelope {
                 command_id: uuid::Uuid::now_v7().to_string(),
-                command: Command::CollabRunSpawn(params),
+                command: Command::AgentTeamRunSpawn(params),
             },
             caller_run_id,
         )
         .await
     }
 
-    /// List collaborative child runs, restricted to the direct children of `caller_run_id` when set.
-    pub async fn list_collab_runs_scoped(
+    /// List Agent Team child runs, restricted to the direct children of `caller_run_id` when set.
+    pub async fn list_agent_team_runs_scoped(
         &self,
         thread_id: &str,
         caller_run_id: Option<&str>,
-    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
         match caller_run_id {
             Some(parent_run_id) => {
                 self.storage
-                    .list_collab_child_runs(thread_id, parent_run_id)
+                    .list_agent_team_child_runs(thread_id, parent_run_id)
                     .await
             }
-            None => self.storage.list_collab_runs(thread_id).await,
+            None => self.storage.list_agent_team_runs(thread_id).await,
         }
     }
 
-    /// Read one collaborative child run, returning `None` outside the caller's scoped subtree.
-    pub async fn get_collab_run_scoped(
+    /// Read one Agent Team child run, returning `None` outside the caller's scoped subtree.
+    pub async fn get_agent_team_run_scoped(
         &self,
         thread_id: &str,
         run_id: &str,
         caller_run_id: Option<&str>,
-    ) -> Result<Option<CollabRunSummary>, CoreError> {
-        let Some(run) = self.storage.get_collab_run(run_id).await? else {
+    ) -> Result<Option<AgentTeamRunSummary>, CoreError> {
+        let Some(run) = self.storage.get_agent_team_run(run_id).await? else {
             return Ok(None);
         };
         if run.parent_thread_id != thread_id {
@@ -683,25 +684,25 @@ impl RuntimeHandle {
         Ok(Some(run))
     }
 
-    /// Wait until every named collaborative child run reached a terminal state.
-    pub async fn wait_collab_runs(
+    /// Wait until every named Agent Team child run reached a terminal state.
+    pub async fn wait_agent_team_runs(
         &self,
         thread_id: &str,
         run_ids: &[String],
         timeout: Duration,
-    ) -> Result<Vec<CollabRunSummary>, CoreError> {
-        self.wait_collab_runs_scoped(thread_id, run_ids, None, timeout)
+    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+        self.wait_agent_team_runs_scoped(thread_id, run_ids, None, timeout)
             .await
     }
 
     /// Wait for child runs restricted to the caller's direct subtree when `caller_run_id` is set.
-    pub async fn wait_collab_runs_scoped(
+    pub async fn wait_agent_team_runs_scoped(
         &self,
         thread_id: &str,
         run_ids: &[String],
         caller_run_id: Option<&str>,
         timeout: Duration,
-    ) -> Result<Vec<CollabRunSummary>, CoreError> {
+    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
         if run_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -711,10 +712,10 @@ impl RuntimeHandle {
             let mut all_terminal = true;
             for run_id in run_ids {
                 let run = self
-                    .get_collab_run_scoped(thread_id, run_id, caller_run_id)
+                    .get_agent_team_run_scoped(thread_id, run_id, caller_run_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
-                if !collab_run_is_terminal(run.status) {
+                if !agent_team_run_is_terminal(run.status) {
                     all_terminal = false;
                 }
                 runs.push(run);
@@ -724,7 +725,7 @@ impl RuntimeHandle {
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(CoreError::InvalidState(
-                    "timed out waiting for collaborative child runs".to_owned(),
+                    "timed out waiting for Agent Team child runs".to_owned(),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1083,7 +1084,7 @@ impl RuntimeHandle {
         );
         let (reply, response) = oneshot::channel();
         self.tx
-            .send(RuntimeRequest::ScheduleQueuedCollabRuns { reply })
+            .send(RuntimeRequest::ScheduleQueuedAgentTeamRuns { reply })
             .await
             .map_err(|_| CoreError::InvalidState("runtime is not accepting commands".to_owned()))?;
         let scheduled = response
@@ -1091,7 +1092,7 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))??;
         tracing::info!(
             threads = scheduled,
-            "scheduled queued collaborative child runs of unarchived threads"
+            "scheduled queued Agent Team child runs of unarchived threads"
         );
         Ok(report)
     }
@@ -1149,7 +1150,7 @@ enum RuntimeRequest {
     /// A client command and the channel its receipt is sent on.
     Command {
         envelope: CommandEnvelope,
-        /// Collaborative child run that issued this command when it came from a scoped MCP call.
+        /// Agent Team child run that issued this command when it came from a scoped MCP call.
         caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
         /// When the command entered the actor queue, for the wait-time histogram.
@@ -1160,13 +1161,13 @@ enum RuntimeRequest {
         turn_id: String,
         event: NormalizedAgentEvent,
     },
-    /// A normalised provider event for one collaborative child run.
-    CollabAgent {
+    /// A normalised provider event for one Agent Team child run.
+    AgentTeamAgent {
         run_id: String,
         event: NormalizedAgentEvent,
     },
-    /// Notice from a collab worker that its scheduler slot ended.
-    CollabSlotReleased {
+    /// Notice from a agent_team worker that its scheduler slot ended.
+    AgentTeamSlotReleased {
         parent_thread_id: String,
         run_id: String,
     },
@@ -1226,8 +1227,8 @@ enum RuntimeRequest {
     NormalizeQueuedThreads {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
-    /// Promote queued collaborative child runs of every unarchived thread.
-    ScheduleQueuedCollabRuns {
+    /// Promote queued Agent Team child runs of every unarchived thread.
+    ScheduleQueuedAgentTeamRuns {
         reply: oneshot::Sender<Result<usize, CoreError>>,
     },
     /// Notice from a worker that one supervised turn slot ended, so a waiting queue can drain.
@@ -1333,17 +1334,17 @@ enum RuntimeRequest {
         result: Result<crate::ports::WorktreeMergeOutcome, PortError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
-    /// Complete a collaborative worktree merge after its checkpoint and Git merge calls.
-    CollabWorktreeMergeReady {
+    /// Complete an Agent Team worktree merge after its checkpoint and Git merge calls.
+    AgentTeamWorktreeMergeReady {
         command_id: String,
-        plan: collab::CollabWorktreeMergePlan,
-        result: collab::CollabWorktreeMergeExecution,
+        plan: agent_team::AgentTeamWorktreeMergePlan,
+        result: agent_team::AgentTeamWorktreeMergeExecution,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
-    /// Complete a collaborative worktree discard after its forced Git removal.
-    CollabWorktreeDiscardReady {
+    /// Complete an Agent Team worktree discard after its forced Git removal.
+    AgentTeamWorktreeDiscardReady {
         command_id: String,
-        plan: collab::CollabWorktreeDiscardPlan,
+        plan: agent_team::AgentTeamWorktreeDiscardPlan,
         result: Result<(), PortError>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     },
@@ -1449,15 +1450,15 @@ impl RuntimeSink for ChannelSink {
         }
     }
 
-    async fn collab_agent_event(&self, run_id: String, event: NormalizedAgentEvent) {
+    async fn agent_team_agent_event(&self, run_id: String, event: NormalizedAgentEvent) {
         let _ = self
             .tx
-            .send(RuntimeRequest::CollabAgent { run_id, event })
+            .send(RuntimeRequest::AgentTeamAgent { run_id, event })
             .await;
     }
 
-    async fn collab_slot_released(&self, parent_thread_id: String, run_id: String) {
-        match self.tx.try_send(RuntimeRequest::CollabSlotReleased {
+    async fn agent_team_slot_released(&self, parent_thread_id: String, run_id: String) {
+        match self.tx.try_send(RuntimeRequest::AgentTeamSlotReleased {
             parent_thread_id,
             run_id,
         }) {
@@ -1527,32 +1528,32 @@ enum Action {
     DrainThread {
         thread_id: String,
     },
-    /// Forward a committed steering message to one collaborative child run.
-    CollabSteer {
+    /// Forward a committed steering message to one Agent Team child run.
+    AgentTeamSteer {
         run_id: String,
         text: String,
     },
-    /// Cancel one committed collaborative child run in the supervisor.
-    CollabCancel {
+    /// Cancel one committed Agent Team child run in the supervisor.
+    AgentTeamCancel {
         run_id: String,
     },
-    /// Deliver one committed approval decision to a collaborative child run.
-    CollabRespondApproval {
+    /// Deliver one committed approval decision to an Agent Team child run.
+    AgentTeamRespondApproval {
         run_id: String,
         request_id: String,
         decision: ApprovalDecision,
     },
-    /// Release pending mirror entries and waiters of cancelled collaborative approvals.
-    ReleaseCollabApprovals {
+    /// Release pending mirror entries and waiters of cancelled agent-team approvals.
+    ReleaseAgentTeamApprovals {
         thread_id: String,
         approvals: Vec<Approval>,
     },
-    /// Dispatch one committed collaborative child run that entered `preparing`.
-    CollabDispatch {
+    /// Dispatch one committed Agent Team child run that entered `preparing`.
+    AgentTeamDispatch {
         run_id: String,
     },
-    /// Promote the oldest queued collaborative child run when a slot is free.
-    DrainCollabQueue {
+    /// Promote the oldest queued Agent Team child run when a slot is free.
+    DrainAgentTeamQueue {
         thread_id: String,
     },
     /// Continue the main session for an armed background task that reached a terminal state.
@@ -1829,25 +1830,25 @@ const BUILTIN_SUBSCRIBERS: &[BuiltinSubscriber] = &[
     },
 ];
 
-/// Whether a command belongs to the Collaboration plugin surface.
-fn is_collab_command(command: &Command) -> bool {
+/// Whether a command belongs to the Agent Team plugin surface.
+fn is_agent_team_command(command: &Command) -> bool {
     matches!(
         command,
-        Command::CollabRoleList(_)
-            | Command::CollabRoleUpsert(_)
-            | Command::CollabRoleReset(_)
-            | Command::CollabRoleDelete(_)
-            | Command::CollabRolePreviewPrompt(_)
-            | Command::CollabRunSpawn(_)
-            | Command::CollabRunHistory(_)
-            | Command::CollabRunSteer(_)
-            | Command::CollabRunFollowup(_)
-            | Command::CollabRunCancel(_)
-            | Command::CollabRunRetry(_)
-            | Command::CollabRunHandoff(_)
-            | Command::CollabWorktreeMerge(_)
-            | Command::CollabWorktreeDiscard(_)
-            | Command::CollabPolicyUpdate(_)
+        Command::AgentTeamRoleList(_)
+            | Command::AgentTeamRoleUpsert(_)
+            | Command::AgentTeamRoleReset(_)
+            | Command::AgentTeamRoleDelete(_)
+            | Command::AgentTeamRolePreviewPrompt(_)
+            | Command::AgentTeamRunSpawn(_)
+            | Command::AgentTeamRunHistory(_)
+            | Command::AgentTeamRunSteer(_)
+            | Command::AgentTeamRunFollowup(_)
+            | Command::AgentTeamRunCancel(_)
+            | Command::AgentTeamRunRetry(_)
+            | Command::AgentTeamRunHandoff(_)
+            | Command::AgentTeamWorktreeMerge(_)
+            | Command::AgentTeamWorktreeDiscard(_)
+            | Command::AgentTeamPolicyUpdate(_)
     )
 }
 
@@ -1898,10 +1899,10 @@ struct Actor {
 }
 
 impl Actor {
-    /// Whether the Collaboration plugin is currently active on this host.
-    fn collab_plugin_active(&self) -> bool {
+    /// Whether the Agent Team plugin is currently active on this host.
+    fn agent_team_plugin_active(&self) -> bool {
         self.plugin_gate
-            .is_plugin_active(crate::ports::COLLAB_PLUGIN_KEY)
+            .is_plugin_active(crate::ports::AGENT_TEAM_PLUGIN_KEY)
     }
 
     fn insert_pending_provider_wake(&self, wake: PendingProviderWake) {
@@ -2077,8 +2078,8 @@ impl Actor {
                             Box::pin(self.handle_message_submit_command(command_id, params, reply))
                                 .await;
                         }
-                        Command::CollabWorktreeMerge(params) => {
-                            Box::pin(self.handle_collab_worktree_merge_command(
+                        Command::AgentTeamWorktreeMerge(params) => {
+                            Box::pin(self.handle_agent_team_worktree_merge_command(
                                 command_id,
                                 params,
                                 caller_run_id,
@@ -2086,8 +2087,8 @@ impl Actor {
                             ))
                             .await;
                         }
-                        Command::CollabWorktreeDiscard(params) => {
-                            Box::pin(self.handle_collab_worktree_discard_command(
+                        Command::AgentTeamWorktreeDiscard(params) => {
+                            Box::pin(self.handle_agent_team_worktree_discard_command(
                                 command_id,
                                 params,
                                 caller_run_id,
@@ -2255,23 +2256,25 @@ impl Actor {
                         tracing::warn!(%error, "agent event was not applied");
                     }
                 }
-                RuntimeRequest::CollabAgent { run_id, event } => {
-                    if let Err(error) = Box::pin(self.handle_collab_agent(run_id, event)).await {
-                        tracing::warn!(%error, "collab agent event was not applied");
+                RuntimeRequest::AgentTeamAgent { run_id, event } => {
+                    if let Err(error) = Box::pin(self.handle_agent_team_agent(run_id, event)).await
+                    {
+                        tracing::warn!(%error, "agent_team agent event was not applied");
                     }
                 }
-                RuntimeRequest::CollabSlotReleased {
+                RuntimeRequest::AgentTeamSlotReleased {
                     parent_thread_id,
                     run_id,
                 } => {
                     if let Err(error) =
-                        Box::pin(self.handle_collab_slot_released(&parent_thread_id, &run_id)).await
+                        Box::pin(self.handle_agent_team_slot_released(&parent_thread_id, &run_id))
+                            .await
                     {
                         tracing::warn!(
                             %parent_thread_id,
                             %run_id,
                             %error,
-                            "releasing a collaborative slot failed"
+                            "releasing an Agent Team slot failed"
                         );
                     }
                 }
@@ -2431,13 +2434,13 @@ impl Actor {
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
-                RuntimeRequest::CollabWorktreeMergeReady {
+                RuntimeRequest::AgentTeamWorktreeMergeReady {
                     command_id,
                     plan,
                     result,
                     reply,
                 } => {
-                    let response = Box::pin(self.finish_collab_worktree_merge(
+                    let response = Box::pin(self.finish_agent_team_worktree_merge(
                         command_id.clone(),
                         plan,
                         result,
@@ -2446,13 +2449,13 @@ impl Actor {
                     self.release_operation(&command_id);
                     let _ = reply.send(response);
                 }
-                RuntimeRequest::CollabWorktreeDiscardReady {
+                RuntimeRequest::AgentTeamWorktreeDiscardReady {
                     command_id,
                     plan,
                     result,
                     reply,
                 } => {
-                    let response = Box::pin(self.finish_collab_worktree_discard(
+                    let response = Box::pin(self.finish_agent_team_worktree_discard(
                         command_id.clone(),
                         plan,
                         result,
@@ -2656,8 +2659,8 @@ impl Actor {
                     let result = Box::pin(self.normalize_idle_queued_threads()).await;
                     let _ = reply.send(result);
                 }
-                RuntimeRequest::ScheduleQueuedCollabRuns { reply } => {
-                    let result = Box::pin(self.schedule_queued_collab_runs()).await;
+                RuntimeRequest::ScheduleQueuedAgentTeamRuns { reply } => {
+                    let result = Box::pin(self.schedule_queued_agent_team_runs()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::TurnSlotReleased { thread_id } => {
@@ -2833,8 +2836,8 @@ impl Actor {
         format!("project:{project_id}")
     }
 
-    fn collab_merge_operation_key(run_id: &str) -> String {
-        format!("collab_merge:{run_id}")
+    fn agent_team_merge_operation_key(run_id: &str) -> String {
+        format!("agent_team_merge:{run_id}")
     }
 
     fn approval_operation_key(approval_id: &str) -> String {
@@ -2900,14 +2903,14 @@ impl Actor {
         caller_run_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         let command_id = envelope.command_id.clone();
-        if is_collab_command(&envelope.command) && !self.collab_plugin_active() {
+        if is_agent_team_command(&envelope.command) && !self.agent_team_plugin_active() {
             return Ok(CommandResponse {
                 command_id,
                 status: CommandStatus::Rejected,
                 data: Value::Null,
                 error: Some(ErrorBody {
                     code: ErrorCode::InvalidRequest,
-                    message: collab::PLUGIN_DISABLED_MESSAGE.to_owned(),
+                    message: agent_team::PLUGIN_DISABLED_MESSAGE.to_owned(),
                     detail: None,
                 }),
             });
@@ -2957,19 +2960,19 @@ impl Actor {
                 Err(error) => Err(error),
             };
         }
-        if let Command::CollabRoleList(params) = &envelope.command {
+        if let Command::AgentTeamRoleList(params) = &envelope.command {
             return self
-                .handle_collab_role_list(command_id, params.clone())
+                .handle_agent_team_role_list(command_id, params.clone())
                 .await;
         }
-        if let Command::CollabRolePreviewPrompt(params) = &envelope.command {
+        if let Command::AgentTeamRolePreviewPrompt(params) = &envelope.command {
             return self
-                .handle_collab_role_preview_prompt(command_id, params.clone())
+                .handle_agent_team_role_preview_prompt(command_id, params.clone())
                 .await;
         }
-        if let Command::CollabRunHistory(params) = &envelope.command {
+        if let Command::AgentTeamRunHistory(params) = &envelope.command {
             return self
-                .handle_collab_run_history(command_id, params.clone(), caller_run_id.as_deref())
+                .handle_agent_team_run_history(command_id, params.clone(), caller_run_id.as_deref())
                 .await;
         }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
@@ -3018,15 +3021,16 @@ impl Actor {
             }
             _ => None,
         };
-        let prepared_collab_worktrees = match &envelope.command {
+        let prepared_agent_team_worktrees = match &envelope.command {
             Command::ThreadDelete { thread_id } => {
-                match collab::load_orphaned_collab_worktrees(&self.storage, thread_id).await {
+                match agent_team::load_orphaned_agent_team_worktrees(&self.storage, thread_id).await
+                {
                     Ok(workspaces) => workspaces,
                     Err(error) => {
                         tracing::warn!(
                             %thread_id,
                             %error,
-                            "listing collaborative worktrees for thread deletion failed"
+                            "listing Agent Team worktrees for thread deletion failed"
                         );
                         Vec::new()
                     }
@@ -3126,16 +3130,12 @@ impl Actor {
             | Command::CheckpointUndoRestore { .. }
             | Command::QuickActionRun { .. }
             | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
-            Command::CollabRunSpawn(params) => {
-                self.plan_collab_run_spawn(&mut transaction, params, now, caller_run_id)
+            Command::AgentTeamRunSpawn(params) => {
+                self.plan_agent_team_run_spawn(&mut transaction, params, now, caller_run_id)
                     .await?
             }
-            Command::CollabRunSteer(params) => {
-                self.plan_collab_run_steer(&mut transaction, params, now, caller_run_id.as_deref())
-                    .await?
-            }
-            Command::CollabRunFollowup(params) => {
-                self.plan_collab_run_followup(
+            Command::AgentTeamRunSteer(params) => {
+                self.plan_agent_team_run_steer(
                     &mut transaction,
                     params,
                     now,
@@ -3143,16 +3143,8 @@ impl Actor {
                 )
                 .await?
             }
-            Command::CollabRunCancel(params) => {
-                self.plan_collab_run_cancel(&mut transaction, params, now, caller_run_id.as_deref())
-                    .await?
-            }
-            Command::CollabRunRetry(params) => {
-                self.plan_collab_run_retry(&mut transaction, params, now, caller_run_id.as_deref())
-                    .await?
-            }
-            Command::CollabRunHandoff(params) => {
-                self.plan_collab_run_handoff(
+            Command::AgentTeamRunFollowup(params) => {
+                self.plan_agent_team_run_followup(
                     &mut transaction,
                     params,
                     now,
@@ -3160,28 +3152,55 @@ impl Actor {
                 )
                 .await?
             }
-            Command::CollabWorktreeMerge(_)
-            | Command::CollabWorktreeDiscard(_)
+            Command::AgentTeamRunCancel(params) => {
+                self.plan_agent_team_run_cancel(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamRunRetry(params) => {
+                self.plan_agent_team_run_retry(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamRunHandoff(params) => {
+                self.plan_agent_team_run_handoff(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamWorktreeMerge(_)
+            | Command::AgentTeamWorktreeDiscard(_)
             | Command::GlobalSubscribe
             | Command::SessionPing
-            | Command::CollabRoleList(_)
-            | Command::CollabRolePreviewPrompt(_)
-            | Command::CollabRunHistory(_)
+            | Command::AgentTeamRoleList(_)
+            | Command::AgentTeamRolePreviewPrompt(_)
+            | Command::AgentTeamRunHistory(_)
             | Command::Unknown => not_handled_by_runtime(),
-            Command::CollabRoleUpsert(params) => {
-                self.plan_collab_role_upsert(&mut transaction, params, now)
+            Command::AgentTeamRoleUpsert(params) => {
+                self.plan_agent_team_role_upsert(&mut transaction, params, now)
                     .await?
             }
-            Command::CollabRoleReset(params) => {
-                self.plan_collab_role_reset(&mut transaction, params)
+            Command::AgentTeamRoleReset(params) => {
+                self.plan_agent_team_role_reset(&mut transaction, params)
                     .await?
             }
-            Command::CollabRoleDelete(params) => {
-                self.plan_collab_role_delete(&mut transaction, params)
+            Command::AgentTeamRoleDelete(params) => {
+                self.plan_agent_team_role_delete(&mut transaction, params)
                     .await?
             }
-            Command::CollabPolicyUpdate(params) => {
-                self.plan_collab_policy_update(&mut transaction, params, now)
+            Command::AgentTeamPolicyUpdate(params) => {
+                self.plan_agent_team_policy_update(&mut transaction, params, now)
                     .await?
             }
             Command::ThreadRename { thread_id, title } => {
@@ -3357,7 +3376,7 @@ impl Actor {
         }
         self.execute(actions).await;
         if outcome.status == CommandStatus::Accepted {
-            for orphan in prepared_collab_worktrees {
+            for orphan in prepared_agent_team_worktrees {
                 match self
                     .ports
                     .git
@@ -3365,7 +3384,7 @@ impl Actor {
                     .await
                 {
                     Ok(()) => {
-                        if let Err(error) = collab::mark_collab_workspace_cleaned(
+                        if let Err(error) = agent_team::mark_agent_team_workspace_cleaned(
                             &self.storage,
                             &orphan.workspace_id,
                             crate::now_ms(),
@@ -3375,7 +3394,7 @@ impl Actor {
                             tracing::warn!(
                                 workspace_id = %orphan.workspace_id,
                                 %error,
-                                "marking a deleted thread's collaborative workspace cleaned failed"
+                                "marking a deleted thread's agent-team workspace cleaned failed"
                             );
                         }
                     }
@@ -3383,7 +3402,7 @@ impl Actor {
                         tracing::warn!(
                             workspace_id = %orphan.workspace_id,
                             %error,
-                            "cleaning a deleted thread's collaborative worktree failed"
+                            "cleaning a deleted thread's Agent Team worktree failed"
                         );
                     }
                 }
@@ -4355,21 +4374,21 @@ impl Actor {
                         }
                     }
                 }
-                Action::CollabSteer { run_id, text } => {
-                    self.supervisor.steer_collab(&run_id, &text);
+                Action::AgentTeamSteer { run_id, text } => {
+                    self.supervisor.steer_agent_team(&run_id, &text);
                 }
-                Action::CollabCancel { run_id } => {
-                    self.supervisor.cancel_collab(&run_id);
+                Action::AgentTeamCancel { run_id } => {
+                    self.supervisor.cancel_agent_team(&run_id);
                 }
-                Action::CollabRespondApproval {
+                Action::AgentTeamRespondApproval {
                     run_id,
                     request_id,
                     decision,
                 } => {
                     self.supervisor
-                        .respond_collab_approval(&run_id, &request_id, decision);
+                        .respond_agent_team_approval(&run_id, &request_id, decision);
                 }
-                Action::ReleaseCollabApprovals {
+                Action::ReleaseAgentTeamApprovals {
                     thread_id,
                     approvals,
                 } => {
@@ -4387,17 +4406,17 @@ impl Actor {
                         .collect();
                     self.bus.remove_pending_approvals(&thread_id, &ids);
                 }
-                Action::CollabDispatch { run_id } => {
-                    if let Err(error) = self.dispatch_collab_run_by_id(&run_id).await {
-                        tracing::warn!(%run_id, %error, "dispatching collaborative child run failed");
+                Action::AgentTeamDispatch { run_id } => {
+                    if let Err(error) = self.dispatch_agent_team_run_by_id(&run_id).await {
+                        tracing::warn!(%run_id, %error, "dispatching Agent Team child run failed");
                     }
                 }
-                Action::DrainCollabQueue { thread_id } => {
-                    if let Err(error) = self.schedule_collab_queue(&thread_id).await {
+                Action::DrainAgentTeamQueue { thread_id } => {
+                    if let Err(error) = self.schedule_agent_team_queue(&thread_id).await {
                         tracing::warn!(
                             %thread_id,
                             %error,
-                            "promoting queued collaborative child runs failed"
+                            "promoting queued Agent Team child runs failed"
                         );
                     }
                 }

@@ -84,66 +84,66 @@ pub trait HostBridge: Send + Sync {
         ))
     }
 
-    async fn collab_roles_list(
+    async fn agent_team_roles_list(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_roles_upsert(
+    async fn agent_team_roles_upsert(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_roles_reset(
+    async fn agent_team_roles_reset(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_roles_delete(
+    async fn agent_team_roles_delete(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_roles_preview_prompt(
+    async fn agent_team_roles_preview_prompt(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_policy_get(
+    async fn agent_team_policy_get(
         &self,
         _thread_id: &str,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
-    async fn collab_policy_update(
+    async fn agent_team_policy_update(
         &self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, HostBridgeError> {
         Err(HostBridgeError::unavailable(
-            "host collab bridge unavailable",
+            "host agent_team bridge unavailable",
         ))
     }
 
@@ -175,12 +175,12 @@ pub fn required_capability(method: &str) -> Option<Option<PluginCapability>> {
         "host.notifications.show" => Some(NotificationsShow),
         "host.providers.list" => Some(ProvidersRead),
         "host.workspace.read_info" => Some(WorkspaceRead),
-        "host.collab.roles.list"
-        | "host.collab.roles.upsert"
-        | "host.collab.roles.reset"
-        | "host.collab.roles.delete"
-        | "host.collab.roles.preview_prompt" => Some(RoleOrchestrate),
-        "host.collab.policy.get" | "host.collab.policy.update" => Some(RoleOrchestrate),
+        "host.agent_team.roles.list"
+        | "host.agent_team.roles.upsert"
+        | "host.agent_team.roles.reset"
+        | "host.agent_team.roles.delete"
+        | "host.agent_team.roles.preview_prompt" => Some(RoleOrchestrate),
+        "host.agent_team.policy.get" | "host.agent_team.policy.update" => Some(RoleOrchestrate),
         "host.ui.invalidate" => None,
         _ => return None,
     })

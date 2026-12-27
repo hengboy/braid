@@ -66,8 +66,8 @@ pub(super) async fn subscribe_snapshot(
         replay_truncated: live.replay_truncated,
         turns_truncated: snapshot.turns_truncated,
         oldest_turn_ordinal: snapshot.oldest_turn_ordinal,
-        collab_runs: snapshot.collab_runs,
-        collab_policy: snapshot.collab_policy,
+        agent_team_runs: snapshot.agent_team_runs,
+        agent_team_policy: snapshot.agent_team_policy,
     };
     Ok(result)
 }

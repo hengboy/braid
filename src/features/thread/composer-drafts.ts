@@ -234,17 +234,24 @@ function parseMentions(value: unknown): ComposerMention[] | undefined {
     if (!raw) {
       continue;
     }
-    const kind = raw.kind === "agent" || raw.kind === "role" ? raw.kind : null;
-    const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
-    if (!kind || !name) {
+    if (raw.kind !== "role") {
       continue;
     }
-    const key = `${kind}:${name}`;
+    const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
+    if (!name) {
+      continue;
+    }
+    const provider = nonEmptyString(raw.provider, MAX_SHORT_STRING);
+    const key = `role:${name}`;
     if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
       continue;
     }
     seen.add(key);
-    mentions.push({ kind, name });
+    mentions.push({
+      kind: "role",
+      name,
+      ...(provider ? { provider } : {}),
+    });
   }
   return mentions;
 }

@@ -174,7 +174,7 @@ function providerSummary(providerId: string): ProviderSummary {
   };
 }
 
-function hostDescriptor(hostId: string, minCompatible = 3): HostDescriptor {
+function hostDescriptor(hostId: string, minCompatible = 4): HostDescriptor {
   return {
     host_id: hostId,
     display_name: hostId,
@@ -182,7 +182,7 @@ function hostDescriptor(hostId: string, minCompatible = 3): HostDescriptor {
     os: "linux",
     arch: "x86_64",
     server_version: "0.1.0",
-    protocol_version: 3,
+    protocol_version: 4,
     min_compatible_protocol: minCompatible,
     available_providers: [],
     capabilities: {
@@ -641,8 +641,8 @@ describe("client runtime", () => {
       (frame) => frame.method === "session.hello",
     );
     expect(hello?.params).toMatchObject({
-      protocol_version: 3,
-      min_compatible_protocol: 3,
+      protocol_version: 4,
+      min_compatible_protocol: 4,
     });
 
     // Server events are flat JSON-RPC frames with the envelope at the top level.
@@ -668,7 +668,7 @@ describe("client runtime", () => {
       hostId: "hostB",
       url: "ws://localhost/ws/rpc",
       makeSocket: helloFactory(
-        { host: hostDescriptor("hostB", 4), session_id: "session-2" },
+        { host: hostDescriptor("hostB", 5), session_id: "session-2" },
         badCapture,
       ),
     });
@@ -1179,7 +1179,7 @@ describe("client runtime", () => {
     const incompatible: Array<{ label: string; host: HostDescriptor }> = [
       {
         label: "host requires a newer client",
-        host: hostDescriptor("host-new", 4),
+        host: hostDescriptor("host-new", 5),
       },
       {
         label: "host speaks an older protocol",
@@ -4093,7 +4093,7 @@ describe("client runtime federation bindings", () => {
     vi.useFakeTimers();
     try {
       const skewHosts = [
-        { label: "newer minimum", host: hostDescriptor("host-new", 4) },
+        { label: "newer minimum", host: hostDescriptor("host-new", 5) },
         {
           label: "older protocol",
           host: { ...hostDescriptor("host-old"), protocol_version: 2 },
@@ -7623,7 +7623,7 @@ describe("attention stream", () => {
     off();
   });
 
-  it("derives_browser_approval_and_collab_guardrail_attention_events", () => {
+  it("derives_browser_approval_and_agent_team_guardrail_attention_events", () => {
     const store = createBraidStore();
     const seen: AttentionEvent[] = [];
     const off = store.onAttention((event) => seen.push(event));
@@ -7646,7 +7646,7 @@ describe("attention stream", () => {
         },
       }),
       envelope(7, "thread:t1", {
-        type: "collab_guardrail_blocked",
+        type: "agent_team_guardrail_blocked",
         run_id: "run-1",
         reason: "policy",
         detail: "blocked write",
@@ -7655,7 +7655,7 @@ describe("attention stream", () => {
 
     expect(seen.map((event) => event.kind)).toEqual([
       "browser_approval.waiting",
-      "collab.guardrail_blocked",
+      "agent_team.guardrail_blocked",
     ]);
     expect(seen[0]).toMatchObject({
       hookEventId: "browser_approval.waiting:s-1:ba-1:pending",
@@ -7663,7 +7663,7 @@ describe("attention stream", () => {
       turnId: "turn-1",
     });
     expect(seen[1]).toMatchObject({
-      hookEventId: "collab.guardrail_blocked:run-1:policy:7",
+      hookEventId: "agent_team.guardrail_blocked:run-1:policy:7",
       data: { run_id: "run-1", reason: "policy", detail: "blocked write" },
     });
     off();

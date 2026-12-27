@@ -1,4 +1,4 @@
-//! End-to-end coverage for the `braid-collab` MCP tool family, main/leaf token scoping and
+//! End-to-end coverage for the `braid-agent-team` MCP tool family, main/leaf token scoping and
 //! confirmation-gated worktree merging through the host `/mcp` endpoint.
 
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
 use braid_core::ports::{
-    COLLAB_WORKTREE_ID_PREFIX, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    AGENT_TEAM_WORKTREE_ID_PREFIX, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
     CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PortError, ProviderRegistry,
     WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
     WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
@@ -22,12 +22,12 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
-use braid_protocol::collab::{CollabRunStatus, CollabWorktreeMergeState};
+use braid_protocol::agent_team::{AgentTeamRunStatus, AgentTeamWorktreeMergeState};
 use braid_protocol::domain::{InteractionMode, PermissionMode};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    CollabPolicyUpdateParams, Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
+    AgentTeamPolicyUpdateParams, Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
 };
 use braid_server::mcp::BrowserGateway;
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
@@ -97,13 +97,13 @@ impl GitWorkspacePort for FakeGit {
         std::fs::create_dir_all(&path).map_err(|error| {
             PortError::new(
                 ErrorCode::Internal,
-                format!("create fake collab worktree failed: {error}"),
+                format!("create fake agent_team worktree failed: {error}"),
             )
         })?;
         let branch_name = request
             .thread_id
-            .strip_prefix(COLLAB_WORKTREE_ID_PREFIX)
-            .map(|run_id| format!("braid/collab-{run_id}"))
+            .strip_prefix(AGENT_TEAM_WORKTREE_ID_PREFIX)
+            .map(|run_id| format!("braid/agent-team-{run_id}"))
             .unwrap_or_else(|| format!("braid/thread-{}", request.thread_id));
         Ok(WorktreeCheckout {
             branch_name,
@@ -127,7 +127,7 @@ impl GitWorkspacePort for FakeGit {
             std::fs::remove_dir_all(worktree_path).map_err(|error| {
                 PortError::new(
                     ErrorCode::Internal,
-                    format!("remove fake collab worktree failed: {error}"),
+                    format!("remove fake agent_team worktree failed: {error}"),
                 )
             })?;
         }
@@ -253,7 +253,7 @@ impl Rig {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).expect("project root");
         let project = storage
-            .create_project("Collab MCP", root.to_str().expect("utf8"), "main")
+            .create_project("Agent Team MCP", root.to_str().expect("utf8"), "main")
             .await
             .expect("project created");
         let created = runtime
@@ -261,7 +261,7 @@ impl Rig {
                 "thread-create",
                 Command::ThreadCreate(ThreadCreateParams {
                     project_id: project.project_id.clone(),
-                    title: "Collab Parent".to_owned(),
+                    title: "Agent Team Parent".to_owned(),
                     provider: "alpha".to_owned(),
                     model: "model-a".to_owned(),
                     reasoning_effort: None,
@@ -312,7 +312,7 @@ impl Rig {
         }
     }
 
-    async fn issue_token(&self, turn_id: Option<&str>, collab_leaf: bool) -> String {
+    async fn issue_token(&self, turn_id: Option<&str>, agent_team_leaf: bool) -> String {
         let binding = BrowserMcpBinding {
             provider: "alpha".to_owned(),
             actor: "agent".to_owned(),
@@ -322,11 +322,11 @@ impl Rig {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
         };
         let access = self
             .gateway
@@ -338,9 +338,9 @@ impl Rig {
             .verify_token(&access.token)
             .expect("token stored");
         assert_eq!(record.turn_id.as_deref(), turn_id);
-        assert_eq!(record.collab_leaf, collab_leaf);
-        if collab_leaf {
-            assert_eq!(record.role, "collab_leaf");
+        assert_eq!(record.agent_team_leaf, agent_team_leaf);
+        if agent_team_leaf {
+            assert_eq!(record.role, "agent_team_leaf");
         } else {
             assert_eq!(record.role, "controller");
         }
@@ -415,33 +415,33 @@ where
 }
 
 #[tokio::test]
-async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
+async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-main"), false).await;
     let names = tool_names(&rig, &token).await;
     assert_eq!(
         names.len(),
         28,
-        "18 browser tools plus 7 collab tools plus background_task_notify plus 2 read-only hook event tools"
+        "18 browser tools plus 7 agent_team tools plus background_task_notify plus 2 read-only hook event tools"
     );
     assert!(
         names.contains(&"background_task_notify".to_owned()),
         "main-session controller tools must list background_task_notify"
     );
     for expected in [
-        "collab_list_roles",
-        "collab_spawn",
-        "collab_wait",
-        "collab_status",
-        "collab_steer",
-        "collab_cancel",
-        "collab_merge_worktree",
+        "agent_team_list_roles",
+        "agent_team_spawn",
+        "agent_team_wait",
+        "agent_team_status",
+        "agent_team_steer",
+        "agent_team_cancel",
+        "agent_team_merge_worktree",
     ] {
         assert!(names.contains(&expected.to_owned()), "missing {expected}");
     }
     assert!(names.contains(&"browser_snapshot".to_owned()));
 
-    let listed = call_tool(&rig, &token, "collab_list_roles", json!({})).await;
+    let listed = call_tool(&rig, &token, "agent_team_list_roles", json!({})).await;
     assert_eq!(listed["isError"], json!(false), "{listed}");
     let structured = &listed["structuredContent"];
     let roles = structured["roles"].as_array().expect("roles");
@@ -465,7 +465,7 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
     let spawn_held = call_tool(
         &rig,
         &token,
-        "collab_spawn",
+        "agent_team_spawn",
         json!({
             "targets": [{
                 "provider": "alpha",
@@ -488,13 +488,13 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
             async move { !provider.contexts().is_empty() }
         })
         .await,
-        "held collab run should start before the quick run"
+        "held agent_team run should start before the quick run"
     );
 
     let spawn_quick = call_tool(
         &rig,
         &token,
-        "collab_spawn",
+        "agent_team_spawn",
         json!({
             "targets": [{
                 "role_id": "scout",
@@ -515,7 +515,7 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
     let waited = call_tool(
         &rig,
         &token,
-        "collab_wait",
+        "agent_team_wait",
         json!({ "run_ids": [quick_id.clone()], "timeout_ms": 10_000 }),
     )
     .await;
@@ -525,7 +525,7 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
         json!("completed")
     );
 
-    let status = call_tool(&rig, &token, "collab_status", json!({})).await;
+    let status = call_tool(&rig, &token, "agent_team_status", json!({})).await;
     assert_eq!(status["isError"], json!(false), "{status}");
     let runs = status["structuredContent"]["runs"]
         .as_array()
@@ -540,13 +540,19 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
     let steered = call_tool(
         &rig,
         &token,
-        "collab_steer",
+        "agent_team_steer",
         json!({ "run_id": held_id, "text": "focus on the scheduler" }),
     )
     .await;
     assert_eq!(steered["isError"], json!(false), "{steered}");
 
-    let cancelled = call_tool(&rig, &token, "collab_cancel", json!({ "run_id": held_id })).await;
+    let cancelled = call_tool(
+        &rig,
+        &token,
+        "agent_team_cancel",
+        json!({ "run_id": held_id }),
+    )
+    .await;
     assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
     assert_eq!(
         cancelled["structuredContent"]["run"]["status"],
@@ -555,28 +561,28 @@ async fn controller_lists_collab_tools_and_completes_the_mcp_lifecycle() {
 }
 
 #[tokio::test]
-async fn collab_leaf_token_hides_collab_tools_and_rejects_direct_calls() {
+async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-leaf"), true).await;
     let names = tool_names(&rig, &token).await;
     assert_eq!(names.len(), 18, "18 browser tools only");
     assert!(
-        names.iter().all(|name| !name.starts_with("collab_")),
-        "collab tools are hidden from a collab_leaf token"
+        names.iter().all(|name| !name.starts_with("agent_team_")),
+        "agent_team tools are hidden from a agent_team_leaf token"
     );
     assert!(
         !names.contains(&"background_task_notify".to_owned()),
-        "background_task_notify is hidden from a collab_leaf token"
+        "background_task_notify is hidden from a agent_team_leaf token"
     );
 
     for tool in [
-        "collab_list_roles",
-        "collab_spawn",
-        "collab_wait",
-        "collab_status",
-        "collab_steer",
-        "collab_cancel",
-        "collab_merge_worktree",
+        "agent_team_list_roles",
+        "agent_team_spawn",
+        "agent_team_wait",
+        "agent_team_status",
+        "agent_team_steer",
+        "agent_team_cancel",
+        "agent_team_merge_worktree",
     ] {
         let result = call_tool(
             &rig,
@@ -600,14 +606,14 @@ async fn collab_leaf_token_hides_collab_tools_and_rejects_direct_calls() {
 }
 
 #[tokio::test]
-async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() {
+async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enabled() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-merge"), false).await;
     rig.provider.queue_turn(MockTurnScript::default());
     let spawned = call_tool(
         &rig,
         &token,
-        "collab_spawn",
+        "agent_team_spawn",
         json!({
             "targets": [{
                 "provider": "alpha",
@@ -625,17 +631,17 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
 
     let finished = rig
         .runtime
-        .wait_collab_runs(
+        .wait_agent_team_runs(
             &rig.thread_id,
             std::slice::from_ref(&run_id),
             Duration::from_secs(5),
         )
         .await
         .expect("run terminal");
-    assert_eq!(finished[0].status, CollabRunStatus::Completed);
+    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
     assert_eq!(
         finished[0].worktree_merge_state,
-        CollabWorktreeMergeState::Pending
+        AgentTeamWorktreeMergeState::Pending
     );
     let workspace = rig
         .storage
@@ -649,7 +655,7 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
     let blocked = call_tool(
         &rig,
         &token,
-        "collab_merge_worktree",
+        "agent_team_merge_worktree",
         json!({ "run_id": run_id }),
     )
     .await;
@@ -663,20 +669,20 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
     assert!(rig.git.checkpoints().is_empty());
     let stored = rig
         .storage
-        .get_collab_run(&run_id)
+        .get_agent_team_run(&run_id)
         .await
         .expect("run lookup")
         .expect("run");
     assert_eq!(
         stored.worktree_merge_state,
-        CollabWorktreeMergeState::Pending
+        AgentTeamWorktreeMergeState::Pending
     );
 
     let policy = rig
         .runtime
         .submit(envelope(
             "enable-auto-merge",
-            Command::CollabPolicyUpdate(CollabPolicyUpdateParams {
+            Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                 thread_id: rig.thread_id.clone(),
                 max_concurrency: None,
                 auto_merge_if_clean: Some(true),
@@ -691,7 +697,7 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
     let merged = call_tool(
         &rig,
         &token,
-        "collab_merge_worktree",
+        "agent_team_merge_worktree",
         json!({ "run_id": run_id }),
     )
     .await;
@@ -711,12 +717,12 @@ async fn collab_merge_worktree_requires_confirmation_then_merges_when_enabled() 
     assert_eq!(rig.git.removed().len(), 1);
     let stored = rig
         .storage
-        .get_collab_run(&run_id)
+        .get_agent_team_run(&run_id)
         .await
         .expect("run lookup")
         .expect("run");
     assert_eq!(
         stored.worktree_merge_state,
-        CollabWorktreeMergeState::Merged
+        AgentTeamWorktreeMergeState::Merged
     );
 }

@@ -137,7 +137,7 @@ impl Rig {
         }
     }
 
-    async fn issue_token(&self, turn_id: Option<&str>, collab_leaf: bool) -> String {
+    async fn issue_token(&self, turn_id: Option<&str>, agent_team_leaf: bool) -> String {
         let binding = BrowserMcpBinding {
             provider: "alpha".to_owned(),
             actor: "agent".to_owned(),
@@ -147,11 +147,11 @@ impl Rig {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
         };
         let access = self
             .gateway
@@ -162,8 +162,8 @@ impl Rig {
             .gateway
             .verify_token(&access.token)
             .expect("token stored");
-        if collab_leaf {
-            assert_eq!(record.role, "collab_leaf");
+        if agent_team_leaf {
+            assert_eq!(record.role, "agent_team_leaf");
         } else {
             assert_eq!(record.role, "controller");
         }
@@ -181,11 +181,11 @@ impl Rig {
                 space_id: None,
                 session_ids: Vec::new(),
                 role: role.to_owned(),
-                collab_leaf: false,
-                collab_run_id: None,
-                collab_depth: 0,
-                collab_can_delegate: false,
-                collab_max_child_depth: 0,
+                agent_team_leaf: false,
+                agent_team_run_id: None,
+                agent_team_depth: 0,
+                agent_team_can_delegate: false,
+                agent_team_max_child_depth: 0,
                 ttl_ms: 600_000,
             })
             .0
@@ -385,20 +385,20 @@ async fn completed_turn_notify_registration_is_rejected_by_the_actor() {
 }
 
 #[tokio::test]
-async fn collab_leaf_and_non_controller_tokens_are_refused() {
+async fn agent_team_leaf_and_non_controller_tokens_are_refused() {
     let rig = Rig::new().await;
     let leaf = rig.issue_token(Some("turn-leaf"), true).await;
     let leaf_names = tool_names(&rig, &leaf).await;
     assert!(
         !leaf_names.contains(&"background_task_notify".to_owned()),
-        "collab_leaf token must not list background_task_notify: {leaf_names:?}"
+        "agent_team_leaf token must not list background_task_notify: {leaf_names:?}"
     );
     let leaf_call = call_tool(&rig, &leaf, "background_task_notify", json!({})).await;
     assert_eq!(leaf_call["isError"], json!(true), "{leaf_call}");
     let leaf_text = leaf_call["content"][0]["text"].as_str().unwrap_or_default();
     assert!(
         leaf_text.contains("policy_denied"),
-        "collab_leaf call must be denied by policy: {leaf_text}"
+        "agent_team_leaf call must be denied by policy: {leaf_text}"
     );
 
     for role in ["readonly", "browser_subagent"] {
@@ -428,8 +428,8 @@ async fn controller_token_without_turn_scope_does_not_list_or_call_notify() {
         "turn-less controller token must not list background_task_notify: {names:?}"
     );
     assert!(
-        names.contains(&"collab_list_roles".to_owned()),
-        "turn-less controller token keeps the collab tools"
+        names.contains(&"agent_team_list_roles".to_owned()),
+        "turn-less controller token keeps the agent_team tools"
     );
     let result = call_tool(&rig, &token, "background_task_notify", json!({})).await;
     assert_eq!(result["isError"], json!(true), "{result}");
@@ -448,11 +448,11 @@ async fn controller_token_without_turn_scope_does_not_list_or_call_notify() {
         space_id: None,
         session_ids: Vec::new(),
         role: "controller".to_owned(),
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
         ttl_ms: 600_000,
     });
     let names = tool_names(&rig, &threadless).await;

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use braid_protocol::collab::{CollabPolicy, CollabRoleProfile, CollabRunSummary};
+use braid_protocol::agent_team::{AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRunSummary};
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::HostCapabilities;
 use braid_protocol::plugin::{
@@ -11,7 +11,7 @@ use braid_protocol::plugin::{
     PluginSettingType, PluginSettingsScope, PluginSettingsSectionContribution,
     PluginSettingsSectionMode, PluginStatus, PluginSummary, PluginUiTreeNode,
 };
-use braid_protocol::rpc::{CollabPolicyUpdateParams, CollabRunSpawnTarget};
+use braid_protocol::rpc::{AgentTeamPolicyUpdateParams, AgentTeamRunSpawnTarget};
 
 #[test]
 fn plugin_manifest_round_trips() {
@@ -666,8 +666,8 @@ fn plugin_setting_contribution_uses_renamed_wire_keys() {
 }
 
 #[test]
-fn legacy_collab_role_defaults_delegation_fields() {
-    let role: CollabRoleProfile = serde_json::from_value(json!({
+fn legacy_agent_team_role_defaults_delegation_fields() {
+    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
         "role_id": "reviewer",
         "display_name": "Reviewer"
     }))
@@ -675,7 +675,7 @@ fn legacy_collab_role_defaults_delegation_fields() {
     assert!(!role.can_delegate);
     assert_eq!(role.max_child_depth, 0);
 
-    let role: CollabRoleProfile = serde_json::from_value(json!({
+    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
         "role_id": "orchestrator",
         "display_name": "Orchestrator",
         "can_delegate": true,
@@ -690,8 +690,8 @@ fn legacy_collab_role_defaults_delegation_fields() {
 }
 
 #[test]
-fn legacy_collab_run_defaults_orchestrator_fields() {
-    let run: CollabRunSummary = serde_json::from_value(json!({
+fn legacy_agent_team_run_defaults_orchestrator_fields() {
+    let run: AgentTeamRunSummary = serde_json::from_value(json!({
         "run_id": "run-1",
         "parent_thread_id": "thread-1"
     }))
@@ -700,7 +700,7 @@ fn legacy_collab_run_defaults_orchestrator_fields() {
     assert_eq!(run.depth, 0);
     assert!(!run.auto_feedback);
 
-    let run: CollabRunSummary = serde_json::from_value(json!({
+    let run: AgentTeamRunSummary = serde_json::from_value(json!({
         "run_id": "run-2",
         "parent_thread_id": "thread-1",
         "parent_run_id": "run-1",
@@ -718,8 +718,8 @@ fn legacy_collab_run_defaults_orchestrator_fields() {
 }
 
 #[test]
-fn legacy_collab_policy_defaults_auto_feedback_to_lead_true() {
-    let policy: CollabPolicy = serde_json::from_value(json!({
+fn legacy_agent_team_policy_defaults_auto_feedback_to_lead_true() {
+    let policy: AgentTeamPolicy = serde_json::from_value(json!({
         "max_concurrency": 2
     }))
     .expect("legacy policy must decode");
@@ -729,9 +729,9 @@ fn legacy_collab_policy_defaults_auto_feedback_to_lead_true() {
     let back = serde_json::to_value(&policy).expect("policy must serialize");
     assert_eq!(back["auto_feedback_to_lead"], json!(true));
 
-    assert!(CollabPolicy::default().auto_feedback_to_lead);
+    assert!(AgentTeamPolicy::default().auto_feedback_to_lead);
 
-    let policy: CollabPolicy = serde_json::from_value(json!({
+    let policy: AgentTeamPolicy = serde_json::from_value(json!({
         "max_concurrency": 2,
         "auto_feedback_to_lead": false
     }))
@@ -744,30 +744,30 @@ fn legacy_collab_policy_defaults_auto_feedback_to_lead_true() {
 }
 
 #[test]
-fn collab_policy_update_and_spawn_target_default_new_options_to_none() {
-    let update: CollabPolicyUpdateParams =
+fn agent_team_policy_update_and_spawn_target_default_new_options_to_none() {
+    let update: AgentTeamPolicyUpdateParams =
         serde_json::from_value(json!({ "thread_id": "thread-1" })).unwrap();
     assert_eq!(update.auto_feedback_to_lead, None);
-    let update: CollabPolicyUpdateParams = serde_json::from_value(json!({
+    let update: AgentTeamPolicyUpdateParams = serde_json::from_value(json!({
         "thread_id": "thread-1",
         "auto_feedback_to_lead": false
     }))
     .unwrap();
     assert_eq!(update.auto_feedback_to_lead, Some(false));
 
-    let target: CollabRunSpawnTarget = serde_json::from_value(json!({
+    let target: AgentTeamRunSpawnTarget = serde_json::from_value(json!({
         "task_packet": {}
     }))
     .unwrap();
     assert_eq!(target.auto_feedback, None);
-    let target: CollabRunSpawnTarget = serde_json::from_value(json!({
+    let target: AgentTeamRunSpawnTarget = serde_json::from_value(json!({
         "auto_feedback": true,
         "task_packet": {}
     }))
     .unwrap();
     assert_eq!(target.auto_feedback, Some(true));
     assert_eq!(
-        serde_json::to_value(CollabRunSpawnTarget::default()).unwrap()["auto_feedback"],
+        serde_json::to_value(AgentTeamRunSpawnTarget::default()).unwrap()["auto_feedback"],
         Value::Null
     );
 }

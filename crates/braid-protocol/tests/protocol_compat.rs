@@ -420,8 +420,8 @@ fn error_body_round_trips_code_and_message() {
 
 #[test]
 fn protocol_constants_match_v3_contract() {
-    assert_eq!(PROTOCOL_VERSION, 3);
-    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 4);
     assert_eq!(WS_SUBPROTOCOL, "braid.v1");
 }
 

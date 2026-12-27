@@ -32,13 +32,13 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::api_agent_team;
 use crate::api_archived_session_cleanup;
 use crate::api_attachments;
 use crate::api_auth;
 use crate::api_blobs;
 use crate::api_browser;
 use crate::api_cli_control;
-use crate::api_collab;
 use crate::api_diagnostics;
 use crate::api_extensions;
 use crate::api_files;
@@ -543,10 +543,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             "/browser/subagents/{run_id}/stop",
             post(api_browser::stop_subagent),
         )
-        .route("/collab/roles", get(api_collab::list_roles))
+        .route("/agent_team/roles", get(api_agent_team::list_roles))
         .route(
-            "/threads/{thread_id}/collab-runs/{run_id}/diff",
-            get(api_collab::collab_run_diff),
+            "/threads/{thread_id}/agent-team-runs/{run_id}/diff",
+            get(api_agent_team::agent_team_run_diff),
         )
         .route("/plugins", get(api_plugins::list))
         .route("/plugins/validate", post(api_plugins::validate))

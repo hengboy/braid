@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::collab::{CollabPolicy, CollabRunSummary};
+use braid_protocol::agent_team::{AgentTeamPolicy, AgentTeamRunSummary};
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskClass,
@@ -31,10 +31,10 @@ use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 pub mod agent_history;
+pub mod agent_team;
 pub mod browser;
-pub mod collab;
 
-pub use collab::{CollabRoleProfileField, CollabRoleProfileRecord, CollabRunPatch};
+pub use agent_team::{AgentTeamRoleProfileField, AgentTeamRoleProfileRecord, AgentTeamRunPatch};
 
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
@@ -111,7 +111,7 @@ pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queu
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
      request_json, decision_json, resolved_by_client, created_at, resolved_at, subagent_id, \
-     collab_run_id";
+     agent_team_run_id";
 
 /// Selected columns of a persisted subagent run, in the order [`subagent_from_row`] reads them.
 pub(crate) const SUBAGENT_COLUMNS: &str = "subagent_id, thread_id, parent_turn_id, \
@@ -414,10 +414,10 @@ pub struct ThreadSubscriptionSnapshot {
     pub hidden_project: bool,
     /// Workspace row of the thread, when it still exists.
     pub workspace: Option<Workspace>,
-    /// Collaborative child runs attached to the thread, oldest first.
-    pub collab_runs: Vec<CollabRunSummary>,
-    /// Persisted collaboration policy of the thread, when explicitly configured.
-    pub collab_policy: Option<CollabPolicy>,
+    /// Agent Team child runs attached to the thread, oldest first.
+    pub agent_team_runs: Vec<AgentTeamRunSummary>,
+    /// Persisted Agent Team policy of the thread, when explicitly configured.
+    pub agent_team_policy: Option<AgentTeamPolicy>,
 }
 
 /// A host's local database with a serial writer pool and a read-only reader pool.
@@ -3293,7 +3293,7 @@ impl Storage {
                  'action_approval_requested', 'action_approval_resolved', \
                  'browser_approval_requested', 'browser_approval_resolved', 'auth_required', \
                  'turn_completed', 'turn_updated', 'turn_interrupted', 'background_task_updated', \
-                 'collab_guardrail_blocked')",
+                 'agent_team_guardrail_blocked')",
             );
             if newest_first {
                 sql.push_str(" AND e.seq < ?");
@@ -3818,27 +3818,28 @@ impl Storage {
             .await?;
         let workspace = workspace_row.as_ref().map(workspace_from_row).transpose()?;
 
-        let collab_runs_sql = format!(
-            "SELECT {} FROM proj_collab_runs WHERE parent_thread_id = ? \
+        let agent_team_runs_sql = format!(
+            "SELECT {} FROM proj_agent_team_runs WHERE parent_thread_id = ? \
              ORDER BY created_at ASC, run_id ASC",
-            collab::COLLAB_RUN_COLUMNS
+            agent_team::AGENT_TEAM_RUN_COLUMNS
         );
-        let collab_run_rows = sqlx::query(AssertSqlSafe(collab_runs_sql))
+        let agent_team_run_rows = sqlx::query(AssertSqlSafe(agent_team_runs_sql))
             .bind(thread_id)
             .fetch_all(&mut *conn)
             .await?;
-        let collab_runs: Vec<CollabRunSummary> = collab_run_rows
+        let agent_team_runs: Vec<AgentTeamRunSummary> = agent_team_run_rows
             .iter()
-            .map(collab::collab_run_from_row)
+            .map(agent_team::agent_team_run_from_row)
             .collect::<Result<_, _>>()?;
 
-        let collab_policy_raw: Option<String> =
-            sqlx::query_scalar("SELECT collab_policy_json FROM proj_threads WHERE thread_id = ?")
-                .bind(thread_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
-        let collab_policy = collab::parse_collab_policy_json(collab_policy_raw)?;
+        let agent_team_policy_raw: Option<String> = sqlx::query_scalar(
+            "SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        let agent_team_policy = agent_team::parse_agent_team_policy_json(agent_team_policy_raw)?;
 
         Ok(ThreadSubscriptionSnapshot {
             thread,
@@ -3857,8 +3858,8 @@ impl Storage {
             replay_truncated,
             hidden_project,
             workspace,
-            collab_runs,
-            collab_policy,
+            agent_team_runs,
+            agent_team_policy,
         })
     }
 
@@ -4587,7 +4588,7 @@ pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> 
         thread_id: row.try_get("thread_id")?,
         turn_id: row.try_get("turn_id")?,
         subagent_id: row.try_get("subagent_id")?,
-        collab_run_id: row.try_get("collab_run_id")?,
+        agent_team_run_id: row.try_get("agent_team_run_id")?,
         kind: decode_wire_enum::<ApprovalKind>(&row.try_get::<String, _>("kind")?)?,
         status: decode_wire_enum::<ApprovalStatus>(&row.try_get::<String, _>("status")?)?,
         request: serde_json::from_str::<ApprovalRequest>(

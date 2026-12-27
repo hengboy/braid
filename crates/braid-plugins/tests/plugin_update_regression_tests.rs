@@ -10,7 +10,7 @@ use braid_protocol::plugin::{PluginInstallRequest, PluginInstallSource, PluginIn
 use common::*;
 use serde_json::{Value, json};
 
-const COLLAB_KEY: &str = "braid.collaboration";
+const AGENT_TEAM_KEY: &str = "braid.agent-team";
 
 fn local_request(path: &Path) -> PluginInstallRequest {
     PluginInstallRequest {
@@ -58,11 +58,11 @@ fn write_catalog(path: &Path, plugins: Vec<Value>) {
     fs::write(path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
 }
 
-/// Build a temp copy of the official Collaboration plugin rewound to the 1.0.0 manifest that
+/// Build a temp copy of the official Agent Team plugin rewound to the 1.0.0 manifest that
 /// lacks `providers:read`, together with a temp catalog publishing that old release.
-fn build_old_collaboration(root: &Path) -> (PathBuf, Vec<String>) {
-    let old_dir = root.join("old-collaboration");
-    copy_dir(&official_plugin_dir("collaboration"), &old_dir);
+fn build_old_agent_team(root: &Path) -> (PathBuf, Vec<String>) {
+    let old_dir = root.join("old-agent-team");
+    copy_dir(&official_plugin_dir("agent-team"), &old_dir);
     let manifest_path = old_dir.join("braid-plugin.json");
     let mut manifest: Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
@@ -81,7 +81,7 @@ fn build_old_collaboration(root: &Path) -> (PathBuf, Vec<String>) {
     )
     .unwrap();
 
-    let sidecar_path = old_dir.join("bin").join("collab-sidecar.mjs");
+    let sidecar_path = old_dir.join("bin").join("agent-team-sidecar.mjs");
     let sidecar = fs::read_to_string(&sidecar_path).unwrap();
     let trimmed = sidecar.replace("  \"providers:read\",\n", "");
     assert_ne!(
@@ -99,10 +99,10 @@ fn build_old_collaboration(root: &Path) -> (PathBuf, Vec<String>) {
     write_catalog(
         &catalog_path,
         vec![json!({
-            "id": COLLAB_KEY,
-            "name": "Collaboration",
-            "description": "Old collaboration release",
-            "categories": ["collaboration"],
+            "id": AGENT_TEAM_KEY,
+            "name": "Agent Team",
+            "description": "Old Agent Team release",
+            "categories": ["agent-team"],
             "official": true,
             "source": {
                 "kind": "local-path",
@@ -112,7 +112,7 @@ fn build_old_collaboration(root: &Path) -> (PathBuf, Vec<String>) {
                 "version": "1.0.0",
                 "execution": "sidecar",
                 "minimumBraid": "0.1.0",
-                "changelog": "Old collaboration release",
+                "changelog": "Old Agent Team release",
                 "capabilities": capability_strings
             }]
         })],
@@ -125,7 +125,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     let root = temp.path().join("fixtures");
-    let (old_catalog_path, _) = build_old_collaboration(&root);
+    let (old_catalog_path, _) = build_old_agent_team(&root);
 
     // Install the old 1.0.0 release through a real temp catalog so lockfile and store are real.
     let old_service = PluginService::new(
@@ -134,13 +134,13 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
             .with_bootstrap_official(true),
     )
     .await
-    .expect("old collaboration service starts");
+    .expect("old agent-team service starts");
     let old_listed = old_service.list_plugins().await.unwrap();
     let old_summary = old_listed
         .plugins
         .iter()
-        .find(|plugin| plugin.qualified_key == COLLAB_KEY)
-        .expect("old collaboration installed");
+        .find(|plugin| plugin.qualified_key == AGENT_TEAM_KEY)
+        .expect("old agent-team installed");
     assert_eq!(old_summary.version, "1.0.0");
     assert!(
         !old_summary
@@ -162,7 +162,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     let official_entry = official_catalog
         .plugins
         .iter()
-        .find(|entry| entry.id == COLLAB_KEY)
+        .find(|entry| entry.id == AGENT_TEAM_KEY)
         .unwrap();
     let latest_release = official_entry
         .releases
@@ -175,7 +175,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     let summary = listed
         .plugins
         .iter()
-        .find(|plugin| plugin.qualified_key == COLLAB_KEY)
+        .find(|plugin| plugin.qualified_key == AGENT_TEAM_KEY)
         .unwrap();
     assert_eq!(summary.version, "1.0.0");
     assert_eq!(summary.latest_version.as_deref(), Some("1.1.0"));
@@ -188,7 +188,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
         "old manifest missing providers:read must report access growth"
     );
 
-    let blocked = service.update(COLLAB_KEY, false).await.unwrap_err();
+    let blocked = service.update(AGENT_TEAM_KEY, false).await.unwrap_err();
     assert_eq!(blocked.category(), "access_growth");
     assert!(
         blocked.to_string().contains("providers:read"),
@@ -196,7 +196,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     );
 
     let updated = service
-        .update(COLLAB_KEY, true)
+        .update(AGENT_TEAM_KEY, true)
         .await
         .unwrap()
         .plugin
@@ -209,13 +209,18 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
             .contains(&braid_protocol::plugin::PluginCapability::ProvidersRead)
     );
     let (lockfile, _) = load_lockfile(&data_dir).unwrap();
-    assert_eq!(lockfile.plugins[COLLAB_KEY].version, "1.1.0");
+    assert_eq!(lockfile.plugins[AGENT_TEAM_KEY].version, "1.1.0");
 
-    let rolled = service.rollback(COLLAB_KEY).await.unwrap().plugin.unwrap();
+    let rolled = service
+        .rollback(AGENT_TEAM_KEY)
+        .await
+        .unwrap()
+        .plugin
+        .unwrap();
     assert_eq!(rolled.version, "1.0.0");
     assert_eq!(rolled.previous_version.as_deref(), Some("1.1.0"));
     let (lockfile, _) = load_lockfile(&data_dir).unwrap();
-    assert_eq!(lockfile.plugins[COLLAB_KEY].version, "1.0.0");
+    assert_eq!(lockfile.plugins[AGENT_TEAM_KEY].version, "1.0.0");
 }
 
 #[tokio::test]
@@ -223,16 +228,16 @@ async fn same_version_content_hash_drift_reports_update() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
     let source = temp.path().join("drift");
-    let mut manifest = declarative_manifest("collaboration", "1.0.0");
+    let mut manifest = declarative_manifest("agent-team", "1.0.0");
     manifest["publisher"] = json!("braid");
-    manifest["name"] = json!("Collaboration");
+    manifest["name"] = json!("Agent Team");
     write_plugin(&source, &manifest, &[("README.md", "# Drift\n")]);
 
     let service = PluginService::new(PluginServiceConfig::new(&data_dir))
         .await
         .unwrap();
     service.install(local_request(&source)).await.unwrap();
-    let installed_hash = load_lockfile(&data_dir).unwrap().0.plugins[COLLAB_KEY]
+    let installed_hash = load_lockfile(&data_dir).unwrap().0.plugins[AGENT_TEAM_KEY]
         .content_hash
         .clone();
 
@@ -242,10 +247,10 @@ async fn same_version_content_hash_drift_reports_update() {
     write_catalog(
         &catalog_path,
         vec![json!({
-            "id": COLLAB_KEY,
-            "name": "Collaboration",
+            "id": AGENT_TEAM_KEY,
+            "name": "Agent Team",
             "description": "Same version drift",
-            "categories": ["collaboration"],
+            "categories": ["agent-team"],
             "official": true,
             "source": {
                 "kind": "local-path",
@@ -273,7 +278,7 @@ async fn same_version_content_hash_drift_reports_update() {
     let summary = listed
         .plugins
         .iter()
-        .find(|plugin| plugin.qualified_key == COLLAB_KEY)
+        .find(|plugin| plugin.qualified_key == AGENT_TEAM_KEY)
         .unwrap();
     assert_eq!(summary.version, "1.0.0");
     assert_eq!(

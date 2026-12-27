@@ -31,17 +31,17 @@ pub enum PluginAction {
     },
     /// Hot-enable an installed plugin without restarting the host.
     Enable {
-        /// Qualified plugin key, for example `braid.collaboration`.
+        /// Qualified plugin key, for example `braid.agent-team`.
         key: String,
     },
     /// Hot-disable an installed plugin without restarting the host.
     Disable {
-        /// Qualified plugin key, for example `braid.collaboration`.
+        /// Qualified plugin key, for example `braid.agent-team`.
         key: String,
     },
     /// Hot-update an installed plugin from its catalog source.
     Update {
-        /// Qualified plugin key, for example `braid.collaboration`.
+        /// Qualified plugin key, for example `braid.agent-team`.
         key: String,
         /// Confirm updating a plugin whose new version expands its capabilities.
         #[arg(long)]
@@ -49,12 +49,12 @@ pub enum PluginAction {
     },
     /// Roll an installed plugin back to its retained previous version.
     Rollback {
-        /// Qualified plugin key, for example `braid.collaboration`.
+        /// Qualified plugin key, for example `braid.agent-team`.
         key: String,
     },
     /// Uninstall a plugin from a running host.
     Remove {
-        /// Qualified plugin key, for example `braid.collaboration`.
+        /// Qualified plugin key, for example `braid.agent-team`.
         key: String,
         /// Also delete the plugin's scoped runtime data.
         #[arg(long)]
@@ -194,13 +194,10 @@ mod tests {
 
     #[test]
     fn classifies_catalog_ids_and_local_paths() {
-        assert_eq!(install_source_kind("braid.collaboration"), "catalog");
-        assert_eq!(install_source_kind("plugins/collaboration"), "local-path");
-        assert_eq!(install_source_kind("./collaboration"), "local-path");
-        assert_eq!(
-            install_source_kind("C:\\plugins\\collaboration"),
-            "local-path"
-        );
+        assert_eq!(install_source_kind("braid.agent-team"), "catalog");
+        assert_eq!(install_source_kind("plugins/agent-team"), "local-path");
+        assert_eq!(install_source_kind("./agent-team"), "local-path");
+        assert_eq!(install_source_kind("C:\\plugins\\agent-team"), "local-path");
     }
 
     #[tokio::test]

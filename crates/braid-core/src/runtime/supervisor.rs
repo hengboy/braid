@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use braid_protocol::collab::{CollabPermissionPolicy, CollabRunStatus, CollabRunSummary};
+use braid_protocol::agent_team::{
+    AgentTeamPermissionPolicy, AgentTeamRunStatus, AgentTeamRunSummary,
+};
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, InteractionMode,
@@ -39,7 +41,7 @@ use crate::runtime::hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
 use crate::runtime::subagents;
 use crate::runtime::worker::OutboxWorker;
 use crate::runtime::{HandoffPlan, RuntimeSink, SettledHandoff, parse_turn_status};
-use crate::storage::collab::{COLLAB_RUN_COLUMNS, collab_run_from_row};
+use crate::storage::agent_team::{AGENT_TEAM_RUN_COLUMNS, agent_team_run_from_row};
 use crate::storage::{Storage, THREAD_COLUMNS, thread_from_row};
 
 /// Depth of the channel between an adapter and its forwarding task.
@@ -115,10 +117,10 @@ pub(crate) struct WorkerLaunch {
     pub(crate) start_semaphore: Option<Arc<Semaphore>>,
 }
 
-/// Owned parameters that start one collaborative child provider turn.
-pub struct CollabWorkerLaunch {
+/// Owned parameters that start one agent-team child provider turn.
+pub struct AgentTeamWorkerLaunch {
     /// Persisted child run projection this worker executes.
-    pub run: CollabRunSummary,
+    pub run: AgentTeamRunSummary,
     /// Immutable host guardrails, role prompt and task packet delivered as session instructions.
     pub effective_prompt: String,
     /// Prompt carried as the provider user message, including a follow-up override when present.
@@ -130,15 +132,15 @@ pub struct CollabWorkerLaunch {
     /// Project the parent thread belongs to.
     pub project_id: String,
     /// Whether the resolved role of this run may delegate child runs.
-    pub collab_can_delegate: bool,
+    pub agent_team_can_delegate: bool,
     /// Host-enforced maximum delegation depth of the resolved role.
-    pub collab_max_child_depth: u32,
+    pub agent_team_max_child_depth: u32,
 }
 
-/// Owned state of one collaborative child worker task.
-struct CollabWorkerContext {
+/// Owned state of one agent-team child worker task.
+struct AgentTeamWorkerContext {
     generation: u64,
-    run: CollabRunSummary,
+    run: AgentTeamRunSummary,
     run_id: String,
     parent_thread_id: String,
     token: CancelToken,
@@ -149,8 +151,8 @@ struct CollabWorkerContext {
     cwd: PathBuf,
     workspace_id: String,
     project_id: String,
-    collab_can_delegate: bool,
-    collab_max_child_depth: u32,
+    agent_team_can_delegate: bool,
+    agent_team_max_child_depth: u32,
     adapter: Arc<dyn ProviderAdapter>,
 }
 
@@ -213,9 +215,9 @@ impl RunSlot {
 
 struct SupervisorState {
     slots: HashMap<String, RunSlot>,
-    collab_slots: HashMap<String, RunSlot>,
-    /// Parent thread of each supervised collaborative child run, keyed by run id.
-    collab_parent_threads: HashMap<String, String>,
+    agent_team_slots: HashMap<String, RunSlot>,
+    /// Parent thread of each supervised Agent Team child run, keyed by run id.
+    agent_team_parent_threads: HashMap<String, String>,
     shutdown: bool,
 }
 
@@ -371,8 +373,8 @@ impl ActiveRunSupervisor {
             limits,
             state: Arc::new(Mutex::new(SupervisorState {
                 slots: HashMap::new(),
-                collab_slots: HashMap::new(),
-                collab_parent_threads: HashMap::new(),
+                agent_team_slots: HashMap::new(),
+                agent_team_parent_threads: HashMap::new(),
                 shutdown: false,
             })),
             next_generation: AtomicU64::new(1),
@@ -497,29 +499,29 @@ impl ActiveRunSupervisor {
         })
     }
 
-    /// Start one collaborative child run without blocking the serial actor.
+    /// Start one Agent Team child run without blocking the serial actor.
     ///
     /// The worker uses its own slot table so a leaf run never counts as a main thread turn, while
     /// sharing the host provider process semaphore and generation guard.
-    pub async fn dispatch_collab(
+    pub async fn dispatch_agent_team(
         self: &Arc<Self>,
-        launch: CollabWorkerLaunch,
+        launch: AgentTeamWorkerLaunch,
     ) -> Result<(), CoreError> {
-        let CollabWorkerLaunch {
+        let AgentTeamWorkerLaunch {
             run,
             effective_prompt,
             user_text,
             cwd,
             workspace_id,
             project_id,
-            collab_can_delegate,
-            collab_max_child_depth,
+            agent_team_can_delegate,
+            agent_team_max_child_depth,
         } = launch;
         let run_id = run.run_id.clone();
         let parent_thread_id = run.parent_thread_id.clone();
         let Some(adapter) = self.providers.get(&run.provider) else {
             self.sink
-                .collab_agent_event(
+                .agent_team_agent_event(
                     run_id,
                     NormalizedAgentEvent::TurnFailed {
                         error_code: "provider_unavailable".to_owned(),
@@ -549,20 +551,20 @@ impl ActiveRunSupervisor {
                     "runtime is shutting down".to_owned(),
                 ));
             }
-            if state.collab_slots.contains_key(&run_id) {
+            if state.agent_team_slots.contains_key(&run_id) {
                 return Err(CoreError::InvalidState(format!(
-                    "collaborative child run `{run_id}` is already active"
+                    "Agent Team child run `{run_id}` is already active"
                 )));
             }
             state
-                .collab_slots
+                .agent_team_slots
                 .insert(run_id.clone(), RunSlot::Starting(worker));
             state
-                .collab_parent_threads
+                .agent_team_parent_threads
                 .insert(run_id.clone(), parent_thread_id.clone());
         }
         let supervisor = Arc::clone(self);
-        let context = CollabWorkerContext {
+        let context = AgentTeamWorkerContext {
             generation,
             run,
             run_id: run_id.clone(),
@@ -575,37 +577,37 @@ impl ActiveRunSupervisor {
             cwd,
             workspace_id,
             project_id,
-            collab_can_delegate,
-            collab_max_child_depth,
+            agent_team_can_delegate,
+            agent_team_max_child_depth,
             adapter,
         };
         tokio::spawn(async move {
-            supervisor.run_collab_worker(context, op_rx).await;
+            supervisor.run_agent_team_worker(context, op_rx).await;
             let _ = done_tx.send(true);
         });
         Ok(())
     }
 
-    async fn run_collab_worker(
+    async fn run_agent_team_worker(
         self: Arc<Self>,
-        context: CollabWorkerContext,
+        context: AgentTeamWorkerContext,
         op_rx: mpsc::Receiver<AdapterOp>,
     ) {
         let run_id = context.run_id.clone();
         let generation = context.generation;
         let parent_thread_id = context.parent_thread_id.clone();
-        self.drive_collab_worker(&context, op_rx).await;
-        self.remove_collab_if(&run_id, generation);
+        self.drive_agent_team_worker(&context, op_rx).await;
+        self.remove_agent_team_if(&run_id, generation);
         if !context.slot_released.swap(true, Ordering::SeqCst) {
             self.sink
-                .collab_slot_released(parent_thread_id, run_id)
+                .agent_team_slot_released(parent_thread_id, run_id)
                 .await;
         }
     }
 
-    async fn drive_collab_worker(
+    async fn drive_agent_team_worker(
         self: &Arc<Self>,
-        context: &CollabWorkerContext,
+        context: &AgentTeamWorkerContext,
         mut op_rx: mpsc::Receiver<AdapterOp>,
     ) {
         let token = context.token.clone();
@@ -627,7 +629,7 @@ impl ActiveRunSupervisor {
             _ => None,
         };
         if !context.cwd.is_dir() {
-            self.report_collab_failure(
+            self.report_agent_team_failure(
                 &run_id,
                 "workspace_missing",
                 format!(
@@ -641,7 +643,7 @@ impl ActiveRunSupervisor {
         let cwd = match tokio::fs::canonicalize(&context.cwd).await {
             Ok(path) => path,
             Err(error) => {
-                self.report_collab_failure(
+                self.report_agent_team_failure(
                     &run_id,
                     "workspace_invalid",
                     format!("workspace directory cannot be resolved: {error}"),
@@ -656,15 +658,15 @@ impl ActiveRunSupervisor {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let permission_mode = match context.run.permission_policy {
-            CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
+            AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
                 PermissionMode::Supervised
             }
-            CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite => {
+            AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite => {
                 PermissionMode::Auto
             }
         };
-        let collab_leaf =
-            !context.collab_can_delegate || context.run.depth >= context.collab_max_child_depth;
+        let agent_team_leaf = !context.agent_team_can_delegate
+            || context.run.depth >= context.agent_team_max_child_depth;
         let turn_context = TurnContext {
             thread_id: context.parent_thread_id.clone(),
             turn_id: run_id.clone(),
@@ -678,20 +680,20 @@ impl ActiveRunSupervisor {
             permission_mode,
             interaction_mode: InteractionMode::Normal,
             cwd,
-            env: build_collab_turn_env(
+            env: build_agent_team_turn_env(
                 &context.parent_thread_id,
                 &context.workspace_id,
                 &context.project_id,
                 &proxy_env,
-                collab_leaf,
+                agent_team_leaf,
             ),
             resolved_attachments: Vec::new(),
             session_instructions: Some(context.effective_prompt.clone()),
-            collab_leaf,
-            collab_run_id: Some(run_id.clone()),
-            collab_depth: context.run.depth,
-            collab_can_delegate: context.collab_can_delegate,
-            collab_max_child_depth: context.collab_max_child_depth,
+            agent_team_leaf,
+            agent_team_run_id: Some(run_id.clone()),
+            agent_team_depth: context.run.depth,
+            agent_team_can_delegate: context.agent_team_can_delegate,
+            agent_team_max_child_depth: context.agent_team_max_child_depth,
         };
         let synthetic_handle = TurnHandle {
             thread_id: context.parent_thread_id.clone(),
@@ -708,7 +710,7 @@ impl ActiveRunSupervisor {
                         adapter.as_ref(),
                         &synthetic_handle,
                         &run_id,
-                        "preempted collaborative provider start",
+                        "preempted agent-team provider start",
                     )
                     .await;
                 }
@@ -719,7 +721,7 @@ impl ActiveRunSupervisor {
             Ok(handle) => handle,
             Err(error) => {
                 if !token.is_cancelled() {
-                    self.report_collab_failure(&run_id, "start_failed", error.to_string())
+                    self.report_agent_team_failure(&run_id, "start_failed", error.to_string())
                         .await;
                 }
                 return;
@@ -727,14 +729,14 @@ impl ActiveRunSupervisor {
         };
         let stale = token.is_cancelled()
             || self.shutting_down.load(Ordering::SeqCst)
-            || !self.collab_generation_current(&run_id, context.generation);
+            || !self.agent_team_generation_current(&run_id, context.generation);
         if stale {
             if !context.cleanup_started.swap(true, Ordering::SeqCst) {
                 cancel_adapter_with_timeout(
                     adapter.as_ref(),
                     &handle,
                     &run_id,
-                    "stale collaborative provider start",
+                    "stale agent-team provider start",
                 )
                 .await;
             }
@@ -744,7 +746,7 @@ impl ActiveRunSupervisor {
             let mut state = lock(&self.state);
             let valid = !self.shutting_down.load(Ordering::SeqCst)
                 && matches!(
-                    state.collab_slots.get(&run_id),
+                    state.agent_team_slots.get(&run_id),
                     Some(RunSlot::Starting(worker))
                         if worker.generation == context.generation
                             && !worker.cancel.is_cancelled()
@@ -752,10 +754,10 @@ impl ActiveRunSupervisor {
             if !valid {
                 Err(())
             } else {
-                match state.collab_slots.remove(&run_id) {
+                match state.agent_team_slots.remove(&run_id) {
                     Some(RunSlot::Starting(worker)) => {
                         let op_tx = worker.op_tx.clone();
-                        state.collab_slots.insert(
+                        state.agent_team_slots.insert(
                             run_id.clone(),
                             RunSlot::Active(ActiveRun {
                                 worker,
@@ -778,7 +780,7 @@ impl ActiveRunSupervisor {
                         adapter.as_ref(),
                         &handle,
                         &run_id,
-                        "collaborative run whose slot vanished",
+                        "Agent Team run whose slot vanished",
                     )
                     .await;
                 }
@@ -818,7 +820,8 @@ impl ActiveRunSupervisor {
                 };
                 if let Some((request_id, kind, request)) = approval_request {
                     let decision = router.register(&request_id);
-                    sink.collab_agent_event(forward_run.clone(), event).await;
+                    sink.agent_team_agent_event(forward_run.clone(), event)
+                        .await;
                     let op_tx = worker_op_tx.clone();
                     tokio::spawn(async move {
                         let Ok(decision) = decision.await else {
@@ -852,7 +855,7 @@ impl ActiveRunSupervisor {
                         };
                         if op_tx.send(op).await.is_err() {
                             tracing::debug!(
-                                "collaborative approval answer could not reach a worker that already ended"
+                                "agent-team approval answer could not reach a worker that already ended"
                             );
                         }
                     });
@@ -863,12 +866,13 @@ impl ActiveRunSupervisor {
                     NormalizedAgentEvent::TurnCompleted { .. }
                         | NormalizedAgentEvent::TurnFailed { .. }
                 );
-                sink.collab_agent_event(forward_run.clone(), event).await;
+                sink.agent_team_agent_event(forward_run.clone(), event)
+                    .await;
                 if terminal {
                     released = true;
-                    supervisor.remove_collab_if(&forward_run, forward_generation);
+                    supervisor.remove_agent_team_if(&forward_run, forward_generation);
                     if !forward_released.swap(true, Ordering::SeqCst) {
-                        sink.collab_slot_released(forward_parent.clone(), forward_run.clone())
+                        sink.agent_team_slot_released(forward_parent.clone(), forward_run.clone())
                             .await;
                     }
                     if let Some(done) = forward_done_tx.take() {
@@ -878,9 +882,10 @@ impl ActiveRunSupervisor {
                 }
             }
             if !released {
-                supervisor.remove_collab_if(&forward_run, forward_generation);
+                supervisor.remove_agent_team_if(&forward_run, forward_generation);
                 if !forward_released.swap(true, Ordering::SeqCst) {
-                    sink.collab_slot_released(forward_parent, forward_run).await;
+                    sink.agent_team_slot_released(forward_parent, forward_run)
+                        .await;
                 }
                 if let Some(done) = forward_done_tx.take() {
                     let _ = done.send(());
@@ -890,7 +895,7 @@ impl ActiveRunSupervisor {
         let forwarder_abort = forwarder.abort_handle();
         {
             let mut state = lock(&self.state);
-            let stored = match state.collab_slots.get_mut(&run_id) {
+            let stored = match state.agent_team_slots.get_mut(&run_id) {
                 Some(RunSlot::Active(run)) if run.worker.generation == context.generation => {
                     run.forwarder = Some(forwarder);
                     true
@@ -914,7 +919,7 @@ impl ActiveRunSupervisor {
                             adapter.as_ref(),
                             &handle,
                             &run_id,
-                            "supervised collaborative turn",
+                            "supervised agent-team turn",
                         )
                         .await;
                     }
@@ -938,7 +943,7 @@ impl ActiveRunSupervisor {
                         let failure_sink = sink.clone();
                         let failure_run = run_id.clone();
                         ops.spawn(async move {
-                            run_collab_approval_op(
+                            run_agent_team_approval_op(
                                 op_adapter,
                                 op_handle,
                                 op,
@@ -961,9 +966,9 @@ impl ActiveRunSupervisor {
         }
     }
 
-    async fn report_collab_failure(&self, run_id: &str, error_code: &str, message: String) {
+    async fn report_agent_team_failure(&self, run_id: &str, error_code: &str, message: String) {
         self.sink
-            .collab_agent_event(
+            .agent_team_agent_event(
                 run_id.to_owned(),
                 NormalizedAgentEvent::TurnFailed {
                     error_code: error_code.to_owned(),
@@ -973,36 +978,36 @@ impl ActiveRunSupervisor {
             .await;
     }
 
-    fn collab_generation_current(&self, run_id: &str, generation: u64) -> bool {
+    fn agent_team_generation_current(&self, run_id: &str, generation: u64) -> bool {
         lock(&self.state)
-            .collab_slots
+            .agent_team_slots
             .get(run_id)
             .is_some_and(|slot| {
                 slot.worker().generation == generation && !slot.worker().cancel.is_cancelled()
             })
     }
 
-    fn remove_collab_if(&self, run_id: &str, generation: u64) {
+    fn remove_agent_team_if(&self, run_id: &str, generation: u64) {
         let mut state = lock(&self.state);
-        let matches = match state.collab_slots.get(run_id) {
+        let matches = match state.agent_team_slots.get(run_id) {
             Some(RunSlot::Starting(worker)) => worker.generation == generation,
             Some(RunSlot::Active(run)) => run.worker.generation == generation,
             None => false,
         };
         if matches {
-            state.collab_slots.remove(run_id);
-            state.collab_parent_threads.remove(run_id);
+            state.agent_team_slots.remove(run_id);
+            state.agent_team_parent_threads.remove(run_id);
         }
     }
 
-    /// Inject a steering message into one running collaborative child run.
-    pub fn steer_collab(&self, run_id: &str, text: &str) {
+    /// Inject a steering message into one running Agent Team child run.
+    pub fn steer_agent_team(&self, run_id: &str, text: &str) {
         let op_tx = lock(&self.state)
-            .collab_slots
+            .agent_team_slots
             .get(run_id)
             .map(|slot| slot.worker().op_tx.clone());
         let Some(op_tx) = op_tx else {
-            tracing::warn!(%run_id, "steering a collaborative run failed: run is not active");
+            tracing::warn!(%run_id, "steering an Agent Team run failed: run is not active");
             return;
         };
         let input = SteerInput {
@@ -1015,21 +1020,21 @@ impl ActiveRunSupervisor {
                 tokio::spawn(async move {
                     if op_tx.send(operation).await.is_err() {
                         tracing::warn!(
-                            "steering a collaborative run failed: worker ended before the operation"
+                            "steering an Agent Team run failed: worker ended before the operation"
                         );
                     }
                 });
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::warn!(%run_id, "steering a collaborative run failed: worker ended");
+                tracing::warn!(%run_id, "steering an Agent Team run failed: worker ended");
             }
         }
     }
 
-    /// Cancel one running collaborative child run.
-    pub fn cancel_collab(&self, run_id: &str) {
+    /// Cancel one running Agent Team child run.
+    pub fn cancel_agent_team(&self, run_id: &str) {
         let token = lock(&self.state)
-            .collab_slots
+            .agent_team_slots
             .get(run_id)
             .map(|slot| slot.worker().cancel.clone());
         if let Some(token) = token {
@@ -1037,44 +1042,44 @@ impl ActiveRunSupervisor {
         }
     }
 
-    /// Resolve one approval request raised by a running collaborative child run.
-    pub fn respond_collab_approval(
+    /// Resolve one approval request raised by a running Agent Team child run.
+    pub fn respond_agent_team_approval(
         &self,
         run_id: &str,
         request_id: &str,
         decision: ApprovalDecision,
     ) {
-        let active = lock(&self.state).collab_slots.contains_key(run_id);
+        let active = lock(&self.state).agent_team_slots.contains_key(run_id);
         if !active {
             tracing::debug!(
                 %run_id,
                 %request_id,
-                "collab approval response target is no longer active; resolving any late waiter"
+                "agent_team approval response target is no longer active; resolving any late waiter"
             );
         }
         if !self.router.resolve(request_id, decision) {
             tracing::debug!(
                 %run_id,
                 %request_id,
-                "collaborative approval no longer had a waiting worker"
+                "agent-team approval no longer had a waiting worker"
             );
         }
     }
 
-    /// Cancel every supervised collaborative child run of one parent thread.
-    pub fn cancel_all_collab_for_thread(&self, thread_id: &str) {
+    /// Cancel every supervised Agent Team child run of one parent thread.
+    pub fn cancel_all_agent_team_for_thread(&self, thread_id: &str) {
         let tokens = {
             let state = lock(&self.state);
             state
-                .collab_slots
+                .agent_team_slots
                 .keys()
                 .filter(|run_id| {
                     state
-                        .collab_parent_threads
+                        .agent_team_parent_threads
                         .get(*run_id)
                         .is_some_and(|parent| parent == thread_id)
                 })
-                .filter_map(|run_id| state.collab_slots.get(run_id))
+                .filter_map(|run_id| state.agent_team_slots.get(run_id))
                 .map(|slot| slot.worker().cancel.clone())
                 .collect::<Vec<_>>()
         };
@@ -1083,11 +1088,11 @@ impl ActiveRunSupervisor {
         }
     }
 
-    /// Whether any collaborative child run of one parent thread still holds a slot.
-    pub fn has_active_collab_for_thread(&self, thread_id: &str) -> bool {
+    /// Whether any Agent Team child run of one parent thread still holds a slot.
+    pub fn has_active_agent_team_for_thread(&self, thread_id: &str) -> bool {
         let state = lock(&self.state);
         state
-            .collab_parent_threads
+            .agent_team_parent_threads
             .values()
             .any(|parent| parent == thread_id)
     }
@@ -1325,11 +1330,11 @@ impl ActiveRunSupervisor {
             ),
             resolved_attachments,
             session_instructions,
-            collab_leaf: false,
-            collab_run_id: None,
-            collab_depth: 0,
-            collab_can_delegate: false,
-            collab_max_child_depth: 0,
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
         };
         // Only a provider background wake attaches the provider's already-started execution at
         // position zero through `attach_wake`. Host-directed wakes (`DirectedWake`) are ordinary
@@ -2003,7 +2008,7 @@ impl ActiveRunSupervisor {
             let mut tokens = Vec::new();
             let mut active = Vec::new();
             let mut done_receivers = Vec::new();
-            for slot in state.slots.values().chain(state.collab_slots.values()) {
+            for slot in state.slots.values().chain(state.agent_team_slots.values()) {
                 tokens.push(slot.worker().cancel.clone());
                 done_receivers.push(slot.worker().done.clone());
                 if let RunSlot::Active(run) = slot {
@@ -2050,8 +2055,8 @@ impl ActiveRunSupervisor {
         .await;
         let mut state = lock(&self.state);
         state.slots.clear();
-        state.collab_slots.clear();
-        state.collab_parent_threads.clear();
+        state.agent_team_slots.clear();
+        state.agent_team_parent_threads.clear();
     }
 
     /// Convert every turn that survived a host crash into an interrupted turn.
@@ -2256,21 +2261,21 @@ impl ActiveRunSupervisor {
             ));
         }
 
-        // A host crash also freezes collaborative child runs. Each active child becomes
+        // A host crash also freezes Agent Team child runs. Each active child becomes
         // interrupted while keeping its resumable provider session, and its committed update is
         // published on the parent thread stream.
-        let active_collab_sql = format!(
-            "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+        let active_agent_team_sql = format!(
+            "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
              WHERE status IN ('preparing', 'running', 'waiting_approval') \
              ORDER BY parent_thread_id, created_at, run_id"
         );
-        let active_collab = sqlx::query(AssertSqlSafe(active_collab_sql))
+        let active_agent_team = sqlx::query(AssertSqlSafe(active_agent_team_sql))
             .fetch_all(&mut *transaction)
             .await?;
-        for row in &active_collab {
-            let mut run = collab_run_from_row(row)?;
+        for row in &active_agent_team {
+            let mut run = agent_team_run_from_row(row)?;
             let claimed = sqlx::query(
-                "UPDATE proj_collab_runs SET status = 'interrupted', finished_at = ? \
+                "UPDATE proj_agent_team_runs SET status = 'interrupted', finished_at = ? \
                  WHERE run_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
             )
             .bind(now)
@@ -2280,13 +2285,13 @@ impl ActiveRunSupervisor {
             if claimed.rows_affected() == 0 {
                 continue;
             }
-            run.status = CollabRunStatus::Interrupted;
+            run.status = AgentTeamRunStatus::Interrupted;
             run.finished_at = Some(now);
-            let event = ServerEvent::CollabRunUpdated { run: run.clone() };
+            let event = ServerEvent::AgentTeamRunUpdated { run: run.clone() };
             let seq = insert_event(
                 &mut transaction,
                 &run.parent_thread_id,
-                "collab_run_updated",
+                "agent_team_run_updated",
                 &event,
                 now,
             )
@@ -2321,7 +2326,7 @@ impl ActiveRunSupervisor {
 
         let mut approvals_cancelled = 0usize;
         let pending = sqlx::query(
-            "SELECT approval_id, thread_id, turn_id, subagent_id, collab_run_id, kind, \
+            "SELECT approval_id, thread_id, turn_id, subagent_id, agent_team_run_id, kind, \
              request_json, created_at \
              FROM proj_approvals WHERE status = 'pending'",
         )
@@ -2332,7 +2337,7 @@ impl ActiveRunSupervisor {
             let thread_id: String = row.try_get("thread_id")?;
             let turn_id: String = row.try_get("turn_id")?;
             let subagent_id: Option<String> = row.try_get("subagent_id")?;
-            let collab_run_id: Option<String> = row.try_get("collab_run_id")?;
+            let agent_team_run_id: Option<String> = row.try_get("agent_team_run_id")?;
             let kind_raw: String = row.try_get("kind")?;
             let request_json: String = row.try_get("request_json")?;
             let created_at: i64 = row.try_get("created_at")?;
@@ -2360,7 +2365,7 @@ impl ActiveRunSupervisor {
                     thread_id: thread_id.clone(),
                     turn_id,
                     subagent_id,
-                    collab_run_id: collab_run_id.clone(),
+                    agent_team_run_id: agent_team_run_id.clone(),
                     kind: decode_wire(kind_raw)?,
                     status: ApprovalStatus::Cancelled,
                     request: serde_json::from_str::<ApprovalRequest>(&request_json)?,
@@ -2378,8 +2383,8 @@ impl ActiveRunSupervisor {
                 now,
             )
             .await?;
-            let is_collab_approval = collab_run_id.is_some();
-            let update = if is_collab_approval {
+            let is_agent_team_approval = agent_team_run_id.is_some();
+            let update = if is_agent_team_approval {
                 sqlx::query(
                     "UPDATE proj_threads SET last_event_seq = MAX(last_event_seq, ?) \
                      WHERE thread_id = ?",
@@ -2567,7 +2572,7 @@ async fn run_approval_op(
     }
 }
 
-async fn run_collab_approval_op(
+async fn run_agent_team_approval_op(
     adapter: Arc<dyn ProviderAdapter>,
     handle: TurnHandle,
     op: AdapterOp,
@@ -2607,10 +2612,10 @@ async fn run_collab_approval_op(
             %request_id,
             kind = kind.as_str(),
             %error,
-            "delivering a resolved collaborative approval to the provider failed"
+            "delivering a resolved agent-team approval to the provider failed"
         );
         failure_sink
-            .collab_agent_event(
+            .agent_team_agent_event(
                 failure_run,
                 NormalizedAgentEvent::TurnFailed {
                     error_code: "approval_delivery_failed".to_owned(),
@@ -2824,16 +2829,16 @@ fn build_turn_env(
     env
 }
 
-/// Builds the extra environment for one collaborative leaf turn.
+/// Builds the extra environment for one Agent Team leaf turn.
 ///
-/// A leaf child receives the parent thread coordinates plus `BRAID_COLLAB_LEAF=1`, and never the
-/// host CLI control credential, so it cannot dispatch a nested collaborative run.
-fn build_collab_turn_env(
+/// A leaf child receives the parent thread coordinates plus `BRAID_AGENT_TEAM_LEAF=1`, and never the
+/// host CLI control credential, so it cannot dispatch a nested Agent Team run.
+fn build_agent_team_turn_env(
     thread_id: &str,
     workspace_id: &str,
     project_id: &str,
     proxy_env: &crate::proxy::ProxyEnv,
-    collab_leaf: bool,
+    agent_team_leaf: bool,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         (
@@ -2844,8 +2849,8 @@ fn build_collab_turn_env(
         ("BRAID_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
         ("BRAID_PROJECT_ID".to_owned(), project_id.to_owned()),
     ];
-    if collab_leaf {
-        env.push(("BRAID_COLLAB_LEAF".to_owned(), "1".to_owned()));
+    if agent_team_leaf {
+        env.push(("BRAID_AGENT_TEAM_LEAF".to_owned(), "1".to_owned()));
     }
     proxy_env.extend_into(&mut env);
     env

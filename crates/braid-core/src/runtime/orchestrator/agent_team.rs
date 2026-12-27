@@ -1,48 +1,61 @@
-//! Serial command handlers for collaborative role profiles and per-thread collaboration policies.
+//! Serial command handlers for Agent Team role profiles and per-thread agent-team policies.
 
-use braid_protocol::collab::{
-    CollabIsolationMode, CollabItemKind, CollabPermissionPolicy, CollabPolicy, CollabRoleProfile,
-    CollabRoleScopeKind, CollabRunItem, CollabRunStatus, CollabRunSummary, CollabTaskPacket,
-    CollabTriggerSource, CollabVerdict, CollabWorktreeMergeState,
+use braid_protocol::agent_team::{
+    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
+    AgentTeamRoleProfile, AgentTeamRoleScopeKind, AgentTeamRunItem, AgentTeamRunStatus,
+    AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict,
+    AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, MergeConflict, ServerEvent, ToolCallCategory, UserMessage,
+    DeliveryIntent, DispatchMode, MergeConflict, PermissionMode, ServerEvent, ToolCallCategory,
+    UserMessage,
 };
 use braid_protocol::rpc::{
-    CollabPolicyUpdateParams, CollabRoleDeleteParams, CollabRoleListParams, CollabRoleListResult,
-    CollabRolePreviewPromptParams, CollabRoleResetParams, CollabRoleResetResult,
-    CollabRoleUpsertParams, CollabRoleUpsertResult, CollabRunCancelParams, CollabRunFollowupParams,
-    CollabRunHandoffParams, CollabRunHistoryParams, CollabRunHistoryResult, CollabRunRetryParams,
-    CollabRunSpawnParams, CollabRunSpawnResult, CollabRunSpawnTarget, CollabRunSteerParams,
-    CollabWorktreeDiscardParams, CollabWorktreeMergeParams, CollabWorktreeMergeResult,
-    MessageSubmitParams,
+    AgentTeamPolicyUpdateParams, AgentTeamRoleDeleteParams, AgentTeamRoleListParams,
+    AgentTeamRoleListResult, AgentTeamRolePreviewPromptParams, AgentTeamRoleResetParams,
+    AgentTeamRoleResetResult, AgentTeamRoleUpsertParams, AgentTeamRoleUpsertResult,
+    AgentTeamRunCancelParams, AgentTeamRunFollowupParams, AgentTeamRunHandoffParams,
+    AgentTeamRunHistoryParams, AgentTeamRunHistoryResult, AgentTeamRunRetryParams,
+    AgentTeamRunSpawnParams, AgentTeamRunSpawnResult, AgentTeamRunSpawnTarget,
+    AgentTeamRunSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams,
+    AgentTeamWorktreeMergeResult, MessageSubmitParams,
 };
 
 use super::*;
-use crate::runtime::collab_roles::{
+use crate::runtime::agent_team_roles::{
     self, BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER,
     BUILTIN_ROLE_SCOUT, LAYER_GLOBAL, LAYER_PROJECT, LAYER_THREAD,
 };
-use crate::runtime::supervisor::CollabWorkerLaunch;
+use crate::runtime::supervisor::AgentTeamWorkerLaunch;
 use crate::runtime::tool_activity;
-use crate::storage::CollabRoleProfileRecord;
-use crate::storage::collab::{
-    COLLAB_ROLE_PROFILE_COLUMNS, COLLAB_RUN_COLUMNS, collab_role_profile_from_row,
-    collab_run_from_row, parse_collab_policy_json,
+use crate::storage::AgentTeamRoleProfileRecord;
+use crate::storage::agent_team::{
+    AGENT_TEAM_ROLE_PROFILE_COLUMNS, AGENT_TEAM_RUN_COLUMNS, agent_team_role_profile_from_row,
+    agent_team_run_from_row, parse_agent_team_policy_json,
 };
 
-/// Explicit rejection message returned when the Collaboration plugin is inactive.
+/// Explicit rejection message returned when the Agent Team plugin is inactive.
 pub(super) const PLUGIN_DISABLED_MESSAGE: &str =
-    "plugin_disabled: Collaboration plugin is disabled or not installed";
+    "plugin_disabled: Agent Team plugin is disabled or not installed";
 
-const MIN_COLLAB_MAX_CONCURRENCY: u32 = 1;
-const MAX_COLLAB_MAX_CONCURRENCY: u32 = 16;
-const MIN_COLLAB_REVIEW_ROUNDS_LIMIT: u32 = 1;
-const MAX_COLLAB_REVIEW_ROUNDS_LIMIT: u32 = 10;
+const MIN_AGENT_TEAM_MAX_CONCURRENCY: u32 = 1;
+const MAX_AGENT_TEAM_MAX_CONCURRENCY: u32 = 16;
+const MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 1;
+const MAX_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 10;
+
+/// Child runs inherit the session's current permission mode instead of carrying
+/// a separately configured role permission policy.
+fn agent_team_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamPermissionPolicy {
+    match mode {
+        PermissionMode::Supervised | PermissionMode::Unknown => AgentTeamPermissionPolicy::ReadOnly,
+        PermissionMode::AutoAcceptEdits => AgentTeamPermissionPolicy::IsolatedWrite,
+        PermissionMode::Auto | PermissionMode::FullAccess => AgentTeamPermissionPolicy::AutoWrite,
+    }
+}
 
 struct ResolvedWriteScope {
-    scope_kind: CollabRoleScopeKind,
+    scope_kind: AgentTeamRoleScopeKind,
     normalized_scope_id: String,
     project_id: Option<String>,
     thread_id: Option<String>,
@@ -84,29 +97,29 @@ fn validate_optional_non_empty<'a>(
 
 async fn list_role_records_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<Vec<CollabRoleProfileRecord>, CoreError> {
+) -> Result<Vec<AgentTeamRoleProfileRecord>, CoreError> {
     let sql = format!(
-        "SELECT {COLLAB_ROLE_PROFILE_COLUMNS} FROM collab_role_profiles \
+        "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
          ORDER BY scope_kind, scope_id, role_id"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(collab_role_profile_from_row).collect()
+    rows.iter().map(agent_team_role_profile_from_row).collect()
 }
 
 async fn resolve_write_scope_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    scope_kind: CollabRoleScopeKind,
+    scope_kind: AgentTeamRoleScopeKind,
     scope_id: Option<&str>,
 ) -> Result<Result<ResolvedWriteScope, Outcome>, CoreError> {
     let trimmed_scope_id = scope_id.map(str::trim).unwrap_or_default();
     match scope_kind {
-        CollabRoleScopeKind::Global => {
+        AgentTeamRoleScopeKind::Global => {
             if !trimmed_scope_id.is_empty() {
                 return Ok(Err(Outcome::rejected(
                     "",
-                    "scope_id must be omitted or empty for global collab role scope",
+                    "scope_id must be omitted or empty for global agent_team role scope",
                 )));
             }
             Ok(Ok(ResolvedWriteScope {
@@ -116,11 +129,11 @@ async fn resolve_write_scope_in_tx(
                 thread_id: None,
             }))
         }
-        CollabRoleScopeKind::Project => {
+        AgentTeamRoleScopeKind::Project => {
             if trimmed_scope_id.is_empty() {
                 return Ok(Err(Outcome::rejected(
                     "",
-                    "scope_id is required for project collab role scope",
+                    "scope_id is required for project agent_team role scope",
                 )));
             }
             let exists: Option<i64> =
@@ -142,11 +155,11 @@ async fn resolve_write_scope_in_tx(
                 thread_id: None,
             }))
         }
-        CollabRoleScopeKind::Thread => {
+        AgentTeamRoleScopeKind::Thread => {
             if trimmed_scope_id.is_empty() {
                 return Ok(Err(Outcome::rejected(
                     "",
-                    "scope_id is required for thread collab role scope",
+                    "scope_id is required for thread agent_team role scope",
                 )));
             }
             let Some(thread) = load_thread(transaction, trimmed_scope_id).await? else {
@@ -159,19 +172,20 @@ async fn resolve_write_scope_in_tx(
                 thread_id: Some(thread.thread_id),
             }))
         }
-        CollabRoleScopeKind::Unknown => {
-            Ok(Err(Outcome::rejected("", "unknown collab role scope_kind")))
-        }
+        AgentTeamRoleScopeKind::Unknown => Ok(Err(Outcome::rejected(
+            "",
+            "unknown agent_team role scope_kind",
+        ))),
     }
 }
 
 impl Actor {
-    pub(super) async fn handle_collab_role_list(
+    pub(super) async fn handle_agent_team_role_list(
         &self,
         command_id: String,
-        params: CollabRoleListParams,
+        params: AgentTeamRoleListParams,
     ) -> Result<CommandResponse, CoreError> {
-        match collab_roles::load_effective_roles(
+        match agent_team_roles::load_effective_roles(
             &self.storage,
             self.providers.as_ref(),
             params.project_id.as_deref(),
@@ -182,7 +196,7 @@ impl Actor {
             Ok(roles) => Ok(CommandResponse {
                 command_id,
                 status: CommandStatus::Accepted,
-                data: serde_json::to_value(CollabRoleListResult { roles })?,
+                data: serde_json::to_value(AgentTeamRoleListResult { roles })?,
                 error: None,
             }),
             Err(CoreError::NotFound) => Ok(rejected_response(
@@ -199,13 +213,13 @@ impl Actor {
         }
     }
 
-    pub(super) async fn handle_collab_role_preview_prompt(
+    pub(super) async fn handle_agent_team_role_preview_prompt(
         &self,
         command_id: String,
-        params: CollabRolePreviewPromptParams,
+        params: AgentTeamRolePreviewPromptParams,
     ) -> Result<CommandResponse, CoreError> {
         if let Err(CoreError::InvalidInput(message)) =
-            collab_roles::validate_role_id(&params.role_id)
+            agent_team_roles::validate_role_id(&params.role_id)
         {
             return Ok(rejected_response(
                 command_id,
@@ -215,7 +229,7 @@ impl Actor {
         }
         if matches!(
             params.permission_policy_override,
-            Some(CollabPermissionPolicy::Unknown)
+            Some(AgentTeamPermissionPolicy::Unknown)
         ) {
             return Ok(rejected_response(
                 command_id,
@@ -224,7 +238,7 @@ impl Actor {
             ));
         }
 
-        let (project_id, thread_id) = match collab_roles::resolve_read_scope(
+        let (project_id, thread_id) = match agent_team_roles::resolve_read_scope(
             &self.storage,
             params.project_id.as_deref(),
             params.thread_id.as_deref(),
@@ -249,9 +263,12 @@ impl Actor {
             Err(error) => return Err(error),
         };
 
-        let records = self.storage.list_collab_role_profiles(None, None).await?;
+        let records = self
+            .storage
+            .list_agent_team_role_profiles(None, None)
+            .await?;
         let summaries = self.providers.summaries();
-        let Some(mut profile) = collab_roles::resolve_effective_role(
+        let Some(mut profile) = agent_team_roles::resolve_effective_role(
             &params.role_id,
             &records,
             project_id.as_deref(),
@@ -261,7 +278,7 @@ impl Actor {
             return Ok(rejected_response(
                 command_id,
                 ErrorCode::NotFound,
-                format!("collab role `{}` does not exist", params.role_id),
+                format!("agent_team role `{}` does not exist", params.role_id),
             ));
         };
 
@@ -275,11 +292,18 @@ impl Actor {
                 LAYER_GLOBAL.to_owned()
             };
         }
-        if let Some(policy) = params.permission_policy_override {
-            profile.permission_policy = policy;
-        }
+        let session_policy = if let Some(thread_id) = thread_id.as_deref() {
+            self.storage
+                .get_thread(thread_id)
+                .await?
+                .map(|thread| agent_team_policy_for_permission_mode(thread.permission_mode))
+                .unwrap_or(AgentTeamPermissionPolicy::ReadOnly)
+        } else {
+            AgentTeamPermissionPolicy::ReadOnly
+        };
+        profile.permission_policy = params.permission_policy_override.unwrap_or(session_policy);
 
-        let preview = collab_roles::preview_role_prompt(&profile);
+        let preview = agent_team_roles::preview_role_prompt(&profile);
         Ok(CommandResponse {
             command_id,
             status: CommandStatus::Accepted,
@@ -288,15 +312,15 @@ impl Actor {
         })
     }
 
-    pub(super) async fn plan_collab_role_upsert(
+    pub(super) async fn plan_agent_team_role_upsert(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRoleUpsertParams,
+        params: AgentTeamRoleUpsertParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let input = params.input;
         if let Err(CoreError::InvalidInput(message)) =
-            collab_roles::validate_role_id(&input.role_id)
+            agent_team_roles::validate_role_id(&input.role_id)
         {
             return Ok(Outcome::rejected("", message));
         }
@@ -334,27 +358,30 @@ impl Actor {
         };
         if matches!(
             input.permission_policy,
-            Some(CollabPermissionPolicy::Unknown)
+            Some(AgentTeamPermissionPolicy::Unknown)
         ) {
-            return Ok(Outcome::rejected("", "unknown collab permission_policy"));
+            return Ok(Outcome::rejected(
+                "",
+                "unknown agent_team permission_policy",
+            ));
         }
 
         let permission_policy = input.permission_policy.map(|policy| policy.as_str());
         let prefer_heterogeneous = input.prefer_heterogeneous.map(i64::from);
 
         sqlx::query(
-            "INSERT INTO collab_role_profiles \
+            "INSERT INTO agent_team_role_profiles \
              (scope_kind, scope_id, role_id, display_name, provider, model, reasoning_effort, \
               permission_policy, prefer_heterogeneous, system_prompt, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(scope_kind, scope_id, role_id) DO UPDATE SET \
-             display_name = COALESCE(excluded.display_name, collab_role_profiles.display_name), \
-             provider = COALESCE(excluded.provider, collab_role_profiles.provider), \
-             model = COALESCE(excluded.model, collab_role_profiles.model), \
-             reasoning_effort = COALESCE(excluded.reasoning_effort, collab_role_profiles.reasoning_effort), \
-             permission_policy = COALESCE(excluded.permission_policy, collab_role_profiles.permission_policy), \
-             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, collab_role_profiles.prefer_heterogeneous), \
-             system_prompt = COALESCE(excluded.system_prompt, collab_role_profiles.system_prompt), \
+             display_name = COALESCE(excluded.display_name, agent_team_role_profiles.display_name), \
+             provider = COALESCE(excluded.provider, agent_team_role_profiles.provider), \
+             model = COALESCE(excluded.model, agent_team_role_profiles.model), \
+             reasoning_effort = COALESCE(excluded.reasoning_effort, agent_team_role_profiles.reasoning_effort), \
+             permission_policy = COALESCE(excluded.permission_policy, agent_team_role_profiles.permission_policy), \
+             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, agent_team_role_profiles.prefer_heterogeneous), \
+             system_prompt = COALESCE(excluded.system_prompt, agent_team_role_profiles.system_prompt), \
              updated_at = excluded.updated_at",
         )
         .bind(scope.scope_kind.as_str())
@@ -373,7 +400,7 @@ impl Actor {
 
         let records = list_role_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let role = collab_roles::resolve_effective_role(
+        let role = agent_team_roles::resolve_effective_role(
             &input.role_id,
             &records,
             scope.project_id.as_deref(),
@@ -382,20 +409,20 @@ impl Actor {
         )
         .ok_or_else(|| {
             CoreError::Internal(format!(
-                "upserted collab role `{}` could not be resolved",
+                "upserted agent_team role `{}` could not be resolved",
                 input.role_id
             ))
         })?;
 
         let mut outcome = Outcome::accepted(scope.thread_id.unwrap_or_default());
-        outcome.data = serde_json::to_value(CollabRoleUpsertResult { role })?;
+        outcome.data = serde_json::to_value(AgentTeamRoleUpsertResult { role })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_role_reset(
+    pub(super) async fn plan_agent_team_role_reset(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRoleResetParams,
+        params: AgentTeamRoleResetParams,
     ) -> Result<Outcome, CoreError> {
         let scope = match resolve_write_scope_in_tx(
             transaction,
@@ -409,11 +436,13 @@ impl Actor {
         };
 
         if let Some(role_id) = params.role_id.as_deref() {
-            if let Err(CoreError::InvalidInput(message)) = collab_roles::validate_role_id(role_id) {
+            if let Err(CoreError::InvalidInput(message)) =
+                agent_team_roles::validate_role_id(role_id)
+            {
                 return Ok(Outcome::rejected("", message));
             }
             sqlx::query(
-                "DELETE FROM collab_role_profiles \
+                "DELETE FROM agent_team_role_profiles \
                  WHERE scope_kind = ? AND scope_id = ? AND role_id = ?",
             )
             .bind(scope.scope_kind.as_str())
@@ -423,9 +452,9 @@ impl Actor {
             .await?;
         } else {
             match scope.scope_kind {
-                CollabRoleScopeKind::Global => {
+                AgentTeamRoleScopeKind::Global => {
                     sqlx::query(
-                        "DELETE FROM collab_role_profiles \
+                        "DELETE FROM agent_team_role_profiles \
                          WHERE scope_kind = ? AND scope_id = ? AND role_id IN (?, ?, ?, ?)",
                     )
                     .bind(scope.scope_kind.as_str())
@@ -437,22 +466,22 @@ impl Actor {
                     .execute(&mut **transaction)
                     .await?;
                 }
-                CollabRoleScopeKind::Project | CollabRoleScopeKind::Thread => {
+                AgentTeamRoleScopeKind::Project | AgentTeamRoleScopeKind::Thread => {
                     sqlx::query(
-                        "DELETE FROM collab_role_profiles WHERE scope_kind = ? AND scope_id = ?",
+                        "DELETE FROM agent_team_role_profiles WHERE scope_kind = ? AND scope_id = ?",
                     )
                     .bind(scope.scope_kind.as_str())
                     .bind(&scope.normalized_scope_id)
                     .execute(&mut **transaction)
                     .await?;
                 }
-                CollabRoleScopeKind::Unknown => {}
+                AgentTeamRoleScopeKind::Unknown => {}
             }
         }
 
         let records = list_role_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let roles = collab_roles::resolve_effective_roles(
+        let roles = agent_team_roles::resolve_effective_roles(
             &records,
             scope.project_id.as_deref(),
             scope.thread_id.as_deref(),
@@ -460,25 +489,25 @@ impl Actor {
         );
 
         let mut outcome = Outcome::accepted(scope.thread_id.unwrap_or_default());
-        outcome.data = serde_json::to_value(CollabRoleResetResult { roles })?;
+        outcome.data = serde_json::to_value(AgentTeamRoleResetResult { roles })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_role_delete(
+    pub(super) async fn plan_agent_team_role_delete(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRoleDeleteParams,
+        params: AgentTeamRoleDeleteParams,
     ) -> Result<Outcome, CoreError> {
         if let Err(CoreError::InvalidInput(message)) =
-            collab_roles::validate_role_id(&params.role_id)
+            agent_team_roles::validate_role_id(&params.role_id)
         {
             return Ok(Outcome::rejected("", message));
         }
-        if collab_roles::is_builtin_role(&params.role_id) {
+        if agent_team_roles::is_builtin_role(&params.role_id) {
             return Ok(Outcome::rejected(
                 "",
                 format!(
-                    "built-in collab role `{}` cannot be deleted",
+                    "built-in agent_team role `{}` cannot be deleted",
                     params.role_id
                 ),
             ));
@@ -495,7 +524,7 @@ impl Actor {
             Err(outcome) => return Ok(outcome),
         };
 
-        let affected = sqlx::query("DELETE FROM collab_role_profiles WHERE role_id = ?")
+        let affected = sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
             .bind(&params.role_id)
             .execute(&mut **transaction)
             .await?
@@ -505,7 +534,7 @@ impl Actor {
             return Ok(Outcome::rejected_with(
                 scope.thread_id.as_deref().unwrap_or_default(),
                 ErrorCode::NotFound,
-                format!("custom collab role `{}` does not exist", params.role_id),
+                format!("custom agent_team role `{}` does not exist", params.role_id),
             ));
         }
 
@@ -518,10 +547,10 @@ impl Actor {
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_policy_update(
+    pub(super) async fn plan_agent_team_policy_update(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabPolicyUpdateParams,
+        params: AgentTeamPolicyUpdateParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let Some(_) = load_thread(transaction, &params.thread_id).await? else {
@@ -529,34 +558,36 @@ impl Actor {
         };
 
         if let Some(max_concurrency) = params.max_concurrency
-            && !(MIN_COLLAB_MAX_CONCURRENCY..=MAX_COLLAB_MAX_CONCURRENCY).contains(&max_concurrency)
+            && !(MIN_AGENT_TEAM_MAX_CONCURRENCY..=MAX_AGENT_TEAM_MAX_CONCURRENCY)
+                .contains(&max_concurrency)
         {
             return Ok(Outcome::rejected(
                 &params.thread_id,
                 format!(
-                    "max_concurrency must be between {MIN_COLLAB_MAX_CONCURRENCY} and {MAX_COLLAB_MAX_CONCURRENCY}"
+                    "max_concurrency must be between {MIN_AGENT_TEAM_MAX_CONCURRENCY} and {MAX_AGENT_TEAM_MAX_CONCURRENCY}"
                 ),
             ));
         }
 
         if let Some(review_rounds_limit) = params.review_rounds_limit
-            && !(MIN_COLLAB_REVIEW_ROUNDS_LIMIT..=MAX_COLLAB_REVIEW_ROUNDS_LIMIT)
+            && !(MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT..=MAX_AGENT_TEAM_REVIEW_ROUNDS_LIMIT)
                 .contains(&review_rounds_limit)
         {
             return Ok(Outcome::rejected(
                 &params.thread_id,
                 format!(
-                    "review_rounds_limit must be between {MIN_COLLAB_REVIEW_ROUNDS_LIMIT} and {MAX_COLLAB_REVIEW_ROUNDS_LIMIT}"
+                    "review_rounds_limit must be between {MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT} and {MAX_AGENT_TEAM_REVIEW_ROUNDS_LIMIT}"
                 ),
             ));
         }
 
-        let raw_policy: Option<String> =
-            sqlx::query_scalar("SELECT collab_policy_json FROM proj_threads WHERE thread_id = ?")
-                .bind(&params.thread_id)
-                .fetch_one(&mut **transaction)
-                .await?;
-        let mut policy = parse_collab_policy_json(raw_policy)?.unwrap_or_default();
+        let raw_policy: Option<String> = sqlx::query_scalar(
+            "SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?",
+        )
+        .bind(&params.thread_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let mut policy = parse_agent_team_policy_json(raw_policy)?.unwrap_or_default();
 
         if let Some(max_concurrency) = params.max_concurrency {
             policy.max_concurrency = max_concurrency;
@@ -573,7 +604,7 @@ impl Actor {
 
         let policy_json = serde_json::to_string(&policy)?;
         sqlx::query(
-            "UPDATE proj_threads SET collab_policy_json = ?, updated_at = ? WHERE thread_id = ?",
+            "UPDATE proj_threads SET agent_team_policy_json = ?, updated_at = ? WHERE thread_id = ?",
         )
         .bind(&policy_json)
         .bind(now)
@@ -583,13 +614,13 @@ impl Actor {
 
         let mut outcome = Outcome::accepted(params.thread_id.clone());
         outcome.events.push((
-            "collab_policy_updated",
-            ServerEvent::CollabPolicyUpdated {
+            "agent_team_policy_updated",
+            ServerEvent::AgentTeamPolicyUpdated {
                 thread_id: params.thread_id.clone(),
                 policy: policy.clone(),
             },
         ));
-        outcome.actions.push(Action::DrainCollabQueue {
+        outcome.actions.push(Action::DrainAgentTeamQueue {
             thread_id: params.thread_id.clone(),
         });
         outcome.data = json!({
@@ -600,25 +631,25 @@ impl Actor {
     }
 }
 
-/// Load one collaborative child run inside the actor's write transaction.
-pub(super) async fn load_collab_run_in_tx(
+/// Load one Agent Team child run inside the actor's write transaction.
+pub(super) async fn load_agent_team_run_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     run_id: &str,
-) -> Result<Option<CollabRunSummary>, CoreError> {
-    let sql = format!("SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs WHERE run_id = ?");
+) -> Result<Option<AgentTeamRunSummary>, CoreError> {
+    let sql = format!("SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs WHERE run_id = ?");
     let row = sqlx::query(AssertSqlSafe(sql))
         .bind(run_id)
         .fetch_optional(&mut **transaction)
         .await?;
-    row.as_ref().map(collab_run_from_row).transpose()
+    row.as_ref().map(agent_team_run_from_row).transpose()
 }
 
-async fn list_collab_runs_by_status_in_tx(
+async fn list_agent_team_runs_by_status_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
-) -> Result<Vec<CollabRunSummary>, CoreError> {
+) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
     let sql = format!(
-        "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
          WHERE parent_thread_id = ? AND status IN \
          ('preparing', 'running', 'waiting_approval') \
          ORDER BY created_at ASC, run_id ASC"
@@ -627,15 +658,15 @@ async fn list_collab_runs_by_status_in_tx(
         .bind(parent_thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(collab_run_from_row).collect()
+    rows.iter().map(agent_team_run_from_row).collect()
 }
 
-async fn list_queued_collab_runs_in_tx(
+async fn list_queued_agent_team_runs_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
-) -> Result<Vec<CollabRunSummary>, CoreError> {
+) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
     let sql = format!(
-        "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
          WHERE parent_thread_id = ? AND status = 'queued' \
          ORDER BY created_at ASC, run_id ASC"
     );
@@ -643,25 +674,25 @@ async fn list_queued_collab_runs_in_tx(
         .bind(parent_thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(collab_run_from_row).collect()
+    rows.iter().map(agent_team_run_from_row).collect()
 }
 
-async fn load_collab_policy_in_tx(
+async fn load_agent_team_policy_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     thread_id: &str,
-) -> Result<CollabPolicy, CoreError> {
+) -> Result<AgentTeamPolicy, CoreError> {
     let raw: Option<String> =
-        sqlx::query_scalar("SELECT collab_policy_json FROM proj_threads WHERE thread_id = ?")
+        sqlx::query_scalar("SELECT agent_team_policy_json FROM proj_threads WHERE thread_id = ?")
             .bind(thread_id)
             .fetch_optional(&mut **transaction)
             .await?
             .flatten();
-    Ok(parse_collab_policy_json(raw)?.unwrap_or_default())
+    Ok(parse_agent_team_policy_json(raw)?.unwrap_or_default())
 }
 
-async fn insert_collab_run_in_tx(
+async fn insert_agent_team_run_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    run: &CollabRunSummary,
+    run: &AgentTeamRunSummary,
 ) -> Result<(), CoreError> {
     let merge_conflict_json = match &run.merge_conflict {
         Some(conflict) => Some(serde_json::to_string(conflict)?),
@@ -674,7 +705,7 @@ async fn insert_collab_run_in_tx(
     let task_packet_json = serde_json::to_string(&run.task_packet)?;
     let changed_files_json = serde_json::to_string(&run.changed_files)?;
     sqlx::query(
-        "INSERT INTO proj_collab_runs \
+        "INSERT INTO proj_agent_team_runs \
          (run_id, parent_thread_id, parent_turn_id, trigger_source, role_id, title, provider, \
           provider_session_id, model, reasoning_effort, permission_policy, isolation_mode, \
           workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
@@ -722,16 +753,16 @@ async fn insert_collab_run_in_tx(
     Ok(())
 }
 
-async fn insert_collab_item_in_tx(
+async fn insert_agent_team_item_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     run_id: &str,
-    kind: CollabItemKind,
+    kind: AgentTeamItemKind,
     text: &str,
     tool_name: Option<&str>,
     created_at: i64,
-) -> Result<CollabRunItem, CoreError> {
+) -> Result<AgentTeamRunItem, CoreError> {
     let last_sequence: Option<i64> =
-        sqlx::query_scalar("SELECT last_sequence FROM proj_collab_runs WHERE run_id = ?")
+        sqlx::query_scalar("SELECT last_sequence FROM proj_agent_team_runs WHERE run_id = ?")
             .bind(run_id)
             .fetch_optional(&mut **transaction)
             .await?;
@@ -740,7 +771,7 @@ async fn insert_collab_item_in_tx(
     };
     let next_sequence = last_sequence.saturating_add(1);
     sqlx::query(
-        "INSERT INTO proj_collab_items \
+        "INSERT INTO proj_agent_team_items \
          (run_id, sequence, kind, text, tool_name, created_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -753,14 +784,14 @@ async fn insert_collab_item_in_tx(
     .execute(&mut **transaction)
     .await?;
     sqlx::query(
-        "UPDATE proj_collab_runs SET item_count = item_count + 1, last_sequence = ? \
+        "UPDATE proj_agent_team_runs SET item_count = item_count + 1, last_sequence = ? \
          WHERE run_id = ?",
     )
     .bind(next_sequence)
     .bind(run_id)
     .execute(&mut **transaction)
     .await?;
-    Ok(CollabRunItem {
+    Ok(AgentTeamRunItem {
         run_id: run_id.to_owned(),
         sequence: next_sequence,
         kind,
@@ -770,14 +801,14 @@ async fn insert_collab_item_in_tx(
     })
 }
 
-async fn cancel_collab_pending_approvals_in_tx(
+async fn cancel_agent_team_pending_approvals_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     run_id: &str,
     now: i64,
 ) -> Result<Vec<Approval>, CoreError> {
     let sql = format!(
         "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
-         WHERE collab_run_id = ? AND status = 'pending' \
+         WHERE agent_team_run_id = ? AND status = 'pending' \
          ORDER BY created_at, approval_id"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
@@ -812,14 +843,14 @@ async fn cancel_collab_pending_approvals_in_tx(
     Ok(cancelled)
 }
 
-/// Cancel every active or queued collaborative child run of a thread inside a caller transaction.
-pub(super) async fn cancel_collab_runs_for_thread_in_tx(
+/// Cancel every active or queued Agent Team child run of a thread inside a caller transaction.
+pub(super) async fn cancel_agent_team_runs_for_thread_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
     now: i64,
-) -> Result<(Vec<CollabRunSummary>, Vec<Approval>), CoreError> {
+) -> Result<(Vec<AgentTeamRunSummary>, Vec<Approval>), CoreError> {
     let sql = format!(
-        "SELECT {COLLAB_RUN_COLUMNS} FROM proj_collab_runs \
+        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
          WHERE parent_thread_id = ? AND status IN \
          ('queued', 'preparing', 'running', 'waiting_approval') \
          ORDER BY created_at ASC, run_id ASC"
@@ -831,9 +862,9 @@ pub(super) async fn cancel_collab_runs_for_thread_in_tx(
     let mut runs = Vec::with_capacity(rows.len());
     let mut approvals = Vec::new();
     for row in &rows {
-        let mut run = collab_run_from_row(row)?;
+        let mut run = agent_team_run_from_row(row)?;
         let cancelled = sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'cancelled', finished_at = ? \
+            "UPDATE proj_agent_team_runs SET status = 'cancelled', finished_at = ? \
              WHERE run_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
@@ -844,24 +875,25 @@ pub(super) async fn cancel_collab_runs_for_thread_in_tx(
         if cancelled.rows_affected() == 0 {
             continue;
         }
-        run.status = CollabRunStatus::Cancelled;
+        run.status = AgentTeamRunStatus::Cancelled;
         run.finished_at = Some(now);
-        approvals
-            .extend(cancel_collab_pending_approvals_in_tx(transaction, &run.run_id, now).await?);
+        approvals.extend(
+            cancel_agent_team_pending_approvals_in_tx(transaction, &run.run_id, now).await?,
+        );
         runs.push(run);
     }
     Ok((runs, approvals))
 }
 
-struct ResolvedCollabTarget {
+struct ResolvedAgentTeamTarget {
     role_id: Option<String>,
     role_display_name: Option<String>,
     title: Option<String>,
     provider: String,
     model: String,
     reasoning_effort: Option<String>,
-    permission_policy: CollabPermissionPolicy,
-    task_packet: CollabTaskPacket,
+    permission_policy: AgentTeamPermissionPolicy,
+    task_packet: AgentTeamTaskPacket,
     is_review: bool,
     auto_feedback: Option<bool>,
 }
@@ -871,29 +903,29 @@ struct ResolvedCollabTarget {
 /// A read-only parent can never dispatch a writing child, and an isolated-write parent keeps write
 /// children inside their own worktree. Only an auto-write parent may grant the requested policy.
 fn clamp_child_permission(
-    parent: CollabPermissionPolicy,
-    child: CollabPermissionPolicy,
-) -> CollabPermissionPolicy {
+    parent: AgentTeamPermissionPolicy,
+    child: AgentTeamPermissionPolicy,
+) -> AgentTeamPermissionPolicy {
     let child = match child {
-        CollabPermissionPolicy::Unknown => CollabPermissionPolicy::ReadOnly,
+        AgentTeamPermissionPolicy::Unknown => AgentTeamPermissionPolicy::ReadOnly,
         other => other,
     };
     match parent {
-        CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
-            CollabPermissionPolicy::ReadOnly
+        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
+            AgentTeamPermissionPolicy::ReadOnly
         }
-        CollabPermissionPolicy::IsolatedWrite => match child {
-            CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite => {
-                CollabPermissionPolicy::IsolatedWrite
+        AgentTeamPermissionPolicy::IsolatedWrite => match child {
+            AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite => {
+                AgentTeamPermissionPolicy::IsolatedWrite
             }
-            _ => CollabPermissionPolicy::ReadOnly,
+            _ => AgentTeamPermissionPolicy::ReadOnly,
         },
-        CollabPermissionPolicy::AutoWrite => child,
+        AgentTeamPermissionPolicy::AutoWrite => child,
     }
 }
 
 /// Whether a run targeted by a caller is inside that caller's direct child subtree.
-fn collab_run_in_caller_scope(run: &CollabRunSummary, caller_run_id: Option<&str>) -> bool {
+fn agent_team_run_in_caller_scope(run: &AgentTeamRunSummary, caller_run_id: Option<&str>) -> bool {
     match caller_run_id {
         Some(parent_run_id) => run.parent_run_id.as_deref() == Some(parent_run_id),
         None => true,
@@ -919,7 +951,7 @@ fn default_model_for_provider(
 fn default_title_for_target(
     role_display_name: Option<&str>,
     provider: &str,
-    task_packet: &CollabTaskPacket,
+    task_packet: &AgentTeamTaskPacket,
 ) -> String {
     let goal = task_packet
         .goal
@@ -941,8 +973,8 @@ fn default_title_for_target(
     format!("{provider} run")
 }
 
-fn synthetic_collab_profile(run: &CollabRunSummary) -> CollabRoleProfile {
-    CollabRoleProfile {
+fn synthetic_agent_team_profile(run: &AgentTeamRunSummary) -> AgentTeamRoleProfile {
+    AgentTeamRoleProfile {
         role_id: run.role_id.clone().unwrap_or_else(|| "custom".to_owned()),
         display_name: run.title.clone(),
         builtin: false,
@@ -952,15 +984,15 @@ fn synthetic_collab_profile(run: &CollabRunSummary) -> CollabRoleProfile {
         permission_policy: run.permission_policy,
         prefer_heterogeneous: false,
         system_prompt: String::new(),
-        prompt_source: collab_roles::LAYER_BUILTIN.to_owned(),
-        inherited_from: collab_roles::LAYER_BUILTIN.to_owned(),
+        prompt_source: agent_team_roles::LAYER_BUILTIN.to_owned(),
+        inherited_from: agent_team_roles::LAYER_BUILTIN.to_owned(),
         updated_at: run.created_at,
         can_delegate: false,
         max_child_depth: 0,
     }
 }
 
-fn parse_verdict(expected: Option<&str>) -> CollabVerdict {
+fn parse_verdict(expected: Option<&str>) -> AgentTeamVerdict {
     match expected
         .map(str::trim)
         .unwrap_or_default()
@@ -968,11 +1000,11 @@ fn parse_verdict(expected: Option<&str>) -> CollabVerdict {
         .replace(['-', ' '], "_")
         .as_str()
     {
-        "blocked" => CollabVerdict::Blocked,
-        "gap" => CollabVerdict::Gap,
-        "approved" => CollabVerdict::Approved,
-        "changes_requested" => CollabVerdict::ChangesRequested,
-        _ => CollabVerdict::Done,
+        "blocked" => AgentTeamVerdict::Blocked,
+        "gap" => AgentTeamVerdict::Gap,
+        "approved" => AgentTeamVerdict::Approved,
+        "changes_requested" => AgentTeamVerdict::ChangesRequested,
+        _ => AgentTeamVerdict::Done,
     }
 }
 
@@ -1241,7 +1273,7 @@ fn command_tokens(segment: &str) -> Vec<String> {
     tokens
 }
 
-/// Fail-closed read-only command classification for the read-only collab guardrail.
+/// Fail-closed read-only command classification for the read-only agent_team guardrail.
 fn command_is_mutating(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -1367,14 +1399,14 @@ fn approval_request_is_mutating(request: &ApprovalRequest) -> bool {
         )
 }
 
-fn collab_guardrail_violation(
-    permission_policy: CollabPermissionPolicy,
+fn agent_team_guardrail_violation(
+    permission_policy: AgentTeamPermissionPolicy,
     kind: ApprovalKind,
     request: &ApprovalRequest,
 ) -> Option<(String, String)> {
     if !matches!(
         permission_policy,
-        CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown
+        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown
     ) {
         return None;
     }
@@ -1401,28 +1433,28 @@ fn collab_guardrail_violation(
     Some(("read_only_guardrail".to_owned(), detail))
 }
 
-/// Wake turn planned for the lead session when a root collaborative run finishes.
-struct CollabFeedbackDispatch {
+/// Wake turn planned for the lead session when a root Agent Team run finishes.
+struct AgentTeamFeedbackDispatch {
     thread: Thread,
     turn: Turn,
     cwd: PathBuf,
 }
 
-/// Outcome of planning the automatic lead feedback of one finished collaborative run.
+/// Outcome of planning the automatic lead feedback of one finished Agent Team run.
 #[derive(Default)]
-struct PlannedCollabFeedback {
+struct PlannedAgentTeamFeedback {
     /// Whether the run row was marked as summarized to the lead.
     marked_summarized: bool,
     /// Turn lifecycle events to append to the completion transaction.
     events: Vec<(&'static str, ServerEvent)>,
     /// Dispatch to run after the transaction commits when the lead thread was idle.
-    dispatch: Option<CollabFeedbackDispatch>,
+    dispatch: Option<AgentTeamFeedbackDispatch>,
 }
 
-/// Build the structured lead feedback message for one finished collaborative run.
-fn collab_feedback_message(run: &CollabRunSummary) -> String {
+/// Build the structured lead feedback message for one finished Agent Team run.
+fn agent_team_feedback_message(run: &AgentTeamRunSummary) -> String {
     let mut message = format!(
-        "[Collab feedback: {} ({})]\nRole: {}\nProvider: {} / {}\nStatus: {}\n",
+        "[Agent Team feedback: {} ({})]\nRole: {}\nProvider: {} / {}\nStatus: {}\n",
         run.title,
         run.run_id,
         run.role_id.as_deref().unwrap_or("direct"),
@@ -1450,14 +1482,13 @@ fn collab_feedback_message(run: &CollabRunSummary) -> String {
             message.push('\n');
         }
     }
-    message.push_str(
-        "\nReview this collaborative result and continue processing the parent thread.\n",
-    );
+    message
+        .push_str("\nReview this Agent Team result and continue processing the parent thread.\n");
     message
 }
 
 impl Actor {
-    async fn release_collab_approval_waiters(&self, thread_id: &str, approvals: &[Approval]) {
+    async fn release_agent_team_approval_waiters(&self, thread_id: &str, approvals: &[Approval]) {
         for approval in approvals {
             let request_id = approval
                 .approval_id
@@ -1475,16 +1506,16 @@ impl Actor {
         }
     }
 
-    pub(super) async fn handle_collab_run_history(
+    pub(super) async fn handle_agent_team_run_history(
         &self,
         command_id: String,
-        params: CollabRunHistoryParams,
+        params: AgentTeamRunHistoryParams,
         caller_run_id: Option<&str>,
     ) -> Result<CommandResponse, CoreError> {
-        let run = match self.storage.get_collab_run(&params.run_id).await? {
+        let run = match self.storage.get_agent_team_run(&params.run_id).await? {
             Some(run)
                 if run.parent_thread_id == params.thread_id
-                    && collab_run_in_caller_scope(&run, caller_run_id) =>
+                    && agent_team_run_in_caller_scope(&run, caller_run_id) =>
             {
                 run
             }
@@ -1492,7 +1523,7 @@ impl Actor {
                 return Ok(rejected_response(
                     command_id,
                     ErrorCode::NotFound,
-                    format!("collab run `{}` not found", params.run_id),
+                    format!("agent_team run `{}` not found", params.run_id),
                 ));
             }
         };
@@ -1500,7 +1531,7 @@ impl Actor {
         let after_sequence = params.after_sequence.max(0);
         let (items, has_more) = self
             .storage
-            .list_collab_items(&run.run_id, after_sequence, limit)
+            .list_agent_team_items(&run.run_id, after_sequence, limit)
             .await?;
         let next_after_sequence = items
             .last()
@@ -1509,7 +1540,7 @@ impl Actor {
         Ok(CommandResponse {
             command_id,
             status: CommandStatus::Accepted,
-            data: serde_json::to_value(CollabRunHistoryResult {
+            data: serde_json::to_value(AgentTeamRunHistoryResult {
                 run_id: run.run_id,
                 items,
                 has_more,
@@ -1519,10 +1550,10 @@ impl Actor {
         })
     }
 
-    pub(super) async fn plan_collab_run_spawn(
+    pub(super) async fn plan_agent_team_run_spawn(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunSpawnParams,
+        params: AgentTeamRunSpawnParams,
         now: i64,
         caller_run_id: Option<String>,
     ) -> Result<Outcome, CoreError> {
@@ -1533,48 +1564,53 @@ impl Actor {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "an archived thread cannot spawn collaborative runs",
+                "an archived thread cannot spawn Agent Team runs",
             ));
         }
         if params.targets.is_empty() {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::ValidationFailed,
-                "at least one collaborative run target is required",
+                "at least one Agent Team run target is required",
             ));
         }
         let summaries = self.providers.summaries();
         let records = list_role_records_in_tx(transaction).await?;
         let caller_parent = match caller_run_id.as_deref() {
             Some(parent_run_id) => {
-                let Some(parent) = load_collab_run_in_tx(transaction, parent_run_id).await? else {
+                let Some(parent) = load_agent_team_run_in_tx(transaction, parent_run_id).await?
+                else {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::NotFound,
-                        format!("parent collab run `{parent_run_id}` not found"),
+                        format!("parent agent_team run `{parent_run_id}` not found"),
                     ));
                 };
                 if parent.parent_thread_id != params.thread_id {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::InvalidState,
-                        format!("parent collab run `{parent_run_id}` belongs to another thread"),
+                        format!(
+                            "parent agent_team run `{parent_run_id}` belongs to another thread"
+                        ),
                     ));
                 }
                 if !matches!(
                     parent.status,
-                    CollabRunStatus::Preparing
-                        | CollabRunStatus::Running
-                        | CollabRunStatus::WaitingApproval
+                    AgentTeamRunStatus::Preparing
+                        | AgentTeamRunStatus::Running
+                        | AgentTeamRunStatus::WaitingApproval
                 ) {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::InvalidState,
-                        format!("parent collab run `{parent_run_id}` is not active for delegation"),
+                        format!(
+                            "parent agent_team run `{parent_run_id}` is not active for delegation"
+                        ),
                     ));
                 }
                 let Some(parent_profile) = parent.role_id.as_deref().and_then(|role_id| {
-                    collab_roles::resolve_effective_role(
+                    agent_team_roles::resolve_effective_role(
                         role_id,
                         &records,
                         Some(&thread.project_id),
@@ -1586,7 +1622,7 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent collab run `{parent_run_id}` has no delegating role profile"
+                            "parent agent_team run `{parent_run_id}` has no delegating role profile"
                         ),
                     ));
                 };
@@ -1595,7 +1631,7 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent collab run `{parent_run_id}` with role `{}` cannot delegate child runs",
+                            "parent agent_team run `{parent_run_id}` with role `{}` cannot delegate child runs",
                             parent_profile.role_id
                         ),
                     ));
@@ -1605,7 +1641,7 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent collab run `{parent_run_id}` reached max child depth {}",
+                            "parent agent_team run `{parent_run_id}` reached max child depth {}",
                             parent_profile.max_child_depth
                         ),
                     ));
@@ -1614,9 +1650,13 @@ impl Actor {
             }
             None => None,
         };
+        let inherited_policy = match &caller_parent {
+            Some(parent) => parent.permission_policy,
+            None => agent_team_policy_for_permission_mode(thread.permission_mode),
+        };
         let mut resolved = Vec::with_capacity(params.targets.len());
         for target in &params.targets {
-            let CollabRunSpawnTarget {
+            let AgentTeamRunSpawnTarget {
                 role_id,
                 provider,
                 model,
@@ -1627,11 +1667,14 @@ impl Actor {
                 task_packet,
             } = target.clone();
             let explicit_permission = permission_policy;
-            if matches!(explicit_permission, Some(CollabPermissionPolicy::Unknown)) {
+            if matches!(
+                explicit_permission,
+                Some(AgentTeamPermissionPolicy::Unknown)
+            ) {
                 return Ok(Outcome::rejected_with(
                     &params.thread_id,
                     ErrorCode::ValidationFailed,
-                    "unknown collab permission_policy",
+                    "unknown agent_team permission_policy",
                 ));
             }
             let requested_role = non_empty_trimmed(role_id.as_deref()).map(str::to_owned);
@@ -1641,7 +1684,7 @@ impl Actor {
             let (resolved_role_id, display_name, provider_id, model_id, effort, policy) =
                 if let Some(role_id) = requested_role {
                     if let Err(CoreError::InvalidInput(message)) =
-                        collab_roles::validate_role_id(&role_id)
+                        agent_team_roles::validate_role_id(&role_id)
                     {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
@@ -1649,7 +1692,7 @@ impl Actor {
                             message,
                         ));
                     }
-                    let Some(profile) = collab_roles::resolve_effective_role(
+                    let Some(profile) = agent_team_roles::resolve_effective_role(
                         &role_id,
                         &records,
                         Some(&thread.project_id),
@@ -1659,7 +1702,7 @@ impl Actor {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
                             ErrorCode::NotFound,
-                            format!("collab role `{role_id}` does not exist"),
+                            format!("agent_team role `{role_id}` does not exist"),
                         ));
                     };
                     let (provider_id, model_id, effort) = if let Some(explicit_provider) =
@@ -1681,7 +1724,7 @@ impl Actor {
                         (explicit_provider, model_id, effort)
                     } else if profile.prefer_heterogeneous {
                         let avoid = vec![thread.provider.clone()];
-                        let choice = collab_roles::select_heterogeneous_provider(
+                        let choice = agent_team_roles::select_heterogeneous_provider(
                             &profile.provider,
                             &profile.model,
                             profile.reasoning_effort.as_deref(),
@@ -1705,9 +1748,9 @@ impl Actor {
                             .or_else(|| profile.reasoning_effort.clone());
                         (profile.provider.clone(), model_id, effort)
                     };
-                    let policy = explicit_permission.unwrap_or(profile.permission_policy);
-                    let policy = if policy == CollabPermissionPolicy::Unknown {
-                        CollabPermissionPolicy::ReadOnly
+                    let policy = explicit_permission.unwrap_or(inherited_policy);
+                    let policy = if policy == AgentTeamPermissionPolicy::Unknown {
+                        AgentTeamPermissionPolicy::ReadOnly
                     } else {
                         policy
                     };
@@ -1724,16 +1767,16 @@ impl Actor {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
                             ErrorCode::ValidationFailed,
-                            "each collab target needs a role_id or an explicit provider",
+                            "each agent_team target needs a role_id or an explicit provider",
                         ));
                     };
                     let model_id = explicit_model
                         .clone()
                         .or_else(|| default_model_for_provider(&summaries, &provider_id))
                         .unwrap_or_else(|| "default".to_owned());
-                    let policy = explicit_permission.unwrap_or(CollabPermissionPolicy::ReadOnly);
-                    let policy = if policy == CollabPermissionPolicy::Unknown {
-                        CollabPermissionPolicy::ReadOnly
+                    let policy = explicit_permission.unwrap_or(inherited_policy);
+                    let policy = if policy == AgentTeamPermissionPolicy::Unknown {
+                        AgentTeamPermissionPolicy::ReadOnly
                     } else {
                         policy
                     };
@@ -1747,12 +1790,12 @@ impl Actor {
                     )
                 };
             let is_review = resolved_role_id.as_deref() == Some(BUILTIN_ROLE_REVIEWER)
-                || params.trigger_source == CollabTriggerSource::CrossReview;
+                || params.trigger_source == AgentTeamTriggerSource::CrossReview;
             let policy = match &caller_parent {
                 Some(parent) => clamp_child_permission(parent.permission_policy, policy),
                 None => policy,
             };
-            resolved.push(ResolvedCollabTarget {
+            resolved.push(ResolvedAgentTeamTarget {
                 role_id: resolved_role_id,
                 role_display_name: display_name,
                 title: non_empty_trimmed(title.as_deref()).map(str::to_owned),
@@ -1766,7 +1809,7 @@ impl Actor {
             });
         }
 
-        let mut policy = load_collab_policy_in_tx(transaction, &thread.thread_id).await?;
+        let mut policy = load_agent_team_policy_in_tx(transaction, &thread.thread_id).await?;
         let review_count = resolved.iter().filter(|target| target.is_review).count() as u32;
         if review_count > 0
             && policy.review_rounds_used.saturating_add(review_count) > policy.review_rounds_limit
@@ -1791,8 +1834,9 @@ impl Actor {
             });
         }
 
-        let active_runs = list_collab_runs_by_status_in_tx(transaction, &thread.thread_id).await?;
-        let queued_runs = list_queued_collab_runs_in_tx(transaction, &thread.thread_id).await?;
+        let active_runs =
+            list_agent_team_runs_by_status_in_tx(transaction, &thread.thread_id).await?;
+        let queued_runs = list_queued_agent_team_runs_in_tx(transaction, &thread.thread_id).await?;
         let active_main_turns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proj_turns \
              WHERE thread_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
@@ -1804,7 +1848,7 @@ impl Actor {
         let has_active_write_child = active_runs.iter().chain(queued_runs.iter()).any(|run| {
             matches!(
                 run.permission_policy,
-                CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite
+                AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
             )
         });
         let batch_write_count = resolved
@@ -1812,7 +1856,7 @@ impl Actor {
             .filter(|target| {
                 matches!(
                     target.permission_policy,
-                    CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite
+                    AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
                 )
             })
             .count();
@@ -1825,33 +1869,36 @@ impl Actor {
 
         for target in resolved {
             let isolation_mode = match target.permission_policy {
-                CollabPermissionPolicy::ReadOnly | CollabPermissionPolicy::Unknown => {
-                    CollabIsolationMode::SharedRead
+                AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
+                    AgentTeamIsolationMode::SharedRead
                 }
-                CollabPermissionPolicy::IsolatedWrite => CollabIsolationMode::IsolatedWorktree,
-                CollabPermissionPolicy::AutoWrite => {
+                AgentTeamPermissionPolicy::IsolatedWrite => {
+                    AgentTeamIsolationMode::IsolatedWorktree
+                }
+                AgentTeamPermissionPolicy::AutoWrite => {
                     if has_active_main_turn || has_active_write_child || batch_write_count >= 2 {
-                        CollabIsolationMode::IsolatedWorktree
+                        AgentTeamIsolationMode::IsolatedWorktree
                     } else {
-                        CollabIsolationMode::SharedWrite
+                        AgentTeamIsolationMode::SharedWrite
                     }
                 }
             };
-            let worktree_merge_state = if isolation_mode == CollabIsolationMode::IsolatedWorktree {
-                CollabWorktreeMergeState::Pending
+            let worktree_merge_state = if isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
+            {
+                AgentTeamWorktreeMergeState::Pending
             } else {
-                CollabWorktreeMergeState::None
+                AgentTeamWorktreeMergeState::None
             };
-            let workspace_id = if isolation_mode == CollabIsolationMode::IsolatedWorktree {
+            let workspace_id = if isolation_mode == AgentTeamIsolationMode::IsolatedWorktree {
                 uuid::Uuid::now_v7().to_string()
             } else {
                 thread.workspace_id.clone()
             };
             let status = if active_slots < max_concurrency {
                 active_slots += 1;
-                CollabRunStatus::Preparing
+                AgentTeamRunStatus::Preparing
             } else {
-                CollabRunStatus::Queued
+                AgentTeamRunStatus::Queued
             };
             let review_round = if target.is_review {
                 next_review_round += 1;
@@ -1871,7 +1918,7 @@ impl Actor {
                 Some(parent) => (Some(parent.run_id.clone()), parent.depth + 1, false),
                 None => (None, 0, target.auto_feedback.unwrap_or(true)),
             };
-            let run = CollabRunSummary {
+            let run = AgentTeamRunSummary {
                 run_id: run_id.clone(),
                 parent_thread_id: thread.thread_id.clone(),
                 parent_turn_id: params.parent_turn_id.clone(),
@@ -1907,13 +1954,13 @@ impl Actor {
                 depth,
                 auto_feedback,
             };
-            insert_collab_run_in_tx(transaction, &run).await?;
+            insert_agent_team_run_in_tx(transaction, &run).await?;
             events.push((
-                "collab_run_updated",
-                ServerEvent::CollabRunUpdated { run: run.clone() },
+                "agent_team_run_updated",
+                ServerEvent::AgentTeamRunUpdated { run: run.clone() },
             ));
-            if status == CollabRunStatus::Preparing {
-                actions.push(Action::CollabDispatch {
+            if status == AgentTeamRunStatus::Preparing {
+                actions.push(Action::AgentTeamDispatch {
                     run_id: run_id.clone(),
                 });
             }
@@ -1924,7 +1971,7 @@ impl Actor {
             policy.review_rounds_used = next_review_round;
             let policy_json = serde_json::to_string(&policy)?;
             sqlx::query(
-                "UPDATE proj_threads SET collab_policy_json = ?, updated_at = ? \
+                "UPDATE proj_threads SET agent_team_policy_json = ?, updated_at = ? \
                  WHERE thread_id = ?",
             )
             .bind(policy_json)
@@ -1933,8 +1980,8 @@ impl Actor {
             .execute(&mut **transaction)
             .await?;
             events.push((
-                "collab_policy_updated",
-                ServerEvent::CollabPolicyUpdated {
+                "agent_team_policy_updated",
+                ServerEvent::AgentTeamPolicyUpdated {
                     thread_id: thread.thread_id.clone(),
                     policy,
                 },
@@ -1944,43 +1991,43 @@ impl Actor {
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events = events;
         outcome.actions = actions;
-        outcome.data = serde_json::to_value(CollabRunSpawnResult { runs: runs.clone() })?;
+        outcome.data = serde_json::to_value(AgentTeamRunSpawnResult { runs: runs.clone() })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_run_steer(
+    pub(super) async fn plan_agent_team_run_steer(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunSteerParams,
+        params: AgentTeamRunSteerParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         }
         if !matches!(
             run.status,
-            CollabRunStatus::Preparing
-                | CollabRunStatus::Running
-                | CollabRunStatus::WaitingApproval
+            AgentTeamRunStatus::Preparing
+                | AgentTeamRunStatus::Running
+                | AgentTeamRunStatus::WaitingApproval
         ) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("collab run `{}` is not active", params.run_id),
+                format!("agent_team run `{}` is not active", params.run_id),
             ));
         }
         let text = params.text.trim();
@@ -1991,30 +2038,30 @@ impl Actor {
                 "steer text must not be empty",
             ));
         }
-        let item = insert_collab_item_in_tx(
+        let item = insert_agent_team_item_in_tx(
             transaction,
             &run.run_id,
-            CollabItemKind::UserSteer,
+            AgentTeamItemKind::UserSteer,
             text,
             None,
             now,
         )
         .await?;
-        let updated = load_collab_run_in_tx(transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "collab_run_item_appended",
-            ServerEvent::CollabRunItemAppended { item },
+            "agent_team_run_item_appended",
+            ServerEvent::AgentTeamRunItemAppended { item },
         ));
         outcome.events.push((
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         ));
-        outcome.actions.push(Action::CollabSteer {
+        outcome.actions.push(Action::AgentTeamSteer {
             run_id: run.run_id,
             text: text.to_owned(),
         });
@@ -2022,16 +2069,16 @@ impl Actor {
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_run_followup(
+    pub(super) async fn plan_agent_team_run_followup(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunFollowupParams,
+        params: AgentTeamRunFollowupParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
-                "collab worktree merge in progress".to_owned(),
+                "agent_team worktree merge in progress".to_owned(),
             ));
         }
         let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
@@ -2039,31 +2086,31 @@ impl Actor {
         };
         if thread.archived_at.is_some() {
             return Err(CoreError::InvalidRequest(
-                "cannot resume collab run on archived thread".to_owned(),
+                "cannot resume agent_team run on archived thread".to_owned(),
             ));
         }
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         }
-        if !collab_run_is_terminal(run.status) {
+        if !agent_team_run_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
-                    "collab run `{}` must be terminal before a follow-up",
+                    "agent_team run `{}` must be terminal before a follow-up",
                     params.run_id
                 ),
             ));
@@ -2076,32 +2123,33 @@ impl Actor {
                 "follow-up text must not be empty",
             ));
         }
-        let item = insert_collab_item_in_tx(
+        let item = insert_agent_team_item_in_tx(
             transaction,
             &run.run_id,
-            CollabItemKind::UserFollowup,
+            AgentTeamItemKind::UserFollowup,
             text,
             None,
             now,
         )
         .await?;
-        let policy = load_collab_policy_in_tx(transaction, &params.thread_id).await?;
+        let policy = load_agent_team_policy_in_tx(transaction, &params.thread_id).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
-        let active_count = list_collab_runs_by_status_in_tx(transaction, &params.thread_id)
+        let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
             .await?
             .len();
         let status = if active_count < max_concurrency {
-            CollabRunStatus::Preparing
+            AgentTeamRunStatus::Preparing
         } else {
-            CollabRunStatus::Queued
+            AgentTeamRunStatus::Queued
         };
-        let worktree_merge_state = if run.isolation_mode == CollabIsolationMode::IsolatedWorktree {
-            CollabWorktreeMergeState::Pending
+        let worktree_merge_state = if run.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
+        {
+            AgentTeamWorktreeMergeState::Pending
         } else {
-            CollabWorktreeMergeState::None
+            AgentTeamWorktreeMergeState::None
         };
         sqlx::query(
-            "UPDATE proj_collab_runs SET status = ?, finished_at = NULL, started_at = NULL, \
+            "UPDATE proj_agent_team_runs SET status = ?, finished_at = NULL, started_at = NULL, \
              verdict = NULL, result_summary = NULL, error_code = NULL, error_message = NULL, \
              usage_json = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
              summarized_to_lead = 0 WHERE run_id = ?",
@@ -2111,22 +2159,22 @@ impl Actor {
         .bind(&run.run_id)
         .execute(&mut **transaction)
         .await?;
-        let updated = load_collab_run_in_tx(transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "collab_run_item_appended",
-            ServerEvent::CollabRunItemAppended { item },
+            "agent_team_run_item_appended",
+            ServerEvent::AgentTeamRunItemAppended { item },
         ));
         outcome.events.push((
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         ));
-        if status == CollabRunStatus::Preparing {
-            outcome.actions.push(Action::CollabDispatch {
+        if status == AgentTeamRunStatus::Preparing {
+            outcome.actions.push(Action::AgentTeamDispatch {
                 run_id: run.run_id.clone(),
             });
         }
@@ -2134,44 +2182,44 @@ impl Actor {
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_run_cancel(
+    pub(super) async fn plan_agent_team_run_cancel(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunCancelParams,
+        params: AgentTeamRunCancelParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         }
-        if collab_run_is_terminal(run.status) {
+        if agent_team_run_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("collab run `{}` is already terminal", params.run_id),
+                format!("agent_team run `{}` is already terminal", params.run_id),
             ));
         }
         let was_active = matches!(
             run.status,
-            CollabRunStatus::Preparing
-                | CollabRunStatus::Running
-                | CollabRunStatus::WaitingApproval
+            AgentTeamRunStatus::Preparing
+                | AgentTeamRunStatus::Running
+                | AgentTeamRunStatus::WaitingApproval
         );
         sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'cancelled', finished_at = ? \
+            "UPDATE proj_agent_team_runs SET status = 'cancelled', finished_at = ? \
              WHERE run_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
@@ -2180,8 +2228,8 @@ impl Actor {
         .execute(&mut **transaction)
         .await?;
         let approvals =
-            cancel_collab_pending_approvals_in_tx(transaction, &run.run_id, now).await?;
-        let updated = load_collab_run_in_tx(transaction, &run.run_id)
+            cancel_agent_team_pending_approvals_in_tx(transaction, &run.run_id, now).await?;
+        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
@@ -2194,39 +2242,39 @@ impl Actor {
             ));
         }
         outcome.events.push((
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         ));
         if was_active {
-            outcome.actions.push(Action::CollabCancel {
+            outcome.actions.push(Action::AgentTeamCancel {
                 run_id: run.run_id.clone(),
             });
         }
         if !approvals.is_empty() {
-            outcome.actions.push(Action::ReleaseCollabApprovals {
+            outcome.actions.push(Action::ReleaseAgentTeamApprovals {
                 thread_id: params.thread_id.clone(),
                 approvals,
             });
         }
-        outcome.actions.push(Action::DrainCollabQueue {
+        outcome.actions.push(Action::DrainAgentTeamQueue {
             thread_id: params.thread_id.clone(),
         });
         outcome.data = serde_json::to_value(updated)?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_run_retry(
+    pub(super) async fn plan_agent_team_run_retry(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunRetryParams,
+        params: AgentTeamRunRetryParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
-                "collab worktree merge in progress".to_owned(),
+                "agent_team worktree merge in progress".to_owned(),
             ));
         }
         let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
@@ -2234,31 +2282,31 @@ impl Actor {
         };
         if thread.archived_at.is_some() {
             return Err(CoreError::InvalidRequest(
-                "cannot resume collab run on archived thread".to_owned(),
+                "cannot resume agent_team run on archived thread".to_owned(),
             ));
         }
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         }
-        if !collab_run_is_terminal(run.status) {
+        if !agent_team_run_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
-                    "collab run `{}` must be terminal before retry",
+                    "agent_team run `{}` must be terminal before retry",
                     params.run_id
                 ),
             ));
@@ -2283,33 +2331,34 @@ impl Actor {
                     .then(|| run.reasoning_effort.clone())
                     .flatten()
             });
-        let worktree_merge_state = if run.isolation_mode == CollabIsolationMode::IsolatedWorktree {
-            CollabWorktreeMergeState::Pending
+        let worktree_merge_state = if run.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
+        {
+            AgentTeamWorktreeMergeState::Pending
         } else {
-            CollabWorktreeMergeState::None
+            AgentTeamWorktreeMergeState::None
         };
-        let policy = load_collab_policy_in_tx(transaction, &params.thread_id).await?;
+        let policy = load_agent_team_policy_in_tx(transaction, &params.thread_id).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
-        let active_count = list_collab_runs_by_status_in_tx(transaction, &params.thread_id)
+        let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
             .await?
             .len();
         let status = if active_count < max_concurrency {
-            CollabRunStatus::Preparing
+            AgentTeamRunStatus::Preparing
         } else {
-            CollabRunStatus::Queued
+            AgentTeamRunStatus::Queued
         };
         let note = format!("Retry requested with provider `{provider}` and model `{model}`.");
-        let item = insert_collab_item_in_tx(
+        let item = insert_agent_team_item_in_tx(
             transaction,
             &run.run_id,
-            CollabItemKind::SystemNote,
+            AgentTeamItemKind::SystemNote,
             &note,
             None,
             now,
         )
         .await?;
         sqlx::query(
-            "UPDATE proj_collab_runs SET provider = ?, model = ?, reasoning_effort = ?, \
+            "UPDATE proj_agent_team_runs SET provider = ?, model = ?, reasoning_effort = ?, \
              provider_session_id = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
              status = ?, verdict = NULL, result_summary = NULL, error_code = NULL, \
              error_message = NULL, usage_json = NULL, summarized_to_lead = 0, started_at = NULL, \
@@ -2323,22 +2372,22 @@ impl Actor {
         .bind(&run.run_id)
         .execute(&mut **transaction)
         .await?;
-        let updated = load_collab_run_in_tx(transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "collab_run_item_appended",
-            ServerEvent::CollabRunItemAppended { item },
+            "agent_team_run_item_appended",
+            ServerEvent::AgentTeamRunItemAppended { item },
         ));
         outcome.events.push((
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         ));
-        if status == CollabRunStatus::Preparing {
-            outcome.actions.push(Action::CollabDispatch {
+        if status == AgentTeamRunStatus::Preparing {
+            outcome.actions.push(Action::AgentTeamDispatch {
                 run_id: run.run_id.clone(),
             });
         }
@@ -2346,35 +2395,35 @@ impl Actor {
         Ok(outcome)
     }
 
-    pub(super) async fn plan_collab_run_handoff(
+    pub(super) async fn plan_agent_team_run_handoff(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: CollabRunHandoffParams,
+        params: AgentTeamRunHandoffParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             ));
         }
-        if !collab_run_is_terminal(run.status) {
+        if !agent_team_run_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
-                    "collab run `{}` must be terminal before handoff",
+                    "agent_team run `{}` must be terminal before handoff",
                     params.run_id
                 ),
             ));
@@ -2383,11 +2432,11 @@ impl Actor {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("collab run `{}` was already handed off", params.run_id),
+                format!("agent_team run `{}` was already handed off", params.run_id),
             ));
         }
         let mut message_text = format!(
-            "[Collab handoff: {} ({})]\nRole: {}\nProvider: {} / {}\n",
+            "[Agent Team handoff: {} ({})]\nRole: {}\nProvider: {} / {}\n",
             run.title,
             run.run_id,
             run.role_id.as_deref().unwrap_or("direct"),
@@ -2435,11 +2484,11 @@ impl Actor {
         if submitted.status != CommandStatus::Accepted {
             return Ok(submitted);
         }
-        sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+        sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
             .bind(&run.run_id)
             .execute(&mut **transaction)
             .await?;
-        let updated = load_collab_run_in_tx(transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
@@ -2449,8 +2498,8 @@ impl Actor {
         outcome.actions = submitted.actions;
         outcome.terminal_cleanup = submitted.terminal_cleanup;
         outcome.events.push((
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         ));
@@ -2458,16 +2507,19 @@ impl Actor {
         Ok(outcome)
     }
 
-    /// Dispatch one committed collaborative child run in `preparing`.
-    pub(super) async fn dispatch_collab_run_by_id(&self, run_id: &str) -> Result<(), CoreError> {
-        let Some(run) = self.storage.get_collab_run(run_id).await? else {
+    /// Dispatch one committed Agent Team child run in `preparing`.
+    pub(super) async fn dispatch_agent_team_run_by_id(
+        &self,
+        run_id: &str,
+    ) -> Result<(), CoreError> {
+        let Some(run) = self.storage.get_agent_team_run(run_id).await? else {
             return Ok(());
         };
-        self.dispatch_collab_run(run).await
+        self.dispatch_agent_team_run(run).await
     }
 
-    async fn dispatch_collab_run(&self, run: CollabRunSummary) -> Result<(), CoreError> {
-        if run.status != CollabRunStatus::Preparing {
+    async fn dispatch_agent_team_run(&self, run: AgentTeamRunSummary) -> Result<(), CoreError> {
+        if run.status != AgentTeamRunStatus::Preparing {
             return Ok(());
         }
         let Some(thread) = self.storage.get_thread(&run.parent_thread_id).await? else {
@@ -2477,15 +2529,18 @@ impl Actor {
             return Ok(());
         };
         let (run, workspace) = self
-            .prepare_collab_execution_workspace(run, &thread, &parent_workspace)
+            .prepare_agent_team_execution_workspace(run, &thread, &parent_workspace)
             .await?;
-        let records = self.storage.list_collab_role_profiles(None, None).await?;
+        let records = self
+            .storage
+            .list_agent_team_role_profiles(None, None)
+            .await?;
         let summaries = self.providers.summaries();
         let profile = run
             .role_id
             .as_deref()
             .and_then(|role_id| {
-                collab_roles::resolve_effective_role(
+                agent_team_roles::resolve_effective_role(
                     role_id,
                     &records,
                     Some(&thread.project_id),
@@ -2493,8 +2548,8 @@ impl Actor {
                     &summaries,
                 )
             })
-            .unwrap_or_else(|| synthetic_collab_profile(&run));
-        let effective_prompt = collab_roles::compose_effective_prompt_at_depth(
+            .unwrap_or_else(|| synthetic_agent_team_profile(&run));
+        let effective_prompt = agent_team_roles::compose_effective_prompt_at_depth(
             &profile,
             &run.task_packet,
             run.isolation_mode,
@@ -2504,36 +2559,36 @@ impl Actor {
         if run.last_sequence > 0 {
             let (items, _) = self
                 .storage
-                .list_collab_items(&run.run_id, run.last_sequence - 1, 1)
+                .list_agent_team_items(&run.run_id, run.last_sequence - 1, 1)
                 .await?;
             if let Some(item) = items.first()
-                && item.kind == CollabItemKind::UserFollowup
+                && item.kind == AgentTeamItemKind::UserFollowup
                 && !item.text.trim().is_empty()
             {
                 user_text = item.text.clone();
             }
         }
-        let launch = CollabWorkerLaunch {
+        let launch = AgentTeamWorkerLaunch {
             run,
             effective_prompt,
             user_text,
             cwd: PathBuf::from(workspace.worktree_path),
             workspace_id: workspace.workspace_id,
             project_id: thread.project_id,
-            collab_can_delegate: profile.can_delegate,
-            collab_max_child_depth: profile.max_child_depth,
+            agent_team_can_delegate: profile.can_delegate,
+            agent_team_max_child_depth: profile.max_child_depth,
         };
-        self.supervisor.dispatch_collab(launch).await
+        self.supervisor.dispatch_agent_team(launch).await
     }
 
     /// Resolve the checkout one child run executes in, creating its isolated worktree on demand.
-    async fn prepare_collab_execution_workspace(
+    async fn prepare_agent_team_execution_workspace(
         &self,
-        run: CollabRunSummary,
+        run: AgentTeamRunSummary,
         thread: &Thread,
         parent_workspace: &Workspace,
-    ) -> Result<(CollabRunSummary, Workspace), CoreError> {
-        if run.isolation_mode != CollabIsolationMode::IsolatedWorktree {
+    ) -> Result<(AgentTeamRunSummary, Workspace), CoreError> {
+        if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
             return Ok((run, parent_workspace.clone()));
         }
         if run.workspace_id != thread.workspace_id
@@ -2544,29 +2599,29 @@ impl Actor {
         {
             let needs_branch_record = run.worktree_branch.as_deref()
                 != Some(workspace.branch_name.as_str())
-                || run.worktree_merge_state != CollabWorktreeMergeState::Pending;
+                || run.worktree_merge_state != AgentTeamWorktreeMergeState::Pending;
             if !needs_branch_record {
                 return Ok((run, workspace));
             }
             let now = crate::now_ms();
             let mut transaction = self.storage.begin_write().await?;
             sqlx::query(
-                "UPDATE proj_collab_runs SET worktree_branch = ?, worktree_merge_state = 'pending' \
+                "UPDATE proj_agent_team_runs SET worktree_branch = ?, worktree_merge_state = 'pending' \
                  WHERE run_id = ?",
             )
             .bind(&workspace.branch_name)
             .bind(&run.run_id)
             .execute(&mut *transaction)
             .await?;
-            let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+            let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
             self.finalize(
                 transaction,
                 &run.parent_thread_id,
                 &[(
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 )],
@@ -2596,7 +2651,7 @@ impl Actor {
                 project_id: thread.project_id.clone(),
                 repository_root,
                 base_branch: Some(parent_workspace.branch_name.clone()),
-                thread_id: crate::ports::collab_worktree_id(&run.run_id),
+                thread_id: crate::ports::agent_team_worktree_id(&run.run_id),
                 workspace_id: child_workspace_id.clone(),
             })
             .await;
@@ -2606,10 +2661,10 @@ impl Actor {
                 tracing::warn!(
                     run_id = %run.run_id,
                     %error,
-                    "creating a collaborative run worktree failed; falling back to shared write"
+                    "creating an Agent Team run worktree failed; falling back to shared write"
                 );
                 let updated = self
-                    .fallback_collab_to_shared_write(&run, thread, &error.message)
+                    .fallback_agent_team_to_shared_write(&run, thread, &error.message)
                     .await?;
                 return Ok((updated, parent_workspace.clone()));
             }
@@ -2631,7 +2686,7 @@ impl Actor {
         let mut transaction = self.storage.begin_write().await?;
         insert_workspace(&mut transaction, &workspace).await?;
         sqlx::query(
-            "UPDATE proj_collab_runs SET workspace_id = ?, worktree_branch = ?, \
+            "UPDATE proj_agent_team_runs SET workspace_id = ?, worktree_branch = ?, \
              worktree_merge_state = 'pending' WHERE run_id = ?",
         )
         .bind(&workspace.workspace_id)
@@ -2639,15 +2694,15 @@ impl Actor {
         .bind(&run.run_id)
         .execute(&mut *transaction)
         .await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
             transaction,
             &run.parent_thread_id,
             &[(
-                "collab_run_updated",
-                ServerEvent::CollabRunUpdated {
+                "agent_team_run_updated",
+                ServerEvent::AgentTeamRunUpdated {
                     run: updated.clone(),
                 },
             )],
@@ -2659,16 +2714,16 @@ impl Actor {
     }
 
     /// Record the graceful shared-write fallback when isolation cannot create a worktree.
-    async fn fallback_collab_to_shared_write(
+    async fn fallback_agent_team_to_shared_write(
         &self,
-        run: &CollabRunSummary,
+        run: &AgentTeamRunSummary,
         thread: &Thread,
         reason: &str,
-    ) -> Result<CollabRunSummary, CoreError> {
+    ) -> Result<AgentTeamRunSummary, CoreError> {
         let now = crate::now_ms();
         let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
-            "UPDATE proj_collab_runs SET isolation_mode = 'shared_write', workspace_id = ?, \
+            "UPDATE proj_agent_team_runs SET isolation_mode = 'shared_write', workspace_id = ?, \
              worktree_branch = NULL, worktree_merge_state = 'none', merge_conflict_json = NULL \
              WHERE run_id = ?",
         )
@@ -2679,16 +2734,16 @@ impl Actor {
         let note = format!(
             "Worktree isolation unavailable for this project ({reason}); falling back to shared write."
         );
-        let item = insert_collab_item_in_tx(
+        let item = insert_agent_team_item_in_tx(
             &mut transaction,
             &run.run_id,
-            CollabItemKind::SystemNote,
+            AgentTeamItemKind::SystemNote,
             &note,
             None,
             now,
         )
         .await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
@@ -2696,12 +2751,12 @@ impl Actor {
             &run.parent_thread_id,
             &[
                 (
-                    "collab_run_item_appended",
-                    ServerEvent::CollabRunItemAppended { item },
+                    "agent_team_run_item_appended",
+                    ServerEvent::AgentTeamRunItemAppended { item },
                 ),
                 (
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ),
@@ -2713,14 +2768,14 @@ impl Actor {
         Ok(updated)
     }
 
-    pub(super) async fn handle_collab_worktree_merge_command(
+    pub(super) async fn handle_agent_team_worktree_merge_command(
         &self,
         command_id: String,
-        params: CollabWorktreeMergeParams,
+        params: AgentTeamWorktreeMergeParams,
         caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
-        if !self.collab_plugin_active() {
+        if !self.agent_team_plugin_active() {
             let _ = reply.send(Ok(rejected_response(
                 command_id,
                 ErrorCode::InvalidRequest,
@@ -2736,7 +2791,7 @@ impl Actor {
             return;
         };
         let preflight = match self
-            .preflight_collab_worktree_merge(
+            .preflight_agent_team_worktree_merge(
                 &mut transaction,
                 &params,
                 now,
@@ -2764,7 +2819,7 @@ impl Actor {
                 }
                 let keys = vec![
                     Self::project_operation_key(&plan.project_id),
-                    Self::collab_merge_operation_key(&plan.run.run_id),
+                    Self::agent_team_merge_operation_key(&plan.run.run_id),
                 ];
                 if !self.reserve_operation(&command_id, &keys) {
                     let response = self
@@ -2784,9 +2839,9 @@ impl Actor {
                 let task_command_id = command_id.clone();
                 let task_plan = plan.clone();
                 tokio::spawn(async move {
-                    let result = run_collab_worktree_merge_external(&ports, &task_plan).await;
+                    let result = run_agent_team_worktree_merge_external(&ports, &task_plan).await;
                     let _ = requests
-                        .send(RuntimeRequest::CollabWorktreeMergeReady {
+                        .send(RuntimeRequest::AgentTeamWorktreeMergeReady {
                             command_id: task_command_id,
                             plan: task_plan,
                             result,
@@ -2798,58 +2853,58 @@ impl Actor {
         }
     }
 
-    async fn preflight_collab_worktree_merge(
+    async fn preflight_agent_team_worktree_merge(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: &CollabWorktreeMergeParams,
+        params: &AgentTeamWorktreeMergeParams,
         now: i64,
         caller_run_id: Option<&str>,
-    ) -> Result<Preflight<CollabWorktreeMergePlan>, CoreError> {
-        if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
+    ) -> Result<Preflight<AgentTeamWorktreeMergePlan>, CoreError> {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "collab worktree merge in progress",
+                "agent_team worktree merge in progress",
             )));
         }
-        let Some(mut run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(mut run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             )));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             )));
         }
-        if run.isolation_mode != CollabIsolationMode::IsolatedWorktree {
+        if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "only an isolated worktree collab run can be merged",
+                "only an isolated worktree agent_team run can be merged",
             )));
         }
-        if run.status != CollabRunStatus::Completed {
+        if run.status != AgentTeamRunStatus::Completed {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "only a completed collab run can be merged",
+                "only a completed agent_team run can be merged",
             )));
         }
         if matches!(
             run.worktree_merge_state,
-            CollabWorktreeMergeState::Merged | CollabWorktreeMergeState::Discarded
+            AgentTeamWorktreeMergeState::Merged | AgentTeamWorktreeMergeState::Discarded
         ) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run worktree is already resolved",
+                "the agent_team run worktree is already resolved",
             )));
         }
         let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
@@ -2859,7 +2914,7 @@ impl Actor {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run has no recorded worktree workspace",
+                "the agent_team run has no recorded worktree workspace",
             )));
         };
         if child_workspace.workspace_id == thread.workspace_id
@@ -2869,7 +2924,7 @@ impl Actor {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run worktree is not active",
+                "the agent_team run worktree is not active",
             )));
         }
         let Some(parent_workspace) = load_workspace(transaction, &thread.workspace_id).await?
@@ -2890,14 +2945,14 @@ impl Actor {
         }
         if run.worktree_branch.is_none() {
             let branch_name = child_workspace.branch_name.clone();
-            sqlx::query("UPDATE proj_collab_runs SET worktree_branch = ? WHERE run_id = ?")
+            sqlx::query("UPDATE proj_agent_team_runs SET worktree_branch = ? WHERE run_id = ?")
                 .bind(&branch_name)
                 .bind(&run.run_id)
                 .execute(&mut **transaction)
                 .await?;
             run.worktree_branch = Some(branch_name);
         }
-        Ok(Preflight::External(CollabWorktreeMergePlan {
+        Ok(Preflight::External(AgentTeamWorktreeMergePlan {
             project_id: thread.project_id.clone(),
             thread,
             run,
@@ -2911,49 +2966,49 @@ impl Actor {
         }))
     }
 
-    pub(super) async fn finish_collab_worktree_merge(
+    pub(super) async fn finish_agent_team_worktree_merge(
         &self,
         command_id: String,
-        plan: CollabWorktreeMergePlan,
-        result: CollabWorktreeMergeExecution,
+        plan: AgentTeamWorktreeMergePlan,
+        result: AgentTeamWorktreeMergeExecution,
     ) -> Result<CommandResponse, CoreError> {
         let mut transaction = self.storage.begin_write().await?;
         let run_id = plan.run.run_id.clone();
-        let Some(current) = load_collab_run_in_tx(&mut transaction, &run_id).await? else {
+        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run_id).await? else {
             let outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{run_id}` no longer exists"),
+                format!("agent_team run `{run_id}` no longer exists"),
             );
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
                 .await;
         };
-        let still_mergeable = current.status == CollabRunStatus::Completed
-            && current.isolation_mode == CollabIsolationMode::IsolatedWorktree
+        let still_mergeable = current.status == AgentTeamRunStatus::Completed
+            && current.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
             && !matches!(
                 current.worktree_merge_state,
-                CollabWorktreeMergeState::Merged | CollabWorktreeMergeState::Discarded
+                AgentTeamWorktreeMergeState::Merged | AgentTeamWorktreeMergeState::Discarded
             );
         if !still_mergeable {
             let outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::InvalidState,
-                format!("collab run `{run_id}` is no longer in a mergeable completed state"),
+                format!("agent_team run `{run_id}` is no longer in a mergeable completed state"),
             );
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
                 .await;
         }
         let outcome = match result {
-            CollabWorktreeMergeExecution::Rejected { snapshot, error } => {
+            AgentTeamWorktreeMergeExecution::Rejected { snapshot, error } => {
                 if let Some(snapshot) = snapshot {
                     persist_merge_checkpoint_in_tx(&mut transaction, &plan, &snapshot, plan.now)
                         .await?;
                 }
                 Outcome::rejected_with(&plan.thread.thread_id, error.code, error.message)
             }
-            CollabWorktreeMergeExecution::Merged {
+            AgentTeamWorktreeMergeExecution::Merged {
                 snapshot,
                 cleanup_error,
                 ..
@@ -2964,11 +3019,11 @@ impl Actor {
                     tracing::warn!(
                         run_id = %run_id,
                         %error,
-                        "cleaning a merged collaborative worktree failed"
+                        "cleaning a merged Agent Team worktree failed"
                     );
                 }
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET worktree_merge_state = 'merged', \
+                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'merged', \
                      merge_conflict_json = NULL WHERE run_id = ?",
                 )
                 .bind(&run_id)
@@ -2983,17 +3038,17 @@ impl Actor {
                 .bind(&plan.child_workspace.workspace_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_collab_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.thread.thread_id);
                 outcome.events.push((
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ));
-                outcome.data = serde_json::to_value(CollabWorktreeMergeResult {
+                outcome.data = serde_json::to_value(AgentTeamWorktreeMergeResult {
                     run: updated,
                     checkpoint_id: Some(plan.checkpoint_id.clone()),
                     merged: true,
@@ -3001,7 +3056,7 @@ impl Actor {
                 })?;
                 outcome
             }
-            CollabWorktreeMergeExecution::Conflict { snapshot, .. } => {
+            AgentTeamWorktreeMergeExecution::Conflict { snapshot, .. } => {
                 persist_merge_checkpoint_in_tx(&mut transaction, &plan, &snapshot, plan.now)
                     .await?;
                 let conflict = MergeConflict {
@@ -3009,24 +3064,24 @@ impl Actor {
                     at: plan.now,
                 };
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET worktree_merge_state = 'conflict', \
+                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'conflict', \
                      merge_conflict_json = ? WHERE run_id = ?",
                 )
                 .bind(serde_json::to_string(&conflict)?)
                 .bind(&run_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_collab_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.thread.thread_id);
                 outcome.events.push((
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ));
-                outcome.data = serde_json::to_value(CollabWorktreeMergeResult {
+                outcome.data = serde_json::to_value(AgentTeamWorktreeMergeResult {
                     run: updated,
                     checkpoint_id: Some(plan.checkpoint_id.clone()),
                     merged: false,
@@ -3039,14 +3094,14 @@ impl Actor {
             .await
     }
 
-    pub(super) async fn handle_collab_worktree_discard_command(
+    pub(super) async fn handle_agent_team_worktree_discard_command(
         &self,
         command_id: String,
-        params: CollabWorktreeDiscardParams,
+        params: AgentTeamWorktreeDiscardParams,
         caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
-        if !self.collab_plugin_active() {
+        if !self.agent_team_plugin_active() {
             let _ = reply.send(Ok(rejected_response(
                 command_id,
                 ErrorCode::InvalidRequest,
@@ -3062,7 +3117,7 @@ impl Actor {
             return;
         };
         let preflight = match self
-            .preflight_collab_worktree_discard(
+            .preflight_agent_team_worktree_discard(
                 &mut transaction,
                 &params,
                 now,
@@ -3116,7 +3171,7 @@ impl Actor {
                         )
                         .await;
                     let _ = requests
-                        .send(RuntimeRequest::CollabWorktreeDiscardReady {
+                        .send(RuntimeRequest::AgentTeamWorktreeDiscardReady {
                             command_id: task_command_id,
                             plan: task_plan,
                             result,
@@ -3128,63 +3183,63 @@ impl Actor {
         }
     }
 
-    async fn preflight_collab_worktree_discard(
+    async fn preflight_agent_team_worktree_discard(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: &CollabWorktreeDiscardParams,
+        params: &AgentTeamWorktreeDiscardParams,
         now: i64,
         caller_run_id: Option<&str>,
-    ) -> Result<Preflight<CollabWorktreeDiscardPlan>, CoreError> {
-        if self.reservation_held(&Self::collab_merge_operation_key(&params.run_id)) {
+    ) -> Result<Preflight<AgentTeamWorktreeDiscardPlan>, CoreError> {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
             return Err(CoreError::InvalidRequest(
-                "collab worktree merge in progress".to_owned(),
+                "agent_team worktree merge in progress".to_owned(),
             ));
         }
-        let Some(run) = load_collab_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             )));
         };
         if run.parent_thread_id != params.thread_id
-            || !collab_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_run_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("collab run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.run_id),
             )));
         }
-        if run.isolation_mode != CollabIsolationMode::IsolatedWorktree {
+        if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "only an isolated worktree collab run can be discarded",
+                "only an isolated worktree agent_team run can be discarded",
             )));
         }
-        if !collab_run_is_terminal(run.status) {
+        if !agent_team_run_is_terminal(run.status) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "a collab run must be terminal before its worktree can be discarded",
+                "a agent_team run must be terminal before its worktree can be discarded",
             )));
         }
         if matches!(
             run.worktree_merge_state,
-            CollabWorktreeMergeState::Merged | CollabWorktreeMergeState::Discarded
+            AgentTeamWorktreeMergeState::Merged | AgentTeamWorktreeMergeState::Discarded
         ) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run worktree is already resolved",
+                "the agent_team run worktree is already resolved",
             )));
         }
         let Some(child_workspace) = load_workspace(transaction, &run.workspace_id).await? else {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run has no recorded worktree workspace",
+                "the agent_team run has no recorded worktree workspace",
             )));
         };
         if child_workspace.kind != WorkspaceKind::Worktree
@@ -3193,10 +3248,10 @@ impl Actor {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "the collab run worktree is not active",
+                "the agent_team run worktree is not active",
             )));
         }
-        Ok(Preflight::External(CollabWorktreeDiscardPlan {
+        Ok(Preflight::External(AgentTeamWorktreeDiscardPlan {
             project_id: child_workspace.project_id.clone(),
             parent_thread_id: params.thread_id.clone(),
             run,
@@ -3205,10 +3260,10 @@ impl Actor {
         }))
     }
 
-    pub(super) async fn finish_collab_worktree_discard(
+    pub(super) async fn finish_agent_team_worktree_discard(
         &self,
         command_id: String,
-        plan: CollabWorktreeDiscardPlan,
+        plan: AgentTeamWorktreeDiscardPlan,
         result: Result<(), crate::ports::PortError>,
     ) -> Result<CommandResponse, CoreError> {
         let mut transaction = self.storage.begin_write().await?;
@@ -3217,7 +3272,7 @@ impl Actor {
             Err(error) => Outcome::rejected_with(&plan.parent_thread_id, error.code, error.message),
             Ok(()) => {
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET worktree_merge_state = 'discarded', \
+                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'discarded', \
                      merge_conflict_json = NULL WHERE run_id = ?",
                 )
                 .bind(&run_id)
@@ -3232,13 +3287,13 @@ impl Actor {
                 .bind(&plan.child_workspace.workspace_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_collab_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.parent_thread_id);
                 outcome.events.push((
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ));
@@ -3250,11 +3305,11 @@ impl Actor {
             .await
     }
 
-    /// Promote queued collaborative child runs of every unarchived thread at startup.
-    pub(super) async fn schedule_queued_collab_runs(&self) -> Result<usize, CoreError> {
+    /// Promote queued Agent Team child runs of every unarchived thread at startup.
+    pub(super) async fn schedule_queued_agent_team_runs(&self) -> Result<usize, CoreError> {
         let thread_ids: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT t.thread_id FROM proj_threads t \
-             JOIN proj_collab_runs r ON r.parent_thread_id = t.thread_id \
+             JOIN proj_agent_team_runs r ON r.parent_thread_id = t.thread_id \
              WHERE t.archived_at IS NULL AND r.status = 'queued' \
              ORDER BY t.thread_id",
         )
@@ -3262,13 +3317,13 @@ impl Actor {
         .await?;
         let scheduled = thread_ids.len();
         for thread_id in thread_ids {
-            self.schedule_collab_queue(&thread_id).await?;
+            self.schedule_agent_team_queue(&thread_id).await?;
         }
         Ok(scheduled)
     }
 
-    /// Promote queued collaborative child runs of a thread while a concurrency slot is free.
-    pub(super) async fn schedule_collab_queue(
+    /// Promote queued Agent Team child runs of a thread while a concurrency slot is free.
+    pub(super) async fn schedule_agent_team_queue(
         &self,
         parent_thread_id: &str,
     ) -> Result<(), CoreError> {
@@ -3283,15 +3338,16 @@ impl Actor {
                 transaction.rollback().await?;
                 return Ok(());
             }
-            let policy = load_collab_policy_in_tx(&mut transaction, parent_thread_id).await?;
+            let policy = load_agent_team_policy_in_tx(&mut transaction, parent_thread_id).await?;
             let max_concurrency = policy.max_concurrency.max(1) as usize;
             let active =
-                list_collab_runs_by_status_in_tx(&mut transaction, parent_thread_id).await?;
+                list_agent_team_runs_by_status_in_tx(&mut transaction, parent_thread_id).await?;
             if active.len() >= max_concurrency {
                 transaction.rollback().await?;
                 return Ok(());
             }
-            let queued = list_queued_collab_runs_in_tx(&mut transaction, parent_thread_id).await?;
+            let queued =
+                list_queued_agent_team_runs_in_tx(&mut transaction, parent_thread_id).await?;
             let Some(mut next) = queued.into_iter().next() else {
                 transaction.rollback().await?;
                 return Ok(());
@@ -3307,15 +3363,15 @@ impl Actor {
             let has_active_write_child = active.iter().any(|run| {
                 matches!(
                     run.permission_policy,
-                    CollabPermissionPolicy::AutoWrite | CollabPermissionPolicy::IsolatedWrite
+                    AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::IsolatedWrite
                 )
             });
-            let upgrade_isolation = next.permission_policy == CollabPermissionPolicy::AutoWrite
-                && next.isolation_mode == CollabIsolationMode::SharedWrite
+            let upgrade_isolation = next.permission_policy == AgentTeamPermissionPolicy::AutoWrite
+                && next.isolation_mode == AgentTeamIsolationMode::SharedWrite
                 && (has_active_main_turn || has_active_write_child);
             let claimed = if upgrade_isolation {
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET status = 'preparing', \
+                    "UPDATE proj_agent_team_runs SET status = 'preparing', \
                      isolation_mode = 'isolated_worktree', worktree_merge_state = 'pending' \
                      WHERE run_id = ? AND status = 'queued'",
                 )
@@ -3324,7 +3380,7 @@ impl Actor {
                 .await?
             } else {
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET status = 'preparing' \
+                    "UPDATE proj_agent_team_runs SET status = 'preparing' \
                      WHERE run_id = ? AND status = 'queued'",
                 )
                 .bind(&next.run_id)
@@ -3335,30 +3391,30 @@ impl Actor {
                 transaction.rollback().await?;
                 continue;
             }
-            next.status = CollabRunStatus::Preparing;
+            next.status = AgentTeamRunStatus::Preparing;
             if upgrade_isolation {
-                next.isolation_mode = CollabIsolationMode::IsolatedWorktree;
-                next.worktree_merge_state = CollabWorktreeMergeState::Pending;
+                next.isolation_mode = AgentTeamIsolationMode::IsolatedWorktree;
+                next.worktree_merge_state = AgentTeamWorktreeMergeState::Pending;
             }
             self.finalize(
                 transaction,
                 parent_thread_id,
                 &[(
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated { run: next.clone() },
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated { run: next.clone() },
                 )],
                 None,
                 now,
             )
             .await?;
-            self.dispatch_collab_run(next).await?;
+            self.dispatch_agent_team_run(next).await?;
         }
     }
 
-    async fn append_collab_item_and_broadcast(
+    async fn append_agent_team_item_and_broadcast(
         &self,
-        run: &CollabRunSummary,
-        kind: CollabItemKind,
+        run: &AgentTeamRunSummary,
+        kind: AgentTeamItemKind,
         text: String,
         tool_name: Option<String>,
         now: i64,
@@ -3366,19 +3422,19 @@ impl Actor {
         if text.is_empty()
             && matches!(
                 kind,
-                CollabItemKind::AssistantText | CollabItemKind::Reasoning
+                AgentTeamItemKind::AssistantText | AgentTeamItemKind::Reasoning
             )
         {
             return Ok(());
         }
         let mut transaction = self.storage.begin_write().await?;
-        let Some(current) = load_collab_run_in_tx(&mut transaction, &run.run_id).await? else {
+        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await? else {
             return Ok(());
         };
-        if collab_run_is_terminal(current.status) {
+        if agent_team_run_is_terminal(current.status) {
             return Ok(());
         }
-        let item = insert_collab_item_in_tx(
+        let item = insert_agent_team_item_in_tx(
             &mut transaction,
             &run.run_id,
             kind,
@@ -3387,7 +3443,7 @@ impl Actor {
             now,
         )
         .await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
@@ -3395,12 +3451,12 @@ impl Actor {
             &updated.parent_thread_id,
             &[
                 (
-                    "collab_run_item_appended",
-                    ServerEvent::CollabRunItemAppended { item },
+                    "agent_team_run_item_appended",
+                    ServerEvent::AgentTeamRunItemAppended { item },
                 ),
                 (
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ),
@@ -3411,15 +3467,15 @@ impl Actor {
         .await
     }
 
-    async fn collab_turn_started(
+    async fn agent_team_turn_started(
         &self,
-        run: CollabRunSummary,
+        run: AgentTeamRunSummary,
         provider_session_id: Option<String>,
         now: i64,
     ) -> Result<(), CoreError> {
         let mut transaction = self.storage.begin_write().await?;
         let claimed = sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'running', \
+            "UPDATE proj_agent_team_runs SET status = 'running', \
              provider_session_id = COALESCE(?, provider_session_id), \
              started_at = COALESCE(started_at, ?) \
              WHERE run_id = ? AND status NOT IN \
@@ -3433,15 +3489,15 @@ impl Actor {
         if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
             transaction,
             &run.parent_thread_id,
             &[(
-                "collab_run_updated",
-                ServerEvent::CollabRunUpdated {
+                "agent_team_run_updated",
+                ServerEvent::AgentTeamRunUpdated {
                     run: updated.clone(),
                 },
             )],
@@ -3451,35 +3507,36 @@ impl Actor {
         .await
     }
 
-    async fn collab_approval_requested(
+    async fn agent_team_approval_requested(
         &self,
-        run: CollabRunSummary,
+        run: AgentTeamRunSummary,
         request_id: String,
         kind: ApprovalKind,
         request: ApprovalRequest,
         now: i64,
     ) -> Result<(), CoreError> {
         if let Some((reason, detail)) =
-            collab_guardrail_violation(run.permission_policy, kind, &request)
+            agent_team_guardrail_violation(run.permission_policy, kind, &request)
         {
             let mut transaction = self.storage.begin_write().await?;
-            let Some(current) = load_collab_run_in_tx(&mut transaction, &run.run_id).await? else {
+            let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await?
+            else {
                 return Ok(());
             };
-            if collab_run_is_terminal(current.status) {
+            if agent_team_run_is_terminal(current.status) {
                 return Ok(());
             }
             let text = format!("Blocked by read-only guardrail: {detail}");
-            let item = insert_collab_item_in_tx(
+            let item = insert_agent_team_item_in_tx(
                 &mut transaction,
                 &run.run_id,
-                CollabItemKind::GuardrailBlocked,
+                AgentTeamItemKind::GuardrailBlocked,
                 &text,
                 request.tool_name.as_deref(),
                 now,
             )
             .await?;
-            let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+            let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
             self.finalize(
@@ -3487,20 +3544,20 @@ impl Actor {
                 &run.parent_thread_id,
                 &[
                     (
-                        "collab_run_item_appended",
-                        ServerEvent::CollabRunItemAppended { item },
+                        "agent_team_run_item_appended",
+                        ServerEvent::AgentTeamRunItemAppended { item },
                     ),
                     (
-                        "collab_guardrail_blocked",
-                        ServerEvent::CollabGuardrailBlocked {
+                        "agent_team_guardrail_blocked",
+                        ServerEvent::AgentTeamGuardrailBlocked {
                             run_id: run.run_id.clone(),
                             reason,
                             detail,
                         },
                     ),
                     (
-                        "collab_run_updated",
-                        ServerEvent::CollabRunUpdated {
+                        "agent_team_run_updated",
+                        ServerEvent::AgentTeamRunUpdated {
                             run: updated.clone(),
                         },
                     ),
@@ -3509,7 +3566,7 @@ impl Actor {
                 now,
             )
             .await?;
-            self.supervisor.respond_collab_approval(
+            self.supervisor.respond_agent_team_approval(
                 &run.run_id,
                 &request_id,
                 ApprovalDecision {
@@ -3531,7 +3588,7 @@ impl Actor {
                 .clone()
                 .unwrap_or_else(|| run.run_id.clone()),
             subagent_id: None,
-            collab_run_id: Some(run.run_id.clone()),
+            agent_team_run_id: Some(run.run_id.clone()),
             kind,
             status: ApprovalStatus::Pending,
             request: request.clone(),
@@ -3541,36 +3598,36 @@ impl Actor {
             resolved_at: None,
         };
         let mut transaction = self.storage.begin_write().await?;
-        let Some(current) = load_collab_run_in_tx(&mut transaction, &run.run_id).await? else {
+        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await? else {
             return Ok(());
         };
-        if collab_run_is_terminal(current.status) {
+        if agent_team_run_is_terminal(current.status) {
             return Ok(());
         }
         sqlx::query(
             "INSERT INTO proj_approvals \
-             (approval_id, thread_id, turn_id, subagent_id, collab_run_id, kind, status, \
+             (approval_id, thread_id, turn_id, subagent_id, agent_team_run_id, kind, status, \
               request_json, created_at) \
              VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?, ?)",
         )
         .bind(&approval_id)
         .bind(&approval.thread_id)
         .bind(&approval.turn_id)
-        .bind(approval.collab_run_id.as_deref())
+        .bind(approval.agent_team_run_id.as_deref())
         .bind(kind.as_str())
         .bind(serde_json::to_string(&request)?)
         .bind(now)
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'waiting_approval' \
+            "UPDATE proj_agent_team_runs SET status = 'waiting_approval' \
              WHERE run_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
         .bind(&run.run_id)
         .execute(&mut *transaction)
         .await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
@@ -3584,8 +3641,8 @@ impl Actor {
                     },
                 ),
                 (
-                    "collab_run_updated",
-                    ServerEvent::CollabRunUpdated {
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated {
                         run: updated.clone(),
                     },
                 ),
@@ -3598,57 +3655,57 @@ impl Actor {
         Ok(())
     }
 
-    /// Plan the automatic lead feedback turn for a finished root collaborative run.
+    /// Plan the automatic lead feedback turn for a finished root Agent Team run.
     ///
     /// The wake key is deterministic per run and the summarized flag is set in the same
     /// transaction, so repeated terminal projections and retries never create a duplicate wake
     /// turn. When the lead thread is busy or its queue is held the wake queues at the tail and
     /// never preempts the active turn.
-    async fn plan_collab_auto_feedback_in_tx(
+    async fn plan_agent_team_auto_feedback_in_tx(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        run: &CollabRunSummary,
+        run: &AgentTeamRunSummary,
         now: i64,
-    ) -> Result<PlannedCollabFeedback, CoreError> {
+    ) -> Result<PlannedAgentTeamFeedback, CoreError> {
         if run.parent_run_id.is_some() || !run.auto_feedback || run.summarized_to_lead {
-            return Ok(PlannedCollabFeedback::default());
+            return Ok(PlannedAgentTeamFeedback::default());
         }
-        let policy = load_collab_policy_in_tx(transaction, &run.parent_thread_id).await?;
+        let policy = load_agent_team_policy_in_tx(transaction, &run.parent_thread_id).await?;
         if !policy.auto_feedback_to_lead {
-            return Ok(PlannedCollabFeedback::default());
+            return Ok(PlannedAgentTeamFeedback::default());
         }
         let Some(thread) = load_thread(transaction, &run.parent_thread_id).await? else {
-            return Ok(PlannedCollabFeedback::default());
+            return Ok(PlannedAgentTeamFeedback::default());
         };
         if thread.archived_at.is_some() {
-            return Ok(PlannedCollabFeedback::default());
+            return Ok(PlannedAgentTeamFeedback::default());
         }
         let workspace = load_workspace(transaction, &thread.workspace_id).await?;
         if !workspace
             .as_ref()
             .is_some_and(|workspace| workspace.status == WorkspaceStatus::Active)
         {
-            return Ok(PlannedCollabFeedback::default());
+            return Ok(PlannedAgentTeamFeedback::default());
         }
-        let wake_key = format!("collab-feedback:{}", run.run_id);
+        let wake_key = format!("agent-team-feedback:{}", run.run_id);
         let duplicate: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
                 .bind(&wake_key)
                 .fetch_one(&mut **transaction)
                 .await?;
         if duplicate > 0 {
-            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
                 .bind(&run.run_id)
                 .execute(&mut **transaction)
                 .await?;
-            return Ok(PlannedCollabFeedback {
+            return Ok(PlannedAgentTeamFeedback {
                 marked_summarized: true,
                 events: Vec::new(),
                 dispatch: None,
             });
         }
         let message = UserMessage {
-            text: collab_feedback_message(run),
+            text: agent_team_feedback_message(run),
             attachments: Vec::new(),
         };
         let turns = list_turns(transaction, &run.parent_thread_id).await?;
@@ -3678,7 +3735,7 @@ impl Actor {
                 .bind(&turn.turn_id)
                 .execute(&mut **transaction)
                 .await?;
-            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
                 .bind(&run.run_id)
                 .execute(&mut **transaction)
                 .await?;
@@ -3723,7 +3780,7 @@ impl Actor {
                 .bind(&turn.turn_id)
                 .execute(&mut **transaction)
                 .await?;
-            sqlx::query("UPDATE proj_collab_runs SET summarized_to_lead = 1 WHERE run_id = ?")
+            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
                 .bind(&run.run_id)
                 .execute(&mut **transaction)
                 .await?;
@@ -3749,28 +3806,28 @@ impl Actor {
                     thread: thread_after.clone(),
                 },
             ));
-            dispatch = Some(CollabFeedbackDispatch {
+            dispatch = Some(AgentTeamFeedbackDispatch {
                 thread: thread_after,
                 turn,
                 cwd,
             });
         }
-        Ok(PlannedCollabFeedback {
+        Ok(PlannedAgentTeamFeedback {
             marked_summarized: true,
             events,
             dispatch,
         })
     }
 
-    async fn collab_turn_completed(
+    async fn agent_team_turn_completed(
         &self,
-        run: CollabRunSummary,
+        run: AgentTeamRunSummary,
         usage: Option<braid_protocol::domain::TurnUsage>,
         now: i64,
     ) -> Result<(), CoreError> {
         let mut transaction = self.storage.begin_write().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT kind, text FROM proj_collab_items \
+            "SELECT kind, text FROM proj_agent_team_items \
              WHERE run_id = ? ORDER BY sequence ASC",
         )
         .bind(&run.run_id)
@@ -3791,7 +3848,7 @@ impl Actor {
             None => None,
         };
         let claimed = sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'completed', finished_at = ?, \
+            "UPDATE proj_agent_team_runs SET status = 'completed', finished_at = ?, \
              result_summary = ?, verdict = ?, error_code = NULL, error_message = NULL, \
              usage_json = ? WHERE run_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
@@ -3807,23 +3864,23 @@ impl Actor {
             return Ok(());
         }
         let approvals =
-            cancel_collab_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let planned = self
-            .plan_collab_auto_feedback_in_tx(&mut transaction, &updated, now)
+            .plan_agent_team_auto_feedback_in_tx(&mut transaction, &updated, now)
             .await?;
         let updated = if planned.marked_summarized {
-            load_collab_run_in_tx(&mut transaction, &run.run_id)
+            load_agent_team_run_in_tx(&mut transaction, &run.run_id)
                 .await?
                 .ok_or(CoreError::NotFound)?
         } else {
             updated
         };
         let mut events: Vec<(&'static str, ServerEvent)> = vec![(
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         )];
@@ -3838,7 +3895,7 @@ impl Actor {
         events.extend(planned.events);
         self.finalize(transaction, &run.parent_thread_id, &events, None, now)
             .await?;
-        self.release_collab_approval_waiters(&run.parent_thread_id, &approvals)
+        self.release_agent_team_approval_waiters(&run.parent_thread_id, &approvals)
             .await;
         if let Some(dispatch) = planned.dispatch {
             self.dispatch_action(
@@ -3851,20 +3908,21 @@ impl Actor {
             )
             .await;
         }
-        self.schedule_collab_queue(&run.parent_thread_id).await?;
+        self.schedule_agent_team_queue(&run.parent_thread_id)
+            .await?;
         Ok(())
     }
 
-    async fn collab_turn_failed(
+    async fn agent_team_turn_failed(
         &self,
-        run: CollabRunSummary,
+        run: AgentTeamRunSummary,
         error_code: String,
         message: String,
         now: i64,
     ) -> Result<(), CoreError> {
         let mut transaction = self.storage.begin_write().await?;
         let claimed = sqlx::query(
-            "UPDATE proj_collab_runs SET status = 'failed', finished_at = ?, error_code = ?, \
+            "UPDATE proj_agent_team_runs SET status = 'failed', finished_at = ?, error_code = ?, \
              error_message = ? WHERE run_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
@@ -3878,23 +3936,23 @@ impl Actor {
             return Ok(());
         }
         let approvals =
-            cancel_collab_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
-        let updated = load_collab_run_in_tx(&mut transaction, &run.run_id)
+            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
+        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let planned = self
-            .plan_collab_auto_feedback_in_tx(&mut transaction, &updated, now)
+            .plan_agent_team_auto_feedback_in_tx(&mut transaction, &updated, now)
             .await?;
         let updated = if planned.marked_summarized {
-            load_collab_run_in_tx(&mut transaction, &run.run_id)
+            load_agent_team_run_in_tx(&mut transaction, &run.run_id)
                 .await?
                 .ok_or(CoreError::NotFound)?
         } else {
             updated
         };
         let mut events: Vec<(&'static str, ServerEvent)> = vec![(
-            "collab_run_updated",
-            ServerEvent::CollabRunUpdated {
+            "agent_team_run_updated",
+            ServerEvent::AgentTeamRunUpdated {
                 run: updated.clone(),
             },
         )];
@@ -3909,7 +3967,7 @@ impl Actor {
         events.extend(planned.events);
         self.finalize(transaction, &run.parent_thread_id, &events, None, now)
             .await?;
-        self.release_collab_approval_waiters(&run.parent_thread_id, &approvals)
+        self.release_agent_team_approval_waiters(&run.parent_thread_id, &approvals)
             .await;
         if let Some(dispatch) = planned.dispatch {
             self.dispatch_action(
@@ -3922,19 +3980,20 @@ impl Actor {
             )
             .await;
         }
-        self.schedule_collab_queue(&run.parent_thread_id).await?;
+        self.schedule_agent_team_queue(&run.parent_thread_id)
+            .await?;
         Ok(())
     }
 
-    pub(super) async fn handle_collab_agent(
+    pub(super) async fn handle_agent_team_agent(
         &self,
         run_id: String,
         event: NormalizedAgentEvent,
     ) -> Result<(), CoreError> {
-        let Some(run) = self.storage.get_collab_run(&run_id).await? else {
+        let Some(run) = self.storage.get_agent_team_run(&run_id).await? else {
             return Ok(());
         };
-        if collab_run_is_terminal(run.status) {
+        if agent_team_run_is_terminal(run.status) {
             return Ok(());
         }
         let now = crate::now_ms();
@@ -3942,13 +4001,13 @@ impl Actor {
             NormalizedAgentEvent::TurnStarted {
                 provider_session_id,
             } => {
-                self.collab_turn_started(run, provider_session_id, now)
+                self.agent_team_turn_started(run, provider_session_id, now)
                     .await
             }
             NormalizedAgentEvent::TextDelta { text, .. } => {
-                self.append_collab_item_and_broadcast(
+                self.append_agent_team_item_and_broadcast(
                     &run,
-                    CollabItemKind::AssistantText,
+                    AgentTeamItemKind::AssistantText,
                     text,
                     None,
                     now,
@@ -3956,9 +4015,9 @@ impl Actor {
                 .await
             }
             NormalizedAgentEvent::ReasoningDelta { text, .. } => {
-                self.append_collab_item_and_broadcast(
+                self.append_agent_team_item_and_broadcast(
                     &run,
-                    CollabItemKind::Reasoning,
+                    AgentTeamItemKind::Reasoning,
                     text,
                     None,
                     now,
@@ -3974,9 +4033,9 @@ impl Actor {
                     serde_json::Value::Null => tool_call_id,
                     other => other.to_string(),
                 };
-                self.append_collab_item_and_broadcast(
+                self.append_agent_team_item_and_broadcast(
                     &run,
-                    CollabItemKind::ToolCall,
+                    AgentTeamItemKind::ToolCall,
                     text,
                     Some(name),
                     now,
@@ -3992,9 +4051,9 @@ impl Actor {
                 let text = output_preview
                     .filter(|preview| !preview.trim().is_empty())
                     .unwrap_or_else(|| format!("{tool_call_id} ({})", status.as_str()));
-                self.append_collab_item_and_broadcast(
+                self.append_agent_team_item_and_broadcast(
                     &run,
-                    CollabItemKind::ToolCall,
+                    AgentTeamItemKind::ToolCall,
                     text,
                     None,
                     now,
@@ -4006,7 +4065,7 @@ impl Actor {
                 kind,
                 request,
             } => {
-                self.collab_approval_requested(run, request_id, kind, request, now)
+                self.agent_team_approval_requested(run, request_id, kind, request, now)
                     .await
             }
             NormalizedAgentEvent::ChildApprovalRequested {
@@ -4015,30 +4074,33 @@ impl Actor {
                 request,
                 ..
             } => {
-                self.collab_approval_requested(run, request_id, kind, request, now)
+                self.agent_team_approval_requested(run, request_id, kind, request, now)
                     .await
             }
             NormalizedAgentEvent::TurnCompleted { usage } => {
-                self.collab_turn_completed(run, usage, now).await
+                self.agent_team_turn_completed(run, usage, now).await
             }
             NormalizedAgentEvent::TurnFailed {
                 error_code,
                 message,
-            } => self.collab_turn_failed(run, error_code, message, now).await,
+            } => {
+                self.agent_team_turn_failed(run, error_code, message, now)
+                    .await
+            }
             _ => Ok(()),
         }
     }
 
-    pub(super) async fn handle_collab_slot_released(
+    pub(super) async fn handle_agent_team_slot_released(
         &self,
         parent_thread_id: &str,
         run_id: &str,
     ) -> Result<(), CoreError> {
-        if let Some(run) = self.storage.get_collab_run(run_id).await?
-            && !collab_run_is_terminal(run.status)
+        if let Some(run) = self.storage.get_agent_team_run(run_id).await?
+            && !agent_team_run_is_terminal(run.status)
         {
             let now = crate::now_ms();
-            self.collab_turn_failed(
+            self.agent_team_turn_failed(
                 run,
                 "provider_closed".to_owned(),
                 "the provider stream ended without a terminal event".to_owned(),
@@ -4046,16 +4108,16 @@ impl Actor {
             )
             .await?;
         }
-        self.schedule_collab_queue(parent_thread_id).await
+        self.schedule_agent_team_queue(parent_thread_id).await
     }
 }
 
-/// Validated inputs of one collaborative worktree merge.
+/// Validated inputs of one Agent Team worktree merge.
 #[derive(Clone)]
-pub(super) struct CollabWorktreeMergePlan {
+pub(super) struct AgentTeamWorktreeMergePlan {
     pub(super) project_id: String,
     pub(super) thread: Thread,
-    pub(super) run: CollabRunSummary,
+    pub(super) run: AgentTeamRunSummary,
     pub(super) child_workspace: Workspace,
     pub(super) parent_workspace: Workspace,
     pub(super) target_branch: String,
@@ -4065,8 +4127,8 @@ pub(super) struct CollabWorktreeMergePlan {
     pub(super) now: i64,
 }
 
-/// Result of the external checkpoint and merge work of one collaborative worktree.
-pub(super) enum CollabWorktreeMergeExecution {
+/// Result of the external checkpoint and merge work of one Agent Team worktree.
+pub(super) enum AgentTeamWorktreeMergeExecution {
     Merged {
         snapshot: CheckpointSnapshot,
         cleanup_error: Option<crate::ports::PortError>,
@@ -4080,20 +4142,20 @@ pub(super) enum CollabWorktreeMergeExecution {
     },
 }
 
-/// Validated inputs of one collaborative worktree discard.
+/// Validated inputs of one Agent Team worktree discard.
 #[derive(Clone)]
-pub(super) struct CollabWorktreeDiscardPlan {
+pub(super) struct AgentTeamWorktreeDiscardPlan {
     pub(super) project_id: String,
     pub(super) parent_thread_id: String,
-    pub(super) run: CollabRunSummary,
+    pub(super) run: AgentTeamRunSummary,
     pub(super) child_workspace: Workspace,
     pub(super) now: i64,
 }
 
-async fn run_collab_worktree_merge_external(
+async fn run_agent_team_worktree_merge_external(
     ports: &RuntimePorts,
-    plan: &CollabWorktreeMergePlan,
-) -> CollabWorktreeMergeExecution {
+    plan: &AgentTeamWorktreeMergePlan,
+) -> AgentTeamWorktreeMergeExecution {
     let snapshot = match ports
         .git
         .create_checkpoint(CheckpointRequest {
@@ -4109,7 +4171,7 @@ async fn run_collab_worktree_merge_external(
     {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            return CollabWorktreeMergeExecution::Rejected {
+            return AgentTeamWorktreeMergeExecution::Rejected {
                 snapshot: None,
                 error,
             };
@@ -4117,7 +4179,7 @@ async fn run_collab_worktree_merge_external(
     };
     let merged = ports
         .git
-        .merge_collab_worktree(crate::ports::CollabWorktreeMergeRequest {
+        .merge_agent_team_worktree(crate::ports::AgentTeamWorktreeMergeRequest {
             project_id: plan.project_id.clone(),
             worktree_path: PathBuf::from(&plan.child_workspace.worktree_path),
             target_worktree_path: PathBuf::from(&plan.parent_workspace.worktree_path),
@@ -4135,15 +4197,15 @@ async fn run_collab_worktree_merge_external(
                 )
                 .await
                 .err();
-            CollabWorktreeMergeExecution::Merged {
+            AgentTeamWorktreeMergeExecution::Merged {
                 snapshot,
                 cleanup_error,
             }
         }
         Err(error) if error.code == ErrorCode::WorktreeConflict => {
-            CollabWorktreeMergeExecution::Conflict { snapshot }
+            AgentTeamWorktreeMergeExecution::Conflict { snapshot }
         }
-        Err(error) => CollabWorktreeMergeExecution::Rejected {
+        Err(error) => AgentTeamWorktreeMergeExecution::Rejected {
             snapshot: Some(snapshot),
             error,
         },
@@ -4152,7 +4214,7 @@ async fn run_collab_worktree_merge_external(
 
 async fn persist_merge_checkpoint_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    plan: &CollabWorktreeMergePlan,
+    plan: &AgentTeamWorktreeMergePlan,
     snapshot: &CheckpointSnapshot,
     now: i64,
 ) -> Result<(), CoreError> {
@@ -4178,21 +4240,21 @@ async fn persist_merge_checkpoint_in_tx(
     Ok(())
 }
 
-/// One collaborative child worktree that a parent thread still owns on disk.
-pub(super) struct OrphanedCollabWorktree {
+/// One Agent Team child worktree that a parent thread still owns on disk.
+pub(super) struct OrphanedAgentTeamWorktree {
     pub(super) workspace_id: String,
     pub(super) project_id: String,
     pub(super) worktree_path: String,
 }
 
-/// List the active collaborative child worktrees created for one parent thread.
-pub(super) async fn load_orphaned_collab_worktrees(
+/// List the active Agent Team child worktrees created for one parent thread.
+pub(super) async fn load_orphaned_agent_team_worktrees(
     storage: &Storage,
     thread_id: &str,
-) -> Result<Vec<OrphanedCollabWorktree>, CoreError> {
+) -> Result<Vec<OrphanedAgentTeamWorktree>, CoreError> {
     let rows = sqlx::query(
         "SELECT DISTINCT w.workspace_id, w.project_id, w.worktree_path \
-         FROM proj_collab_runs r \
+         FROM proj_agent_team_runs r \
          JOIN proj_workspaces w ON w.workspace_id = r.workspace_id \
          WHERE r.parent_thread_id = ? AND w.kind = 'worktree' AND w.status = 'active'",
     )
@@ -4201,7 +4263,7 @@ pub(super) async fn load_orphaned_collab_worktrees(
     .await?;
     let mut workspaces = Vec::with_capacity(rows.len());
     for row in &rows {
-        workspaces.push(OrphanedCollabWorktree {
+        workspaces.push(OrphanedAgentTeamWorktree {
             workspace_id: row.try_get("workspace_id")?,
             project_id: row.try_get("project_id")?,
             worktree_path: row.try_get("worktree_path")?,
@@ -4210,8 +4272,8 @@ pub(super) async fn load_orphaned_collab_worktrees(
     Ok(workspaces)
 }
 
-/// Mark a cleaned collaborative child workspace after its directory was removed.
-pub(super) async fn mark_collab_workspace_cleaned(
+/// Mark a cleaned agent-team child workspace after its directory was removed.
+pub(super) async fn mark_agent_team_workspace_cleaned(
     storage: &Storage,
     workspace_id: &str,
     now: i64,

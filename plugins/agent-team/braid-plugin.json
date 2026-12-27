@@ -1,15 +1,15 @@
 {
   "schema": "braid-plugin",
-  "id": "collaboration",
+  "id": "agent-team",
   "publisher": "braid",
-  "name": "Collaboration",
+  "name": "Agent Team",
   "version": "1.1.0",
-  "description": "Multi-agent thread collaboration with automatic lead feedback and orchestrator workflows.",
+  "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
   "execution": "sidecar",
   "engines": {
     "braid": ">=0.1.0"
   },
-  "main": "bin/collab-sidecar.mjs",
+  "main": "bin/agent-team-sidecar.mjs",
   "capabilities": [
     "thread:read",
     "thread:wakeup",
@@ -27,27 +27,27 @@
   "contributes": {
     "panels": [
       {
-        "id": "collab-overview",
-        "title": "Collaboration",
+        "id": "agent-team-overview",
+        "title": "Agent Team",
         "ui": "components",
         "entry": "ui/panel.json"
       },
       {
-        "id": "collab-settings",
-        "title": "Collaboration",
+        "id": "agent-team-settings",
+        "title": "Agent Team",
         "ui": "components",
         "entry": "ui/settings.json"
       }
     ],
     "settingsSections": [
       {
-        "id": "collaboration",
-        "title": "Collaboration",
+        "id": "agent-team",
+        "title": "Agent Team",
         "description": "Manage agent roles, model overrides, and thread orchestration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
-        "panelId": "collab-settings",
+        "panelId": "agent-team-settings",
         "scopes": ["global", "project", "thread"],
         "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
       }
@@ -56,21 +56,12 @@
       {
         "key": "auto_feedback_to_lead",
         "title": "Auto-feedback results to lead session",
-        "description": "Automatically return completed @agent / @role outputs to the main thread and wake the lead agent.",
+        "description": "Automatically return completed @role outputs to the main thread and wake the lead agent.",
         "type": "boolean",
         "default": true
-      },
-      {
-        "key": "default_permission_policy",
-        "title": "Default child-run permission policy",
-        "description": "Permission policy applied to delegated child runs unless a role overrides it.",
-        "type": "string",
-        "default": "isolated_write",
-        "enum": ["read_only", "auto_write", "isolated_write"]
       }
     ],
     "composerMentions": [
-      "@agent",
       "@role:orchestrator",
       "@role:scout",
       "@role:implementer",
@@ -78,20 +69,20 @@
     ],
     "commands": [
       {
-        "id": "collaboration.open_roles",
-        "title": "Collaboration roles...",
+        "id": "agent-team.open_roles",
+        "title": "Agent Team roles...",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
           "kind": "open_settings_section",
-          "sectionId": "collaboration",
+          "sectionId": "agent-team",
           "scope": "thread"
         }
       }
     ],
     "mcpServers": [
       {
-        "name": "braid-collaboration",
+        "name": "braid-agent-team",
         "transport": "host-bridge"
       }
     ],

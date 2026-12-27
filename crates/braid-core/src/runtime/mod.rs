@@ -6,9 +6,9 @@
 //! [`approval_router`] wakes a turn that waits for a human decision and [`worker`] runs bounded
 //! side effects under a lease.
 
+pub mod agent_team_roles;
 pub mod approval_router;
 pub mod background_tasks;
-pub mod collab_roles;
 pub mod dispatch_policy;
 pub mod event_bus;
 pub mod handoff;
@@ -280,16 +280,16 @@ pub trait RuntimeSink: Send + Sync {
     /// oldest queued turn. A sink without an actor ignores the notice.
     async fn turn_slot_released(&self, _thread_id: String) {}
 
-    /// Consume one event streamed by a collaborative child run.
+    /// Consume one event streamed by an Agent Team child run.
     ///
     /// A sink without an actor ignores the event instead of persisting it out of order.
-    async fn collab_agent_event(&self, _run_id: String, _event: NormalizedAgentEvent) {}
+    async fn agent_team_agent_event(&self, _run_id: String, _event: NormalizedAgentEvent) {}
 
-    /// Notify the actor that a collaborative child run released its scheduler slot.
+    /// Notify the actor that an Agent Team child run released its scheduler slot.
     ///
     /// The actor can then promote the oldest queued child run of the parent thread. A sink without
     /// an actor ignores the notice.
-    async fn collab_slot_released(&self, _parent_thread_id: String, _run_id: String) {}
+    async fn agent_team_slot_released(&self, _parent_thread_id: String, _run_id: String) {}
 }
 
 /// Parse a persisted turn status without a JSON decode on the streaming path.

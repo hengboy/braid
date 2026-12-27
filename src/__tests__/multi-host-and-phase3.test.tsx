@@ -3522,7 +3522,7 @@ describe("Step 8 arrangement on the active host", () => {
       subagents: [],
       background_tasks: [],
       activities: [],
-      collab_runs: [],
+      agent_team_runs: [],
       replay_truncated: false,
       turns_truncated: false,
       committed_seq: 1,

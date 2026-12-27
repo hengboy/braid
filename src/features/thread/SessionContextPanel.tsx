@@ -3,9 +3,9 @@ import {
   type ContextPanelItem,
 } from "@braid/client-runtime";
 import type {
+  AgentTeamPolicy,
+  AgentTeamRunSummary,
   BackgroundTaskSummary,
-  CollabPolicy,
-  CollabRunSummary,
   PluginSummary,
   SubagentSummary,
   ToolTodoItem,
@@ -52,7 +52,7 @@ import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
 import { type ActivePluginCommand, getPluginSectionIcon } from "../plugins";
-import { collabRunActive, collabStatusMeta } from "./collab-runs";
+import { agentTeamRunActive, agentTeamStatusMeta } from "./agent-team-runs";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
@@ -114,14 +114,14 @@ export type SessionContextPanelProps = {
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
   onOpenSubagent: (subagentId: string, title?: string) => void;
-  /** Collaborative child runs attached to this thread. */
-  collabRuns?: readonly CollabRunSummary[];
-  /** Effective collaboration policy supplying the concurrency slot cap. */
-  collabPolicy?: CollabPolicy | null;
-  /** Whether the Collaboration plugin is active; false hides collab surfaces. */
-  collabEnabled?: boolean;
-  /** Opens or focuses one collaborative child run trace tab. */
-  onOpenCollabRun?: (runId: string, title?: string) => void;
+  /** Agent Team child runs attached to this thread. */
+  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  /** Effective Agent Team policy supplying the concurrency slot cap. */
+  agentTeamPolicy?: AgentTeamPolicy | null;
+  /** Whether the Agent Team plugin is active; false hides agent_team surfaces. */
+  agentTeamEnabled?: boolean;
+  /** Opens or focuses one Agent Team child run trace tab. */
+  onOpenAgentTeamRun?: (runId: string, title?: string) => void;
   /** Installed plugins listed in the panel; non-installed entries are ignored. */
   plugins?: readonly PluginSummary[];
   /** Plugin commands contributed to the session context surface. */
@@ -345,10 +345,10 @@ export function SessionContextPanel({
   onOpenArtifact,
   subagents,
   onOpenSubagent,
-  collabRuns = [],
-  collabPolicy = null,
-  collabEnabled = true,
-  onOpenCollabRun,
+  agentTeamRuns = [],
+  agentTeamPolicy = null,
+  agentTeamEnabled = true,
+  onOpenAgentTeamRun,
   plugins = [],
   pluginCommands = [],
   onPluginCommand,
@@ -381,10 +381,10 @@ export function SessionContextPanel({
   /** Tasks whose stop was sent and whose status the host has not updated yet. */
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
   const running = subagents.filter((run) => run.status === "running");
-  const collabActiveCount = collabEnabled
-    ? collabRuns.filter(collabRunActive).length
+  const agentTeamActiveCount = agentTeamEnabled
+    ? agentTeamRuns.filter(agentTeamRunActive).length
     : 0;
-  const collabMaxConcurrency = collabPolicy?.max_concurrency ?? 4;
+  const agentTeamMaxConcurrency = agentTeamPolicy?.max_concurrency ?? 4;
   const history = subagents
     .filter((run) => run.status !== "running")
     .sort((a, b) => historyTime(b) - historyTime(a));
@@ -576,7 +576,7 @@ export function SessionContextPanel({
   const artifactRows = artifacts ?? [];
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
   const showsSubagentsSection =
-    subagents.length > 0 || (collabEnabled && collabRuns.length > 0);
+    subagents.length > 0 || (agentTeamEnabled && agentTeamRuns.length > 0);
   useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
   useEffect(() => {
     if (!customizeOpen) {
@@ -1068,14 +1068,14 @@ export function SessionContextPanel({
               <span className="text-xs font-semibold text-foreground">
                 {t("Subagents")}
               </span>
-              {collabEnabled && collabRuns.length > 0 ? (
+              {agentTeamEnabled && agentTeamRuns.length > 0 ? (
                 <Badge
                   tone="neutral"
-                  data-testid="session-context-collab-slots"
-                  title={t("Collaboration concurrency slots")}
+                  data-testid="session-context-agent-team-slots"
+                  title={t("Agent Team concurrency slots")}
                   className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px] tabular-nums"
                 >
-                  {`${collabActiveCount}/${collabMaxConcurrency}`}
+                  {`${agentTeamActiveCount}/${agentTeamMaxConcurrency}`}
                 </Badge>
               ) : null}
               {running.length > 0 ? (
@@ -1084,22 +1084,19 @@ export function SessionContextPanel({
                 </span>
               ) : null}
             </div>
-            {collabEnabled && collabRuns.length > 0 ? (
-              <ul
-                aria-label={t("Collaborative runs")}
-                className="flex flex-col"
-              >
-                {collabRuns.map((run) => {
-                  const status = collabStatusMeta(run.status);
-                  const active = collabRunActive(run);
+            {agentTeamEnabled && agentTeamRuns.length > 0 ? (
+              <ul aria-label={t("Agent Team runs")} className="flex flex-col">
+                {agentTeamRuns.map((run) => {
+                  const status = agentTeamStatusMeta(run.status);
+                  const active = agentTeamRunActive(run);
                   const title = run.title.trim() || run.role_id || run.run_id;
                   return (
                     <li key={run.run_id}>
                       <button
                         type="button"
-                        data-session-context-collab-run={run.run_id}
+                        data-session-context-agent-team-run={run.run_id}
                         title={title}
-                        onClick={() => onOpenCollabRun?.(run.run_id, title)}
+                        onClick={() => onOpenAgentTeamRun?.(run.run_id, title)}
                         className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                       >
                         <StatusIcon

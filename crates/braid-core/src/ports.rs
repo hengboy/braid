@@ -231,7 +231,7 @@ pub enum NormalizedAgentEvent {
 /// The wording stays provider-neutral, names the exact native plan and question tools, and avoids
 /// words or path-like text that provider permission policies or keyword checks could mistake for
 /// policy input.
-pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server, including browser_delegate_task) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. Collaborative delegation: in the main session the braid-browser MCP server also exposes the braid-collab tools. Call collab_list_roles to inspect available roles and remaining concurrency slots, collab_spawn to start independent child runs with a task packet, and collab_wait to await their terminal results; use collab_status, collab_steer, collab_cancel and collab_merge_worktree to manage active or completed runs. These collab tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
+pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server, including browser_delegate_task) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. Agent Team delegation: in the main session the braid-browser MCP server also exposes the braid-Agent Team tools. Call agent_team_list_roles to inspect available roles and remaining concurrency slots, agent_team_spawn to start independent child runs with a task packet, and agent_team_wait to await their terminal results; use agent_team_status, agent_team_steer, agent_team_cancel and agent_team_merge_worktree to manage active or completed runs. These Agent Team tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
 
 /// Host gate reporting whether a plugin is currently installed and enabled.
 pub trait PluginRuntimeGate: Send + Sync {
@@ -249,8 +249,8 @@ impl PluginRuntimeGate for AllowAllPluginsGate {
     }
 }
 
-/// Qualified key of the standalone Collaboration plugin.
-pub const COLLAB_PLUGIN_KEY: &str = "braid.collaboration";
+/// Qualified key of the standalone Agent Team plugin.
+pub const AGENT_TEAM_PLUGIN_KEY: &str = "braid.agent-team";
 
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug)]
@@ -286,19 +286,19 @@ pub struct TurnContext {
     /// Each adapter decides delivery through its native channel: per-process system prompts apply it
     /// every turn, while conversation-persisted channels apply it only on a fresh provider session.
     pub session_instructions: Option<String>,
-    /// Whether this turn runs as a leaf collaborative child inside the parent thread.
+    /// Whether this turn runs as a leaf agent-team child inside the parent thread.
     ///
-    /// A leaf child receives `BRAID_COLLAB_LEAF=1` and never the host CLI control credential, so it
-    /// cannot dispatch another collaborative run.
-    pub collab_leaf: bool,
-    /// Collaborative child run this turn belongs to, when it is a collaborative run.
-    pub collab_run_id: Option<String>,
-    /// Nesting depth of the collaborative run; lead-spawned runs sit at depth 0.
-    pub collab_depth: u32,
-    /// Whether the resolved role of this collaborative run may delegate child runs.
-    pub collab_can_delegate: bool,
+    /// A leaf child receives `BRAID_AGENT_TEAM_LEAF=1` and never the host CLI control credential, so it
+    /// cannot dispatch another Agent Team run.
+    pub agent_team_leaf: bool,
+    /// Agent Team child run this turn belongs to, when it is an Agent Team run.
+    pub agent_team_run_id: Option<String>,
+    /// Nesting depth of the Agent Team run; lead-spawned runs sit at depth 0.
+    pub agent_team_depth: u32,
+    /// Whether the resolved role of this Agent Team run may delegate child runs.
+    pub agent_team_can_delegate: bool,
     /// Host-enforced maximum delegation depth of the resolved role.
-    pub collab_max_child_depth: u32,
+    pub agent_team_max_child_depth: u32,
 }
 
 impl TurnContext {
@@ -839,16 +839,16 @@ impl PortError {
     }
 }
 
-/// Prefix that marks a worktree request as an isolated collaborative child run checkout.
+/// Prefix that marks a worktree request as an isolated Agent Team child run checkout.
 ///
 /// The value stays outside the thread-id space so `create_worktree` can derive the distinct
-/// `braid/collab-<id>` branch and `braid-collab-<id>` directory without changing the port request
+/// `braid/agent-team-<id>` branch and `braid-agent-team-<id>` directory without changing the port request
 /// shape every existing caller already uses.
-pub const COLLAB_WORKTREE_ID_PREFIX: &str = "collab-run:";
+pub const AGENT_TEAM_WORKTREE_ID_PREFIX: &str = "agent-team-run:";
 
-/// Build the `WorktreeRequest::thread_id` value that asks for a collaborative run worktree.
-pub fn collab_worktree_id(run_id: &str) -> String {
-    format!("{COLLAB_WORKTREE_ID_PREFIX}{run_id}")
+/// Build the `WorktreeRequest::thread_id` value that asks for an Agent Team run worktree.
+pub fn agent_team_worktree_id(run_id: &str) -> String {
+    format!("{AGENT_TEAM_WORKTREE_ID_PREFIX}{run_id}")
 }
 
 /// A managed worktree the host asks Git to create.
@@ -862,7 +862,7 @@ pub struct WorktreeRequest {
     pub base_branch: Option<String>,
     /// Thread the worktree is created for; implementations derive every name from it.
     ///
-    /// A value built with [`collab_worktree_id`] requests the collaborative run namespace instead
+    /// A value built with [`agent_team_worktree_id`] requests the Agent Team run namespace instead
     /// of the ordinary `braid/thread-<thread_id>` namespace.
     pub thread_id: String,
     /// Workspace identifier the host already recorded.
@@ -1052,9 +1052,9 @@ pub struct WorktreeMergeRequest {
     pub merge_target_branch: String,
 }
 
-/// A request to merge an isolated collaborative worktree into an explicit target checkout.
+/// A request to merge an isolated Agent Team worktree into an explicit target checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CollabWorktreeMergeRequest {
+pub struct AgentTeamWorktreeMergeRequest {
     /// Project whose repository performs the merge.
     pub project_id: String,
     /// Child worktree whose branch is merged.
@@ -1197,14 +1197,14 @@ pub trait GitWorkspacePort: Send + Sync {
         request: WorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError>;
 
-    /// Snapshot a collaborative child worktree when dirty and merge it into the target checkout.
+    /// Snapshot an Agent Team child worktree when dirty and merge it into the target checkout.
     ///
     /// Implementations that support explicit target checkouts override this so the parent thread
     /// may live in its own isolated worktree instead of the repository's main checkout. The
     /// default delegates to [`GitWorkspacePort::merge_worktree`] for hosts without that path.
-    async fn merge_collab_worktree(
+    async fn merge_agent_team_worktree(
         &self,
-        request: CollabWorktreeMergeRequest,
+        request: AgentTeamWorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
         self.merge_worktree(WorktreeMergeRequest {
             project_id: request.project_id,

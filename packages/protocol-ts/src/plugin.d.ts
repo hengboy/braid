@@ -141,7 +141,7 @@ export type PluginPanelUiKind = "components" | "html" | "unknown";
 export type PluginReleaseNote = { version: string, changelog: string, };
 
 /**
- * One collaborative role a plugin contributes.
+ * One Agent Team role a plugin contributes.
  */
 export type PluginRoleContribution = { role_id: string, display_name: string, can_delegate: boolean, max_child_depth: number, system_prompt?: string | null, };
 

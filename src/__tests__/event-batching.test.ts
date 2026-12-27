@@ -264,7 +264,7 @@ describe("shouldAcceptHostFrame", () => {
       "turn_completed",
       "turn_updated",
       "turn_interrupted",
-      "collab_guardrail_blocked",
+      "agent_team_guardrail_blocked",
     ]) {
       const event = { type } as unknown as EventEnvelope["event"];
       expect(shouldAcceptHostFrame("thread:other", "t1", event)).toBe(true);

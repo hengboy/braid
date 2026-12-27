@@ -1,5 +1,8 @@
 import type {
   AgentExtensionList,
+  AgentTeamRoleListResult,
+  AgentTeamRoleProfile,
+  AgentTeamRoleScopeKind,
   ArchivedSessionCleanupResponse,
   ArchivedSessionCleanupRules,
   AttachmentInfo,
@@ -9,9 +12,6 @@ import type {
   CheckpointRecord,
   CheckpointsResponse,
   CliControlStatus,
-  CollabRoleListResult,
-  CollabRoleProfile,
-  CollabRoleScopeKind,
   CommitMessageRequest,
   CommitMessageResponse,
   CreateProjectRequest,
@@ -556,17 +556,17 @@ export class HttpClient {
     );
   }
 
-  /** Effective collaborative role profiles resolved for an optional scope. */
-  async listCollabRoles(
+  /** Effective Agent Team role profiles resolved for an optional scope. */
+  async listAgentTeamRoles(
     params: {
       project_id?: string | null;
       thread_id?: string | null;
-      scope_kind?: CollabRoleScopeKind;
+      scope_kind?: AgentTeamRoleScopeKind;
     } = {},
-  ): Promise<CollabRoleProfile[]> {
-    const response = await this.send<CollabRoleListResult>(
+  ): Promise<AgentTeamRoleProfile[]> {
+    const response = await this.send<AgentTeamRoleListResult>(
       "GET",
-      `/api/collab/roles${queryString({
+      `/api/agent_team/roles${queryString({
         scope_kind: params.scope_kind,
         project_id: params.project_id ?? undefined,
         thread_id: params.thread_id ?? undefined,
@@ -575,14 +575,14 @@ export class HttpClient {
     return response.roles;
   }
 
-  /** Changed files and patches of one collaborative child run's isolated worktree. */
-  getCollabRunDiff(
+  /** Changed files and patches of one Agent Team child run's isolated worktree. */
+  getAgentTeamRunDiff(
     threadId: string,
     runId: string,
   ): Promise<PaginatedDiffResponse> {
     return this.send<PaginatedDiffResponse>(
       "GET",
-      `/api/threads/${encodeURIComponent(threadId)}/collab-runs/${encodeURIComponent(runId)}/diff`,
+      `/api/threads/${encodeURIComponent(threadId)}/agent-team-runs/${encodeURIComponent(runId)}/diff`,
     );
   }
 

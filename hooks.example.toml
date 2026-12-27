@@ -39,7 +39,7 @@
 #   pull_requests.updated, queue.changed, subagent.started, subagent.completed,
 #   providers.updated, remote_hosts.updated, browser.session_opened_by_agent,
 #   background_task.started, background_task.finished, browser_approval.waiting,
-#   browser_approval.resolved, collab.guardrail_blocked.
+#   browser_approval.resolved, agent_team.guardrail_blocked.
 #   Any known namespace can also be selected as `<namespace>.*` (for example `turn.*`); an unknown
 #   exact event or unknown namespace is still rejected fail-closed.
 #   `background_task.*` reports state transitions only; streaming and high-frequency progress

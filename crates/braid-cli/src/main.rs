@@ -105,10 +105,10 @@ enum Command {
         #[command(subcommand)]
         action: skills::SkillsAction,
     },
-    /// Manage collaborative child runs on a running-host thread.
-    Collab {
+    /// Manage Agent Team child runs on a running-host thread.
+    AgentTeam {
         #[command(subcommand)]
-        action: commands::CollabAction,
+        action: commands::AgentTeamAction,
     },
     /// Manage hot-pluggable plugins and marketplaces.
     Plugin {
@@ -195,8 +195,8 @@ async fn main() -> Result<()> {
         Command::Skills { action } => {
             commands::run(commands::ClientAction::Skills { action }, &data_dir).await
         }
-        Command::Collab { action } => {
-            commands::run(commands::ClientAction::Collab { action }, &data_dir).await
+        Command::AgentTeam { action } => {
+            commands::run(commands::ClientAction::AgentTeam { action }, &data_dir).await
         }
         Command::Plugin { action } => plugins::run(action, &data_dir).await?,
         Command::Mcp => {
@@ -543,7 +543,7 @@ async fn wait_for_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::{Cli, Command};
-    use crate::commands::CollabAction;
+    use crate::commands::AgentTeamAction;
     use crate::hooks::HooksAction;
     use crate::plugins::PluginAction;
     use clap::Parser;
@@ -615,20 +615,20 @@ mod tests {
         }
     }
 
-    fn parse_collab(args: &[&str]) -> CollabAction {
-        let mut argv = vec!["braid", "collab"];
+    fn parse_agent_team(args: &[&str]) -> AgentTeamAction {
+        let mut argv = vec!["braid", "agent-team"];
         argv.extend_from_slice(args);
-        let cli = Cli::try_parse_from(argv).expect("collab args should parse");
+        let cli = Cli::try_parse_from(argv).expect("agent_team args should parse");
         match cli.command {
-            Command::Collab { action } => action,
-            other => panic!("expected collab command, got {other:?}"),
+            Command::AgentTeam { action } => action,
+            other => panic!("expected agent_team command, got {other:?}"),
         }
     }
 
     #[test]
-    fn parses_collab_roles_scopes() {
-        match parse_collab(&["roles", "--project", "proj-1", "--thread", "thread-1"]) {
-            CollabAction::Roles {
+    fn parses_agent_team_roles_scopes() {
+        match parse_agent_team(&["roles", "--project", "proj-1", "--thread", "thread-1"]) {
+            AgentTeamAction::Roles {
                 project,
                 thread,
                 json,
@@ -642,8 +642,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_collab_spawn_role_and_provider_forms() {
-        match parse_collab(&[
+    fn parses_agent_team_spawn_role_and_provider_forms() {
+        match parse_agent_team(&[
             "spawn",
             "--thread",
             "thread-1",
@@ -661,7 +661,7 @@ mod tests {
             "read_only",
             "--wait",
         ]) {
-            CollabAction::Spawn {
+            AgentTeamAction::Spawn {
                 thread,
                 role,
                 provider,
@@ -685,7 +685,7 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_collab(&[
+        match parse_agent_team(&[
             "spawn",
             "--thread",
             "thread-1",
@@ -696,7 +696,7 @@ mod tests {
             "--permission",
             "isolated_write",
         ]) {
-            CollabAction::Spawn { role, provider, .. } => {
+            AgentTeamAction::Spawn { role, provider, .. } => {
                 assert!(role.is_none());
                 assert_eq!(provider.as_deref(), Some("codex"));
             }
@@ -705,7 +705,7 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "braid",
-                "collab",
+                "agent-team",
                 "spawn",
                 "--thread",
                 "thread-1",
@@ -718,7 +718,7 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "braid",
-                "collab",
+                "agent-team",
                 "spawn",
                 "--thread",
                 "thread-1",
@@ -735,7 +735,7 @@ mod tests {
         assert!(
             Cli::try_parse_from([
                 "braid",
-                "collab",
+                "agent-team",
                 "spawn",
                 "--thread",
                 "thread-1",
@@ -752,9 +752,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_collab_status_steer_cancel_merge_and_discard() {
-        match parse_collab(&["status", "--thread", "thread-1", "--run", "run-1"]) {
-            CollabAction::Status {
+    fn parses_agent_team_status_steer_cancel_merge_and_discard() {
+        match parse_agent_team(&["status", "--thread", "thread-1", "--run", "run-1"]) {
+            AgentTeamAction::Status {
                 thread, run, json, ..
             } => {
                 assert_eq!(thread, "thread-1");
@@ -763,10 +763,10 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_collab(&[
+        match parse_agent_team(&[
             "steer", "--thread", "thread-1", "--run", "run-1", "--text", "focus",
         ]) {
-            CollabAction::Steer {
+            AgentTeamAction::Steer {
                 thread, run, text, ..
             } => {
                 assert_eq!(thread, "thread-1");
@@ -775,15 +775,15 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_collab(&["cancel", "--thread", "thread-1", "--run", "run-1"]) {
-            CollabAction::Cancel { thread, run, .. } => {
+        match parse_agent_team(&["cancel", "--thread", "thread-1", "--run", "run-1"]) {
+            AgentTeamAction::Cancel { thread, run, .. } => {
                 assert_eq!(thread, "thread-1");
                 assert_eq!(run, "run-1");
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_collab(&["merge", "--thread", "thread-1", "--run", "run-1", "--json"]) {
-            CollabAction::Merge {
+        match parse_agent_team(&["merge", "--thread", "thread-1", "--run", "run-1", "--json"]) {
+            AgentTeamAction::Merge {
                 thread, run, json, ..
             } => {
                 assert_eq!(thread, "thread-1");
@@ -792,8 +792,8 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_collab(&["discard", "--thread", "thread-1", "--run", "run-1"]) {
-            CollabAction::Discard { thread, run, .. } => {
+        match parse_agent_team(&["discard", "--thread", "thread-1", "--run", "run-1"]) {
+            AgentTeamAction::Discard { thread, run, .. } => {
                 assert_eq!(thread, "thread-1");
                 assert_eq!(run, "run-1");
             }
@@ -813,33 +813,29 @@ mod tests {
 
     #[test]
     fn parses_plugin_validate_list_and_install() {
-        match parse_plugin(&["validate", "plugins/collaboration"]) {
+        match parse_plugin(&["validate", "plugins/agent-team"]) {
             PluginAction::Validate { path } => {
-                assert_eq!(path.as_os_str(), "plugins/collaboration");
+                assert_eq!(path.as_os_str(), "plugins/agent-team");
             }
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(matches!(parse_plugin(&["list"]), PluginAction::List));
-        match parse_plugin(&["install", "braid.collaboration"]) {
+        match parse_plugin(&["install", "braid.agent-team"]) {
             PluginAction::Install {
                 target,
                 approve_access_growth,
             } => {
-                assert_eq!(target, "braid.collaboration");
+                assert_eq!(target, "braid.agent-team");
                 assert!(!approve_access_growth);
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&[
-            "install",
-            "./plugins/collaboration",
-            "--approve-access-growth",
-        ]) {
+        match parse_plugin(&["install", "./plugins/agent-team", "--approve-access-growth"]) {
             PluginAction::Install {
                 target,
                 approve_access_growth,
             } => {
-                assert_eq!(target, "./plugins/collaboration");
+                assert_eq!(target, "./plugins/agent-team");
                 assert!(approve_access_growth);
             }
             other => panic!("unexpected action: {other:?}"),
@@ -848,48 +844,48 @@ mod tests {
 
     #[test]
     fn parses_plugin_enable_disable_update_rollback_and_remove() {
-        match parse_plugin(&["enable", "braid.collaboration"]) {
-            PluginAction::Enable { key } => assert_eq!(key, "braid.collaboration"),
+        match parse_plugin(&["enable", "braid.agent-team"]) {
+            PluginAction::Enable { key } => assert_eq!(key, "braid.agent-team"),
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["disable", "braid.collaboration"]) {
-            PluginAction::Disable { key } => assert_eq!(key, "braid.collaboration"),
+        match parse_plugin(&["disable", "braid.agent-team"]) {
+            PluginAction::Disable { key } => assert_eq!(key, "braid.agent-team"),
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["update", "braid.collaboration"]) {
+        match parse_plugin(&["update", "braid.agent-team"]) {
             PluginAction::Update {
                 key,
                 approve_access_growth,
             } => {
-                assert_eq!(key, "braid.collaboration");
+                assert_eq!(key, "braid.agent-team");
                 assert!(!approve_access_growth);
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["update", "braid.collaboration", "--approve-access-growth"]) {
+        match parse_plugin(&["update", "braid.agent-team", "--approve-access-growth"]) {
             PluginAction::Update {
                 key,
                 approve_access_growth,
             } => {
-                assert_eq!(key, "braid.collaboration");
+                assert_eq!(key, "braid.agent-team");
                 assert!(approve_access_growth);
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["rollback", "braid.collaboration"]) {
-            PluginAction::Rollback { key } => assert_eq!(key, "braid.collaboration"),
+        match parse_plugin(&["rollback", "braid.agent-team"]) {
+            PluginAction::Rollback { key } => assert_eq!(key, "braid.agent-team"),
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["remove", "braid.collaboration"]) {
+        match parse_plugin(&["remove", "braid.agent-team"]) {
             PluginAction::Remove { key, purge_data } => {
-                assert_eq!(key, "braid.collaboration");
+                assert_eq!(key, "braid.agent-team");
                 assert!(!purge_data);
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["remove", "braid.collaboration", "--purge-data"]) {
+        match parse_plugin(&["remove", "braid.agent-team", "--purge-data"]) {
             PluginAction::Remove { key, purge_data } => {
-                assert_eq!(key, "braid.collaboration");
+                assert_eq!(key, "braid.agent-team");
                 assert!(purge_data);
             }
             other => panic!("unexpected action: {other:?}"),

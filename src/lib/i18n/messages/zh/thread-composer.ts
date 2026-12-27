@@ -249,5 +249,6 @@ export const zhThreadComposer: Record<string, string> = {
   "Remove context": "移除引用",
   "No comment": "无评论",
   "Workflow orchestrator": "工作流编排总控",
-  "The Collaboration plugin is disabled.": "Collaboration 插件已停用。",
+  "The Agent Team plugin is disabled.": "Agent Team 插件已停用。",
+  "Agent Team concurrency slots": "Agent Team 并发槽位",
 };

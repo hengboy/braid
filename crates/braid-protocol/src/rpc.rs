@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::browser::BrowserApproval;
-use crate::collab::{
-    CollabPermissionPolicy, CollabPolicy, CollabRoleProfile, CollabRoleScopeKind,
-    CollabRoleUpsertInput, CollabRunItem, CollabRunSummary, CollabTaskPacket, CollabTriggerSource,
+use crate::agent_team::{
+    AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRoleScopeKind,
+    AgentTeamRoleUpsertInput, AgentTeamRunItem, AgentTeamRunSummary, AgentTeamTaskPacket,
+    AgentTeamTriggerSource,
 };
+use crate::browser::BrowserApproval;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
     BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, MergeConflict,
@@ -372,36 +373,36 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
-    /// List effective collaborative role profiles for optional project/thread scopes.
-    CollabRoleList(CollabRoleListParams),
-    /// Create or update one collaborative role profile override at a given scope.
-    CollabRoleUpsert(CollabRoleUpsertParams),
-    /// Reset collaborative role profile overrides at a scope.
-    CollabRoleReset(CollabRoleResetParams),
-    /// Delete one custom collaborative role profile at a scope.
-    CollabRoleDelete(CollabRoleDeleteParams),
+    /// List effective Agent Team role profiles for optional project/thread scopes.
+    AgentTeamRoleList(AgentTeamRoleListParams),
+    /// Create or update one Agent Team role profile override at a given scope.
+    AgentTeamRoleUpsert(AgentTeamRoleUpsertParams),
+    /// Reset Agent Team role profile overrides at a scope.
+    AgentTeamRoleReset(AgentTeamRoleResetParams),
+    /// Delete one custom Agent Team role profile at a scope.
+    AgentTeamRoleDelete(AgentTeamRoleDeleteParams),
     /// Preview the composed system prompt and immutable host guardrails for a role.
-    CollabRolePreviewPrompt(CollabRolePreviewPromptParams),
-    /// Spawn one or more collaborative child runs attached to a parent thread.
-    CollabRunSpawn(CollabRunSpawnParams),
-    /// Read paginated trace items of one collaborative child run.
-    CollabRunHistory(CollabRunHistoryParams),
-    /// Send a steering instruction to an active collaborative child run.
-    CollabRunSteer(CollabRunSteerParams),
-    /// Send a follow-up message to a completed collaborative child run.
-    CollabRunFollowup(CollabRunFollowupParams),
-    /// Cancel an active or queued collaborative child run.
-    CollabRunCancel(CollabRunCancelParams),
-    /// Retry a finished collaborative child run, optionally overriding provider/model.
-    CollabRunRetry(CollabRunRetryParams),
-    /// Hand off the findings of a collaborative child run back to the lead thread.
-    CollabRunHandoff(CollabRunHandoffParams),
-    /// Merge an isolated collaborative child run worktree back into the thread checkout.
-    CollabWorktreeMerge(CollabWorktreeMergeParams),
-    /// Discard an isolated collaborative child run worktree without merging.
-    CollabWorktreeDiscard(CollabWorktreeDiscardParams),
-    /// Update per-thread collaboration concurrency, merge and review policies.
-    CollabPolicyUpdate(CollabPolicyUpdateParams),
+    AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams),
+    /// Spawn one or more Agent Team child runs attached to a parent thread.
+    AgentTeamRunSpawn(AgentTeamRunSpawnParams),
+    /// Read paginated trace items of one Agent Team child run.
+    AgentTeamRunHistory(AgentTeamRunHistoryParams),
+    /// Send a steering instruction to an active Agent Team child run.
+    AgentTeamRunSteer(AgentTeamRunSteerParams),
+    /// Send a follow-up message to a completed Agent Team child run.
+    AgentTeamRunFollowup(AgentTeamRunFollowupParams),
+    /// Cancel an active or queued Agent Team child run.
+    AgentTeamRunCancel(AgentTeamRunCancelParams),
+    /// Retry a finished Agent Team child run, optionally overriding provider/model.
+    AgentTeamRunRetry(AgentTeamRunRetryParams),
+    /// Hand off the findings of an Agent Team child run back to the lead thread.
+    AgentTeamRunHandoff(AgentTeamRunHandoffParams),
+    /// Merge an isolated Agent Team child run worktree back into the thread checkout.
+    AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams),
+    /// Discard an isolated Agent Team child run worktree without merging.
+    AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams),
+    /// Update per-thread agent-team concurrency, merge and review policies.
+    AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -451,21 +452,21 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_steer",
     "subagent_cancel",
     "background_task_cancel",
-    "collab_role_list",
-    "collab_role_upsert",
-    "collab_role_reset",
-    "collab_role_delete",
-    "collab_role_preview_prompt",
-    "collab_run_spawn",
-    "collab_run_history",
-    "collab_run_steer",
-    "collab_run_followup",
-    "collab_run_cancel",
-    "collab_run_retry",
-    "collab_run_handoff",
-    "collab_worktree_merge",
-    "collab_worktree_discard",
-    "collab_policy_update",
+    "agent_team_role_list",
+    "agent_team_role_upsert",
+    "agent_team_role_reset",
+    "agent_team_role_delete",
+    "agent_team_role_preview_prompt",
+    "agent_team_run_spawn",
+    "agent_team_run_history",
+    "agent_team_run_steer",
+    "agent_team_run_followup",
+    "agent_team_run_cancel",
+    "agent_team_run_retry",
+    "agent_team_run_handoff",
+    "agent_team_worktree_merge",
+    "agent_team_worktree_discard",
+    "agent_team_policy_update",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -650,21 +651,21 @@ enum KnownCommand {
         thread_id: String,
         task_id: String,
     },
-    CollabRoleList(CollabRoleListParams),
-    CollabRoleUpsert(CollabRoleUpsertParams),
-    CollabRoleReset(CollabRoleResetParams),
-    CollabRoleDelete(CollabRoleDeleteParams),
-    CollabRolePreviewPrompt(CollabRolePreviewPromptParams),
-    CollabRunSpawn(CollabRunSpawnParams),
-    CollabRunHistory(CollabRunHistoryParams),
-    CollabRunSteer(CollabRunSteerParams),
-    CollabRunFollowup(CollabRunFollowupParams),
-    CollabRunCancel(CollabRunCancelParams),
-    CollabRunRetry(CollabRunRetryParams),
-    CollabRunHandoff(CollabRunHandoffParams),
-    CollabWorktreeMerge(CollabWorktreeMergeParams),
-    CollabWorktreeDiscard(CollabWorktreeDiscardParams),
-    CollabPolicyUpdate(CollabPolicyUpdateParams),
+    AgentTeamRoleList(AgentTeamRoleListParams),
+    AgentTeamRoleUpsert(AgentTeamRoleUpsertParams),
+    AgentTeamRoleReset(AgentTeamRoleResetParams),
+    AgentTeamRoleDelete(AgentTeamRoleDeleteParams),
+    AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams),
+    AgentTeamRunSpawn(AgentTeamRunSpawnParams),
+    AgentTeamRunHistory(AgentTeamRunHistoryParams),
+    AgentTeamRunSteer(AgentTeamRunSteerParams),
+    AgentTeamRunFollowup(AgentTeamRunFollowupParams),
+    AgentTeamRunCancel(AgentTeamRunCancelParams),
+    AgentTeamRunRetry(AgentTeamRunRetryParams),
+    AgentTeamRunHandoff(AgentTeamRunHandoffParams),
+    AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams),
+    AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams),
+    AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
 }
 
 impl From<KnownCommand> for Command {
@@ -901,21 +902,25 @@ impl From<KnownCommand> for Command {
             KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
                 Self::BackgroundTaskCancel { thread_id, task_id }
             }
-            KnownCommand::CollabRoleList(params) => Self::CollabRoleList(params),
-            KnownCommand::CollabRoleUpsert(params) => Self::CollabRoleUpsert(params),
-            KnownCommand::CollabRoleReset(params) => Self::CollabRoleReset(params),
-            KnownCommand::CollabRoleDelete(params) => Self::CollabRoleDelete(params),
-            KnownCommand::CollabRolePreviewPrompt(params) => Self::CollabRolePreviewPrompt(params),
-            KnownCommand::CollabRunSpawn(params) => Self::CollabRunSpawn(params),
-            KnownCommand::CollabRunHistory(params) => Self::CollabRunHistory(params),
-            KnownCommand::CollabRunSteer(params) => Self::CollabRunSteer(params),
-            KnownCommand::CollabRunFollowup(params) => Self::CollabRunFollowup(params),
-            KnownCommand::CollabRunCancel(params) => Self::CollabRunCancel(params),
-            KnownCommand::CollabRunRetry(params) => Self::CollabRunRetry(params),
-            KnownCommand::CollabRunHandoff(params) => Self::CollabRunHandoff(params),
-            KnownCommand::CollabWorktreeMerge(params) => Self::CollabWorktreeMerge(params),
-            KnownCommand::CollabWorktreeDiscard(params) => Self::CollabWorktreeDiscard(params),
-            KnownCommand::CollabPolicyUpdate(params) => Self::CollabPolicyUpdate(params),
+            KnownCommand::AgentTeamRoleList(params) => Self::AgentTeamRoleList(params),
+            KnownCommand::AgentTeamRoleUpsert(params) => Self::AgentTeamRoleUpsert(params),
+            KnownCommand::AgentTeamRoleReset(params) => Self::AgentTeamRoleReset(params),
+            KnownCommand::AgentTeamRoleDelete(params) => Self::AgentTeamRoleDelete(params),
+            KnownCommand::AgentTeamRolePreviewPrompt(params) => {
+                Self::AgentTeamRolePreviewPrompt(params)
+            }
+            KnownCommand::AgentTeamRunSpawn(params) => Self::AgentTeamRunSpawn(params),
+            KnownCommand::AgentTeamRunHistory(params) => Self::AgentTeamRunHistory(params),
+            KnownCommand::AgentTeamRunSteer(params) => Self::AgentTeamRunSteer(params),
+            KnownCommand::AgentTeamRunFollowup(params) => Self::AgentTeamRunFollowup(params),
+            KnownCommand::AgentTeamRunCancel(params) => Self::AgentTeamRunCancel(params),
+            KnownCommand::AgentTeamRunRetry(params) => Self::AgentTeamRunRetry(params),
+            KnownCommand::AgentTeamRunHandoff(params) => Self::AgentTeamRunHandoff(params),
+            KnownCommand::AgentTeamWorktreeMerge(params) => Self::AgentTeamWorktreeMerge(params),
+            KnownCommand::AgentTeamWorktreeDiscard(params) => {
+                Self::AgentTeamWorktreeDiscard(params)
+            }
+            KnownCommand::AgentTeamPolicyUpdate(params) => Self::AgentTeamPolicyUpdate(params),
         }
     }
 }
@@ -1075,13 +1080,13 @@ pub struct ThreadSubscribeResult {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub oldest_turn_ordinal: Option<i64>,
-    /// Collaborative child runs attached to the thread.
+    /// Agent Team child runs attached to the thread.
     #[serde(default)]
-    pub collab_runs: Vec<CollabRunSummary>,
-    /// Persisted collaboration policy for the thread, when configured.
+    pub agent_team_runs: Vec<AgentTeamRunSummary>,
+    /// Persisted Agent Team policy for the thread, when configured.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub collab_policy: Option<CollabPolicy>,
+    pub agent_team_policy: Option<AgentTeamPolicy>,
 }
 
 /// The authoritative run and the ordered items of one subagent.
@@ -1370,11 +1375,11 @@ pub struct PongResult {
     pub server_time: i64,
 }
 
-/// Parameters for listing effective collaborative role profiles across precedence scopes.
+/// Parameters for listing effective Agent Team role profiles across precedence scopes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleListParams {
+pub struct AgentTeamRoleListParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
@@ -1383,37 +1388,37 @@ pub struct CollabRoleListParams {
     pub thread_id: Option<String>,
 }
 
-/// Effective collaborative role profiles resolved for the requested scope.
+/// Effective Agent Team role profiles resolved for the requested scope.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleListResult {
+pub struct AgentTeamRoleListResult {
     #[serde(default)]
-    pub roles: Vec<CollabRoleProfile>,
+    pub roles: Vec<AgentTeamRoleProfile>,
 }
 
-/// Parameters for creating or updating one collaborative role profile override.
+/// Parameters for creating or updating one Agent Team role profile override.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleUpsertParams {
-    pub input: CollabRoleUpsertInput,
+pub struct AgentTeamRoleUpsertParams {
+    pub input: AgentTeamRoleUpsertInput,
 }
 
-/// Effective collaborative role profile returned after an upsert.
+/// Effective Agent Team role profile returned after an upsert.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleUpsertResult {
-    pub role: CollabRoleProfile,
+pub struct AgentTeamRoleUpsertResult {
+    pub role: AgentTeamRoleProfile,
 }
 
-/// Parameters for resetting collaborative role overrides at one scope.
+/// Parameters for resetting Agent Team role overrides at one scope.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleResetParams {
-    pub scope_kind: CollabRoleScopeKind,
+pub struct AgentTeamRoleResetParams {
+    pub scope_kind: AgentTeamRoleScopeKind,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope_id: Option<String>,
@@ -1422,21 +1427,21 @@ pub struct CollabRoleResetParams {
     pub role_id: Option<String>,
 }
 
-/// Effective collaborative role profiles remaining after a scope reset.
+/// Effective Agent Team role profiles remaining after a scope reset.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleResetResult {
+pub struct AgentTeamRoleResetResult {
     #[serde(default)]
-    pub roles: Vec<CollabRoleProfile>,
+    pub roles: Vec<AgentTeamRoleProfile>,
 }
 
-/// Parameters for deleting one custom collaborative role profile at a scope.
+/// Parameters for deleting one custom Agent Team role profile at a scope.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRoleDeleteParams {
-    pub scope_kind: CollabRoleScopeKind,
+pub struct AgentTeamRoleDeleteParams {
+    pub scope_kind: AgentTeamRoleScopeKind,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub scope_id: Option<String>,
@@ -1447,7 +1452,7 @@ pub struct CollabRoleDeleteParams {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRolePreviewPromptParams {
+pub struct AgentTeamRolePreviewPromptParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
@@ -1460,14 +1465,14 @@ pub struct CollabRolePreviewPromptParams {
     pub system_prompt_override: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub permission_policy_override: Option<CollabPermissionPolicy>,
+    pub permission_policy_override: Option<AgentTeamPermissionPolicy>,
 }
 
 /// Composed prompt preview separating editable role text from immutable host guardrails.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRolePreviewPromptResult {
+pub struct AgentTeamRolePreviewPromptResult {
     pub role_id: String,
     pub prompt_source: String,
     pub effective_role_prompt: String,
@@ -1475,11 +1480,11 @@ pub struct CollabRolePreviewPromptResult {
     pub composed_prompt: String,
 }
 
-/// One target specification inside a collaborative run spawn request.
+/// One target specification inside an Agent Team run spawn request.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunSpawnTarget {
+pub struct AgentTeamRunSpawnTarget {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub role_id: Option<String>,
@@ -1494,44 +1499,44 @@ pub struct CollabRunSpawnTarget {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub permission_policy: Option<CollabPermissionPolicy>,
+    pub permission_policy: Option<AgentTeamPermissionPolicy>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub title: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub auto_feedback: Option<bool>,
-    pub task_packet: CollabTaskPacket,
+    pub task_packet: AgentTeamTaskPacket,
 }
 
-/// Parameters for spawning one or more collaborative child runs on a thread.
+/// Parameters for spawning one or more Agent Team child runs on a thread.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunSpawnParams {
+pub struct AgentTeamRunSpawnParams {
     pub thread_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub parent_turn_id: Option<String>,
-    pub trigger_source: CollabTriggerSource,
+    pub trigger_source: AgentTeamTriggerSource,
     #[serde(default)]
-    pub targets: Vec<CollabRunSpawnTarget>,
+    pub targets: Vec<AgentTeamRunSpawnTarget>,
 }
 
-/// Collaborative child run projections created by `collab_run_spawn`.
+/// Agent Team child run projections created by `agent_team_run_spawn`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunSpawnResult {
+pub struct AgentTeamRunSpawnResult {
     #[serde(default)]
-    pub runs: Vec<CollabRunSummary>,
+    pub runs: Vec<AgentTeamRunSummary>,
 }
 
-/// Parameters for reading paginated trace items of one collaborative child run.
+/// Parameters for reading paginated trace items of one Agent Team child run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunHistoryParams {
+pub struct AgentTeamRunHistoryParams {
     pub thread_id: String,
     pub run_id: String,
     pub after_sequence: i64,
@@ -1540,52 +1545,52 @@ pub struct CollabRunHistoryParams {
     pub limit: Option<u32>,
 }
 
-/// One page of trace items for a collaborative child run.
+/// One page of trace items for an Agent Team child run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunHistoryResult {
+pub struct AgentTeamRunHistoryResult {
     pub run_id: String,
     #[serde(default)]
-    pub items: Vec<CollabRunItem>,
+    pub items: Vec<AgentTeamRunItem>,
     pub has_more: bool,
     pub next_after_sequence: i64,
 }
 
-/// Parameters for steering an active collaborative child run.
+/// Parameters for steering an active Agent Team child run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunSteerParams {
+pub struct AgentTeamRunSteerParams {
     pub thread_id: String,
     pub run_id: String,
     pub text: String,
 }
 
-/// Parameters for sending a follow-up prompt to a collaborative child run.
+/// Parameters for sending a follow-up prompt to an Agent Team child run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunFollowupParams {
+pub struct AgentTeamRunFollowupParams {
     pub thread_id: String,
     pub run_id: String,
     pub text: String,
 }
 
-/// Parameters for cancelling a collaborative child run.
+/// Parameters for cancelling an Agent Team child run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunCancelParams {
+pub struct AgentTeamRunCancelParams {
     pub thread_id: String,
     pub run_id: String,
 }
 
-/// Parameters for retrying a collaborative child run with optional provider overrides.
+/// Parameters for retrying an Agent Team child run with optional provider overrides.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunRetryParams {
+pub struct AgentTeamRunRetryParams {
     pub thread_id: String,
     pub run_id: String,
     #[serde(default)]
@@ -1599,11 +1604,11 @@ pub struct CollabRunRetryParams {
     pub reasoning_effort: Option<String>,
 }
 
-/// Parameters for handing a collaborative child run's result back to the lead thread.
+/// Parameters for handing an Agent Team child run's result back to the lead thread.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabRunHandoffParams {
+pub struct AgentTeamRunHandoffParams {
     pub thread_id: String,
     pub run_id: String,
     #[serde(default)]
@@ -1611,21 +1616,21 @@ pub struct CollabRunHandoffParams {
     pub note: Option<String>,
 }
 
-/// Parameters for merging an isolated collaborative child run worktree.
+/// Parameters for merging an isolated Agent Team child run worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabWorktreeMergeParams {
+pub struct AgentTeamWorktreeMergeParams {
     pub thread_id: String,
     pub run_id: String,
 }
 
-/// Outcome of merging an isolated collaborative child run worktree.
+/// Outcome of merging an isolated Agent Team child run worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabWorktreeMergeResult {
-    pub run: CollabRunSummary,
+pub struct AgentTeamWorktreeMergeResult {
+    pub run: AgentTeamRunSummary,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub checkpoint_id: Option<String>,
@@ -1635,20 +1640,20 @@ pub struct CollabWorktreeMergeResult {
     pub conflict: Option<MergeConflict>,
 }
 
-/// Parameters for discarding an isolated collaborative child run worktree.
+/// Parameters for discarding an isolated Agent Team child run worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabWorktreeDiscardParams {
+pub struct AgentTeamWorktreeDiscardParams {
     pub thread_id: String,
     pub run_id: String,
 }
 
-/// Parameters for updating per-thread collaboration policy fields.
+/// Parameters for updating per-thread Agent Team policy fields.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct CollabPolicyUpdateParams {
+pub struct AgentTeamPolicyUpdateParams {
     pub thread_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]

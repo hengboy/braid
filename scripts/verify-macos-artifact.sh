@@ -72,7 +72,7 @@ for required in \
   "$resources/renderer/index.html" \
   "$resources/bin/braid-desktop-host" \
   "$resources/plugins/catalog/braid-catalog.json" \
-  "$resources/plugins/collaboration/bin/collab-sidecar.mjs"; do
+  "$resources/plugins/agent-team/bin/agent-team-sidecar.mjs"; do
   if [ ! -e "$required" ]; then
     echo "error: missing required bundle resource: $required" >&2
     exit 1
@@ -82,8 +82,8 @@ if [ ! -x "$resources/bin/braid-desktop-host" ]; then
   echo "error: sidecar is not executable: $resources/bin/braid-desktop-host" >&2
   exit 1
 fi
-if [ ! -x "$resources/plugins/collaboration/bin/collab-sidecar.mjs" ]; then
-  echo "error: collaboration plugin sidecar is not executable: $resources/plugins/collaboration/bin/collab-sidecar.mjs" >&2
+if [ ! -x "$resources/plugins/agent-team/bin/agent-team-sidecar.mjs" ]; then
+  echo "error: agent-team plugin sidecar is not executable: $resources/plugins/agent-team/bin/agent-team-sidecar.mjs" >&2
   exit 1
 fi
 verify_signature "$resources/bin/braid-desktop-host" "desktop sidecar"

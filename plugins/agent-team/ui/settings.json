@@ -1,46 +1,46 @@
 {
-  "title": "Collaboration",
+  "title": "Agent Team",
   "nodes": [
     {
       "kind": "stack",
-      "id": "collab-settings-fallback-root",
+      "id": "agent-team-settings-fallback-root",
       "children": [
         {
           "kind": "callout",
-          "id": "collab-settings-fallback-note",
+          "id": "agent-team-settings-fallback-note",
           "tone": "info",
-          "text": "The Collaboration sidecar serves the live settings panel with role models, prompts, permissions and thread policy. This static entry file is validated with the package and is not served at runtime.",
+          "text": "The Agent Team sidecar serves the live settings panel with role models, prompts and thread policy. This static entry file is validated with the package and is not served at runtime.",
           "children": []
         },
         {
           "kind": "list",
-          "id": "collab-settings-fallback-roles",
+          "id": "agent-team-settings-fallback-roles",
           "label": "Built-in roles",
           "children": [
             {
               "kind": "card",
-              "id": "collab-settings-fallback-orchestrator",
+              "id": "agent-team-settings-fallback-orchestrator",
               "label": "Orchestrator",
               "text": "Coordinates delegation across scout, implementer and reviewer roles.",
               "children": []
             },
             {
               "kind": "card",
-              "id": "collab-settings-fallback-scout",
+              "id": "agent-team-settings-fallback-scout",
               "label": "Scout",
               "text": "Gathers bounded, evidence-backed context before implementation.",
               "children": []
             },
             {
               "kind": "card",
-              "id": "collab-settings-fallback-implementer",
+              "id": "agent-team-settings-fallback-implementer",
               "label": "Implementer",
               "text": "Implements the requested change within the declared write scope.",
               "children": []
             },
             {
               "kind": "card",
-              "id": "collab-settings-fallback-reviewer",
+              "id": "agent-team-settings-fallback-reviewer",
               "label": "Reviewer",
               "text": "Independently reviews changes for correctness and regressions.",
               "children": []

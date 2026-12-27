@@ -2452,7 +2452,7 @@ describe("BrowserPanel", () => {
     });
   });
 
-  it("shows the waiting-human collaboration card and returns control when done", async () => {
+  it("shows the waiting-human agent-team card and returns control when done", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       sessions: [sessionFixture({ status: "waiting_human" })],

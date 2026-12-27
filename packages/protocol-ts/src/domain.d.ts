@@ -82,9 +82,9 @@ export type Approval = { approval_id: string, thread_id: string, turn_id: string
  */
 subagent_id?: string | null, 
 /**
- * Collaborative child run the approval belongs to, when a collab worker raised it.
+ * Agent Team child run the approval belongs to, when a agent_team worker raised it.
  */
-collab_run_id?: string | null, kind: ApprovalKind, status: ApprovalStatus, request: ApprovalRequest, decision: ApprovalDecision | null, resolved_by_client: string | null, created_at: number, resolved_at: number | null, };
+agent_team_run_id?: string | null, kind: ApprovalKind, status: ApprovalStatus, request: ApprovalRequest, decision: ApprovalDecision | null, resolved_by_client: string | null, created_at: number, resolved_at: number | null, };
 
 /**
  * The decision a client sends back for an approval request.
@@ -147,24 +147,24 @@ export type CheckpointRestoreResult = { confirmation_required: boolean, affected
 export type CheckpointUndoResult = { thread_id: string, restored_pre_rollback_checkpoint_id: string, restored_turn_ids: Array<string>, };
 
 /**
- * Kind of ordered evidence item emitted inside one collaborative child run.
+ * Kind of ordered evidence item emitted inside one Agent Team child run.
  */
-export type CollabItemKind = "reasoning" | "assistant_text" | "tool_call" | "user_steer" | "user_followup" | "guardrail_blocked" | "system_note" | "unknown";
+export type AgentTeamItemKind = "reasoning" | "assistant_text" | "tool_call" | "user_steer" | "user_followup" | "guardrail_blocked" | "system_note" | "unknown";
 
 /**
- * Workspace isolation strategy chosen for one collaborative child run.
+ * Workspace isolation strategy chosen for one Agent Team child run.
  */
-export type CollabIsolationMode = "shared_read" | "shared_write" | "isolated_worktree" | "unknown";
+export type AgentTeamIsolationMode = "shared_read" | "shared_write" | "isolated_worktree" | "unknown";
 
 /**
- * Permission policy governing whether a collaborative child run may mutate files.
+ * Permission policy governing whether an Agent Team child run may mutate files.
  */
-export type CollabPermissionPolicy = "read_only" | "auto_write" | "isolated_write" | "unknown";
+export type AgentTeamPermissionPolicy = "read_only" | "auto_write" | "isolated_write" | "unknown";
 
 /**
- * Per-thread collaboration scheduling and review policy.
+ * Per-thread agent-team scheduling and review policy.
  */
-export type CollabPolicy = { max_concurrency: number, auto_merge_if_clean: boolean, review_rounds_used: number, review_rounds_limit: number, 
+export type AgentTeamPolicy = { max_concurrency: number, auto_merge_if_clean: boolean, review_rounds_used: number, review_rounds_limit: number, 
 /**
  * Whether finished child runs automatically report a summary back to the lead thread.
  *
@@ -174,9 +174,9 @@ export type CollabPolicy = { max_concurrency: number, auto_merge_if_clean: boole
 auto_feedback_to_lead?: boolean, };
 
 /**
- * Effective collaborative role profile resolved across builtin, global, project and thread layers.
+ * Effective Agent Team role profile resolved across builtin, global, project and thread layers.
  */
-export type CollabRoleProfile = { role_id: string, display_name: string, builtin: boolean, provider: string, model: string, reasoning_effort?: string | null, permission_policy: CollabPermissionPolicy, prefer_heterogeneous: boolean, system_prompt: string, prompt_source: string, inherited_from: string, updated_at: number, 
+export type AgentTeamRoleProfile = { role_id: string, display_name: string, builtin: boolean, provider: string, model: string, reasoning_effort?: string | null, permission_policy: AgentTeamPermissionPolicy, prefer_heterogeneous: boolean, system_prompt: string, prompt_source: string, inherited_from: string, updated_at: number, 
 /**
  * Whether this role may delegate work to child runs.
  */
@@ -187,31 +187,31 @@ can_delegate: boolean,
 max_child_depth: number, };
 
 /**
- * Override precedence scope for persisted collaborative role profiles.
+ * Override precedence scope for persisted Agent Team role profiles.
  */
-export type CollabRoleScopeKind = "global" | "project" | "thread" | "unknown";
+export type AgentTeamRoleScopeKind = "global" | "project" | "thread" | "unknown";
 
 /**
- * Sparse override payload used to create or update one collaborative role profile at a scope.
+ * Sparse override payload used to create or update one Agent Team role profile at a scope.
  */
-export type CollabRoleUpsertInput = { scope_kind: CollabRoleScopeKind, scope_id?: string | null, role_id: string, display_name?: string | null, provider?: string | null, model?: string | null, reasoning_effort?: string | null, permission_policy?: CollabPermissionPolicy | null, prefer_heterogeneous?: boolean | null, system_prompt?: string | null, };
+export type AgentTeamRoleUpsertInput = { scope_kind: AgentTeamRoleScopeKind, scope_id?: string | null, role_id: string, display_name?: string | null, provider?: string | null, model?: string | null, reasoning_effort?: string | null, permission_policy?: AgentTeamPermissionPolicy | null, prefer_heterogeneous?: boolean | null, system_prompt?: string | null, };
 
 /**
- * One ordered trace item recorded for a collaborative child run.
+ * One ordered trace item recorded for an Agent Team child run.
  */
-export type CollabRunItem = { run_id: string, sequence: number, kind: CollabItemKind, text: string, tool_name?: string | null, created_at: number, };
+export type AgentTeamRunItem = { run_id: string, sequence: number, kind: AgentTeamItemKind, text: string, tool_name?: string | null, created_at: number, };
 
 /**
- * Persisted lifecycle state of a collaborative child run.
+ * Persisted lifecycle state of an Agent Team child run.
  */
-export type CollabRunStatus = "queued" | "preparing" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
+export type AgentTeamRunStatus = "queued" | "preparing" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
 
 /**
- * Persisted projection of one collaborative child run attached to a parent thread.
+ * Persisted projection of one Agent Team child run attached to a parent thread.
  */
-export type CollabRunSummary = { run_id: string, parent_thread_id: string, parent_turn_id?: string | null, trigger_source: CollabTriggerSource, role_id?: string | null, title: string, provider: string, provider_session_id?: string | null, model: string, reasoning_effort?: string | null, permission_policy: CollabPermissionPolicy, isolation_mode: CollabIsolationMode, workspace_id: string, worktree_branch?: string | null, worktree_merge_state: CollabWorktreeMergeState, merge_conflict?: MergeConflict | null, task_packet: CollabTaskPacket, status: CollabRunStatus, verdict?: CollabVerdict | null, result_summary?: string | null, error_code?: string | null, error_message?: string | null, usage?: TurnUsage | null, changed_files: Array<ToolFileChange>, review_round: number, summarized_to_lead: boolean, item_count: number, last_sequence: number, created_at: number, started_at?: number | null, finished_at?: number | null, 
+export type AgentTeamRunSummary = { run_id: string, parent_thread_id: string, parent_turn_id?: string | null, trigger_source: AgentTeamTriggerSource, role_id?: string | null, title: string, provider: string, provider_session_id?: string | null, model: string, reasoning_effort?: string | null, permission_policy: AgentTeamPermissionPolicy, isolation_mode: AgentTeamIsolationMode, workspace_id: string, worktree_branch?: string | null, worktree_merge_state: AgentTeamWorktreeMergeState, merge_conflict?: MergeConflict | null, task_packet: AgentTeamTaskPacket, status: AgentTeamRunStatus, verdict?: AgentTeamVerdict | null, result_summary?: string | null, error_code?: string | null, error_message?: string | null, usage?: TurnUsage | null, changed_files: Array<ToolFileChange>, review_round: number, summarized_to_lead: boolean, item_count: number, last_sequence: number, created_at: number, started_at?: number | null, finished_at?: number | null, 
 /**
- * Parent child run when this run was spawned by another collaborative child run.
+ * Parent child run when this run was spawned by another Agent Team child run.
  */
 parent_run_id?: string | null, 
 /**
@@ -224,24 +224,24 @@ depth: number,
 auto_feedback: boolean, };
 
 /**
- * Structured task delegation packet delivered to a collaborative child run.
+ * Structured task delegation packet delivered to an Agent Team child run.
  */
-export type CollabTaskPacket = { goal: string, read_scope: Array<string>, write_scope: Array<string>, anchor_refs: Array<string>, verify_commands: Array<string>, expected_verdict?: string | null, };
+export type AgentTeamTaskPacket = { goal: string, read_scope: Array<string>, write_scope: Array<string>, anchor_refs: Array<string>, verify_commands: Array<string>, expected_verdict?: string | null, };
 
 /**
- * Origin that initiated a collaborative child run.
+ * Origin that initiated an Agent Team child run.
  */
-export type CollabTriggerSource = "lead_mcp" | "user_mention" | "cross_review" | "unknown";
+export type AgentTeamTriggerSource = "lead_mcp" | "user_mention" | "cross_review" | "unknown";
 
 /**
- * Structured completion verdict reported by a collaborative child run.
+ * Structured completion verdict reported by an Agent Team child run.
  */
-export type CollabVerdict = "done" | "blocked" | "gap" | "approved" | "changes_requested" | "unknown";
+export type AgentTeamVerdict = "done" | "blocked" | "gap" | "approved" | "changes_requested" | "unknown";
 
 /**
- * Merge lifecycle of an isolated worktree created for a collaborative child run.
+ * Merge lifecycle of an isolated worktree created for an Agent Team child run.
  */
-export type CollabWorktreeMergeState = "none" | "pending" | "merged" | "conflict" | "discarded" | "unknown";
+export type AgentTeamWorktreeMergeState = "none" | "pending" | "merged" | "conflict" | "discarded" | "unknown";
 
 /**
  * Whether the orchestrator may reinterpret a dispatch mode or must honor it strictly.
@@ -340,7 +340,7 @@ export type ReviewNoteStatus = "open" | "resolved" | "unknown";
  * An unrecognized `type` degrades to the `Unknown` fallback, while a known type with a malformed
  * payload is still rejected.
  */
-export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "browser_space_updated", space: BrowserSpace, } | { "type": "browser_session_updated", session: BrowserSession, } | { "type": "browser_session_opened_by_agent", session: BrowserSession, project_id?: string | null, } | { "type": "browser_lease_changed", session_id: string, lease?: ControlLease | null, } | { "type": "browser_approval_requested", approval: BrowserApproval, } | { "type": "browser_approval_resolved", approval: BrowserApproval, } | { "type": "browser_download_updated", download: BrowserDownload, } | { "type": "browser_runtime_download_progress", progress: BrowserDownloadProgress, } | { "type": "browser_subagent_updated", run: BrowserSubagentRun, } | { "type": "browser_subagent_step_recorded", run_id: string, step: BrowserSubagentStep, } | { "type": "browser_agent_cursor", session_id: string, x: number, y: number, action_kind?: BrowserActionKind | null, label?: string | null, timestamp_ms: number, } | { "type": "collab_run_updated", run: CollabRunSummary, } | { "type": "collab_run_item_appended", item: CollabRunItem, } | { "type": "collab_guardrail_blocked", run_id: string, reason: string, detail: string, } | { "type": "collab_policy_updated", thread_id: string, policy: CollabPolicy, } | { "type": "plugins_changed", revision: number, reason: string, } | { "type": "unknown" };
+export type ServerEvent = { "type": "thread_created", thread: Thread, } | { "type": "thread_updated", thread: Thread, } | { "type": "turn_queued", turn: Turn, } | { "type": "turn_started", turn: Turn, } | { "type": "turn_updated", turn: Turn, } | { "type": "turn_completed", turn: Turn, } | { "type": "turn_interrupted", thread_id: string, turn_id: string, } | { "type": "text_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "reasoning_delta", thread_id: string, turn_id: string, delta_seq: number, text: string, segment_id?: string | null, } | { "type": "turn_hot_snapshot", thread_id: string, snapshot: TurnHotSnapshot, } | { "type": "tool_progress", thread_id: string, turn_id: string, progress: ToolCallProgress, } | { "type": "subagent_started", run: SubagentRun, } | { "type": "subagent_delta", thread_id: string, subagent_id: string, item: SubagentItem, } | { "type": "subagent_completed", thread_id: string, run: SubagentRun, } | { "type": "activity", activity: Activity, } | { "type": "approval_requested", approval: Approval, } | { "type": "approval_resolved", approval: Approval, } | { "type": "queue_changed", thread_id: string, queue_held: boolean, queued_turn_ids: Array<string>, } | { "type": "auth_required", thread_id: string, provider: string, message: string, } | { "type": "thread_resync_required", thread_id: string, } | { "type": "checkpoint", thread_id: string, turn_id: string, checkpoint_id: string, progress_summary?: string | null, } | { "type": "workspace_updated", workspace: Workspace, } | { "type": "workspace_files_changed", workspace_id: string, } | { "type": "checkpoint_created", checkpoint: CheckpointRecord, } | { "type": "checkpoint_restored", thread_id: string, restore_mode: RestoreMode, rolled_back_turn_ids: Array<string>, restored_turn_ids: Array<string>, } | { "type": "action_approval_requested", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "action_approval_resolved", approval: ActionApproval, workspace_id: string, pty_session_id?: string | null, } | { "type": "quick_actions_updated", workspace_id: string, } | { "type": "thread_renamed", thread: Thread, } | { "type": "thread_deleted", thread_id: string, } | { "type": "project_deleted", project_id: string, } | { "type": "pull_requests_updated", thread_id: string, pull_requests: Array<PullRequestRecord>, } | { "type": "remote_hosts_updated", hosts: Array<RemoteHostSummary>, } | { "type": "background_task_updated", task: BackgroundTaskSummary, } | { "type": "providers_updated", providers: Array<ProviderSummary>, } | { "type": "browser_space_updated", space: BrowserSpace, } | { "type": "browser_session_updated", session: BrowserSession, } | { "type": "browser_session_opened_by_agent", session: BrowserSession, project_id?: string | null, } | { "type": "browser_lease_changed", session_id: string, lease?: ControlLease | null, } | { "type": "browser_approval_requested", approval: BrowserApproval, } | { "type": "browser_approval_resolved", approval: BrowserApproval, } | { "type": "browser_download_updated", download: BrowserDownload, } | { "type": "browser_runtime_download_progress", progress: BrowserDownloadProgress, } | { "type": "browser_subagent_updated", run: BrowserSubagentRun, } | { "type": "browser_subagent_step_recorded", run_id: string, step: BrowserSubagentStep, } | { "type": "browser_agent_cursor", session_id: string, x: number, y: number, action_kind?: BrowserActionKind | null, label?: string | null, timestamp_ms: number, } | { "type": "agent_team_run_updated", run: AgentTeamRunSummary, } | { "type": "agent_team_run_item_appended", item: AgentTeamRunItem, } | { "type": "agent_team_guardrail_blocked", run_id: string, reason: string, detail: string, } | { "type": "agent_team_policy_updated", thread_id: string, policy: AgentTeamPolicy, } | { "type": "plugins_changed", revision: number, reason: string, } | { "type": "unknown" };
 
 /**
  * Interaction capabilities one adapter reports for a native subagent run.

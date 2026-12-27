@@ -49,11 +49,11 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         env: Vec::new(),
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     }
 }
 

@@ -6,10 +6,10 @@ import {
 import type {
   AgentExtensionEntry,
   AgentExtensionList,
+  AgentTeamRoleListResult,
+  AgentTeamRoleProfile,
+  AgentTeamRunSpawnTarget,
   AttachmentInfo,
-  CollabRoleListResult,
-  CollabRoleProfile,
-  CollabRunSpawnTarget,
   DeliveryIntent,
   DispatchMode,
   HostDescriptor,
@@ -63,6 +63,7 @@ import {
   type ProviderQuotaHttp,
   useProviderQuotas,
 } from "../provider-quota";
+import { agentTeamTargetsForMessage } from "./agent-team-runs";
 import {
   type ComposerMention,
   type ComposerPill,
@@ -87,7 +88,6 @@ import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
 } from "./ComposerSeasonalEffect";
-import { collabTargetsForMessage } from "./collab-runs";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import { continueListPrefix } from "./composerListContinuation";
 import {
@@ -123,8 +123,8 @@ export type ComposerDraft = {
   worktreeBaseBranch?: string;
   /** Starts the new conversation in the main checkout instead of `auto`. */
   mainCheckout?: boolean;
-  /** Collaborative spawn targets extracted from `@agent:` / `@role:` mentions. */
-  collabTargets?: CollabRunSpawnTarget[];
+  /** Agent Team spawn targets extracted from `@role:` mentions. */
+  agentTeamTargets?: AgentTeamRunSpawnTarget[];
 };
 
 /**
@@ -235,22 +235,22 @@ export type ComposerProps = {
    * project. Absent, or a capability bit of false, keeps the `@` menu hidden.
    */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
-  /** Effective collaborative role profiles offered by `@role:` mentions. */
-  collabRoles?: readonly CollabRoleProfile[];
+  /** Effective Agent Team role profiles offered by `@role:` mentions. */
+  agentTeamRoles?: readonly AgentTeamRoleProfile[];
   /**
    * Raw `@mention` tokens contributed by active plugins; shown in the `@`
    * menu and inserted verbatim into the draft.
    */
   pluginMentions?: readonly string[];
-  /** Loads the effective collaborative roles when the caller has no ready list. */
-  onLoadCollabRoles?: () => Promise<
-    readonly CollabRoleProfile[] | CollabRoleListResult
+  /** Loads the effective Agent Team roles when the caller has no ready list. */
+  onLoadAgentTeamRoles?: () => Promise<
+    readonly AgentTeamRoleProfile[] | AgentTeamRoleListResult
   >;
   /**
-   * Explicit switch for collaborative `@agent`/`@role` mentions; false hides
-   * the collaboration section and stops mention targets from spawning runs.
+   * Explicit switch for agent-team `@role` mentions; false hides the
+   * Agent Team section and stops mention targets from spawning runs.
    */
-  collabMenuEnabled?: boolean;
+  agentTeamMenuEnabled?: boolean;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
   /** Posture a fresh conversation starts from, resolved from the last used one. */
@@ -605,10 +605,10 @@ export function Composer({
   quotaHostId,
   onOpenUsage,
   onLoadAgentExtensions,
-  collabRoles,
+  agentTeamRoles,
   pluginMentions = [],
-  onLoadCollabRoles,
-  collabMenuEnabled: collabMenuEnabledProp = true,
+  onLoadAgentTeamRoles,
+  agentTeamMenuEnabled: agentTeamMenuEnabledProp = true,
   hideContextBar = false,
   defaults,
   onDefaultsChange,
@@ -682,10 +682,10 @@ export function Composer({
   const [selectedMentions, setSelectedMentions] = useState<ComposerMention[]>(
     initialInput?.selectedMentions ?? [],
   );
-  const [loadedCollabRoles, setLoadedCollabRoles] = useState<
-    CollabRoleProfile[] | null
+  const [loadedAgentTeamRoles, setLoadedAgentTeamRoles] = useState<
+    AgentTeamRoleProfile[] | null
   >(null);
-  const [collabRolesLoading, setCollabRolesLoading] = useState(false);
+  const [agentTeamRolesLoading, setAgentTeamRolesLoading] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
@@ -730,7 +730,7 @@ export function Composer({
   const permissionsListRef = useRef<HTMLDivElement | null>(null);
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
-  const collabRolesRequestedRef = useRef(false);
+  const agentTeamRolesRequestedRef = useRef(false);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
   // Whether the operator changed the posture in this composer, so a later resolved
@@ -814,16 +814,16 @@ export function Composer({
   const extensionsSupported =
     Boolean(onLoadAgentExtensions) &&
     capabilities?.supports_agent_extensions === true;
-  const collabMenuEnabled =
-    collabMenuEnabledProp !== false &&
-    (collabRoles !== undefined || onLoadCollabRoles !== undefined);
-  const effectiveCollabRoles = collabRoles ?? loadedCollabRoles ?? [];
+  const agentTeamMenuEnabled =
+    agentTeamMenuEnabledProp !== false &&
+    (agentTeamRoles !== undefined || onLoadAgentTeamRoles !== undefined);
+  const effectiveAgentTeamRoles = agentTeamRoles ?? loadedAgentTeamRoles ?? [];
   const hasPluginMentions = pluginMentions.some((raw) => {
     const token = raw.trim();
     return token.startsWith("@") && token.length > 1;
   });
   const extensionMenuAvailable =
-    extensionsSupported || collabMenuEnabled || hasPluginMentions;
+    extensionsSupported || agentTeamMenuEnabled || hasPluginMentions;
   // The orchestrator role leads the role list so the workflow coordinator is
   // the first delegation option, followed by the standard specialist roles.
   const rolePriority = (roleId: string): number => {
@@ -840,7 +840,7 @@ export function Composer({
         return 4;
     }
   };
-  const orderedCollabRoles = [...effectiveCollabRoles]
+  const orderedAgentTeamRoles = [...effectiveAgentTeamRoles]
     .map((role, index) => ({ role, index }))
     .sort(
       (left, right) =>
@@ -976,33 +976,22 @@ export function Composer({
     `${pill.kind} ${pill.kind}:${pill.name} ${pill.name} ${pill.token ?? ""} ${pill.description ?? ""}`
       .toLowerCase()
       .includes(normalizedPillQuery);
-  const agentPills: ComposerPill[] = collabMenuEnabled
-    ? (descriptor?.available_providers ?? []).map((provider) => ({
-        kind: "agent",
-        name: provider.provider_id,
-        description: provider.display_name,
-      }))
-    : [];
-  const rolePills: ComposerPill[] = collabMenuEnabled
-    ? orderedCollabRoles.map((role) => ({
+  const rolePills: ComposerPill[] = agentTeamMenuEnabled
+    ? orderedAgentTeamRoles.map((role) => ({
         kind: "role",
         name: role.role_id,
+        provider: role.provider,
         description:
           role.role_id === "orchestrator"
             ? `${t("Workflow orchestrator")} · ${role.display_name} · ${role.provider}/${role.model}`
             : `${role.display_name} · ${role.provider}/${role.model}`,
       }))
     : [];
-  const existingMentionTokens = new Set<string>([
-    ...(collabMenuEnabled
-      ? (descriptor?.available_providers ?? []).map(
-          (provider) => `@agent:${provider.provider_id}`,
-        )
-      : []),
-    ...(collabMenuEnabled
-      ? orderedCollabRoles.map((role) => `@role:${role.role_id}`)
-      : []),
-  ]);
+  const existingMentionTokens = new Set<string>(
+    agentTeamMenuEnabled
+      ? orderedAgentTeamRoles.map((role) => `@role:${role.role_id}`)
+      : [],
+  );
   const seenPluginMentions = new Set<string>();
   const pluginMentionPills: ComposerPill[] = [];
   for (const raw of pluginMentions) {
@@ -1022,12 +1011,10 @@ export function Composer({
       token,
     });
   }
-  const visibleAgents = agentPills.filter(matchesPill);
   const visibleRoles = rolePills.filter(matchesPill);
   const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
   const visibleOptions: ComposerPill[] = [
     ...visibleRoles,
-    ...visibleAgents,
     ...visiblePluginMentions,
     ...visibleExtensions,
   ];
@@ -1162,28 +1149,28 @@ export function Composer({
     setExtensionQuery(trigger.query);
     setExtensionActive(0);
     if (
-      collabMenuEnabled &&
-      collabRoles === undefined &&
-      onLoadCollabRoles &&
-      !collabRolesRequestedRef.current &&
-      loadedCollabRoles === null
+      agentTeamMenuEnabled &&
+      agentTeamRoles === undefined &&
+      onLoadAgentTeamRoles &&
+      !agentTeamRolesRequestedRef.current &&
+      loadedAgentTeamRoles === null
     ) {
-      collabRolesRequestedRef.current = true;
-      setCollabRolesLoading(true);
-      void onLoadCollabRoles()
+      agentTeamRolesRequestedRef.current = true;
+      setAgentTeamRolesLoading(true);
+      void onLoadAgentTeamRoles()
         .then((result) => {
-          setLoadedCollabRoles(
+          setLoadedAgentTeamRoles(
             Array.isArray(result)
               ? [...result]
-              : [...(result as CollabRoleListResult).roles],
+              : [...(result as AgentTeamRoleListResult).roles],
           );
         })
         .catch(() => {
-          collabRolesRequestedRef.current = false;
-          setLoadedCollabRoles([]);
+          agentTeamRolesRequestedRef.current = false;
+          setLoadedAgentTeamRoles([]);
         })
         .finally(() => {
-          setCollabRolesLoading(false);
+          setAgentTeamRolesLoading(false);
         });
     }
     if (
@@ -1202,7 +1189,7 @@ export function Composer({
           return;
         }
         setExtensionEntries(list.extensions);
-        if (!list.supported && !collabMenuEnabled && !hasPluginMentions) {
+        if (!list.supported && !agentTeamMenuEnabled && !hasPluginMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1212,7 +1199,7 @@ export function Composer({
         }
         extensionRequestRef.current = null;
         setExtensionEntries([]);
-        if (!collabMenuEnabled && !hasPluginMentions) {
+        if (!agentTeamMenuEnabled && !hasPluginMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1223,14 +1210,14 @@ export function Composer({
       });
   }, [
     caret,
-    collabMenuEnabled,
-    collabRoles,
+    agentTeamMenuEnabled,
+    agentTeamRoles,
     extensionMenuAvailable,
     extensionsSupported,
     hasPluginMentions,
-    loadedCollabRoles,
+    loadedAgentTeamRoles,
     onLoadAgentExtensions,
-    onLoadCollabRoles,
+    onLoadAgentTeamRoles,
     providerId,
     readOnly,
     text,
@@ -1583,10 +1570,14 @@ export function Composer({
   };
 
   const chooseMention = (pill: ComposerPill) => {
-    if (pill.kind !== "agent" && pill.kind !== "role") {
+    if (pill.kind !== "role") {
       return;
     }
-    const mention: ComposerMention = { kind: pill.kind, name: pill.name };
+    const mention: ComposerMention = {
+      kind: "role",
+      name: pill.name,
+      ...(pill.provider ? { provider: pill.provider } : {}),
+    };
     insertComposerPill(mention);
     setSelectedMentions((current) =>
       current.some(
@@ -1599,7 +1590,7 @@ export function Composer({
   };
 
   const chooseOption = (option: ComposerPill) => {
-    if (option.kind === "agent" || option.kind === "role") {
+    if (option.kind === "role") {
       chooseMention(option);
       return;
     }
@@ -1690,14 +1681,14 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
-    const collabTargets = collabMenuEnabled
-      ? collabTargetsForMessage(message, effectivePermissionMode)
+    const agentTeamTargets = agentTeamMenuEnabled
+      ? agentTeamTargetsForMessage(message, effectivePermissionMode)
       : [];
     let outcome: void | boolean | Promise<void | boolean>;
     try {
       outcome = onSubmit({
         text: message,
-        ...(collabTargets.length > 0 ? { collabTargets } : {}),
+        ...(agentTeamTargets.length > 0 ? { agentTeamTargets } : {}),
         provider: providerId,
         model: modelId,
         reasoningEffort: submittedReasoning,
@@ -2023,9 +2014,9 @@ export function Composer({
   };
 
   const renderExtensionMenuOption = (option: ComposerPill, index: number) => {
-    const isCollabMention = option.kind === "agent" || option.kind === "role";
+    const isAgentTeamMention = option.kind === "role";
     const isRawMention = option.kind === "mention";
-    const isMention = isCollabMention || isRawMention;
+    const isMention = isAgentTeamMention || isRawMention;
     const sourceLabel =
       !isMention && option.source === "project" ? t("Project") : t("User");
     const description = option.description ?? "";
@@ -2068,9 +2059,9 @@ export function Composer({
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : option.kind === "agent" ? (
+        ) : option.kind === "role" && option.provider ? (
           <AgentLogo
-            providerId={option.name}
+            providerId={option.provider}
             className="size-3.5 shrink-0 text-muted-foreground"
           />
         ) : option.kind === "role" ? (
@@ -2798,7 +2789,7 @@ export function Composer({
               >
                 {visibleOptions.length === 0 ? (
                   <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                    {extensionLoading || collabRolesLoading
+                    {extensionLoading || agentTeamRolesLoading
                       ? t("Loading skills and commands…")
                       : t("No matching skills or commands.")}
                   </p>
@@ -2816,22 +2807,6 @@ export function Composer({
                     )}
                   </fieldset>
                 ) : null}
-                {visibleAgents.length > 0 ? (
-                  <fieldset
-                    aria-label={t("Agents")}
-                    className="m-0 min-w-0 border-0 p-0"
-                  >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Agents")}
-                    </div>
-                    {visibleAgents.map((pill, index) =>
-                      renderExtensionMenuOption(
-                        pill,
-                        visibleRoles.length + index,
-                      ),
-                    )}
-                  </fieldset>
-                ) : null}
                 {visiblePluginMentions.length > 0 ? (
                   <fieldset
                     aria-label={t("Plugin mentions")}
@@ -2843,7 +2818,7 @@ export function Composer({
                     {visiblePluginMentions.map((pill, index) =>
                       renderExtensionMenuOption(
                         pill,
-                        visibleRoles.length + visibleAgents.length + index,
+                        visibleRoles.length + index,
                       ),
                     )}
                   </fieldset>
@@ -2851,10 +2826,7 @@ export function Composer({
                 {visibleExtensions.map((entry, index) =>
                   renderExtensionMenuOption(
                     entry,
-                    visibleRoles.length +
-                      visibleAgents.length +
-                      visiblePluginMentions.length +
-                      index,
+                    visibleRoles.length + visiblePluginMentions.length + index,
                   ),
                 )}
               </div>
@@ -2864,7 +2836,16 @@ export function Composer({
           <div className="flex items-start gap-1.5">
             <ComposerInput
               value={text}
-              tokens={[...selectedExtensions, ...selectedMentions]}
+              tokens={[
+                ...selectedExtensions,
+                ...selectedMentions.map((mention) => ({
+                  ...mention,
+                  provider:
+                    mention.provider ??
+                    rolePills.find((pill) => pill.name === mention.name)
+                      ?.provider,
+                })),
+              ]}
               revision={sync.revision}
               caret={sync.caret}
               placeholder={t("Ask anything, @ for skills and commands")}

@@ -783,7 +783,7 @@ function seedThread(
     subagents: extra.subagents ?? [],
     background_tasks: extra.backgroundTasks ?? [],
     activities: [],
-    collab_runs: [],
+    agent_team_runs: [],
     replay_truncated: false,
     turns_truncated: false,
   });
@@ -1069,7 +1069,7 @@ function snapshotFor(
     subagents: [],
     background_tasks: [],
     activities: [],
-    collab_runs: [],
+    agent_team_runs: [],
     replay_truncated: false,
     turns_truncated: false,
   };

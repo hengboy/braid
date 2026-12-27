@@ -15,8 +15,8 @@ import type {
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { isRejectedCommandResult } from "@/lib/errors";
+import { agentTeamTargetsForMessage } from "../features/thread/agent-team-runs";
 import type { ComposerDraft } from "../features/thread/Composer";
-import { collabTargetsForMessage } from "../features/thread/collab-runs";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import {
   isUnstartedThread,
@@ -609,23 +609,23 @@ export function useProjectActions(input: {
 
   const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {
     if (selectedThread) {
-      const collabTargets =
-        draft.collabTargets && draft.collabTargets.length > 0
-          ? draft.collabTargets
-          : collabTargetsForMessage(draft.text, draft.permissionMode);
-      if (collabTargets.length > 0) {
+      const agentTeamTargets =
+        draft.agentTeamTargets && draft.agentTeamTargets.length > 0
+          ? draft.agentTeamTargets
+          : agentTeamTargetsForMessage(draft.text, draft.permissionMode);
+      if (agentTeamTargets.length > 0) {
         try {
           const result = await runCommand({
-            method: "collab_run_spawn",
+            method: "agent_team_run_spawn",
             thread_id: selectedThread.thread_id,
             parent_turn_id: null,
             trigger_source: "user_mention",
-            targets: collabTargets,
+            targets: agentTeamTargets,
           });
           if (isRejectedCommandResult(result)) {
             setCommandError(
               failureOf(result, t) ??
-                t("The collaboration run could not be started."),
+                t("The Agent Team run could not be started."),
             );
             return false;
           }
@@ -716,18 +716,18 @@ export function useProjectActions(input: {
         // message to be accepted.
         void refreshProjectProjections();
       }
-      const collabTargets =
-        draft.collabTargets && draft.collabTargets.length > 0
-          ? draft.collabTargets
-          : collabTargetsForMessage(draft.text, draft.permissionMode);
+      const agentTeamTargets =
+        draft.agentTeamTargets && draft.agentTeamTargets.length > 0
+          ? draft.agentTeamTargets
+          : agentTeamTargetsForMessage(draft.text, draft.permissionMode);
       const submitted =
-        collabTargets.length > 0
+        agentTeamTargets.length > 0
           ? await runCommand({
-              method: "collab_run_spawn",
+              method: "agent_team_run_spawn",
               thread_id: created.thread_id,
               parent_turn_id: null,
               trigger_source: "user_mention",
-              targets: collabTargets,
+              targets: agentTeamTargets,
             })
           : await runCommand({
               method: "message_submit",

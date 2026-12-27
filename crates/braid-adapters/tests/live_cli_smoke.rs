@@ -153,11 +153,11 @@ async fn cancel_half<A: ProviderAdapter>(adapter: &A, provider: &str, model: &st
         env: Vec::new(),
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     };
     let (tx, mut rx) = mpsc::channel::<NormalizedAgentEvent>(64);
     let handle = adapter
@@ -312,11 +312,11 @@ async fn run_suite<A: ProviderAdapter>(adapter: A, provider: &str, model: &str) 
         env: Vec::new(),
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     };
     assert_eq!(
         ctx.permission_mode,
@@ -465,11 +465,11 @@ async fn claude_live_plan_and_supervised_flags_are_accepted() {
         env: Vec::new(),
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     };
     assert_eq!(ctx.permission_mode, PermissionMode::Supervised);
     assert_eq!(ctx.interaction_mode, InteractionMode::Plan);

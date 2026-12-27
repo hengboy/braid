@@ -1,32 +1,32 @@
 {
-  "title": "Collaboration",
+  "title": "Agent Team",
   "nodes": [
     {
       "kind": "stack",
-      "id": "collab-fallback-root",
+      "id": "agent-team-fallback-root",
       "children": [
         {
           "kind": "callout",
-          "id": "collab-fallback-note",
+          "id": "agent-team-fallback-note",
           "tone": "info",
-          "text": "The Collaboration sidecar serves the live overview panel. This static entry file is validated with the package and is not served at runtime.",
+          "text": "The Agent Team sidecar serves the live overview panel. This static entry file is validated with the package and is not served at runtime.",
           "children": []
         },
         {
           "kind": "list",
-          "id": "collab-fallback-roles",
+          "id": "agent-team-fallback-roles",
           "label": "Built-in roles",
           "children": [
             {
               "kind": "card",
-              "id": "collab-fallback-orchestrator",
+              "id": "agent-team-fallback-orchestrator",
               "label": "Orchestrator",
               "text": "Delegates scoped work across scout, implementer and reviewer roles.",
               "children": []
             },
             {
               "kind": "card",
-              "id": "collab-fallback-reviewer",
+              "id": "agent-team-fallback-reviewer",
               "label": "Reviewer",
               "text": "Independently verifies changes before the lead session processes results.",
               "children": []

@@ -1188,8 +1188,8 @@ async fn embedded_host_wires_federation_diagnostics_and_capabilities() {
         "session.hello",
         serde_json::json!({
             "client_name": "desktop-federated-wiring",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;
@@ -1450,8 +1450,8 @@ async fn embedded_host_broadcasts_providers_updated_when_the_catalog_changes() {
         "session.hello",
         serde_json::json!({
             "client_name": "desktop-catalog-push",
-            "protocol_version": 3,
-            "min_compatible_protocol": 3,
+            "protocol_version": 4,
+            "min_compatible_protocol": 4,
         }),
     )
     .await;

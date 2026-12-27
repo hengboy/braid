@@ -43,8 +43,8 @@ use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderHealthStatus;
 use braid_protocol::rpc::{
-    CollabPolicyUpdateParams, CollabRoleDeleteParams, CollabRoleListParams,
-    CollabRolePreviewPromptParams, CollabRoleResetParams, CollabRoleUpsertParams, Command,
+    AgentTeamPolicyUpdateParams, AgentTeamRoleDeleteParams, AgentTeamRoleListParams,
+    AgentTeamRolePreviewPromptParams, AgentTeamRoleResetParams, AgentTeamRoleUpsertParams, Command,
     CommandEnvelope, CommandStatus,
 };
 use braid_pty::{PtyManager, PtyManagerConfig};
@@ -210,7 +210,7 @@ type BridgeFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, HostBridgeErro
 /// Controlled host bridge exposed to plugin sidecars.
 ///
 /// The bridge is the only host surface a plugin reaches: provider summaries without credentials
-/// or health detail, workspace context without secrets, collaboration commands routed through the
+/// or health detail, workspace context without secrets, Agent Team commands routed through the
 /// single authoritative runtime and best-effort host notifications.
 pub struct AssemblyHostBridge {
     storage: Storage,
@@ -384,42 +384,46 @@ impl AssemblyHostBridge {
         }))
     }
 
-    async fn collab_roles_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<CollabRoleListParams>(params)?;
-        self.submit_command(Command::CollabRoleList(params)).await
-    }
-
-    async fn collab_roles_upsert_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<CollabRoleUpsertParams>(params)?;
-        self.submit_command(Command::CollabRoleUpsert(params)).await
-    }
-
-    async fn collab_roles_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<CollabRoleResetParams>(params)?;
-        self.submit_command(Command::CollabRoleReset(params)).await
-    }
-
-    async fn collab_roles_delete_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<CollabRoleDeleteParams>(params)?;
-        self.submit_command(Command::CollabRoleDelete(params)).await
-    }
-
-    async fn collab_roles_preview_prompt_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<CollabRolePreviewPromptParams>(params)?;
-        self.submit_command(Command::CollabRolePreviewPrompt(params))
+    async fn agent_team_roles_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamRoleListParams>(params)?;
+        self.submit_command(Command::AgentTeamRoleList(params))
             .await
     }
 
-    async fn collab_policy_get_value(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
+    async fn agent_team_roles_upsert_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamRoleUpsertParams>(params)?;
+        self.submit_command(Command::AgentTeamRoleUpsert(params))
+            .await
+    }
+
+    async fn agent_team_roles_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamRoleResetParams>(params)?;
+        self.submit_command(Command::AgentTeamRoleReset(params))
+            .await
+    }
+
+    async fn agent_team_roles_delete_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamRoleDeleteParams>(params)?;
+        self.submit_command(Command::AgentTeamRoleDelete(params))
+            .await
+    }
+
+    async fn agent_team_roles_preview_prompt_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamRolePreviewPromptParams>(params)?;
+        self.submit_command(Command::AgentTeamRolePreviewPrompt(params))
+            .await
+    }
+
+    async fn agent_team_policy_get_value(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
         if thread_id.trim().is_empty() {
             return Err(HostBridgeError::invalid_params("thread_id is required"));
         }
         let policy = self
             .storage
-            .get_thread_collab_policy(thread_id)
+            .get_thread_agent_team_policy(thread_id)
             .await
             .map_err(map_core_error)?;
         let policy = serde_json::to_value(&policy)
@@ -427,15 +431,18 @@ impl AssemblyHostBridge {
         Ok(json!({ "thread_id": thread_id, "policy": policy }))
     }
 
-    async fn collab_policy_update_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let mut params = deserialize_params::<CollabPolicyUpdateParams>(params)?;
+    async fn agent_team_policy_update_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let mut params = deserialize_params::<AgentTeamPolicyUpdateParams>(params)?;
         if let Some(max_concurrency) = params.max_concurrency {
             params.max_concurrency = Some(max_concurrency.clamp(1, 16));
         }
         if let Some(review_rounds_limit) = params.review_rounds_limit {
             params.review_rounds_limit = Some(review_rounds_limit.clamp(1, 10));
         }
-        self.submit_command(Command::CollabPolicyUpdate(params))
+        self.submit_command(Command::AgentTeamPolicyUpdate(params))
             .await
     }
 
@@ -486,7 +493,7 @@ impl HostBridge for AssemblyHostBridge {
         Box::pin(async move { self.workspace_read_info_value(project_id, thread_id).await })
     }
 
-    fn collab_roles_list<'life0, 'async_trait>(
+    fn agent_team_roles_list<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -494,10 +501,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_roles_list_value(params).await })
+        Box::pin(async move { self.agent_team_roles_list_value(params).await })
     }
 
-    fn collab_roles_upsert<'life0, 'async_trait>(
+    fn agent_team_roles_upsert<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -505,10 +512,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_roles_upsert_value(params).await })
+        Box::pin(async move { self.agent_team_roles_upsert_value(params).await })
     }
 
-    fn collab_roles_reset<'life0, 'async_trait>(
+    fn agent_team_roles_reset<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -516,10 +523,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_roles_reset_value(params).await })
+        Box::pin(async move { self.agent_team_roles_reset_value(params).await })
     }
 
-    fn collab_roles_delete<'life0, 'async_trait>(
+    fn agent_team_roles_delete<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -527,10 +534,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_roles_delete_value(params).await })
+        Box::pin(async move { self.agent_team_roles_delete_value(params).await })
     }
 
-    fn collab_roles_preview_prompt<'life0, 'async_trait>(
+    fn agent_team_roles_preview_prompt<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -538,10 +545,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_roles_preview_prompt_value(params).await })
+        Box::pin(async move { self.agent_team_roles_preview_prompt_value(params).await })
     }
 
-    fn collab_policy_get<'life0, 'life1, 'async_trait>(
+    fn agent_team_policy_get<'life0, 'life1, 'async_trait>(
         &'life0 self,
         thread_id: &'life1 str,
     ) -> BridgeFuture<'async_trait>
@@ -550,10 +557,10 @@ impl HostBridge for AssemblyHostBridge {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_policy_get_value(thread_id).await })
+        Box::pin(async move { self.agent_team_policy_get_value(thread_id).await })
     }
 
-    fn collab_policy_update<'life0, 'async_trait>(
+    fn agent_team_policy_update<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -561,7 +568,7 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.collab_policy_update_value(params).await })
+        Box::pin(async move { self.agent_team_policy_update_value(params).await })
     }
 
     fn notifications_show<'life0, 'life1, 'life2, 'life3, 'async_trait>(
@@ -1440,7 +1447,7 @@ mod tests {
     use std::time::Duration;
 
     use braid_core::config::{HostConfig, OpenCodeMcpPolicy};
-    use braid_core::ports::COLLAB_PLUGIN_KEY;
+    use braid_core::ports::AGENT_TEAM_PLUGIN_KEY;
     use braid_plugins::PluginService;
     use tempfile::tempdir;
 
@@ -1639,7 +1646,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundled_resources_plugins_bootstraps_collaboration_and_keeps_dismissed() {
+    async fn bundled_resources_plugins_bootstraps_agent_team_and_keeps_dismissed() {
         let tmp = tempdir().expect("tempdir");
         let resources = tmp
             .path()
@@ -1683,15 +1690,15 @@ mod tests {
             "expected 3 official marketplace plugins"
         );
         assert!(
-            first.is_plugin_active(COLLAB_PLUGIN_KEY),
-            "first startup must bootstrap and activate braid.collaboration"
+            first.is_plugin_active(AGENT_TEAM_PLUGIN_KEY),
+            "first startup must bootstrap and activate braid.agent-team"
         );
 
         first
-            .uninstall(COLLAB_PLUGIN_KEY, false)
+            .uninstall(AGENT_TEAM_PLUGIN_KEY, false)
             .await
-            .expect("uninstall collaboration");
-        assert!(!first.is_plugin_active(COLLAB_PLUGIN_KEY));
+            .expect("uninstall agent-team");
+        assert!(!first.is_plugin_active(AGENT_TEAM_PLUGIN_KEY));
         drop(first);
 
         let second_config =
@@ -1700,19 +1707,19 @@ mod tests {
             .await
             .expect("restart plugin service after uninstall");
         assert!(
-            !second.is_plugin_active(COLLAB_PLUGIN_KEY),
-            "uninstalled collaboration must remain dismissed on restart"
+            !second.is_plugin_active(AGENT_TEAM_PLUGIN_KEY),
+            "uninstalled agent-team must remain dismissed on restart"
         );
         let after_restart = second
             .list_plugins()
             .await
             .expect("list plugins after restart");
-        let collab = after_restart
+        let agent_team = after_restart
             .plugins
             .iter()
-            .find(|item| item.qualified_key == COLLAB_PLUGIN_KEY)
-            .expect("collaboration stays listed in marketplace catalog");
-        assert!(!collab.installed);
-        assert!(!collab.enabled);
+            .find(|item| item.qualified_key == AGENT_TEAM_PLUGIN_KEY)
+            .expect("agent-team stays listed in marketplace catalog");
+        assert!(!agent_team.installed);
+        assert!(!agent_team.enabled);
     }
 }

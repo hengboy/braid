@@ -6,7 +6,7 @@
 
 English | [中文](README.zh.md)
 
-Braid is a local orchestration tool for cross-harness collaboration. One Rust host drives the
+Braid is a local orchestration tool for cross-harness Agent Team workflows. One Rust host drives the
 coding-agent harnesses already installed on your machine, carries work across them with portable
 handoffs, persists everything in a single SQLite database, and serves a React workbench over a
 loopback HTTP and WebSocket surface.
@@ -723,7 +723,7 @@ host would duplicate the in-app popover reminder rather than a desktop banner.
   `checkpoint.created/restored`, `pull_requests.updated`, `queue.changed`,
   `subagent.started/completed`, `providers.updated`, `remote_hosts.updated`,
   `browser.session_opened_by_agent`, `background_task.started/finished`,
-  `browser_approval.waiting/resolved` and `collab.guardrail_blocked`; waiting for an approval and
+  `browser_approval.waiting/resolved` and `agent_team.guardrail_blocked`; waiting for an approval and
   waiting for a selection are separate events. A commit or push observed in a session checkout
   arrives as `changes.committed` or `changes.pushed` with `workspace_id`, `branch`, `head` and, for
   a commit, `subject`. Streaming and high-frequency progress events (text/reasoning deltas, tool
@@ -737,11 +737,11 @@ host would duplicate the in-app popover reminder rather than a desktop banner.
   `braid.hook.v1` compatible with its existing `event_id` unchanged. The host event stream
   `EventEnvelope` carries an optional stable `hook_event_id` on notifiable observation events
   (approval/question/action/browser approvals, `auth.required`, `turn.ended`,
-  `background_task.started/finished` and `collab.guardrail_blocked`), qualified by event kind and a
+  `background_task.started/finished` and `agent_team.guardrail_blocked`), qualified by event kind and a
   stable identity so duplicate thread/global deliveries, replay and reconnect keep one id; repeated
   `background_task_updated` progress frames share the transition identity, while streaming deltas
   and tool progress carry none. The host-wide summary whitelist also forwards `turn_completed`,
-  `turn_updated`, `turn_interrupted` and `collab_guardrail_blocked`. `@braid/client-runtime` folds
+  `turn_updated`, `turn_interrupted` and `agent_team_guardrail_blocked`. `@braid/client-runtime` folds
   accepted frames from every host into the bounded in-memory attention stream
   (`BraidState.attention.events` with `onAttention`), deduplicating by `host_id:hook_event_id` and
   synthesizing the same key from payload identity for legacy peers that omit the field; the workbench
@@ -784,10 +784,10 @@ host would duplicate the in-app popover reminder rather than a desktop banner.
   `validation_failed` tool error. Results are filtered by the caller's token project/thread/turn
   scope (only committed thread-stream events exist in the persistent source, so tokens carrying a
   browser space or session scope are rejected), and space/session scoped, unscoped,
-  `browser_subagent` and `collab_leaf` tokens neither list nor call the tools (`policy_denied`).
+  `browser_subagent` and `agent_team_leaf` tokens neither list nor call the tools (`policy_denied`).
   `has_more` and `next_cursor` follow only the scanned window, so an empty page never claims more
   and a limit-1 follow walk advances the cursor without repeating or dropping events. No mutating
-  MCP tool is added, and the existing `background_task_notify` and `collab_*` tools remain
+  MCP tool is added, and the existing `background_task_notify` and `agent_team_*` tools remain
   documented existing exceptions.
 - Thread-card status text and icons remain a `ThreadStatus` projection; `thread.status_changed` is
   an event for external notifications and cannot override the card.

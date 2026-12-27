@@ -15,7 +15,11 @@ export { FileViewerPane } from "./FileViewerPane";
 export type { BlobViewerPaneProps, ToolCallPaneProps } from "./ToolCallPane";
 export { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 export {
+  type AgentTeamDiffTab,
+  type AgentTeamTab,
   type AttachmentTab,
+  agentTeamDiffTabId,
+  agentTeamTabId,
   attachmentTabId,
   type BackgroundTaskTab,
   type BlobTab,
@@ -24,10 +28,6 @@ export {
   blobTabId,
   boundScopedTabs,
   browserTabId,
-  type CollabDiffTab,
-  type CollabTab,
-  collabDiffTabId,
-  collabTabId,
   type DiffTab,
   diffTabId,
   EMPTY_TAB_STATE,

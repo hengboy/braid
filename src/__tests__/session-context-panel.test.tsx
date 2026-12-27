@@ -341,7 +341,7 @@ describe("session context panel", () => {
     ).toHaveLength(0);
   });
 
-  it("omits the Subagents section without subagent or collaboration runs", async () => {
+  it("omits the Subagents section without subagent or Agent Team runs", async () => {
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     seedOpenThread(client, { turns: [usageTurn()] });
@@ -351,7 +351,7 @@ describe("session context panel", () => {
     expect(within(panel).queryByText("Subagents")).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Roles" })).toBeNull();
     expect(
-      within(panel).queryByRole("button", { name: "Collaboration roles..." }),
+      within(panel).queryByRole("button", { name: "Agent Team roles..." }),
     ).toBeNull();
     expect(within(panel).queryByText("No subagents")).toBeNull();
     expect(
@@ -863,7 +863,7 @@ describe("session context panel", () => {
     expect(within(panel).queryByText("Subagents")).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Roles" })).toBeNull();
     expect(
-      within(panel).queryByRole("button", { name: "Collaboration roles..." }),
+      within(panel).queryByRole("button", { name: "Agent Team roles..." }),
     ).toBeNull();
     expect(
       panel.querySelector('[data-testid="session-context-plugins"]'),

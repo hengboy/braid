@@ -17,7 +17,7 @@ export type PluginOrigin = "official" | "community" | "self-developed";
 
 /** Category buckets the market rail groups real category tokens into. */
 export type PluginCategoryGroup =
-  | "collaboration"
+  | "agent-team"
   | "productivity"
   | "workspace"
   | "development"
@@ -67,7 +67,7 @@ export const SOURCE_FILTER_LABEL_KEYS: Record<PluginSourceFilter, string> = {
 };
 
 export const CATEGORY_GROUP_ORDER: readonly PluginCategoryGroup[] = [
-  "collaboration",
+  "agent-team",
   "productivity",
   "workspace",
   "development",
@@ -75,7 +75,7 @@ export const CATEGORY_GROUP_ORDER: readonly PluginCategoryGroup[] = [
 ];
 
 export const CATEGORY_GROUP_LABEL_KEYS: Record<PluginCategoryGroup, string> = {
-  collaboration: "Collaboration & orchestration",
+  "agent-team": "Agent Team & orchestration",
   productivity: "Productivity & prompts",
   workspace: "Workspace & knowledge",
   development: "Development & integrations",
@@ -86,8 +86,8 @@ export const CATEGORY_GROUP_DESCRIPTION_KEYS: Record<
   PluginCategoryGroup,
   string
 > = {
-  collaboration:
-    "Multi-agent collaboration, role orchestration and thread-level automation.",
+  "agent-team":
+    "Multi-agent Agent Team, role orchestration and thread-level automation.",
   productivity: "Faster input, reusable instructions and prompt workflows.",
   workspace: "Bring documents, notes and workspace context into sessions.",
   development: "Connect code hosting, issue tracking and browser verification.",
@@ -120,8 +120,8 @@ export const CONTENT_GROUPS: readonly {
 ];
 
 const CATEGORY_TOKEN_GROUPS: Record<string, PluginCategoryGroup> = {
-  collaboration: "collaboration",
-  agents: "collaboration",
+  "agent-team": "agent-team",
+  agents: "agent-team",
   productivity: "productivity",
   prompts: "productivity",
   notes: "workspace",
@@ -352,7 +352,7 @@ export function marketCategoryCounts(
   plugins: readonly PluginSummary[],
 ): Record<PluginCategoryGroup, number> {
   const counts: Record<PluginCategoryGroup, number> = {
-    collaboration: 0,
+    "agent-team": 0,
     productivity: 0,
     workspace: 0,
     development: 0,

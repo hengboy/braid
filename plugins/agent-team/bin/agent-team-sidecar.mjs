@@ -39,7 +39,6 @@ const BUILTIN_ROLES = [
 
 const BUILTIN_ROLE_IDS = new Set(BUILTIN_ROLES.map((role) => role.roleId));
 const EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"];
-const PERMISSION_POLICIES = ["read_only", "auto_write", "isolated_write"];
 const DEFAULT_POLICY = {
   max_concurrency: 4,
   auto_merge_if_clean: false,
@@ -51,18 +50,16 @@ const HOST_CALL_TIMEOUT_MS = 8000;
 const ROLE_ID_ERROR_MESSAGE =
   "role_id must be 2 to 32 characters matching [a-z0-9_-].";
 const CREATE_FIELD_IDS = [
-  "collab-create-role-id",
-  "collab-create-display-name",
-  "collab-create-provider",
-  "collab-create-model",
-  "collab-create-effort",
-  "collab-create-policy",
-  "collab-create-system-prompt",
+  "agent-team-create-role-id",
+  "agent-team-create-display-name",
+  "agent-team-create-provider",
+  "agent-team-create-model",
+  "agent-team-create-effort",
+  "agent-team-create-system-prompt",
 ];
 
 const settings = {
   auto_feedback_to_lead: true,
-  default_permission_policy: "isolated_write",
 };
 
 let activated = false;
@@ -81,7 +78,7 @@ let policyCache = { threadId: null, policy: null };
 
 function logStderr(message) {
   try {
-    process.stderr.write(`collab-sidecar: ${message}\n`);
+    process.stderr.write(`agent-team-sidecar: ${message}\n`);
   } catch {
     // ignore stderr failures
   }
@@ -245,12 +242,6 @@ function clampInteger(raw, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-function normalizePermission(value) {
-  return value === "auto_write" || value === "isolated_write"
-    ? value
-    : "read_only";
-}
-
 function normalizePolicy(policy) {
   const base = { ...DEFAULT_POLICY };
   if (!policy || typeof policy !== "object") {
@@ -375,10 +366,6 @@ async function ensureProvider(providerId) {
   return provider;
 }
 
-function permissionOptions() {
-  return PERMISSION_POLICIES.map((policy) => ({ value: policy, label: policy }));
-}
-
 function effortOptionsFor(current) {
   const options = [{ value: "", label: "Model default" }];
   for (const effort of EFFORT_OPTIONS) {
@@ -396,7 +383,7 @@ function effortOptionsFor(current) {
 }
 
 // ---------------------------------------------------------------------------
-// collab-overview panel
+// agent-team-overview panel
 // ---------------------------------------------------------------------------
 
 async function loadSettingsFromHost() {
@@ -426,7 +413,7 @@ function overviewRolesParams(context) {
 }
 
 async function loadOverviewRoles(context) {
-  const result = await hostCall("host.collab.roles.list", overviewRolesParams(context));
+  const result = await hostCall("host.agent_team.roles.list", overviewRolesParams(context));
   return extractRoles(result);
 }
 
@@ -464,50 +451,42 @@ function buildOverviewNodes(roles) {
 
   return [
     child("stack", {
-      id: "collab-overview-root",
-      label: "Collaboration",
+      id: "agent-team-overview-root",
+      label: "Agent Team",
       children: [
         child("callout", {
-          id: "collab-feedback",
+          id: "agent-team-feedback",
           tone: feedbackEnabled ? "info" : "warning",
           text: feedbackLabel,
         }),
         child("kv", {
-          id: "collab-policy",
-          label: "Default child permission policy",
-          value:
-            typeof settings.default_permission_policy === "string"
-              ? settings.default_permission_policy
-              : "isolated_write",
-        }),
-        child("kv", {
-          id: "collab-interactions",
+          id: "agent-team-interactions",
           label: "Panel interactions",
           value: String(interactionCount),
         }),
         child("row", {
-          id: "collab-actions",
+          id: "agent-team-actions",
           children: [
             child("button", {
-              id: "collab-toggle-feedback",
+              id: "agent-team-toggle-feedback",
               label: "Toggle auto-feedback",
-              action_id: "collaboration.toggle_auto_feedback",
+              action_id: "agent-team.toggle_auto_feedback",
               tone: "info",
             }),
             child("button", {
-              id: "collab-refresh-roles",
+              id: "agent-team-refresh-roles",
               label: "Refresh roles",
-              action_id: "collaboration.refresh_roles",
+              action_id: "agent-team.refresh_roles",
             }),
           ],
         }),
         child("list", {
-          id: "collab-roles",
+          id: "agent-team-roles",
           label: `Roles (${roles.length})`,
           children: roleNodes,
         }),
         child("code", {
-          id: "collab-state",
+          id: "agent-team-state",
           label: "Effective runtime state",
           text: JSON.stringify(
             {
@@ -540,13 +519,13 @@ async function renderOverviewNodes(context) {
     const message = errorMessage(error);
     return [
       child("stack", {
-        id: "collab-overview-root",
-        label: "Collaboration",
+        id: "agent-team-overview-root",
+        label: "Agent Team",
         children: [
           child("callout", {
-            id: "collab-feedback",
+            id: "agent-team-feedback",
             tone: "danger",
-            label: "Collaboration data unavailable",
+            label: "Agent Team data unavailable",
             text: message,
           }),
         ],
@@ -565,7 +544,7 @@ async function handleOverviewAction(params) {
   interactionCount += 1;
   lastAction = actionId;
 
-  if (actionId === "collaboration.toggle_auto_feedback") {
+  if (actionId === "agent-team.toggle_auto_feedback") {
     const current = settings.auto_feedback_to_lead !== false;
     const next = !current;
     try {
@@ -596,12 +575,12 @@ async function handleOverviewAction(params) {
     }
   }
 
-  if (actionId === "collaboration.refresh_roles") {
+  if (actionId === "agent-team.refresh_roles") {
     try {
       const { roles, nodes } = await loadOverview(context);
       return {
         ok: true,
-        message: `Loaded ${roles.length} collaboration roles`,
+        message: `Loaded ${roles.length} Agent Team roles`,
         nodes,
       };
     } catch (error) {
@@ -620,7 +599,7 @@ async function handleOverviewAction(params) {
 }
 
 // ---------------------------------------------------------------------------
-// collab-settings panel
+// agent-team-settings panel
 // ---------------------------------------------------------------------------
 
 function parseSettingsContext(context) {
@@ -672,7 +651,7 @@ function settingsRoleListParams(ctx) {
 
 async function fetchRolesList(ctx) {
   const result = await hostCall(
-    "host.collab.roles.list",
+    "host.agent_team.roles.list",
     settingsRoleListParams(ctx),
   );
   return extractRoles(result);
@@ -683,7 +662,7 @@ async function loadThreadPolicy(threadId) {
     return { ...DEFAULT_POLICY };
   }
   try {
-    const result = await hostCall("host.collab.policy.get", {
+    const result = await hostCall("host.agent_team.policy.get", {
       thread_id: threadId,
     });
     let raw = null;
@@ -700,7 +679,7 @@ async function loadThreadPolicy(threadId) {
       return normalized;
     }
   } catch (error) {
-    logStderr(`host.collab.policy.get failed: ${errorMessage(error)}`);
+    logStderr(`host.agent_team.policy.get failed: ${errorMessage(error)}`);
   }
   if (policyCache && policyCache.threadId === threadId && policyCache.policy) {
     return policyCache.policy;
@@ -711,20 +690,20 @@ async function loadThreadPolicy(threadId) {
 function buildSettingsHeaderNodes() {
   return [
     child("text", {
-      id: "collab-settings-heading",
-      text: "Collaboration roles",
+      id: "agent-team-settings-heading",
+      text: "Agent Team roles",
     }),
     child("text", {
-      id: "collab-settings-description",
-      text: "Role models, prompts and permissions resolved across precedence layers.",
+      id: "agent-team-settings-description",
+      text: "Role models and prompts resolved across precedence layers.",
     }),
     child("button", {
-      id: "collab-role-create-open",
+      id: "agent-team-role-create-open",
       label: "+ Custom role",
-      action_id: "collab.role.create_open",
+      action_id: "agent_team.role.create_open",
     }),
     child("text", {
-      id: "collab-inheritance-chain",
+      id: "agent-team-inheritance-chain",
       text: "builtin <- global <- project <- thread",
     }),
   ];
@@ -791,13 +770,13 @@ function buildRoleCard(role) {
   const children = [];
   children.push(
     child("text", {
-      id: `collab-role-meta-${roleId}`,
+      id: `agent-team-role-meta-${roleId}`,
       text: `${roleId} · ${builtin ? "Built-in" : "Custom role"}`,
     }),
   );
   children.push(
     child("badge", {
-      id: `collab-role-inherited-${roleId}`,
+      id: `agent-team-role-inherited-${roleId}`,
       label: `inherited_from: ${inherited}`,
       tone: "neutral",
     }),
@@ -805,7 +784,7 @@ function buildRoleCard(role) {
   if (role.can_delegate === true) {
     children.push(
       child("badge", {
-        id: `collab-role-delegate-${roleId}`,
+        id: `agent-team-role-delegate-${roleId}`,
         label: "Can delegate",
         tone: "info",
       }),
@@ -814,7 +793,7 @@ function buildRoleCard(role) {
   if (maxDepth > 0) {
     children.push(
       child("badge", {
-        id: `collab-role-depth-${roleId}`,
+        id: `agent-team-role-depth-${roleId}`,
         label: `Max depth ${maxDepth}`,
         tone: "neutral",
       }),
@@ -822,7 +801,7 @@ function buildRoleCard(role) {
   }
   children.push(
     child("text", {
-      id: `collab-role-prompt-source-${roleId}`,
+      id: `agent-team-role-prompt-source-${roleId}`,
       text: `prompt_source: ${promptSource}`,
     }),
   );
@@ -830,7 +809,7 @@ function buildRoleCard(role) {
   if (!builtin) {
     children.push(
       child("input", {
-        id: `collab-role-${roleId}-display-name`,
+        id: `agent-team-role-${roleId}-display-name`,
         label: "Display name",
         value: displayName,
       }),
@@ -842,49 +821,38 @@ function buildRoleCard(role) {
       columns: 2,
       children: [
         child("select", {
-          id: `collab-role-${roleId}-provider`,
+          id: `agent-team-role-${roleId}-provider`,
           label: "Provider",
           value: currentProvider,
           options: providerOptions,
-          on_change_action_id: "collab.role.provider_changed",
+          on_change_action_id: "agent_team.role.provider_changed",
         }),
         child("select", {
-          id: `collab-role-${roleId}-model`,
+          id: `agent-team-role-${roleId}-model`,
           label: "Model",
           value: currentModel,
           options: modelOptions,
           allow_custom: true,
           custom_placeholder: "Enter a model id",
-          on_change_action_id: "collab.role.model_changed",
+          on_change_action_id: "agent_team.role.model_changed",
         }),
       ],
     }),
   );
 
   children.push(
-    child("grid", {
-      columns: 2,
-      children: [
-        child("select", {
-          id: `collab-role-${roleId}-reasoning`,
-          label: "Reasoning effort",
-          value: currentReasoning,
-          options: effortOptionsFor(currentReasoning),
-          on_change_action_id: "collab.role.reasoning_changed",
-        }),
-        child("select", {
-          id: `collab-role-${roleId}-permission`,
-          label: "Permission policy",
-          value: normalizePermission(role.permission_policy),
-          options: permissionOptions(),
-        }),
-      ],
+    child("select", {
+      id: `agent-team-role-${roleId}-reasoning`,
+      label: "Reasoning effort",
+      value: currentReasoning,
+      options: effortOptionsFor(currentReasoning),
+      on_change_action_id: "agent_team.role.reasoning_changed",
     }),
   );
 
   children.push(
     child("switch", {
-      id: `collab-role-${roleId}-heterogeneous`,
+      id: `agent-team-role-${roleId}-heterogeneous`,
       label: "prefer_heterogeneous",
       description:
         "Prefer a different provider from the lead session and the implementer.",
@@ -894,7 +862,7 @@ function buildRoleCard(role) {
 
   children.push(
     child("textarea", {
-      id: `collab-role-${roleId}-prompt`,
+      id: `agent-team-role-${roleId}-prompt`,
       label: "System prompt",
       rows: 5,
       value: typeof role.system_prompt === "string" ? role.system_prompt : "",
@@ -903,29 +871,29 @@ function buildRoleCard(role) {
 
   const actionButtons = [
     child("button", {
-      id: `collab-role-save-${roleId}`,
+      id: `agent-team-role-save-${roleId}`,
       label: "Save",
-      action_id: `collab.role.save.${roleId}`,
+      action_id: `agent_team.role.save.${roleId}`,
       tone: "info",
     }),
     child("button", {
-      id: `collab-role-reset-${roleId}`,
+      id: `agent-team-role-reset-${roleId}`,
       label: "Reset",
-      action_id: `collab.role.reset.${roleId}`,
+      action_id: `agent_team.role.reset.${roleId}`,
     }),
     child("button", {
-      id: `collab-role-preview-${roleId}`,
+      id: `agent-team-role-preview-${roleId}`,
       label: "Preview effective prompt",
-      action_id: `collab.role.preview.${roleId}`,
+      action_id: `agent_team.role.preview.${roleId}`,
     }),
   ];
   if (!builtin) {
     actionButtons.push(
       child("button", {
-        id: `collab-role-delete-${roleId}`,
+        id: `agent-team-role-delete-${roleId}`,
         label: "Delete",
         tone: "danger",
-        action_id: `collab.role.delete.${roleId}`,
+        action_id: `agent_team.role.delete.${roleId}`,
         confirm: {
           title: "Delete this role?",
           message: `Delete custom role "${displayName}"? This cannot be undone.`,
@@ -937,13 +905,13 @@ function buildRoleCard(role) {
   }
   children.push(
     child("row", {
-      id: `collab-role-actions-${roleId}`,
+      id: `agent-team-role-actions-${roleId}`,
       children: actionButtons,
     }),
   );
 
   return child("card", {
-    id: `collab-role-${roleId}`,
+    id: `agent-team-role-${roleId}`,
     label: displayName,
     children,
   });
@@ -952,7 +920,7 @@ function buildRoleCard(role) {
 function buildPolicySection(policy) {
   const base = normalizePolicy(policy);
   return child("section", {
-    id: "collab-policy-section",
+    id: "agent-team-policy-section",
     label: "Current thread policy",
     description:
       "Concurrency, automatic merge and review round limits for this conversation.",
@@ -961,7 +929,7 @@ function buildPolicySection(policy) {
         columns: 2,
         children: [
           child("input", {
-            id: "collab-policy-max-concurrency",
+            id: "agent-team-policy-max-concurrency",
             label: "max_concurrency",
             input_type: "number",
             value: String(base.max_concurrency),
@@ -971,7 +939,7 @@ function buildPolicySection(policy) {
           }),
           child("text", { text: "1 to 16 concurrent child runs." }),
           child("input", {
-            id: "collab-policy-review-rounds",
+            id: "agent-team-policy-review-rounds",
             label: "review_rounds_limit",
             input_type: "number",
             value: String(base.review_rounds_limit),
@@ -980,29 +948,29 @@ function buildPolicySection(policy) {
             step: 1,
           }),
           child("text", {
-            id: "collab-policy-review-rounds-hint",
+            id: "agent-team-policy-review-rounds-hint",
             text: `Used ${base.review_rounds_used} of ${base.review_rounds_limit} rounds.`,
           }),
         ],
       }),
       child("switch", {
-        id: "collab-policy-auto-merge",
+        id: "agent-team-policy-auto-merge",
         label: "auto_merge_if_clean",
         description:
-          "Allow lead agent (collab_merge_worktree) to merge clean isolated worktrees without asking first (still creates a checkpoint; conflicts always pause).",
+          "Allow lead agent (agent_team_merge_worktree) to merge clean isolated worktrees without asking first (still creates a checkpoint; conflicts always pause).",
         checked: base.auto_merge_if_clean === true,
       }),
       child("switch", {
-        id: "collab-policy-auto-feedback",
+        id: "agent-team-policy-auto-feedback",
         label: "Auto-feedback results to lead session",
         description:
           "Automatically return completed child run results to the main session and continue processing.",
         checked: base.auto_feedback_to_lead !== false,
       }),
       child("button", {
-        id: "collab-policy-save",
+        id: "agent-team-policy-save",
         label: "Save policy",
-        action_id: "collab.policy.save",
+        action_id: "agent_team.policy.save",
         tone: "info",
       }),
     ],
@@ -1030,13 +998,13 @@ async function renderSettingsNodes(context) {
   if (rolesError !== null) {
     return [
       child("stack", {
-        id: "collab-settings-root",
+        id: "agent-team-settings-root",
         children: [
           ...buildSettingsHeaderNodes(),
           child("callout", {
-            id: "collab-settings-error",
+            id: "agent-team-settings-error",
             tone: "danger",
-            label: "Could not load collaboration roles",
+            label: "Could not load Agent Team roles",
             text: errorMessage(rolesError),
           }),
         ],
@@ -1081,7 +1049,7 @@ async function renderSettingsNodes(context) {
   if (omittedRoles > 0) {
     children.push(
       child("callout", {
-        id: "collab-roles-truncated",
+        id: "agent-team-roles-truncated",
         tone: "warning",
         label: "More roles hidden",
         text: `${omittedRoles} additional role(s) are omitted to stay within the host UI node limit. Remove unused custom roles to see them.`,
@@ -1093,7 +1061,7 @@ async function renderSettingsNodes(context) {
   }
   return [
     child("stack", {
-      id: "collab-settings-root",
+      id: "agent-team-settings-root",
       children,
     }),
   ];
@@ -1146,7 +1114,7 @@ function roleIdFromFieldId(fieldId, suffix) {
   if (typeof fieldId !== "string") {
     return null;
   }
-  const prefix = "collab-role-";
+  const prefix = "agent-team-role-";
   const tail = `-${suffix}`;
   if (!fieldId.startsWith(prefix) || !fieldId.endsWith(tail)) {
     return null;
@@ -1190,13 +1158,12 @@ function defaultCreateValues() {
   const firstProvider = providersCache[0] ?? null;
   const firstModel = providerModels(firstProvider)[0] ?? null;
   return {
-    "collab-create-role-id": "",
-    "collab-create-display-name": "",
-    "collab-create-provider": firstProvider ? providerIdOf(firstProvider) : "",
-    "collab-create-model": firstModel ? modelIdOf(firstModel) : "",
-    "collab-create-effort": firstModel ? modelDefaultEffort(firstModel) : "",
-    "collab-create-policy": "read_only",
-    "collab-create-system-prompt": "",
+    "agent-team-create-role-id": "",
+    "agent-team-create-display-name": "",
+    "agent-team-create-provider": firstProvider ? providerIdOf(firstProvider) : "",
+    "agent-team-create-model": firstModel ? modelIdOf(firstModel) : "",
+    "agent-team-create-effort": firstModel ? modelDefaultEffort(firstModel) : "",
+    "agent-team-create-system-prompt": "",
   };
 }
 
@@ -1217,7 +1184,7 @@ function mergeCreateForm(payload) {
 }
 
 function buildCreateDialog(values, errors = {}) {
-  const providerId = values["collab-create-provider"] ?? "";
+  const providerId = values["agent-team-create-provider"] ?? "";
   const provider = findProvider(providerId);
   const providerOptions = [];
   for (const item of providersCache) {
@@ -1248,16 +1215,16 @@ function buildCreateDialog(values, errors = {}) {
       columns: 2,
       children: [
         child("input", {
-          id: "collab-create-role-id",
+          id: "agent-team-create-role-id",
           label: "role_id",
           required: true,
-          value: values["collab-create-role-id"] ?? "",
+          value: values["agent-team-create-role-id"] ?? "",
           error: roleIdError ?? undefined,
         }),
         child("input", {
-          id: "collab-create-display-name",
+          id: "agent-team-create-display-name",
           label: "display_name",
-          value: values["collab-create-display-name"] ?? "",
+          value: values["agent-team-create-display-name"] ?? "",
         }),
       ],
     }),
@@ -1265,51 +1232,40 @@ function buildCreateDialog(values, errors = {}) {
       columns: 2,
       children: [
         child("select", {
-          id: "collab-create-provider",
+          id: "agent-team-create-provider",
           label: "provider",
           value: providerId,
           options: providerOptions,
-          on_change_action_id: "collab.create.provider_changed",
+          on_change_action_id: "agent_team.create.provider_changed",
         }),
         child("select", {
-          id: "collab-create-model",
+          id: "agent-team-create-model",
           label: "model",
-          value: values["collab-create-model"] ?? "",
+          value: values["agent-team-create-model"] ?? "",
           options: modelOptions,
           allow_custom: true,
           custom_placeholder: "Enter a model id",
-          on_change_action_id: "collab.create.model_changed",
+          on_change_action_id: "agent_team.create.model_changed",
         }),
       ],
     }),
-    child("grid", {
-      columns: 2,
-      children: [
-        child("select", {
-          id: "collab-create-effort",
-          label: "reasoning_effort",
-          value: values["collab-create-effort"] ?? "",
-          options: effortOptionsFor(values["collab-create-effort"] ?? ""),
-        }),
-        child("select", {
-          id: "collab-create-policy",
-          label: "permission_policy",
-          value: normalizePermission(values["collab-create-policy"]),
-          options: permissionOptions(),
-        }),
-      ],
+    child("select", {
+      id: "agent-team-create-effort",
+      label: "reasoning_effort",
+      value: values["agent-team-create-effort"] ?? "",
+      options: effortOptionsFor(values["agent-team-create-effort"] ?? ""),
     }),
     child("textarea", {
-      id: "collab-create-system-prompt",
+      id: "agent-team-create-system-prompt",
       label: "system_prompt",
       rows: 5,
-      value: values["collab-create-system-prompt"] ?? "",
+      value: values["agent-team-create-system-prompt"] ?? "",
     }),
   ];
   if (generalError) {
     nodes.push(
       child("callout", {
-        id: "collab-create-error",
+        id: "agent-team-create-error",
         tone: "danger",
         text: generalError,
       }),
@@ -1317,26 +1273,26 @@ function buildCreateDialog(values, errors = {}) {
   }
   nodes.push(
     child("row", {
-      id: "collab-create-actions",
+      id: "agent-team-create-actions",
       children: [
         child("button", {
-          id: "collab-create-cancel",
+          id: "agent-team-create-cancel",
           label: "Cancel",
-          action_id: "collab.role.create_cancel",
+          action_id: "agent_team.role.create_cancel",
         }),
         child("button", {
-          id: "collab-create-submit",
+          id: "agent-team-create-submit",
           label: "Create role",
-          action_id: "collab.role.create_submit",
+          action_id: "agent_team.role.create_submit",
           tone: "info",
         }),
       ],
     }),
   );
   return {
-    id: "collab-create-role",
+    id: "agent-team-create-role",
     title: "New custom role",
-    description: "Create a role profile at the selected collaboration scope.",
+    description: "Create a role profile at the selected Agent Team scope.",
     size: "lg",
     nodes,
   };
@@ -1351,21 +1307,21 @@ async function handleSettingsAction(params) {
   const ctx = parseSettingsContext(context);
   prepareSettingsContext(ctx);
 
-  if (actionId === "collab.role.create_open") {
+  if (actionId === "agent_team.role.create_open") {
     await refreshProviders();
     createValues = defaultCreateValues();
     return { ok: true, dialog: buildCreateDialog(createValues, {}) };
   }
 
-  if (actionId === "collab.role.create_cancel") {
+  if (actionId === "agent_team.role.create_cancel") {
     createValues = null;
     return { ok: true, close_dialog: true };
   }
 
-  if (actionId === "collab.role.create_submit") {
+  if (actionId === "agent_team.role.create_submit") {
     const values = mergeCreateForm(payload);
     createValues = values;
-    const roleId = (values["collab-create-role-id"] ?? "").trim();
+    const roleId = (values["agent-team-create-role-id"] ?? "").trim();
     if (!/^[a-z0-9_-]{2,32}$/.test(roleId)) {
       return {
         ok: false,
@@ -1376,17 +1332,16 @@ async function handleSettingsAction(params) {
         }),
       };
     }
-    const displayName = (values["collab-create-display-name"] ?? "").trim();
-    const providerValue = (values["collab-create-provider"] ?? "").trim();
-    const modelValue = (values["collab-create-model"] ?? "").trim();
-    const effortValue = (values["collab-create-effort"] ?? "").trim();
-    const permission = normalizePermission(values["collab-create-policy"]);
+    const displayName = (values["agent-team-create-display-name"] ?? "").trim();
+    const providerValue = (values["agent-team-create-provider"] ?? "").trim();
+    const modelValue = (values["agent-team-create-model"] ?? "").trim();
+    const effortValue = (values["agent-team-create-effort"] ?? "").trim();
     const systemPrompt =
-      typeof values["collab-create-system-prompt"] === "string"
-        ? values["collab-create-system-prompt"]
+      typeof values["agent-team-create-system-prompt"] === "string"
+        ? values["agent-team-create-system-prompt"]
         : "";
     try {
-      await hostCall("host.collab.roles.upsert", {
+      await hostCall("host.agent_team.roles.upsert", {
         input: {
           scope_kind: ctx.scope,
           scope_id: ctx.scopeId,
@@ -1395,7 +1350,6 @@ async function handleSettingsAction(params) {
           provider: providerValue || null,
           model: modelValue || null,
           reasoning_effort: effortValue || null,
-          permission_policy: permission,
           prefer_heterogeneous: false,
           system_prompt: systemPrompt,
         },
@@ -1420,42 +1374,42 @@ async function handleSettingsAction(params) {
     }
   }
 
-  if (actionId === "collab.create.provider_changed") {
+  if (actionId === "agent_team.create.provider_changed") {
     const form = payloadValues(payload);
     const next = mergeCreateForm(payload);
     const fieldId =
       typeof payload.field_id === "string" && payload.field_id.length > 0
         ? payload.field_id
-        : "collab-create-provider";
+        : "agent-team-create-provider";
     const value =
       typeof payload.value === "string"
         ? payload.value
-        : formString(form, fieldId, next["collab-create-provider"] ?? "");
-    const providerId = value || next["collab-create-provider"] || "";
-    next["collab-create-provider"] = providerId;
+        : formString(form, fieldId, next["agent-team-create-provider"] ?? "");
+    const providerId = value || next["agent-team-create-provider"] || "";
+    next["agent-team-create-provider"] = providerId;
     const provider = await ensureProvider(providerId);
     const firstModel = providerModels(provider)[0] ?? null;
-    next["collab-create-model"] = firstModel ? modelIdOf(firstModel) : "";
-    next["collab-create-effort"] = firstModel
+    next["agent-team-create-model"] = firstModel ? modelIdOf(firstModel) : "";
+    next["agent-team-create-effort"] = firstModel
       ? modelDefaultEffort(firstModel)
       : "";
     createValues = next;
     return { ok: true, dialog: buildCreateDialog(next, {}) };
   }
 
-  if (actionId === "collab.create.model_changed") {
+  if (actionId === "agent_team.create.model_changed") {
     const form = payloadValues(payload);
     const next = mergeCreateForm(payload);
-    let providerId = next["collab-create-provider"] ?? "";
+    let providerId = next["agent-team-create-provider"] ?? "";
     if (!providerId) {
       providerId = providersCache[0] ? providerIdOf(providersCache[0]) : "";
-      next["collab-create-provider"] = providerId;
+      next["agent-team-create-provider"] = providerId;
     }
     const modelValue =
       typeof payload.value === "string"
         ? payload.value
-        : formString(form, "collab-create-model", next["collab-create-model"] ?? "");
-    next["collab-create-model"] = modelValue;
+        : formString(form, "agent-team-create-model", next["agent-team-create-model"] ?? "");
+    next["agent-team-create-model"] = modelValue;
     let provider = findProvider(providerId);
     if (!provider) {
       await refreshProviders();
@@ -1465,12 +1419,12 @@ async function handleSettingsAction(params) {
       providerModels(provider).find(
         (model) => modelIdOf(model) === modelValue,
       ) ?? null;
-    next["collab-create-effort"] = selected ? modelDefaultEffort(selected) : "";
+    next["agent-team-create-effort"] = selected ? modelDefaultEffort(selected) : "";
     createValues = next;
     return { ok: true, dialog: buildCreateDialog(next, {}) };
   }
 
-  if (actionId === "collab.role.provider_changed") {
+  if (actionId === "agent_team.role.provider_changed") {
     const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
     const roleId = roleIdFromFieldId(fieldId, "provider");
     if (!roleId) {
@@ -1496,7 +1450,7 @@ async function handleSettingsAction(params) {
     return { ok: true, nodes: await renderSettingsNodes(context) };
   }
 
-  if (actionId === "collab.role.model_changed") {
+  if (actionId === "agent_team.role.model_changed") {
     const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
     const roleId = roleIdFromFieldId(fieldId, "model");
     if (!roleId) {
@@ -1515,7 +1469,7 @@ async function handleSettingsAction(params) {
     let providerId =
       draft && typeof draft.provider === "string" ? draft.provider : "";
     if (!providerId) {
-      providerId = formString(form, `collab-role-${roleId}-provider`, "");
+      providerId = formString(form, `agent-team-role-${roleId}-provider`, "");
     }
     if (!providerId && providersCache.length > 0) {
       providerId = providerIdOf(providersCache[0]);
@@ -1525,7 +1479,7 @@ async function handleSettingsAction(params) {
         ? payload.value
         : formString(
             form,
-            `collab-role-${roleId}-model`,
+            `agent-team-role-${roleId}-model`,
             draft && typeof draft.model === "string" ? draft.model : "",
           );
     const provider = findProvider(providerId);
@@ -1541,7 +1495,7 @@ async function handleSettingsAction(params) {
     return { ok: true, nodes: await renderSettingsNodes(context) };
   }
 
-  if (actionId === "collab.role.reasoning_changed") {
+  if (actionId === "agent_team.role.reasoning_changed") {
     const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
     const roleId = roleIdFromFieldId(fieldId, "reasoning");
     if (!roleId) {
@@ -1560,7 +1514,7 @@ async function handleSettingsAction(params) {
     let providerId =
       draft && typeof draft.provider === "string" ? draft.provider : "";
     if (!providerId) {
-      providerId = formString(form, `collab-role-${roleId}-provider`, "");
+      providerId = formString(form, `agent-team-role-${roleId}-provider`, "");
     }
     if (!providerId && providersCache.length > 0) {
       providerId = providerIdOf(providersCache[0]);
@@ -1568,13 +1522,13 @@ async function handleSettingsAction(params) {
     const model =
       draft && typeof draft.model === "string"
         ? draft.model
-        : formString(form, `collab-role-${roleId}-model`, "");
+        : formString(form, `agent-team-role-${roleId}-model`, "");
     const reasoning =
       typeof payload.value === "string"
         ? payload.value
         : formString(
             form,
-            `collab-role-${roleId}-reasoning`,
+            `agent-team-role-${roleId}-reasoning`,
             draft && typeof draft.reasoning_effort === "string"
               ? draft.reasoning_effort
               : "",
@@ -1587,18 +1541,18 @@ async function handleSettingsAction(params) {
     return { ok: true, nodes: await renderSettingsNodes(context) };
   }
 
-  if (actionId === "collab.dialog.close") {
+  if (actionId === "agent_team.dialog.close") {
     createValues = null;
     return { ok: true, close_dialog: true };
   }
 
-  if (actionId === "collab.policy.save") {
+  if (actionId === "agent_team.policy.save") {
     const form = payloadValues(payload);
     if (!ctx.threadId) {
       const nodes = await renderSettingsNodes(context);
       return {
         ok: false,
-        message: "No thread selected for collaboration policy.",
+        message: "No thread selected for Agent Team policy.",
         nodes,
       };
     }
@@ -1607,29 +1561,29 @@ async function handleSettingsAction(params) {
         ? policyCache.policy
         : DEFAULT_POLICY;
     const maxConcurrency = clampInteger(
-      form["collab-policy-max-concurrency"],
+      form["agent-team-policy-max-concurrency"],
       1,
       16,
       basePolicy.max_concurrency ?? DEFAULT_POLICY.max_concurrency,
     );
     const reviewRounds = clampInteger(
-      form["collab-policy-review-rounds"],
+      form["agent-team-policy-review-rounds"],
       1,
       10,
       basePolicy.review_rounds_limit ?? DEFAULT_POLICY.review_rounds_limit,
     );
     const autoMerge = formBool(
       form,
-      "collab-policy-auto-merge",
+      "agent-team-policy-auto-merge",
       basePolicy.auto_merge_if_clean === true,
     );
     const autoFeedback = formBool(
       form,
-      "collab-policy-auto-feedback",
+      "agent-team-policy-auto-feedback",
       basePolicy.auto_feedback_to_lead !== false,
     );
     try {
-      const result = await hostCall("host.collab.policy.update", {
+      const result = await hostCall("host.agent_team.policy.update", {
         thread_id: ctx.threadId,
         max_concurrency: maxConcurrency,
         auto_merge_if_clean: autoMerge,
@@ -1655,8 +1609,8 @@ async function handleSettingsAction(params) {
       const nodes = await renderSettingsNodes(context);
       return {
         ok: true,
-        message: "Collaboration policy saved.",
-        toast: { tone: "success", message: "Collaboration policy saved." },
+        message: "Agent Team policy saved.",
+        toast: { tone: "success", message: "Agent Team policy saved." },
         nodes,
       };
     } catch (error) {
@@ -1666,7 +1620,7 @@ async function handleSettingsAction(params) {
     }
   }
 
-  const saveRoleId = roleActionTarget(actionId, "collab.role.save.");
+  const saveRoleId = roleActionTarget(actionId, "agent_team.role.save.");
   if (saveRoleId) {
     const form = payloadValues(payload);
     const draft = roleDrafts.get(saveRoleId) ?? null;
@@ -1683,7 +1637,7 @@ async function handleSettingsAction(params) {
         : saveRoleId;
     const providerValue = formString(
       form,
-      `collab-role-${saveRoleId}-provider`,
+      `agent-team-role-${saveRoleId}-provider`,
       draft && typeof draft.provider === "string"
         ? draft.provider
         : typeof role?.provider === "string"
@@ -1692,7 +1646,7 @@ async function handleSettingsAction(params) {
     );
     const modelValue = formString(
       form,
-      `collab-role-${saveRoleId}-model`,
+      `agent-team-role-${saveRoleId}-model`,
       draft && typeof draft.model === "string"
         ? draft.model
         : typeof role?.model === "string"
@@ -1701,28 +1655,21 @@ async function handleSettingsAction(params) {
     );
     const reasoningValue = formString(
       form,
-      `collab-role-${saveRoleId}-reasoning`,
+      `agent-team-role-${saveRoleId}-reasoning`,
       draft && typeof draft.reasoning_effort === "string"
         ? draft.reasoning_effort
         : typeof role?.reasoning_effort === "string"
           ? role.reasoning_effort
           : "",
     );
-    const permissionValue = normalizePermission(
-      formString(
-        form,
-        `collab-role-${saveRoleId}-permission`,
-        role?.permission_policy ?? "read_only",
-      ),
-    );
     const heterogeneous = formBool(
       form,
-      `collab-role-${saveRoleId}-heterogeneous`,
+      `agent-team-role-${saveRoleId}-heterogeneous`,
       role?.prefer_heterogeneous === true,
     );
     const systemPrompt = formString(
       form,
-      `collab-role-${saveRoleId}-prompt`,
+      `agent-team-role-${saveRoleId}-prompt`,
       role && typeof role.system_prompt === "string" ? role.system_prompt : "",
     );
     const input = {
@@ -1732,20 +1679,19 @@ async function handleSettingsAction(params) {
       provider: providerValue.trim() || null,
       model: modelValue.trim() || null,
       reasoning_effort: reasoningValue.trim() || null,
-      permission_policy: permissionValue,
       prefer_heterogeneous: heterogeneous === true,
       system_prompt: systemPrompt,
     };
     if (!builtin) {
       const displayValue = formString(
         form,
-        `collab-role-${saveRoleId}-display-name`,
+        `agent-team-role-${saveRoleId}-display-name`,
         roleDisplayName,
       ).trim();
       input.display_name = displayValue || roleDisplayName;
     }
     try {
-      await hostCall("host.collab.roles.upsert", { input });
+      await hostCall("host.agent_team.roles.upsert", { input });
       await notifyUiInvalidated();
       roleDrafts.delete(saveRoleId);
       const nodes = await renderSettingsNodes(context);
@@ -1762,7 +1708,7 @@ async function handleSettingsAction(params) {
     }
   }
 
-  const resetRoleId = roleActionTarget(actionId, "collab.role.reset.");
+  const resetRoleId = roleActionTarget(actionId, "agent_team.role.reset.");
   if (resetRoleId) {
     let role = lookupCachedRole(ctx, resetRoleId);
     if (!role) {
@@ -1772,7 +1718,7 @@ async function handleSettingsAction(params) {
       ? role.builtin === true
       : BUILTIN_ROLE_IDS.has(resetRoleId);
     try {
-      await hostCall("host.collab.roles.reset", {
+      await hostCall("host.agent_team.roles.reset", {
         scope_kind: ctx.scope,
         scope_id: ctx.scopeId,
         role_id: resetRoleId,
@@ -1796,10 +1742,10 @@ async function handleSettingsAction(params) {
     }
   }
 
-  const deleteRoleId = roleActionTarget(actionId, "collab.role.delete.");
+  const deleteRoleId = roleActionTarget(actionId, "agent_team.role.delete.");
   if (deleteRoleId) {
     try {
-      await hostCall("host.collab.roles.delete", {
+      await hostCall("host.agent_team.roles.delete", {
         scope_kind: ctx.scope,
         scope_id: ctx.scopeId,
         role_id: deleteRoleId,
@@ -1821,29 +1767,21 @@ async function handleSettingsAction(params) {
     }
   }
 
-  const previewRoleId = roleActionTarget(actionId, "collab.role.preview.");
+  const previewRoleId = roleActionTarget(actionId, "agent_team.role.preview.");
   if (previewRoleId) {
     const form = payloadValues(payload);
     const role = lookupCachedRole(ctx, previewRoleId);
     const prompt = formString(
       form,
-      `collab-role-${previewRoleId}-prompt`,
+      `agent-team-role-${previewRoleId}-prompt`,
       role && typeof role.system_prompt === "string" ? role.system_prompt : "",
     );
-    const permission = normalizePermission(
-      formString(
-        form,
-        `collab-role-${previewRoleId}-permission`,
-        role?.permission_policy ?? "read_only",
-      ),
-    );
     try {
-      const result = await hostCall("host.collab.roles.preview_prompt", {
+      const result = await hostCall("host.agent_team.roles.preview_prompt", {
         project_id: ctx.scope === "global" ? null : ctx.projectId,
         thread_id: ctx.scope === "thread" ? ctx.threadId : null,
         role_id: previewRoleId,
         system_prompt_override: prompt,
-        permission_policy_override: permission,
       });
       const data = result && typeof result === "object" ? result : {};
       const promptSource =
@@ -1858,7 +1796,7 @@ async function handleSettingsAction(params) {
           : "";
       const composedPrompt =
         typeof data.composed_prompt === "string" ? data.composed_prompt : "";
-      const dialogId = `collab-preview-${previewRoleId}`;
+      const dialogId = `agent-team-preview-${previewRoleId}`;
       return {
         ok: true,
         dialog: {
@@ -1871,32 +1809,32 @@ async function handleSettingsAction(params) {
               id: dialogId,
               children: [
                 child("section", {
-                  id: `collab-preview-guardrails-${previewRoleId}`,
+                  id: `agent-team-preview-guardrails-${previewRoleId}`,
                   label: "Host guardrails",
                   children: [child("code", { text: hostGuardrails })],
                 }),
                 child("section", {
-                  id: `collab-preview-role-${previewRoleId}`,
+                  id: `agent-team-preview-role-${previewRoleId}`,
                   label: "Effective role prompt",
                   children: [child("code", { text: effectiveRolePrompt })],
                 }),
                 child("section", {
-                  id: `collab-preview-composed-${previewRoleId}`,
+                  id: `agent-team-preview-composed-${previewRoleId}`,
                   label: "Composed prompt",
                   children: [
                     child("code", {
-                      id: "collab-composed-prompt",
+                      id: "agent-team-composed-prompt",
                       text: composedPrompt,
                     }),
                   ],
                 }),
                 child("row", {
-                  id: `collab-preview-actions-${previewRoleId}`,
+                  id: `agent-team-preview-actions-${previewRoleId}`,
                   children: [
                     child("button", {
-                      id: "collab-preview-close",
+                      id: "agent-team-preview-close",
                       label: "Close",
-                      action_id: "collab.dialog.close",
+                      action_id: "agent_team.dialog.close",
                     }),
                   ],
                 }),
@@ -1922,15 +1860,15 @@ async function renderPanel(params) {
   const panelId = String(params.panel_id ?? "");
   const context =
     params.context && typeof params.context === "object" ? params.context : {};
-  if (panelId === "collab-overview") {
+  if (panelId === "agent-team-overview") {
     return {
-      title: "Collaboration",
+      title: "Agent Team",
       nodes: await renderOverviewNodes(context),
     };
   }
-  if (panelId === "collab-settings") {
+  if (panelId === "agent-team-settings") {
     return {
-      title: "Collaboration",
+      title: "Agent Team",
       nodes: await renderSettingsNodes(context),
     };
   }
@@ -1939,10 +1877,10 @@ async function renderPanel(params) {
 
 async function panelAction(params) {
   const panelId = String(params.panel_id ?? "");
-  if (panelId === "collab-overview") {
+  if (panelId === "agent-team-overview") {
     return handleOverviewAction(params);
   }
-  if (panelId === "collab-settings") {
+  if (panelId === "agent-team-settings") {
     return handleSettingsAction(params);
   }
   return null;
@@ -1963,9 +1901,6 @@ async function handleRequest(message) {
     mergeSettings(params.settings);
     if (typeof settings.auto_feedback_to_lead !== "boolean") {
       settings.auto_feedback_to_lead = true;
-    }
-    if (typeof settings.default_permission_policy !== "string") {
-      settings.default_permission_policy = "isolated_write";
     }
     activated = true;
     respond(id, { ok: true, capabilities_ack: [...ACKNOWLEDGED_CAPABILITIES] });
@@ -1999,7 +1934,7 @@ async function handleRequest(message) {
   }
 
   if (method === "command.invoke") {
-    if (params.command_id === "collaboration.open_roles") {
+    if (params.command_id === "agent-team.open_roles") {
       respond(id, {
         ok: true,
         result: {
@@ -2010,7 +1945,6 @@ async function handleRequest(message) {
             maxChildDepth: role.maxChildDepth,
           })),
           auto_feedback_to_lead: settings.auto_feedback_to_lead,
-          default_permission_policy: settings.default_permission_policy,
         },
       });
       return;

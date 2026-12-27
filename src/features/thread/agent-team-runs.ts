@@ -1,24 +1,24 @@
 import type {
-  CollabPermissionPolicy,
-  CollabRunItem,
-  CollabRunSpawnTarget,
-  CollabRunStatus,
-  CollabRunSummary,
-  CollabTaskPacket,
-  CollabWorktreeMergeState,
+  AgentTeamPermissionPolicy,
+  AgentTeamRunItem,
+  AgentTeamRunSpawnTarget,
+  AgentTeamRunStatus,
+  AgentTeamRunSummary,
+  AgentTeamTaskPacket,
+  AgentTeamWorktreeMergeState,
   PermissionMode,
 } from "@braid/protocol-ts";
 import type { StatusIconKind } from "@/components/agentic/status-icon";
 import type { BadgeTone } from "@/components/ui/badge";
 
-/** Display and status presentation for one collaborative child run. */
-export type CollabRunStatusMeta = {
+/** Display and status presentation for one Agent Team child run. */
+export type AgentTeamRunStatusMeta = {
   label: string;
   tone: BadgeTone;
   kind: StatusIconKind;
 };
 
-const COLLAB_STATUS: Record<CollabRunStatus, CollabRunStatusMeta> = {
+const AGENT_TEAM_STATUS: Record<AgentTeamRunStatus, AgentTeamRunStatusMeta> = {
   queued: { label: "Queued", tone: "neutral", kind: "queued" },
   preparing: { label: "Preparing", tone: "info", kind: "loading" },
   running: { label: "Running", tone: "info", kind: "running" },
@@ -38,34 +38,36 @@ const COLLAB_STATUS: Record<CollabRunStatus, CollabRunStatusMeta> = {
   unknown: { label: "Unknown", tone: "neutral", kind: "unknown" },
 };
 
-export function collabStatusMeta(status: CollabRunStatus): CollabRunStatusMeta {
-  return COLLAB_STATUS[status] ?? COLLAB_STATUS.unknown;
+export function agentTeamStatusMeta(
+  status: AgentTeamRunStatus,
+): AgentTeamRunStatusMeta {
+  return AGENT_TEAM_STATUS[status] ?? AGENT_TEAM_STATUS.unknown;
 }
 
-const ACTIVE_COLLAB_STATUSES: ReadonlySet<CollabRunStatus> = new Set([
+const ACTIVE_AGENT_TEAM_STATUSES: ReadonlySet<AgentTeamRunStatus> = new Set([
   "queued",
   "preparing",
   "running",
   "waiting_approval",
 ]);
 
-const TERMINAL_COLLAB_STATUSES: ReadonlySet<CollabRunStatus> = new Set([
+const TERMINAL_AGENT_TEAM_STATUSES: ReadonlySet<AgentTeamRunStatus> = new Set([
   "completed",
   "failed",
   "cancelled",
   "interrupted",
 ]);
 
-export function collabRunActive(run: CollabRunSummary): boolean {
-  return ACTIVE_COLLAB_STATUSES.has(run.status);
+export function agentTeamRunActive(run: AgentTeamRunSummary): boolean {
+  return ACTIVE_AGENT_TEAM_STATUSES.has(run.status);
 }
 
-export function collabRunTerminal(run: CollabRunSummary): boolean {
-  return TERMINAL_COLLAB_STATUSES.has(run.status);
+export function agentTeamRunTerminal(run: AgentTeamRunSummary): boolean {
+  return TERMINAL_AGENT_TEAM_STATUSES.has(run.status);
 }
 
 /** Short model label used by compact sidebar and timeline rows. */
-export function shortCollabModel(model: string): string {
+export function shortAgentTeamModel(model: string): string {
   const trimmed = model.trim();
   if (!trimmed) {
     return "";
@@ -77,7 +79,7 @@ export function shortCollabModel(model: string): string {
 }
 
 /** Human label for the run's workspace isolation mode. */
-export function collabIsolationLabel(run: CollabRunSummary): string {
+export function agentTeamIsolationLabel(run: AgentTeamRunSummary): string {
   switch (run.isolation_mode) {
     case "isolated_worktree":
       return "Worktree";
@@ -91,8 +93,8 @@ export function collabIsolationLabel(run: CollabRunSummary): string {
 }
 
 /** Human label for an isolated worktree's merge lifecycle. */
-export function collabWorktreeMergeLabel(
-  state: CollabWorktreeMergeState,
+export function agentTeamWorktreeMergeLabel(
+  state: AgentTeamWorktreeMergeState,
 ): string {
   switch (state) {
     case "pending":
@@ -109,7 +111,9 @@ export function collabWorktreeMergeLabel(
 }
 
 /** Whether a run has an active isolated worktree that can still be inspected. */
-export function collabRunHasActiveWorktree(run: CollabRunSummary): boolean {
+export function agentTeamRunHasActiveWorktree(
+  run: AgentTeamRunSummary,
+): boolean {
   return (
     run.isolation_mode === "isolated_worktree" &&
     (run.worktree_merge_state === "pending" ||
@@ -118,9 +122,9 @@ export function collabRunHasActiveWorktree(run: CollabRunSummary): boolean {
 }
 
 /** Maps the composer's permission mode to the child run's mutation policy. */
-export function collabPermissionPolicyForMode(
+export function agentTeamPermissionPolicyForMode(
   mode: PermissionMode,
-): CollabPermissionPolicy {
+): AgentTeamPermissionPolicy {
   switch (mode) {
     case "full_access":
       return "auto_write";
@@ -135,35 +139,33 @@ export function collabPermissionPolicyForMode(
   }
 }
 
-const MENTION_PATTERN = /(^|\s)@(agent|role):([\w./:-]+)/g;
+const MENTION_PATTERN = /(^|\s)@role:([\w./:-]+)/g;
 const MENTION_CHARACTER = /[\w./:-]/;
 
 /**
- * Extracts unique `@agent:` / `@role:` mentions from a draft message in
- * appearance order.
+ * Extracts unique `@role:` mentions from a draft message in appearance order.
  */
-export function extractCollabMentions(
+export function extractAgentTeamMentions(
   text: string,
-): Array<{ kind: "agent" | "role"; id: string }> {
-  const mentions: Array<{ kind: "agent" | "role"; id: string }> = [];
+): Array<{ kind: "role"; id: string }> {
+  const mentions: Array<{ kind: "role"; id: string }> = [];
   const seen = new Set<string>();
   MENTION_PATTERN.lastIndex = 0;
   let match = MENTION_PATTERN.exec(text);
   while (match) {
-    const kind = match[2] === "agent" ? "agent" : "role";
-    const id = match[3];
-    const key = `${kind}:${id}`;
+    const id = match[2];
+    const key = `role:${id}`;
     if (id && !seen.has(key)) {
       seen.add(key);
-      mentions.push({ kind, id });
+      mentions.push({ kind: "role", id });
     }
     match = MENTION_PATTERN.exec(text);
   }
   return mentions;
 }
 
-/** Removes `@agent:` / `@role:` mention tokens, collapsing their spacing. */
-export function withoutCollabMentions(text: string): string {
+/** Removes `@role:` mention tokens, collapsing their spacing. */
+export function withoutAgentTeamMentions(text: string): string {
   let result = "";
   let index = 0;
   while (index < text.length) {
@@ -179,7 +181,7 @@ export function withoutCollabMentions(text: string): string {
       continue;
     }
     const rest = text.slice(at);
-    const match = /^@(agent|role):/.exec(rest);
+    const match = /^@role:/.exec(rest);
     if (!match) {
       result += text.slice(index, at + 1);
       index = at + 1;
@@ -198,12 +200,12 @@ export function withoutCollabMentions(text: string): string {
   return result.replace(/\s+/g, " ").trim();
 }
 
-/** Builds a task packet for a user-mention collaborative delegation. */
-export function collabTaskPacketForMessage(
+/** Builds a task packet for a user-mention Agent Team delegation. */
+export function agentTeamTaskPacketForMessage(
   message: string,
   goalText?: string,
-): CollabTaskPacket {
-  const stripped = withoutCollabMentions(message);
+): AgentTeamTaskPacket {
+  const stripped = withoutAgentTeamMentions(message);
   const goal = (goalText?.trim() || stripped || message.trim()).trim();
   return {
     goal,
@@ -216,28 +218,28 @@ export function collabTaskPacketForMessage(
 }
 
 /** Spawn targets for the mentions present in a composer message. */
-export function collabTargetsForMessage(
+export function agentTeamTargetsForMessage(
   message: string,
   permissionMode: PermissionMode,
   goalText?: string,
-): CollabRunSpawnTarget[] {
-  const mentions = extractCollabMentions(message);
+): AgentTeamRunSpawnTarget[] {
+  const mentions = extractAgentTeamMentions(message);
   if (mentions.length === 0) {
     return [];
   }
-  const packet = collabTaskPacketForMessage(message, goalText);
-  const permissionPolicy = collabPermissionPolicyForMode(permissionMode);
+  const packet = agentTeamTaskPacketForMessage(message, goalText);
+  const permissionPolicy = agentTeamPermissionPolicyForMode(permissionMode);
   return mentions.map((mention) => ({
-    ...(mention.kind === "agent"
-      ? { provider: mention.id }
-      : { role_id: mention.id }),
+    role_id: mention.id,
     permission_policy: permissionPolicy,
     task_packet: packet,
   }));
 }
 
-/** Human-readable trace item text of one collaborative child run. */
-export function collabRunItemKindLabel(kind: CollabRunItem["kind"]): string {
+/** Human-readable trace item text of one Agent Team child run. */
+export function agentTeamRunItemKindLabel(
+  kind: AgentTeamRunItem["kind"],
+): string {
   switch (kind) {
     case "reasoning":
       return "Reasoning";

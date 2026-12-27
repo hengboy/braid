@@ -1,8 +1,8 @@
 import type {
+  AgentTeamRunSummary,
   Approval,
   ApprovalDecision,
   ApprovalOutcome,
-  CollabRunSummary,
 } from "@braid/protocol-ts";
 import { ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -15,34 +15,34 @@ import { describeError, failureOf } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
-  collabIsolationLabel,
-  collabRunActive,
-  collabRunHasActiveWorktree,
-  collabRunTerminal,
-  collabStatusMeta,
-  collabWorktreeMergeLabel,
-  shortCollabModel,
-} from "./collab-runs";
+  agentTeamIsolationLabel,
+  agentTeamRunActive,
+  agentTeamRunHasActiveWorktree,
+  agentTeamRunTerminal,
+  agentTeamStatusMeta,
+  agentTeamWorktreeMergeLabel,
+  shortAgentTeamModel,
+} from "./agent-team-runs";
 import { useApprovalResponder } from "./use-approval-responder";
 
-export type CollabWorktreeActionsProps = {
-  run: CollabRunSummary;
+export type AgentTeamWorktreeActionsProps = {
+  run: AgentTeamRunSummary;
   onCommand: (command: Record<string, unknown>) => unknown;
   onOpenDiff?: () => void;
   compact?: boolean;
 };
 
 /** Shared isolated-worktree actions for the timeline row and detail panel. */
-export function CollabWorktreeActions({
+export function AgentTeamWorktreeActions({
   run,
   onCommand,
   onOpenDiff,
   compact = false,
-}: CollabWorktreeActionsProps) {
+}: AgentTeamWorktreeActionsProps) {
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (!collabRunHasActiveWorktree(run)) {
+  if (!agentTeamRunHasActiveWorktree(run)) {
     return null;
   }
   const runCommand = async (method: string) => {
@@ -89,7 +89,7 @@ export function CollabWorktreeActions({
           size="sm"
           variant="secondary"
           disabled={busy}
-          onClick={() => void runCommand("collab_worktree_merge")}
+          onClick={() => void runCommand("agent_team_worktree_merge")}
         >
           {t("Merge to workspace")}
         </Button>
@@ -97,7 +97,7 @@ export function CollabWorktreeActions({
           size="sm"
           variant="ghost"
           disabled={busy}
-          onClick={() => void runCommand("collab_worktree_discard")}
+          onClick={() => void runCommand("agent_team_worktree_discard")}
         >
           {t("Discard")}
         </Button>
@@ -116,16 +116,16 @@ export function CollabWorktreeActions({
   );
 }
 
-export type CollabApprovalBarsProps = {
+export type AgentTeamApprovalBarsProps = {
   approvals: Approval[];
   onCommand: (command: Record<string, unknown>) => unknown;
 };
 
-/** Pending and resolved approvals raised by one collaborative child run. */
-export function CollabApprovalBars({
+/** Pending and resolved approvals raised by one Agent Team child run. */
+export function AgentTeamApprovalBars({
   approvals,
   onCommand,
-}: CollabApprovalBarsProps) {
+}: AgentTeamApprovalBarsProps) {
   const { errors, respond } = useApprovalResponder(onCommand, {
     fallback: "The decision could not be sent.",
     includePayload: true,
@@ -162,8 +162,8 @@ export function CollabApprovalBars({
   );
 }
 
-export type CollabRunRowProps = {
-  run: CollabRunSummary;
+export type AgentTeamRunRowProps = {
+  run: AgentTeamRunSummary;
   approvals?: Approval[];
   onOpenTrace?: (runId: string, title?: string) => void;
   onOpenDiff?: (runId: string, title?: string) => void;
@@ -171,16 +171,16 @@ export type CollabRunRowProps = {
 };
 
 /** Compact delegation row on the main timeline's 30px working axis. */
-export function CollabRunRow({
+export function AgentTeamRunRow({
   run,
   approvals = [],
   onOpenTrace,
   onOpenDiff,
   onCommand,
-}: CollabRunRowProps) {
+}: AgentTeamRunRowProps) {
   const t = useT();
   const runApprovals = approvals.filter(
-    (approval) => approval.collab_run_id === run.run_id,
+    (approval) => approval.agent_team_run_id === run.run_id,
   );
   const pendingApprovals = runApprovals.filter(
     (approval) => approval.status === "pending",
@@ -196,11 +196,14 @@ export function CollabRunRow({
     }
   }, [pendingApprovals.length]);
 
-  const status = collabStatusMeta(run.status);
-  const active = collabRunActive(run);
-  const terminal = collabRunTerminal(run);
+  const status = agentTeamStatusMeta(run.status);
+  const active = agentTeamRunActive(run);
+  const terminal = agentTeamRunTerminal(run);
   const title = run.title.trim() || run.role_id || run.run_id;
-  const modelLabel = [shortCollabModel(run.model), run.reasoning_effort?.trim()]
+  const modelLabel = [
+    shortAgentTeamModel(run.model),
+    run.reasoning_effort?.trim(),
+  ]
     .filter(Boolean)
     .join(" · ");
   const sendSummary = async () => {
@@ -211,7 +214,7 @@ export function CollabRunRow({
     setHandoffError(null);
     try {
       const result = await onCommand({
-        method: "collab_run_handoff",
+        method: "agent_team_run_handoff",
         thread_id: run.parent_thread_id,
         run_id: run.run_id,
         note: null,
@@ -237,8 +240,8 @@ export function CollabRunRow({
 
   return (
     <div
-      data-collab-run={run.run_id}
-      data-testid={`collab-run-${run.run_id}`}
+      data-agent-team-run={run.run_id}
+      data-testid={`agent-team-run-${run.run_id}`}
       className="group/timeline-row min-w-0 px-0.5 py-0.5"
     >
       <div className="flex min-h-6 w-full items-center gap-1.5">
@@ -265,7 +268,7 @@ export function CollabRunRow({
           {run.depth > 0 ? (
             <Badge
               tone="warning"
-              data-collab-child-delegation={run.depth}
+              data-agent-team-child-delegation={run.depth}
               title={
                 run.parent_run_id
                   ? t("Parent run: {id}", { id: run.parent_run_id })
@@ -279,7 +282,7 @@ export function CollabRunRow({
           {run.summarized_to_lead && run.auto_feedback ? (
             <Badge
               tone="success"
-              data-collab-auto-feedback="true"
+              data-agent-team-auto-feedback="true"
               className="shrink-0 px-1.5 py-0 text-[10px]"
             >
               {t("Auto-returned to lead")}
@@ -298,13 +301,13 @@ export function CollabRunRow({
           ) : null}
           {run.isolation_mode === "isolated_worktree" ? (
             <Badge tone="info" className="shrink-0 px-1.5 py-0 text-[10px]">
-              {t(collabIsolationLabel(run))}
+              {t(agentTeamIsolationLabel(run))}
             </Badge>
           ) : null}
           {run.worktree_merge_state !== "none" &&
           run.worktree_merge_state !== "unknown" ? (
             <span className="shrink-0 text-[10px] text-muted-foreground">
-              {t(collabWorktreeMergeLabel(run.worktree_merge_state))}
+              {t(agentTeamWorktreeMergeLabel(run.worktree_merge_state))}
             </span>
           ) : null}
         </button>
@@ -315,7 +318,7 @@ export function CollabRunRow({
           {onOpenTrace ? (
             <button
               type="button"
-              data-testid={`collab-open-trace-${run.run_id}`}
+              data-testid={`agent-team-open-trace-${run.run_id}`}
               onClick={() => onOpenTrace(run.run_id, title)}
               className="rounded border border-border bg-surface px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:border-accent/50 hover:text-accent"
             >
@@ -326,8 +329,8 @@ export function CollabRunRow({
             type="button"
             aria-label={
               expanded
-                ? t("Collapse collaboration details")
-                : t("Expand collaboration details")
+                ? t("Collapse Agent Team details")
+                : t("Expand Agent Team details")
             }
             aria-expanded={expanded}
             onClick={() => setExpanded((current) => !current)}
@@ -346,7 +349,7 @@ export function CollabRunRow({
 
       {expanded ? (
         <div className="ms-7.5 mt-1.5 mb-2 flex flex-col gap-2.5 rounded-lg border border-border/75 bg-surface/80 px-3 py-2.5 text-xs select-text">
-          <div data-collab-task-packet className="flex flex-col gap-1">
+          <div data-agent-team-task-packet className="flex flex-col gap-1">
             <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
               {t("Task Packet")}
             </span>
@@ -356,25 +359,25 @@ export function CollabRunRow({
             {hasScopes ? (
               <dl className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
                 {packet.read_scope.length > 0 ? (
-                  <div data-collab-read-scope>
+                  <div data-agent-team-read-scope>
                     <dt className="inline font-medium">{t("Read scope")}: </dt>
                     <dd className="inline">{packet.read_scope.join(", ")}</dd>
                   </div>
                 ) : null}
                 {packet.write_scope.length > 0 ? (
-                  <div data-collab-write-scope>
+                  <div data-agent-team-write-scope>
                     <dt className="inline font-medium">{t("Write scope")}: </dt>
                     <dd className="inline">{packet.write_scope.join(", ")}</dd>
                   </div>
                 ) : null}
                 {packet.anchor_refs.length > 0 ? (
-                  <div data-collab-anchor-refs>
+                  <div data-agent-team-anchor-refs>
                     <dt className="inline font-medium">{t("Anchors")}: </dt>
                     <dd className="inline">{packet.anchor_refs.join(", ")}</dd>
                   </div>
                 ) : null}
                 {packet.verify_commands.length > 0 ? (
-                  <div data-collab-verify-commands>
+                  <div data-agent-team-verify-commands>
                     <dt className="inline font-medium">{t("Verify")}: </dt>
                     <dd className="inline font-mono">
                       {packet.verify_commands.join(" · ")}
@@ -386,7 +389,7 @@ export function CollabRunRow({
           </div>
 
           {run.result_summary?.trim() || run.error_message?.trim() ? (
-            <div data-collab-result-summary className="flex flex-col gap-1">
+            <div data-agent-team-result-summary className="flex flex-col gap-1">
               <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
                 {t("Result")}
               </span>
@@ -396,10 +399,13 @@ export function CollabRunRow({
             </div>
           ) : null}
 
-          <CollabApprovalBars approvals={runApprovals} onCommand={onCommand} />
+          <AgentTeamApprovalBars
+            approvals={runApprovals}
+            onCommand={onCommand}
+          />
 
-          {terminal && collabRunHasActiveWorktree(run) ? (
-            <CollabWorktreeActions
+          {terminal && agentTeamRunHasActiveWorktree(run) ? (
+            <AgentTeamWorktreeActions
               run={run}
               onCommand={onCommand}
               onOpenDiff={

@@ -48,19 +48,19 @@ export type SubagentTab = {
   title: string;
 };
 
-/** Collaborative child run trace tab, unique per thread + run id. */
-export type CollabTab = {
+/** Agent Team child run trace tab, unique per thread + run id. */
+export type AgentTeamTab = {
   id: string;
-  kind: "collab";
+  kind: "agent_team";
   threadId: string;
   runId: string;
   title: string;
 };
 
-/** Collaborative child run worktree diff tab, unique per thread + run id. */
-export type CollabDiffTab = {
+/** Agent Team child run worktree diff tab, unique per thread + run id. */
+export type AgentTeamDiffTab = {
   id: string;
-  kind: "collab_diff";
+  kind: "agent_team_diff";
   threadId: string;
   runId: string;
   title: string;
@@ -214,8 +214,8 @@ export type WorkbenchTab =
   | FilesTab
   | FileTab
   | SubagentTab
-  | CollabTab
-  | CollabDiffTab
+  | AgentTeamTab
+  | AgentTeamDiffTab
   | PluginPanelTab
   | BackgroundTaskTab
   | ToolTab
@@ -294,12 +294,12 @@ export function subagentTabId(threadId: string, subagentId: string): string {
   return `subagent:${threadId}:${subagentId}`;
 }
 
-export function collabTabId(threadId: string, runId: string): string {
-  return `collab:${threadId}:${runId}`;
+export function agentTeamTabId(threadId: string, runId: string): string {
+  return `agent_team:${threadId}:${runId}`;
 }
 
-export function collabDiffTabId(threadId: string, runId: string): string {
-  return `collab_diff:${threadId}:${runId}`;
+export function agentTeamDiffTabId(threadId: string, runId: string): string {
+  return `agent_team_diff:${threadId}:${runId}`;
 }
 
 export function pluginPanelTabId(pluginKey: string, panelId: string): string {

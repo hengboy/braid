@@ -1,9 +1,9 @@
 import type {
+  AgentTeamPolicy,
+  AgentTeamRoleProfile,
+  AgentTeamRunItem,
+  AgentTeamRunSummary,
   Approval,
-  CollabPolicy,
-  CollabRoleProfile,
-  CollabRunItem,
-  CollabRunSummary,
   PaginatedDiffResponse,
 } from "@braid/protocol-ts";
 import { ArrowLeft, ArrowUp, ChevronRight, Square } from "lucide-react";
@@ -15,26 +15,29 @@ import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { CollabApprovalBars, CollabWorktreeActions } from "./CollabRunRow";
 import {
-  collabIsolationLabel,
-  collabRunActive,
-  collabRunHasActiveWorktree,
-  collabRunItemKindLabel,
-  collabRunTerminal,
-  collabStatusMeta,
-  collabWorktreeMergeLabel,
-  shortCollabModel,
-} from "./collab-runs";
+  AgentTeamApprovalBars,
+  AgentTeamWorktreeActions,
+} from "./AgentTeamRunRow";
+import {
+  agentTeamIsolationLabel,
+  agentTeamRunActive,
+  agentTeamRunHasActiveWorktree,
+  agentTeamRunItemKindLabel,
+  agentTeamRunTerminal,
+  agentTeamStatusMeta,
+  agentTeamWorktreeMergeLabel,
+  shortAgentTeamModel,
+} from "./agent-team-runs";
 
-export type CollabRunPanelProps = {
+export type AgentTeamRunPanelProps = {
   threadId: string;
   runId: string;
-  run?: CollabRunSummary;
-  items: CollabRunItem[];
+  run?: AgentTeamRunSummary;
+  items: AgentTeamRunItem[];
   approvals: Approval[];
-  roles?: readonly CollabRoleProfile[];
-  policy?: CollabPolicy | null;
+  roles?: readonly AgentTeamRoleProfile[];
+  policy?: AgentTeamPolicy | null;
   embedded?: boolean;
   onClose?: () => void;
   onCommand: (command: Record<string, unknown>) => unknown;
@@ -43,8 +46,8 @@ export type CollabRunPanelProps = {
 };
 
 function isHistoryComplete(
-  run: CollabRunSummary | undefined,
-  items: CollabRunItem[],
+  run: AgentTeamRunSummary | undefined,
+  items: AgentTeamRunItem[],
 ): boolean {
   if (!run) {
     return false;
@@ -59,8 +62,8 @@ function isHistoryComplete(
   return highest >= run.last_sequence;
 }
 
-/** Detail panel of one collaborative child run, hosted in a dynamic tab. */
-export function CollabRunPanel({
+/** Detail panel of one Agent Team child run, hosted in a dynamic tab. */
+export function AgentTeamRunPanel({
   threadId,
   runId,
   run,
@@ -73,7 +76,7 @@ export function CollabRunPanel({
   onCommand,
   onLoadHistory,
   onOpenDiff,
-}: CollabRunPanelProps) {
+}: AgentTeamRunPanelProps) {
   const t = useT();
   const [loadedFor, setLoadedFor] = useState<string | null>(
     isHistoryComplete(run, items) ? runId : null,
@@ -124,14 +127,14 @@ export function CollabRunPanel({
     [items],
   );
   const runApprovals = approvals.filter(
-    (approval) => approval.collab_run_id === runId,
+    (approval) => approval.agent_team_run_id === runId,
   );
-  const status = run ? collabStatusMeta(run.status) : null;
-  const active = run ? collabRunActive(run) : false;
-  const terminal = run ? collabRunTerminal(run) : false;
+  const status = run ? agentTeamStatusMeta(run.status) : null;
+  const active = run ? agentTeamRunActive(run) : false;
+  const terminal = run ? agentTeamRunTerminal(run) : false;
   const title = run?.title.trim() || runId;
   const modelLabel = run
-    ? [shortCollabModel(run.model), run.reasoning_effort?.trim()]
+    ? [shortAgentTeamModel(run.model), run.reasoning_effort?.trim()]
         .filter(Boolean)
         .join(" · ")
     : "";
@@ -176,7 +179,7 @@ export function CollabRunPanel({
     }
     const ok = await sendCommand(
       {
-        method: "collab_run_steer",
+        method: "agent_team_run_steer",
         thread_id: threadId,
         run_id: runId,
         text,
@@ -198,7 +201,7 @@ export function CollabRunPanel({
     }
     const ok = await sendCommand(
       {
-        method: "collab_run_followup",
+        method: "agent_team_run_followup",
         thread_id: threadId,
         run_id: runId,
         text,
@@ -215,8 +218,8 @@ export function CollabRunPanel({
 
   return (
     <div
-      data-collab-view={runId}
-      data-testid="collab-run-panel"
+      data-agent-team-view={runId}
+      data-testid="agent-team-run-panel"
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
@@ -248,7 +251,7 @@ export function CollabRunPanel({
         {run && run.depth > 0 ? (
           <Badge
             tone="warning"
-            data-collab-child-delegation={run.depth}
+            data-agent-team-child-delegation={run.depth}
             title={
               run.parent_run_id
                 ? t("Parent run: {id}", { id: run.parent_run_id })
@@ -261,7 +264,7 @@ export function CollabRunPanel({
         ) : null}
         {run?.parent_run_id ? (
           <span
-            data-collab-parent-run={run.parent_run_id}
+            data-agent-team-parent-run={run.parent_run_id}
             title={t("Parent run: {id}", { id: run.parent_run_id })}
             className="max-w-48 shrink-0 truncate font-mono text-[10px] text-muted-foreground"
           >
@@ -271,7 +274,7 @@ export function CollabRunPanel({
         {run?.summarized_to_lead && run.auto_feedback ? (
           <Badge
             tone="success"
-            data-collab-auto-feedback="true"
+            data-agent-team-auto-feedback="true"
             className="shrink-0"
           >
             {t("Auto-returned to lead")}
@@ -279,7 +282,7 @@ export function CollabRunPanel({
         ) : null}
         {modelLabel ? (
           <span
-            data-collab-model
+            data-agent-team-model
             title={run?.model}
             className="max-w-full min-w-0 shrink-0 font-mono text-2xs break-all text-muted-foreground"
           >
@@ -298,7 +301,7 @@ export function CollabRunPanel({
         ) : null}
         {run ? (
           <Badge tone="info" className="shrink-0">
-            {t(collabIsolationLabel(run))}
+            {t(agentTeamIsolationLabel(run))}
           </Badge>
         ) : null}
         {run?.worktree_branch ? (
@@ -308,7 +311,7 @@ export function CollabRunPanel({
         ) : null}
         {run && run.worktree_merge_state !== "none" ? (
           <span className="shrink-0 text-2xs text-muted-foreground">
-            {t(collabWorktreeMergeLabel(run.worktree_merge_state))}
+            {t(agentTeamWorktreeMergeLabel(run.worktree_merge_state))}
           </span>
         ) : null}
         {policy ? (
@@ -331,7 +334,7 @@ export function CollabRunPanel({
           <button
             type="button"
             aria-expanded={packetOpen}
-            data-testid="collab-task-packet-toggle"
+            data-testid="agent-team-task-packet-toggle"
             onClick={() => setPacketOpen((open) => !open)}
             className="flex w-full cursor-pointer items-center gap-1.5 text-left text-xs font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
@@ -346,7 +349,7 @@ export function CollabRunPanel({
           </button>
           {packetOpen ? (
             <div
-              data-testid="collab-task-packet"
+              data-testid="agent-team-task-packet"
               className="mt-1.5 flex flex-col gap-1 rounded-md border border-border bg-surface-muted/60 px-2.5 py-2 text-xs"
             >
               <p className="whitespace-pre-wrap text-foreground/90">
@@ -396,13 +399,13 @@ export function CollabRunPanel({
       ) : null}
 
       <div
-        data-testid="collab-run-tab-scroll"
+        data-testid="agent-team-run-tab-scroll"
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
       >
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
           {run?.result_summary?.trim() ? (
             <div
-              data-testid="collab-result-summary"
+              data-testid="agent-team-result-summary"
               className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs"
             >
               <span className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
@@ -428,8 +431,8 @@ export function CollabRunPanel({
               {orderedItems.map((item) => (
                 <li
                   key={`${item.run_id}:${item.sequence}`}
-                  data-collab-item={item.sequence}
-                  data-collab-item-kind={item.kind}
+                  data-agent-team-item={item.sequence}
+                  data-agent-team-item-kind={item.kind}
                   className={cn(
                     "rounded-md border px-2.5 py-1.5 text-xs",
                     item.kind === "guardrail_blocked"
@@ -444,7 +447,7 @@ export function CollabRunPanel({
                 >
                   <div className="flex items-center gap-1.5">
                     <span className="text-[0.65rem] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t(collabRunItemKindLabel(item.kind))}
+                      {t(agentTeamRunItemKindLabel(item.kind))}
                     </span>
                     {item.tool_name ? (
                       <span className="font-mono text-[10px] text-muted-foreground">
@@ -460,10 +463,13 @@ export function CollabRunPanel({
             </ol>
           )}
 
-          <CollabApprovalBars approvals={runApprovals} onCommand={onCommand} />
+          <AgentTeamApprovalBars
+            approvals={runApprovals}
+            onCommand={onCommand}
+          />
 
-          {run && terminal && collabRunHasActiveWorktree(run) ? (
-            <CollabWorktreeActions
+          {run && terminal && agentTeamRunHasActiveWorktree(run) ? (
+            <AgentTeamWorktreeActions
               run={run}
               onCommand={onCommand}
               onOpenDiff={
@@ -482,7 +488,7 @@ export function CollabRunPanel({
                   onClick={() =>
                     void sendCommand(
                       {
-                        method: "collab_run_retry",
+                        method: "agent_team_run_retry",
                         thread_id: threadId,
                         run_id: runId,
                       },
@@ -518,7 +524,7 @@ export function CollabRunPanel({
                         onClick={() =>
                           void sendCommand(
                             {
-                              method: "collab_run_retry",
+                              method: "agent_team_run_retry",
                               thread_id: threadId,
                               run_id: runId,
                               provider: role.provider,
@@ -562,7 +568,7 @@ export function CollabRunPanel({
             <textarea
               ref={steerRef}
               rows={1}
-              aria-label={t("Steer collaborative run")}
+              aria-label={t("Steer Agent Team run")}
               placeholder={t("Add guidance to this running agent…")}
               value={steerText}
               disabled={busy}
@@ -595,13 +601,13 @@ export function CollabRunPanel({
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  aria-label={t("Cancel collaborative run")}
+                  aria-label={t("Cancel Agent Team run")}
                   title={t("Cancel run")}
                   disabled={busy}
                   onClick={() =>
                     void sendCommand(
                       {
-                        method: "collab_run_cancel",
+                        method: "agent_team_run_cancel",
                         thread_id: threadId,
                         run_id: runId,
                       },
@@ -644,7 +650,7 @@ export function CollabRunPanel({
             <textarea
               ref={followupRef}
               rows={1}
-              aria-label={t("Follow up with collaborative run")}
+              aria-label={t("Follow up with Agent Team run")}
               placeholder={t("Send a follow-up to this agent…")}
               value={followupText}
               disabled={busy}
@@ -694,13 +700,13 @@ export function CollabRunPanel({
   );
 }
 
-export type CollabDiffPanelProps = {
+export type AgentTeamDiffPanelProps = {
   threadId: string;
   runId: string;
   title: string;
   client: {
     http: {
-      getCollabRunDiff?: (
+      getAgentTeamRunDiff?: (
         threadId: string,
         runId: string,
       ) => Promise<PaginatedDiffResponse>;
@@ -709,26 +715,26 @@ export type CollabDiffPanelProps = {
   onCommand: (command: Record<string, unknown>) => unknown;
 };
 
-/** Worktree diff and merge confirmation panel for one isolated collaborative run. */
-export function CollabDiffPanel({
+/** Worktree diff and merge confirmation panel for one isolated Agent Team run. */
+export function AgentTeamDiffPanel({
   threadId,
   runId,
   title,
   client,
   onCommand,
-}: CollabDiffPanelProps) {
+}: AgentTeamDiffPanelProps) {
   const t = useT();
   const [data, setData] = useState<PaginatedDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const fetchDiff = client.http.getCollabRunDiff;
+  const fetchDiff = client.http.getAgentTeamRunDiff;
 
   useEffect(() => {
     if (!fetchDiff) {
       setLoading(false);
-      setError(t("This host cannot read a collaborative worktree diff."));
+      setError(t("This host cannot read an Agent Team worktree diff."));
       return;
     }
     let active = true;
@@ -794,7 +800,7 @@ export function CollabDiffPanel({
 
   return (
     <div
-      data-testid="collab-diff-panel"
+      data-testid="agent-team-diff-panel"
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2">
@@ -805,7 +811,7 @@ export function CollabDiffPanel({
           size="sm"
           variant="default"
           disabled={busy || loading}
-          onClick={() => void runAction("collab_worktree_merge")}
+          onClick={() => void runAction("agent_team_worktree_merge")}
         >
           {t("Confirm & Merge (with Checkpoint)")}
         </Button>
@@ -813,7 +819,7 @@ export function CollabDiffPanel({
           size="sm"
           variant="ghost"
           disabled={busy || loading}
-          onClick={() => void runAction("collab_worktree_discard")}
+          onClick={() => void runAction("agent_team_worktree_discard")}
         >
           {t("Discard")}
         </Button>
@@ -843,7 +849,7 @@ export function CollabDiffPanel({
               {files.map((file) => (
                 <li
                   key={file.path}
-                  data-collab-diff-file={file.path}
+                  data-agent-team-diff-file={file.path}
                   className="flex items-center gap-2 text-xs"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono text-foreground">
@@ -866,7 +872,7 @@ export function CollabDiffPanel({
               return (
                 <div
                   key={`patch:${file.path}`}
-                  data-collab-diff-patch={file.path}
+                  data-agent-team-diff-patch={file.path}
                   className="overflow-hidden rounded-md border border-border bg-surface/70"
                 >
                   <div className="border-b border-border px-2.5 py-1 font-mono text-[11px] text-muted-foreground">

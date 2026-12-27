@@ -117,18 +117,19 @@ impl Actor {
         } else {
             None
         };
-        if let Some(collab_run_id) = approval.collab_run_id.clone() {
-            let run = super::collab::load_collab_run_in_tx(transaction, &collab_run_id).await?;
+        if let Some(agent_team_run_id) = approval.agent_team_run_id.clone() {
+            let run = super::agent_team::load_agent_team_run_in_tx(transaction, &agent_team_run_id)
+                .await?;
             let actionable = run
                 .as_ref()
-                .is_some_and(|run| !collab_run_is_terminal(run.status));
+                .is_some_and(|run| !agent_team_run_is_terminal(run.status));
             if !actionable {
                 cancel_late_approval(transaction, &mut approval, &decision, client_id, now).await?;
                 let mut outcome = Outcome::accepted(approval.thread_id.clone());
                 outcome.data = json!({
                     "status": "cancelled",
                     "no_longer_actionable": true,
-                    "collab_run_id": collab_run_id,
+                    "agent_team_run_id": agent_team_run_id,
                 });
                 outcome.events.push((
                     "approval_resolved",
@@ -156,29 +157,30 @@ impl Actor {
                 },
             ));
             if let Some(mut run) = run
-                && run.status == CollabRunStatus::WaitingApproval
+                && run.status == AgentTeamRunStatus::WaitingApproval
             {
                 sqlx::query(
-                    "UPDATE proj_collab_runs SET status = 'running' \
+                    "UPDATE proj_agent_team_runs SET status = 'running' \
                      WHERE run_id = ? AND status = 'waiting_approval'",
                 )
-                .bind(&collab_run_id)
+                .bind(&agent_team_run_id)
                 .execute(&mut **transaction)
                 .await?;
-                run.status = CollabRunStatus::Running;
-                outcome
-                    .events
-                    .push(("collab_run_updated", ServerEvent::CollabRunUpdated { run }));
+                run.status = AgentTeamRunStatus::Running;
+                outcome.events.push((
+                    "agent_team_run_updated",
+                    ServerEvent::AgentTeamRunUpdated { run },
+                ));
             }
-            outcome.actions.push(Action::CollabRespondApproval {
-                run_id: collab_run_id.clone(),
+            outcome.actions.push(Action::AgentTeamRespondApproval {
+                run_id: agent_team_run_id.clone(),
                 request_id,
                 decision,
             });
             outcome.data = json!({
                 "status": reply_status,
                 "already_resolved": false,
-                "collab_run_id": collab_run_id,
+                "agent_team_run_id": agent_team_run_id,
             });
             return Ok(outcome);
         }

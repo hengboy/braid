@@ -111,11 +111,11 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         env: vec![],
         resolved_attachments: vec![],
         session_instructions: None,
-        collab_leaf: false,
-        collab_run_id: None,
-        collab_depth: 0,
-        collab_can_delegate: false,
-        collab_max_child_depth: 0,
+        agent_team_leaf: false,
+        agent_team_run_id: None,
+        agent_team_depth: 0,
+        agent_team_can_delegate: false,
+        agent_team_max_child_depth: 0,
     }
 }
 
@@ -2037,10 +2037,10 @@ rl.on("line", (line) => {
     assert!(completed.len() >= 8, "all tool completions must be emitted");
 }
 
-// REQ-016 / AC-022: a `collabToolCall` item on the parent thread launches a child thread, and the
+// REQ-016 / AC-022: a `__BRAID_EXTERNAL_CODEX_AGENT_TEAM_TOOL_CALL__` item on the parent thread launches a child thread, and the
 // child thread's own recorded item notifications map to the parent-stream subagent run instead of
 // the parent turn's text, reasoning or tool stream.
-const CHILD_COLLAB_SCRIPT: &str = r#"
+const CHILD_AGENT_TEAM_SCRIPT: &str = r#"
 import { createInterface } from "node:readline";
 
 const THREAD = "thread-parent";
@@ -2080,8 +2080,8 @@ lines.on("line", (line) => {
   notify("item/started", {
     threadId: THREAD,
     item: {
-      id: "call-collab",
-      type: "collabToolCall",
+      id: "call-agent_team",
+      type: "__BRAID_EXTERNAL_CODEX_AGENT_TEAM_TOOL_CALL__",
       tool: "spawn_agent",
       status: "inProgress",
       prompt: "Inspect the adapter tests",
@@ -2126,8 +2126,8 @@ lines.on("line", (line) => {
   notify("item/completed", {
     threadId: THREAD,
     item: {
-      id: "call-collab",
-      type: "collabToolCall",
+      id: "call-agent_team",
+      type: "__BRAID_EXTERNAL_CODEX_AGENT_TEAM_TOOL_CALL__",
       tool: "spawn_agent",
       status: "completed",
       newThreadId: CHILD,
@@ -2142,16 +2142,17 @@ lines.on("line", (line) => {
 });
 "#;
 
-fn child_collab_adapter(dir: &Path) -> CodexAdapter {
-    let script = dir.join("child-collab-app-server.mjs");
-    std::fs::write(&script, CHILD_COLLAB_SCRIPT).expect("child collab script should be written");
+fn child_agent_team_adapter(dir: &Path) -> CodexAdapter {
+    let script = dir.join("child-agent-team-app-server.mjs");
+    std::fs::write(&script, CHILD_AGENT_TEAM_SCRIPT)
+        .expect("child agent_team script should be written");
     CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()])
 }
 
 #[tokio::test]
-async fn ac022_collab_child_thread_frames_stream_subagent_items_and_completion() {
-    let dir = temp_dir("collab-child");
-    let adapter = child_collab_adapter(&dir);
+async fn ac022_agent_team_child_thread_frames_stream_subagent_items_and_completion() {
+    let dir = temp_dir("agent-team-child");
+    let adapter = child_agent_team_adapter(&dir);
     let (_, mut rx) = start(&adapter, &dir, None).await;
 
     let mut events = Vec::new();
@@ -2196,13 +2197,13 @@ async fn ac022_collab_child_thread_frames_stream_subagent_items_and_completion()
     assert_eq!(
         started.len(),
         1,
-        "the collab item starts exactly one child run: {events:?}"
+        "the agent_team item starts exactly one child run: {events:?}"
     );
     let (subagent_id, parent_tool_call_id, title, prompt, capabilities) = started[0].clone();
     assert_eq!(
         parent_tool_call_id.as_deref(),
-        Some("call-collab"),
-        "the child run is tied to the launching collab tool call"
+        Some("call-agent_team"),
+        "the child run is tied to the launching agent_team tool call"
     );
     assert!(
         title.contains("Inspect the adapter tests") || title.contains("spawn_agent"),
@@ -2281,7 +2282,7 @@ fn ac023_codex_capabilities_report_child_events_and_existing_session_fork() {
     let capabilities = CodexAdapter::with_command("node", Vec::new()).capabilities();
     assert!(
         capabilities.supports_subagent_events,
-        "collab child-thread notifications are native child events"
+        "agent_team child-thread notifications are native child events"
     );
     assert!(
         !capabilities.supports_subagent_steer,

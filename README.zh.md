@@ -603,7 +603,7 @@ sidecar 的通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subsc
   `auth.required`、`changes.committed/pushed`、`project.deleted`、`workspace.updated`、
   `checkpoint.created/restored`、`pull_requests.updated`、`queue.changed`、`subagent.started/completed`、
   `providers.updated`、`remote_hosts.updated`、`browser.session_opened_by_agent`、
-  `background_task.started/finished`、`browser_approval.waiting/resolved` 与 `collab.guardrail_blocked`；
+  `background_task.started/finished`、`browser_approval.waiting/resolved` 与 `agent_team.guardrail_blocked`；
   等待审批和等待选择是两条独立事件。会话检出中观察到的提交或推送以 `changes.committed` /
   `changes.pushed` 送达，携带 `workspace_id`、`branch`、`head`，提交事件另带 `subject`。流式与高频进度
   事件（文本/推理增量、工具进度、浏览器光标与子代理步骤、下载进度）永久排除，`background_task.*` 只报告
@@ -613,10 +613,10 @@ sidecar 的通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subsc
   `braid.hook.v1` JSON，通过 `BRAID_*` 变量获得事件身份，`cwd = "thread"` 在会话工作区运行，
   `cwd = "host"` 在数据目录运行。Hook 标准输入信封保持 `braid.hook.v1` 兼容且既有 `event_id` 不变。
   宿主事件流 `EventEnvelope` 在可通知观察事件（审批/提问/action 审批/浏览器审批、`auth.required`、
-  `turn.ended`、`background_task.started/finished` 与 `collab.guardrail_blocked`）上携带可选的稳定
+  `turn.ended`、`background_task.started/finished` 与 `agent_team.guardrail_blocked`）上携带可选的稳定
   `hook_event_id`，按事件类型与稳定身份限定，使重复的 thread/global 投递、重放与重连保持同一 id；重复的
   `background_task_updated` 进度帧共享其所属转换的身份，流式增量与工具进度没有该字段。宿主级摘要白名单
-  额外转发 `turn_completed`、`turn_updated`、`turn_interrupted` 与 `collab_guardrail_blocked`。
+  额外转发 `turn_completed`、`turn_updated`、`turn_interrupted` 与 `agent_team_guardrail_blocked`。
   `@braid/client-runtime` 把来自每个宿主已接受的帧折叠进有界内存 attention 流
   （`BraidState.attention.events` 与 `onAttention`），按 `host_id:hook_event_id` 去重，并为省略该字段的
   旧 peer 按载荷身份合成同一 key；工作台不从该流挂载应用内通知中心；远端宿主仍不发送 OS 横幅，远端桌面原生通知仍属后续工作。
@@ -644,10 +644,10 @@ sidecar 的通知消费者是 Host 统一 Hook 事件流（`RuntimeHandle::subsc
   `next_cursor` 与 `has_more`；`hooks_events_list` 返回最新窗口，`hooks_events_follow` 返回游标之后最早的
   事件用于增量轮询，不阻塞、不建立长连接、不使用 SSE，无效游标返回 `validation_failed` 工具错误。
   结果按调用者令牌的项目/会话/轮次范围过滤（持久化来源只保存会话流事件，所以携带浏览器 space 或
-  session 范围的令牌会被拒绝）；space/session 范围、无范围、`browser_subagent` 与 `collab_leaf` 令牌
+  session 范围的令牌会被拒绝）；space/session 范围、无范围、`browser_subagent` 与 `agent_team_leaf` 令牌
   既不列出也无法调用这些工具（`policy_denied`）。`has_more` 与 `next_cursor` 只反映已扫描窗口，因此
   空页永远不会声称还有更多，limit 为 1 的 follow 遍历也能推进游标且不重复、不丢事件。不新增变更型 MCP
-  工具，既有 `background_task_notify` 与 `collab_*` 工具仍是已记录在案的例外。
+  工具，既有 `background_task_notify` 与 `agent_team_*` 工具仍是已记录在案的例外。
 - 会话卡片的状态图标与文字仍由 `ThreadStatus` 前端投影决定；`thread.status_changed` 只是给外部通知使用
   的事件，不能覆盖卡片。
 - `braid hooks events` 打印只读事件目录，`braid hooks list` 显示每条 Hook 的事件选择器与条件，

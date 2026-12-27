@@ -713,8 +713,11 @@ export function ComposerInput({
                 aria-hidden="true"
                 className="size-3 shrink-0 text-accent"
               />
-            ) : entry.kind === "agent" ? (
-              <AgentLogo providerId={entry.name} className="size-3 shrink-0" />
+            ) : entry.kind === "role" && entry.provider ? (
+              <AgentLogo
+                providerId={entry.provider}
+                className="size-3 shrink-0 text-accent"
+              />
             ) : entry.kind === "role" ? (
               <Users
                 aria-hidden="true"

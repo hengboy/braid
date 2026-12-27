@@ -85,13 +85,13 @@ fn builtin_role(
     })
 }
 
-struct CollabMockBridge {
+struct AgentTeamMockBridge {
     roles: Mutex<Vec<Value>>,
     policy: Mutex<Value>,
     calls: Mutex<Vec<(String, Value)>>,
 }
 
-impl CollabMockBridge {
+impl AgentTeamMockBridge {
     fn new() -> Self {
         Self {
             roles: Mutex::new(vec![
@@ -153,7 +153,7 @@ impl CollabMockBridge {
 }
 
 #[async_trait::async_trait]
-impl HostBridge for CollabMockBridge {
+impl HostBridge for AgentTeamMockBridge {
     async fn providers_list(&self) -> Result<Value, HostBridgeError> {
         self.record("providers.list", Value::Null);
         Ok(json!({
@@ -217,13 +217,13 @@ impl HostBridge for CollabMockBridge {
         }))
     }
 
-    async fn collab_roles_list(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.roles.list", params);
+    async fn agent_team_roles_list(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.roles.list", params);
         Ok(json!({ "roles": self.roles.lock().unwrap().clone() }))
     }
 
-    async fn collab_roles_upsert(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.roles.upsert", params.clone());
+    async fn agent_team_roles_upsert(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.roles.upsert", params.clone());
         let input = params.get("input").cloned().unwrap_or(Value::Null);
         let role_id = input
             .get("role_id")
@@ -302,13 +302,13 @@ impl HostBridge for CollabMockBridge {
         Ok(json!({ "role": updated }))
     }
 
-    async fn collab_roles_reset(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.roles.reset", params);
+    async fn agent_team_roles_reset(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.roles.reset", params);
         Ok(json!({ "roles": self.roles.lock().unwrap().clone() }))
     }
 
-    async fn collab_roles_delete(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.roles.delete", params.clone());
+    async fn agent_team_roles_delete(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.roles.delete", params.clone());
         let role_id = params
             .get("role_id")
             .and_then(Value::as_str)
@@ -325,8 +325,11 @@ impl HostBridge for CollabMockBridge {
         }))
     }
 
-    async fn collab_roles_preview_prompt(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.roles.preview_prompt", params.clone());
+    async fn agent_team_roles_preview_prompt(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.roles.preview_prompt", params.clone());
         let role_id = params
             .get("role_id")
             .and_then(Value::as_str)
@@ -350,16 +353,16 @@ impl HostBridge for CollabMockBridge {
         }))
     }
 
-    async fn collab_policy_get(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
-        self.record("collab.policy.get", json!({ "thread_id": thread_id }));
+    async fn agent_team_policy_get(&self, thread_id: &str) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.policy.get", json!({ "thread_id": thread_id }));
         Ok(json!({
             "thread_id": thread_id,
             "policy": self.policy.lock().unwrap().clone()
         }))
     }
 
-    async fn collab_policy_update(&self, params: Value) -> Result<Value, HostBridgeError> {
-        self.record("collab.policy.update", params.clone());
+    async fn agent_team_policy_update(&self, params: Value) -> Result<Value, HostBridgeError> {
+        self.record("agent_team.policy.update", params.clone());
         let thread_id = params
             .get("thread_id")
             .and_then(Value::as_str)
@@ -386,32 +389,32 @@ impl HostBridge for CollabMockBridge {
 }
 
 #[tokio::test]
-async fn official_collaboration_sidecar_activate_render_action_command_deactivate() {
+async fn official_agent_team_sidecar_activate_render_action_command_deactivate() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let bridge_impl = Arc::new(CollabMockBridge::new());
+    let bridge_impl = Arc::new(AgentTeamMockBridge::new());
     let bridge: Arc<dyn HostBridge> = bridge_impl.clone();
     let service = PluginService::new(PluginServiceConfig::new(&data_dir).with_host_bridge(bridge))
         .await
-        .expect("official collaboration bootstrap must start");
-    let key = "braid.collaboration";
+        .expect("official agent_team bootstrap must start");
+    let key = "braid.agent-team";
 
     let listed = service.list_plugins().await.unwrap();
-    let collaboration = listed
+    let agent_team = listed
         .plugins
         .iter()
         .find(|plugin| plugin.qualified_key == key)
-        .expect("collaboration listed");
-    assert_eq!(collaboration.version, "1.1.0");
-    assert_eq!(collaboration.status, PluginStatus::Active);
-    assert!(collaboration.installed && collaboration.enabled);
-    assert_eq!(collaboration.error_message, None);
+        .expect("agent_team listed");
+    assert_eq!(agent_team.version, "1.1.0");
+    assert_eq!(agent_team.status, PluginStatus::Active);
+    assert!(agent_team.installed && agent_team.enabled);
+    assert_eq!(agent_team.error_message, None);
     assert!(
-        collaboration
+        agent_team
             .capabilities
             .contains(&PluginCapability::ProvidersRead),
-        "collaboration must declare providers:read: {:?}",
-        collaboration.capabilities
+        "agent_team must declare providers:read: {:?}",
+        agent_team.capabilities
     );
     assert!(service.is_plugin_active(key));
     assert!(
@@ -431,7 +434,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let rendered = service
         .render_panel(
             key,
-            "collab-overview",
+            "agent-team-overview",
             PluginPanelRenderRequest {
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -442,7 +445,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     let render_ms = render_started.elapsed().as_millis();
     assert!(render_ms < 5_000, "sidecar panel render took {render_ms}ms");
-    assert_eq!(rendered.title, "Collaboration");
+    assert_eq!(rendered.title, "Agent Team");
     assert!(!rendered.nodes.is_empty());
     let mut texts = Vec::new();
     collect_texts(&rendered.nodes, &mut texts);
@@ -461,9 +464,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let toggled = service
         .invoke_panel_action(
             key,
-            "collab-overview",
+            "agent-team-overview",
             PluginPanelActionRequest {
-                action_id: "collaboration.toggle_auto_feedback".into(),
+                action_id: "agent-team.toggle_auto_feedback".into(),
                 payload: None,
                 thread_id: Some("thread-1".into()),
                 project_id: None,
@@ -477,7 +480,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(toggled.nodes.is_some());
 
     let after_toggle = service
-        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .render_panel(
+            key,
+            "agent-team-overview",
+            PluginPanelRenderRequest::default(),
+        )
         .await
         .unwrap();
     let mut texts = Vec::new();
@@ -491,9 +498,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let refreshed = service
         .invoke_panel_action(
             key,
-            "collab-overview",
+            "agent-team-overview",
             PluginPanelActionRequest {
-                action_id: "collaboration.refresh_roles".into(),
+                action_id: "agent-team.refresh_roles".into(),
                 payload: Some(json!({ "origin": "test" })),
                 thread_id: None,
                 project_id: None,
@@ -508,9 +515,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let unknown_action = service
         .invoke_panel_action(
             key,
-            "collab-overview",
+            "agent-team-overview",
             PluginPanelActionRequest {
-                action_id: "collaboration.unknown".into(),
+                action_id: "agent-team.unknown".into(),
                 payload: None,
                 thread_id: None,
                 project_id: None,
@@ -524,7 +531,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let command_response = service
         .invoke_command(
             key,
-            "collaboration.open_roles",
+            "agent-team.open_roles",
             PluginCommandInvokeRequest {
                 payload: Some(json!({})),
                 ..Default::default()
@@ -542,7 +549,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .navigation
         .expect("declarative navigation intent");
     assert_eq!(navigation.kind, PluginUiNavigationKind::OpenSettingsSection);
-    assert_eq!(navigation.section_id.as_deref(), Some("collaboration"));
+    assert_eq!(navigation.section_id.as_deref(), Some("agent-team"));
     assert_eq!(navigation.scope.as_deref(), Some("thread"));
     assert_eq!(navigation.panel_id, None);
 
@@ -550,7 +557,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let settings_rendered = service
         .render_panel(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelRenderRequest {
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -560,12 +567,12 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         )
         .await
         .unwrap();
-    assert_eq!(settings_rendered.title, "Collaboration");
+    assert_eq!(settings_rendered.title, "Agent Team");
     let mut settings_texts = Vec::new();
     collect_texts(&settings_rendered.nodes, &mut settings_texts);
     for expected in [
-        "Collaboration roles",
-        "Role models, prompts and permissions resolved across precedence layers.",
+        "Agent Team roles",
+        "Role models and prompts resolved across precedence layers.",
         "builtin <- global <- project <- thread",
         "Current thread policy",
         "Used 1 of 2 rounds.",
@@ -573,55 +580,58 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     ] {
         assert!(
             settings_texts.iter().any(|text| text.contains(expected)),
-            "collab-settings render must include `{expected}`: {settings_texts:?}"
+            "agent-team-settings render must include `{expected}`: {settings_texts:?}"
         );
     }
     let mut settings_ids = Vec::new();
     collect_ids(&settings_rendered.nodes, &mut settings_ids);
     for expected in [
-        "collab-settings-root",
-        "collab-settings-heading",
-        "collab-settings-description",
-        "collab-role-create-open",
-        "collab-inheritance-chain",
-        "collab-role-orchestrator",
-        "collab-role-orchestrator-provider",
-        "collab-role-orchestrator-model",
-        "collab-role-orchestrator-reasoning",
-        "collab-role-orchestrator-permission",
-        "collab-role-orchestrator-heterogeneous",
-        "collab-role-orchestrator-prompt",
-        "collab-role-save-orchestrator",
-        "collab-role-reset-orchestrator",
-        "collab-role-preview-orchestrator",
-        "collab-policy-section",
-        "collab-policy-max-concurrency",
-        "collab-policy-review-rounds",
-        "collab-policy-review-rounds-hint",
-        "collab-policy-auto-merge",
-        "collab-policy-auto-feedback",
-        "collab-policy-save",
+        "agent-team-settings-root",
+        "agent-team-settings-heading",
+        "agent-team-settings-description",
+        "agent-team-role-create-open",
+        "agent-team-inheritance-chain",
+        "agent-team-role-orchestrator",
+        "agent-team-role-orchestrator-provider",
+        "agent-team-role-orchestrator-model",
+        "agent-team-role-orchestrator-reasoning",
+        "agent-team-role-orchestrator-heterogeneous",
+        "agent-team-role-orchestrator-prompt",
+        "agent-team-role-save-orchestrator",
+        "agent-team-role-reset-orchestrator",
+        "agent-team-role-preview-orchestrator",
+        "agent-team-policy-section",
+        "agent-team-policy-max-concurrency",
+        "agent-team-policy-review-rounds",
+        "agent-team-policy-review-rounds-hint",
+        "agent-team-policy-auto-merge",
+        "agent-team-policy-auto-feedback",
+        "agent-team-policy-save",
     ] {
         assert!(
             settings_ids.iter().any(|id| id == expected),
-            "collab-settings render must contain node id `{expected}`: {settings_ids:?}"
+            "agent-team-settings render must contain node id `{expected}`: {settings_ids:?}"
         );
     }
     assert!(
-        find_node(&settings_rendered.nodes, "collab-role-delete-orchestrator").is_none(),
+        find_node(
+            &settings_rendered.nodes,
+            "agent-team-role-delete-orchestrator"
+        )
+        .is_none(),
         "builtin roles must not expose a delete button"
     );
     assert!(
         find_node(
             &settings_rendered.nodes,
-            "collab-role-orchestrator-display-name"
+            "agent-team-role-orchestrator-display-name"
         )
         .is_none(),
         "builtin roles must not expose a display name input"
     );
     let provider_node = find_node(
         &settings_rendered.nodes,
-        "collab-role-orchestrator-provider",
+        "agent-team-role-orchestrator-provider",
     )
     .expect("provider select");
     let provider_options: Vec<&str> = provider_node
@@ -632,8 +642,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .map(|option| option.value.as_str())
         .collect();
     assert_eq!(provider_options, vec!["alpha", "beta"]);
-    let model_node = find_node(&settings_rendered.nodes, "collab-role-orchestrator-model")
-        .expect("model select");
+    let model_node = find_node(
+        &settings_rendered.nodes,
+        "agent-team-role-orchestrator-model",
+    )
+    .expect("model select");
     assert_eq!(model_node.value.as_deref(), Some("alpha-1"));
     assert_eq!(model_node.allow_custom, Some(true));
     let model_options: Vec<&str> = model_node
@@ -644,12 +657,15 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .map(|option| option.value.as_str())
         .collect();
     assert_eq!(model_options, vec!["alpha-1", "alpha-2"]);
-    let meta_node =
-        find_node(&settings_rendered.nodes, "collab-role-meta-orchestrator").expect("role meta");
+    let meta_node = find_node(
+        &settings_rendered.nodes,
+        "agent-team-role-meta-orchestrator",
+    )
+    .expect("role meta");
     assert_eq!(meta_node.text.as_deref(), Some("orchestrator · Built-in"));
     let inherited_node = find_node(
         &settings_rendered.nodes,
-        "collab-role-inherited-orchestrator",
+        "agent-team-role-inherited-orchestrator",
     )
     .expect("inherited badge");
     assert_eq!(inherited_node.tone.as_deref(), Some("neutral"));
@@ -659,16 +675,19 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     );
     let delegate_node = find_node(
         &settings_rendered.nodes,
-        "collab-role-delegate-orchestrator",
+        "agent-team-role-delegate-orchestrator",
     )
     .expect("delegate badge");
     assert_eq!(delegate_node.tone.as_deref(), Some("info"));
-    let depth_node =
-        find_node(&settings_rendered.nodes, "collab-role-depth-orchestrator").expect("depth badge");
+    let depth_node = find_node(
+        &settings_rendered.nodes,
+        "agent-team-role-depth-orchestrator",
+    )
+    .expect("depth badge");
     assert_eq!(depth_node.label.as_deref(), Some("Max depth 1"));
     let prompt_source_node = find_node(
         &settings_rendered.nodes,
-        "collab-role-prompt-source-orchestrator",
+        "agent-team-role-prompt-source-orchestrator",
     )
     .expect("prompt source");
     assert_eq!(
@@ -680,13 +699,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let provider_changed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.provider_changed".into(),
+                action_id: "agent_team.role.provider_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-role-orchestrator-provider",
+                    "field_id": "agent-team-role-orchestrator-provider",
                     "value": "beta",
-                    "form_values": { "collab-role-orchestrator-provider": "beta" }
+                    "form_values": { "agent-team-role-orchestrator-provider": "beta" }
                 })),
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -698,8 +717,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert!(provider_changed.ok);
     let provider_changed_nodes = provider_changed.nodes.expect("provider changed nodes");
-    let model_after_provider = find_node(&provider_changed_nodes, "collab-role-orchestrator-model")
-        .expect("model select after provider change");
+    let model_after_provider = find_node(
+        &provider_changed_nodes,
+        "agent-team-role-orchestrator-model",
+    )
+    .expect("model select after provider change");
     assert_eq!(model_after_provider.value.as_deref(), Some("beta-1"));
     let model_options_after_provider: Vec<&str> = model_after_provider
         .options
@@ -711,7 +733,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(model_options_after_provider, vec!["beta-1"]);
     let reasoning_after_provider = find_node(
         &provider_changed_nodes,
-        "collab-role-orchestrator-reasoning",
+        "agent-team-role-orchestrator-reasoning",
     )
     .expect("reasoning select after provider change");
     assert_eq!(reasoning_after_provider.value.as_deref(), Some("xhigh"));
@@ -719,13 +741,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let provider_back = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.provider_changed".into(),
+                action_id: "agent_team.role.provider_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-role-orchestrator-provider",
+                    "field_id": "agent-team-role-orchestrator-provider",
                     "value": "alpha",
-                    "form_values": { "collab-role-orchestrator-provider": "alpha" }
+                    "form_values": { "agent-team-role-orchestrator-provider": "alpha" }
                 })),
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -738,32 +760,35 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(provider_back.ok);
     let provider_back_nodes = provider_back.nodes.expect("provider back nodes");
     assert_eq!(
-        find_node(&provider_back_nodes, "collab-role-orchestrator-model")
+        find_node(&provider_back_nodes, "agent-team-role-orchestrator-model")
             .expect("model select")
             .value
             .as_deref(),
         Some("alpha-1")
     );
     assert_eq!(
-        find_node(&provider_back_nodes, "collab-role-orchestrator-reasoning")
-            .expect("reasoning select")
-            .value
-            .as_deref(),
+        find_node(
+            &provider_back_nodes,
+            "agent-team-role-orchestrator-reasoning"
+        )
+        .expect("reasoning select")
+        .value
+        .as_deref(),
         Some("high")
     );
 
     let model_changed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.model_changed".into(),
+                action_id: "agent_team.role.model_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-role-orchestrator-model",
+                    "field_id": "agent-team-role-orchestrator-model",
                     "value": "alpha-2",
                     "form_values": {
-                        "collab-role-orchestrator-provider": "alpha",
-                        "collab-role-orchestrator-model": "alpha-2"
+                        "agent-team-role-orchestrator-provider": "alpha",
+                        "agent-team-role-orchestrator-model": "alpha-2"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -777,33 +802,36 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(model_changed.ok);
     let model_changed_nodes = model_changed.nodes.expect("model changed nodes");
     assert_eq!(
-        find_node(&model_changed_nodes, "collab-role-orchestrator-model")
+        find_node(&model_changed_nodes, "agent-team-role-orchestrator-model")
             .expect("model select")
             .value
             .as_deref(),
         Some("alpha-2")
     );
     assert_eq!(
-        find_node(&model_changed_nodes, "collab-role-orchestrator-reasoning")
-            .expect("reasoning select")
-            .value
-            .as_deref(),
+        find_node(
+            &model_changed_nodes,
+            "agent-team-role-orchestrator-reasoning"
+        )
+        .expect("reasoning select")
+        .value
+        .as_deref(),
         Some("low")
     );
 
     let reasoning_changed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.reasoning_changed".into(),
+                action_id: "agent_team.role.reasoning_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-role-orchestrator-reasoning",
+                    "field_id": "agent-team-role-orchestrator-reasoning",
                     "value": "medium",
                     "form_values": {
-                        "collab-role-orchestrator-provider": "alpha",
-                        "collab-role-orchestrator-model": "alpha-2",
-                        "collab-role-orchestrator-reasoning": "medium"
+                        "agent-team-role-orchestrator-provider": "alpha",
+                        "agent-team-role-orchestrator-model": "alpha-2",
+                        "agent-team-role-orchestrator-reasoning": "medium"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -819,7 +847,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(
         find_node(
             &reasoning_changed_nodes,
-            "collab-role-orchestrator-reasoning"
+            "agent-team-role-orchestrator-reasoning"
         )
         .expect("reasoning select")
         .value
@@ -827,10 +855,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         Some("medium")
     );
     assert_eq!(
-        find_node(&reasoning_changed_nodes, "collab-role-orchestrator-model")
-            .expect("model select")
-            .value
-            .as_deref(),
+        find_node(
+            &reasoning_changed_nodes,
+            "agent-team-role-orchestrator-model"
+        )
+        .expect("model select")
+        .value
+        .as_deref(),
         Some("alpha-2")
     );
 
@@ -838,17 +869,16 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let save_response = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.save.orchestrator".into(),
+                action_id: "agent_team.role.save.orchestrator".into(),
                 payload: Some(json!({
                     "form_values": {
-                        "collab-role-orchestrator-provider": "alpha",
-                        "collab-role-orchestrator-model": "alpha-2",
-                        "collab-role-orchestrator-reasoning": "medium",
-                        "collab-role-orchestrator-permission": "auto_write",
-                        "collab-role-orchestrator-heterogeneous": true,
-                        "collab-role-orchestrator-prompt": "Updated orchestrator prompt"
+                        "agent-team-role-orchestrator-provider": "alpha",
+                        "agent-team-role-orchestrator-model": "alpha-2",
+                        "agent-team-role-orchestrator-reasoning": "medium",
+                        "agent-team-role-orchestrator-heterogeneous": true,
+                        "agent-team-role-orchestrator-prompt": "Updated orchestrator prompt"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -866,7 +896,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(save_toast.message, "Role saved.");
     let save_nodes = save_response.nodes.expect("save nodes");
     let saved_prompt_node =
-        find_node(&save_nodes, "collab-role-orchestrator-prompt").expect("saved prompt");
+        find_node(&save_nodes, "agent-team-role-orchestrator-prompt").expect("saved prompt");
     assert_eq!(
         saved_prompt_node.value.as_deref(),
         Some("Updated orchestrator prompt")
@@ -875,7 +905,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let last_upsert = calls_snapshot
         .iter()
         .rev()
-        .find(|(method, _)| method == "collab.roles.upsert")
+        .find(|(method, _)| method == "agent_team.roles.upsert")
         .expect("role upsert call");
     let upsert_input = last_upsert.1.get("input").expect("upsert input");
     assert_eq!(upsert_input["scope_kind"], json!("thread"));
@@ -884,7 +914,10 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(upsert_input["provider"], json!("alpha"));
     assert_eq!(upsert_input["model"], json!("alpha-2"));
     assert_eq!(upsert_input["reasoning_effort"], json!("medium"));
-    assert_eq!(upsert_input["permission_policy"], json!("auto_write"));
+    assert!(
+        upsert_input.get("permission_policy").is_none(),
+        "role saves must not send a permission policy: {upsert_input}"
+    );
     assert_eq!(upsert_input["prefer_heterogeneous"], json!(true));
     assert_eq!(
         upsert_input["system_prompt"],
@@ -898,9 +931,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let reset_response = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.reset.orchestrator".into(),
+                action_id: "agent_team.role.reset.orchestrator".into(),
                 payload: Some(json!({})),
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -922,7 +955,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         bridge_impl
             .calls()
             .iter()
-            .any(|(method, params)| method == "collab.roles.reset"
+            .any(|(method, params)| method == "agent_team.roles.reset"
                 && params["role_id"] == json!("orchestrator")
                 && params["scope_kind"] == json!("thread"))
     );
@@ -931,13 +964,12 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let preview_response = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.preview.orchestrator".into(),
+                action_id: "agent_team.role.preview.orchestrator".into(),
                 payload: Some(json!({
                     "form_values": {
-                        "collab-role-orchestrator-prompt": "Preview prompt override",
-                        "collab-role-orchestrator-permission": "read_only"
+                        "agent-team-role-orchestrator-prompt": "Preview prompt override"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -950,7 +982,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert!(preview_response.ok);
     let preview_dialog = preview_response.dialog.expect("preview dialog");
-    assert_eq!(preview_dialog.id, "collab-preview-orchestrator");
+    assert_eq!(preview_dialog.id, "agent-team-preview-orchestrator");
     assert_eq!(preview_dialog.title, "Effective prompt preview");
     assert_eq!(preview_dialog.size.as_deref(), Some("lg"));
     assert_eq!(
@@ -969,7 +1001,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
             "preview dialog must include section `{expected}`: {preview_texts:?}"
         );
     }
-    let composed_node = find_node(&preview_dialog.nodes, "collab-composed-prompt")
+    let composed_node = find_node(&preview_dialog.nodes, "agent-team-composed-prompt")
         .expect("composed prompt code node");
     assert_eq!(
         composed_node.text.as_deref(),
@@ -979,7 +1011,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let preview_call = calls_snapshot
         .iter()
         .rev()
-        .find(|(method, _)| method == "collab.roles.preview_prompt")
+        .find(|(method, _)| method == "agent_team.roles.preview_prompt")
         .expect("preview call");
     assert_eq!(preview_call.1["thread_id"], json!("thread-1"));
     assert_eq!(preview_call.1["project_id"], json!("project-1"));
@@ -988,17 +1020,18 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         preview_call.1["system_prompt_override"],
         json!("Preview prompt override")
     );
-    assert_eq!(
-        preview_call.1["permission_policy_override"],
-        json!("read_only")
+    assert!(
+        preview_call.1.get("permission_policy_override").is_none(),
+        "preview must not send a role permission override: {}",
+        preview_call.1
     );
 
     let closed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.dialog.close".into(),
+                action_id: "agent_team.dialog.close".into(),
                 payload: None,
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -1015,15 +1048,15 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let policy_save = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.policy.save".into(),
+                action_id: "agent_team.policy.save".into(),
                 payload: Some(json!({
                     "form_values": {
-                        "collab-policy-max-concurrency": "8",
-                        "collab-policy-review-rounds": "3",
-                        "collab-policy-auto-merge": true,
-                        "collab-policy-auto-feedback": false
+                        "agent-team-policy-max-concurrency": "8",
+                        "agent-team-policy-review-rounds": "3",
+                        "agent-team-policy-auto-merge": true,
+                        "agent-team-policy-auto-feedback": false
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -1037,11 +1070,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(policy_save.ok);
     assert_eq!(
         policy_save.message.as_deref(),
-        Some("Collaboration policy saved.")
+        Some("Agent Team policy saved.")
     );
     let policy_toast = policy_save.toast.expect("policy toast");
     assert_eq!(policy_toast.tone, "success");
-    assert_eq!(policy_toast.message, "Collaboration policy saved.");
+    assert_eq!(policy_toast.message, "Agent Team policy saved.");
     let policy_nodes = policy_save.nodes.expect("policy nodes");
     let mut policy_texts = Vec::new();
     collect_texts(&policy_nodes, &mut policy_texts);
@@ -1052,20 +1085,20 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         "policy hint must reflect the new limit: {policy_texts:?}"
     );
     assert_eq!(
-        find_node(&policy_nodes, "collab-policy-max-concurrency")
+        find_node(&policy_nodes, "agent-team-policy-max-concurrency")
             .expect("max concurrency input")
             .value
             .as_deref(),
         Some("8")
     );
     assert_eq!(
-        find_node(&policy_nodes, "collab-policy-auto-merge")
+        find_node(&policy_nodes, "agent-team-policy-auto-merge")
             .expect("auto merge switch")
             .checked,
         Some(true)
     );
     assert_eq!(
-        find_node(&policy_nodes, "collab-policy-auto-feedback")
+        find_node(&policy_nodes, "agent-team-policy-auto-feedback")
             .expect("auto feedback switch")
             .checked,
         Some(false)
@@ -1080,9 +1113,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let create_open = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.create_open".into(),
+                action_id: "agent_team.role.create_open".into(),
                 payload: None,
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -1094,24 +1127,24 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert!(create_open.ok);
     let create_dialog = create_open.dialog.expect("create dialog");
-    assert_eq!(create_dialog.id, "collab-create-role");
+    assert_eq!(create_dialog.id, "agent-team-create-role");
     assert_eq!(create_dialog.title, "New custom role");
     assert_eq!(create_dialog.size.as_deref(), Some("lg"));
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-role-id")
+        find_node(&create_dialog.nodes, "agent-team-create-role-id")
             .expect("role id input")
             .required,
         Some(true)
     );
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-provider")
+        find_node(&create_dialog.nodes, "agent-team-create-provider")
             .expect("provider select")
             .value
             .as_deref(),
         Some("alpha")
     );
     let create_model_node =
-        find_node(&create_dialog.nodes, "collab-create-model").expect("model select");
+        find_node(&create_dialog.nodes, "agent-team-create-model").expect("model select");
     assert_eq!(create_model_node.value.as_deref(), Some("alpha-1"));
     assert_eq!(create_model_node.allow_custom, Some(true));
     assert_eq!(
@@ -1119,37 +1152,33 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         Some("Enter a model id")
     );
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-effort")
+        find_node(&create_dialog.nodes, "agent-team-create-effort")
             .expect("effort select")
             .value
             .as_deref(),
         Some("high")
     );
-    assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-policy")
-            .expect("policy select")
-            .value
-            .as_deref(),
-        Some("read_only")
+    assert!(
+        find_node(&create_dialog.nodes, "agent-team-create-policy").is_none(),
+        "create dialog must not expose a permission policy selector"
     );
 
     let create_provider_changed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.create.provider_changed".into(),
+                action_id: "agent_team.create.provider_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-create-provider",
+                    "field_id": "agent-team-create-provider",
                     "value": "beta",
                     "form_values": {
-                        "collab-create-role-id": "researcher",
-                        "collab-create-display-name": "Researcher",
-                        "collab-create-provider": "alpha",
-                        "collab-create-model": "alpha-1",
-                        "collab-create-effort": "high",
-                        "collab-create-policy": "read_only",
-                        "collab-create-system-prompt": "Gather things"
+                        "agent-team-create-role-id": "researcher",
+                        "agent-team-create-display-name": "Researcher",
+                        "agent-team-create-provider": "alpha",
+                        "agent-team-create-model": "alpha-1",
+                        "agent-team-create-effort": "high",
+                        "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -1163,28 +1192,28 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(create_provider_changed.ok);
     let create_dialog = create_provider_changed.dialog.expect("create dialog");
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-model")
+        find_node(&create_dialog.nodes, "agent-team-create-model")
             .expect("model select")
             .value
             .as_deref(),
         Some("beta-1")
     );
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-effort")
+        find_node(&create_dialog.nodes, "agent-team-create-effort")
             .expect("effort select")
             .value
             .as_deref(),
         Some("xhigh")
     );
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-role-id")
+        find_node(&create_dialog.nodes, "agent-team-create-role-id")
             .expect("role id input")
             .value
             .as_deref(),
         Some("researcher")
     );
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-system-prompt")
+        find_node(&create_dialog.nodes, "agent-team-create-system-prompt")
             .expect("prompt textarea")
             .value
             .as_deref(),
@@ -1194,20 +1223,19 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let create_model_changed = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.create.model_changed".into(),
+                action_id: "agent_team.create.model_changed".into(),
                 payload: Some(json!({
-                    "field_id": "collab-create-model",
+                    "field_id": "agent-team-create-model",
                     "value": "beta-1",
                     "form_values": {
-                        "collab-create-role-id": "researcher",
-                        "collab-create-display-name": "Researcher",
-                        "collab-create-provider": "beta",
-                        "collab-create-model": "beta-1",
-                        "collab-create-effort": "xhigh",
-                        "collab-create-policy": "read_only",
-                        "collab-create-system-prompt": "Gather things"
+                        "agent-team-create-role-id": "researcher",
+                        "agent-team-create-display-name": "Researcher",
+                        "agent-team-create-provider": "beta",
+                        "agent-team-create-model": "beta-1",
+                        "agent-team-create-effort": "xhigh",
+                        "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -1221,7 +1249,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(create_model_changed.ok);
     let create_dialog = create_model_changed.dialog.expect("create dialog");
     assert_eq!(
-        find_node(&create_dialog.nodes, "collab-create-effort")
+        find_node(&create_dialog.nodes, "agent-team-create-effort")
             .expect("effort select")
             .value
             .as_deref(),
@@ -1231,18 +1259,17 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let invalid_create = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.create_submit".into(),
+                action_id: "agent_team.role.create_submit".into(),
                 payload: Some(json!({
                     "form_values": {
-                        "collab-create-role-id": "Bad ID!",
-                        "collab-create-display-name": "Bad",
-                        "collab-create-provider": "beta",
-                        "collab-create-model": "beta-1",
-                        "collab-create-effort": "xhigh",
-                        "collab-create-policy": "auto_write",
-                        "collab-create-system-prompt": "Nope"
+                        "agent-team-create-role-id": "Bad ID!",
+                        "agent-team-create-display-name": "Bad",
+                        "agent-team-create-provider": "beta",
+                        "agent-team-create-model": "beta-1",
+                        "agent-team-create-effort": "xhigh",
+                        "agent-team-create-system-prompt": "Nope"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -1260,32 +1287,31 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     );
     let invalid_dialog = invalid_create.dialog.expect("invalid dialog");
     assert_eq!(
-        find_node(&invalid_dialog.nodes, "collab-create-role-id")
+        find_node(&invalid_dialog.nodes, "agent-team-create-role-id")
             .expect("role id input")
             .error
             .as_deref(),
         Some("role_id must be 2 to 32 characters matching [a-z0-9_-].")
     );
     assert!(
-        find_node(&invalid_dialog.nodes, "collab-create-error").is_some(),
+        find_node(&invalid_dialog.nodes, "agent-team-create-error").is_some(),
         "invalid create dialog must include an error callout"
     );
 
     let created = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.create_submit".into(),
+                action_id: "agent_team.role.create_submit".into(),
                 payload: Some(json!({
                     "form_values": {
-                        "collab-create-role-id": "researcher",
-                        "collab-create-display-name": "Researcher",
-                        "collab-create-provider": "beta",
-                        "collab-create-model": "beta-1",
-                        "collab-create-effort": "xhigh",
-                        "collab-create-policy": "auto_write",
-                        "collab-create-system-prompt": "Gather things"
+                        "agent-team-create-role-id": "researcher",
+                        "agent-team-create-display-name": "Researcher",
+                        "agent-team-create-provider": "beta",
+                        "agent-team-create-model": "beta-1",
+                        "agent-team-create-effort": "xhigh",
+                        "agent-team-create-system-prompt": "Gather things"
                     }
                 })),
                 thread_id: Some("thread-1".into()),
@@ -1303,13 +1329,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(created_toast.message, "Role created.");
     let created_nodes = created.nodes.expect("created nodes");
     assert!(
-        find_node(&created_nodes, "collab-role-researcher").is_some(),
+        find_node(&created_nodes, "agent-team-role-researcher").is_some(),
         "created role card must be rendered"
     );
-    let custom_display_name = find_node(&created_nodes, "collab-role-researcher-display-name")
+    let custom_display_name = find_node(&created_nodes, "agent-team-role-researcher-display-name")
         .expect("custom display name input");
     assert_eq!(custom_display_name.value.as_deref(), Some("Researcher"));
-    let delete_button = find_node(&created_nodes, "collab-role-delete-researcher")
+    let delete_button = find_node(&created_nodes, "agent-team-role-delete-researcher")
         .expect("custom role delete button");
     let confirm = delete_button.confirm.as_ref().expect("delete confirm");
     assert_eq!(confirm.title.as_deref(), Some("Delete this role?"));
@@ -1329,16 +1355,16 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(researcher["provider"], json!("beta"));
     assert_eq!(researcher["model"], json!("beta-1"));
     assert_eq!(researcher["reasoning_effort"], json!("xhigh"));
-    assert_eq!(researcher["permission_policy"], json!("auto_write"));
+    assert_eq!(researcher["permission_policy"], json!("read_only"));
     assert_eq!(researcher["system_prompt"], json!("Gather things"));
     assert_eq!(researcher["inherited_from"], json!("thread"));
 
     let deleted = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.delete.researcher".into(),
+                action_id: "agent_team.role.delete.researcher".into(),
                 payload: Some(json!({})),
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -1354,7 +1380,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert_eq!(deleted_toast.tone, "success");
     assert_eq!(deleted_toast.message, "Role deleted.");
     let deleted_nodes = deleted.nodes.expect("deleted nodes");
-    assert!(find_node(&deleted_nodes, "collab-role-researcher").is_none());
+    assert!(find_node(&deleted_nodes, "agent-team-role-researcher").is_none());
     assert!(
         bridge_impl
             .roles()
@@ -1365,9 +1391,9 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     let canceled = service
         .invoke_panel_action(
             key,
-            "collab-settings",
+            "agent-team-settings",
             PluginPanelActionRequest {
-                action_id: "collab.role.create_cancel".into(),
+                action_id: "agent_team.role.create_cancel".into(),
                 payload: None,
                 thread_id: Some("thread-1".into()),
                 project_id: Some("project-1".into()),
@@ -1387,7 +1413,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
         .unwrap();
     assert_eq!(settings.values["auto_feedback_to_lead"], json!(false));
     let after_settings = service
-        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .render_panel(
+            key,
+            "agent-team-overview",
+            PluginPanelRenderRequest::default(),
+        )
         .await
         .unwrap();
     let mut texts = Vec::new();
@@ -1408,7 +1438,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     service.disable(key).await.unwrap();
     assert!(!service.is_plugin_active(key));
     let disabled_render = service
-        .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+        .render_panel(
+            key,
+            "agent-team-overview",
+            PluginPanelRenderRequest::default(),
+        )
         .await
         .unwrap_err();
     assert_eq!(disabled_render.category(), "invalid_state");
@@ -1417,7 +1451,11 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     assert!(service.is_plugin_active(key));
     assert!(
         service
-            .render_panel(key, "collab-overview", PluginPanelRenderRequest::default())
+            .render_panel(
+                key,
+                "agent-team-overview",
+                PluginPanelRenderRequest::default()
+            )
             .await
             .is_ok()
     );
@@ -1425,13 +1463,13 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
     service.uninstall(key, false).await.unwrap();
     assert!(!service.is_plugin_active(key));
     let listed = service.list_plugins().await.unwrap();
-    let collaboration = listed
+    let agent_team = listed
         .plugins
         .iter()
         .find(|plugin| plugin.qualified_key == key)
         .unwrap();
-    assert!(!collaboration.installed);
-    assert_eq!(collaboration.status, PluginStatus::Available);
+    assert!(!agent_team.installed);
+    assert_eq!(agent_team.status, PluginStatus::Available);
 
     let audit = service.list_audit(100);
     assert!(
@@ -1458,7 +1496,7 @@ async fn official_collaboration_sidecar_activate_render_action_command_deactivat
             .iter()
             .any(|entry| entry.plugin_key == key && entry.action == "settings_update")
     );
-    eprintln!("measurement: collaboration_sidecar_panel_render_ms={render_ms}");
+    eprintln!("measurement: agent-team_sidecar_panel_render_ms={render_ms}");
 }
 
 #[tokio::test]

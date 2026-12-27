@@ -141,8 +141,8 @@ pub enum HookEventKind {
     BrowserApprovalWaiting,
     #[serde(rename = "browser_approval.resolved")]
     BrowserApprovalResolved,
-    #[serde(rename = "collab.guardrail_blocked")]
-    CollabGuardrailBlocked,
+    #[serde(rename = "agent_team.guardrail_blocked")]
+    AgentTeamGuardrailBlocked,
 }
 
 impl HookEventKind {
@@ -181,7 +181,7 @@ impl HookEventKind {
         Self::BackgroundTaskFinished,
         Self::BrowserApprovalWaiting,
         Self::BrowserApprovalResolved,
-        Self::CollabGuardrailBlocked,
+        Self::AgentTeamGuardrailBlocked,
     ];
 
     /// Canonical dotted name used in configuration and payloads.
@@ -220,7 +220,7 @@ impl HookEventKind {
             Self::BackgroundTaskFinished => "background_task.finished",
             Self::BrowserApprovalWaiting => "browser_approval.waiting",
             Self::BrowserApprovalResolved => "browser_approval.resolved",
-            Self::CollabGuardrailBlocked => "collab.guardrail_blocked",
+            Self::AgentTeamGuardrailBlocked => "agent_team.guardrail_blocked",
         }
     }
 
@@ -674,7 +674,7 @@ pub const EVENT_CATALOG: [HookEventCatalogEntry; 34] = [
         description: "A browser action approval was resolved",
     },
     HookEventCatalogEntry {
-        kind: HookEventKind::CollabGuardrailBlocked,
+        kind: HookEventKind::AgentTeamGuardrailBlocked,
         source: "committed",
         description: "A collaborator write was blocked by a guardrail",
     },
@@ -1401,13 +1401,13 @@ impl HookRegistry {
                     now,
                 ));
             }
-            ServerEvent::CollabGuardrailBlocked {
+            ServerEvent::AgentTeamGuardrailBlocked {
                 run_id,
                 reason,
                 detail,
             } => {
                 derived.push(self.event(
-                    HookEventKind::CollabGuardrailBlocked,
+                    HookEventKind::AgentTeamGuardrailBlocked,
                     event_id,
                     None,
                     None,
@@ -1939,7 +1939,7 @@ fn sample_approval(kind: &str, status: &str) -> Value {
         "thread_id": "test-thread",
         "turn_id": "test-turn",
         "subagent_id": null,
-        "collab_run_id": null,
+        "agent_team_run_id": null,
         "kind": kind,
         "status": status,
         "request": {
@@ -2319,7 +2319,7 @@ pub fn sample_event(kind: HookEventKind, host_id: Option<String>) -> HookEvent {
                 "approval": sample_browser_approval("approved"),
             }),
         ),
-        HookEventKind::CollabGuardrailBlocked => (
+        HookEventKind::AgentTeamGuardrailBlocked => (
             None,
             None,
             json!({
@@ -2631,9 +2631,9 @@ pub fn notification_hook_event_id(event: &ServerEvent, seq: i64) -> Option<Strin
             )),
             BackgroundTaskStatus::Unknown => None,
         },
-        ServerEvent::CollabGuardrailBlocked { run_id, reason, .. } => {
-            Some(format!("collab.guardrail_blocked:{run_id}:{reason}:{seq}"))
-        }
+        ServerEvent::AgentTeamGuardrailBlocked { run_id, reason, .. } => Some(format!(
+            "agent_team.guardrail_blocked:{run_id}:{reason}:{seq}"
+        )),
         _ => None,
     }
 }
@@ -3046,7 +3046,7 @@ mod tests {
             created_at: 1,
             resolved_at: None,
             subagent_id: None,
-            collab_run_id: None,
+            agent_team_run_id: None,
         }
     }
 
@@ -3352,7 +3352,7 @@ mod tests {
 
         let blocked = |seq| {
             notification_hook_event_id(
-                &ServerEvent::CollabGuardrailBlocked {
+                &ServerEvent::AgentTeamGuardrailBlocked {
                     run_id: "run-1".to_owned(),
                     reason: "policy".to_owned(),
                     detail: "blocked write".to_owned(),
@@ -3362,7 +3362,7 @@ mod tests {
         };
         assert_eq!(
             blocked(21).as_deref(),
-            Some("collab.guardrail_blocked:run-1:policy:21")
+            Some("agent_team.guardrail_blocked:run-1:policy:21")
         );
         assert_eq!(blocked(21), blocked(21));
         assert_ne!(blocked(21), blocked(22));
@@ -4870,14 +4870,14 @@ when = { outcome = "completed" }
 
         let blocked = registry.derive_events(
             "t1:10",
-            &ServerEvent::CollabGuardrailBlocked {
+            &ServerEvent::AgentTeamGuardrailBlocked {
                 run_id: "run1".to_owned(),
                 reason: "read_only".to_owned(),
                 detail: "blocked a write tool call".to_owned(),
             },
             100,
         );
-        assert_eq!(blocked[0].event, HookEventKind::CollabGuardrailBlocked);
+        assert_eq!(blocked[0].event, HookEventKind::AgentTeamGuardrailBlocked);
         assert_eq!(blocked[0].data["run_id"], "run1");
         assert_eq!(blocked[0].data["reason"], "read_only");
         assert_eq!(blocked[0].data["detail"], "blocked a write tool call");
@@ -5711,24 +5711,24 @@ when = { outcome = "completed" }
             &browser_resolved,
         );
 
-        // collab.guardrail_blocked
-        let collab_sample = sample_event(HookEventKind::CollabGuardrailBlocked, None);
-        let run_id: String = parse_sample(&collab_sample.data["run_id"]);
-        let reason: String = parse_sample(&collab_sample.data["reason"]);
-        let detail: String = parse_sample(&collab_sample.data["detail"]);
+        // agent_team.guardrail_blocked
+        let agent_team_sample = sample_event(HookEventKind::AgentTeamGuardrailBlocked, None);
+        let run_id: String = parse_sample(&agent_team_sample.data["run_id"]);
+        let reason: String = parse_sample(&agent_team_sample.data["reason"]);
+        let detail: String = parse_sample(&agent_team_sample.data["detail"]);
         let reg = registry();
         let blocked = derive_one(
             &reg,
-            &ServerEvent::CollabGuardrailBlocked {
+            &ServerEvent::AgentTeamGuardrailBlocked {
                 run_id,
                 reason,
                 detail,
             },
-            HookEventKind::CollabGuardrailBlocked,
+            HookEventKind::AgentTeamGuardrailBlocked,
         );
         check_sample(
             &mut covered,
-            HookEventKind::CollabGuardrailBlocked,
+            HookEventKind::AgentTeamGuardrailBlocked,
             &blocked,
         );
 

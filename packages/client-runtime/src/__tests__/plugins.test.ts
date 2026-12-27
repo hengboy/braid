@@ -19,18 +19,18 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
   return {
-    qualified_key: "braid.collaboration",
-    id: "collaboration",
+    qualified_key: "braid.agent-team",
+    id: "agent-team",
     publisher: "braid",
-    name: "Collaboration",
-    description: "Multi-agent collaboration.",
+    name: "Agent Team",
+    description: "Multi-agent Agent Team.",
     version: "1.0.0",
     execution: "sidecar",
     status: "active",
     installed: true,
     enabled: true,
     official: true,
-    categories: ["collaboration"],
+    categories: ["agent-team"],
     access_growth: false,
     capabilities: ["thread:read"],
     contributes: {
@@ -86,7 +86,7 @@ describe("HttpClient plugin surface", () => {
     };
     const validation = {
       valid: true,
-      qualified_key: "braid.collaboration",
+      qualified_key: "braid.agent-team",
       version: "1.0.0",
       content_hash: "abc",
       execution: "sidecar" as const,
@@ -98,11 +98,11 @@ describe("HttpClient plugin surface", () => {
       message: "installed",
     };
     const settings = {
-      qualified_key: "braid.collaboration",
+      qualified_key: "braid.agent-team",
       values: { on: true },
     };
     const panel = {
-      title: "Collaboration",
+      title: "Agent Team",
       nodes: [],
       updated_at: 10,
     };
@@ -115,7 +115,7 @@ describe("HttpClient plugin surface", () => {
     const commandResponse = {
       ok: true,
       message: "role settings opened",
-      result: { section: "collaboration" },
+      result: { section: "agent-team" },
       close_dialog: false,
     };
     const audit = {
@@ -123,7 +123,7 @@ describe("HttpClient plugin surface", () => {
         {
           ts: 1,
           actor: "operator",
-          plugin_key: "braid.collaboration",
+          plugin_key: "braid.agent-team",
           action: "install",
           outcome: "ok",
           detail: "",
@@ -173,32 +173,36 @@ describe("HttpClient plugin surface", () => {
         approve_access_growth: false,
       }),
     ).resolves.toEqual(action);
-    await expect(client.enablePlugin("braid.collab")).resolves.toEqual(action);
-    await expect(client.disablePlugin("braid.collab")).resolves.toEqual(action);
-    await expect(
-      client.updatePlugin("braid.collab", { approve_access_growth: true }),
-    ).resolves.toEqual(action);
-    await expect(client.rollbackPlugin("braid.collab")).resolves.toEqual(
+    await expect(client.enablePlugin("braid.agent_team")).resolves.toEqual(
+      action,
+    );
+    await expect(client.disablePlugin("braid.agent_team")).resolves.toEqual(
       action,
     );
     await expect(
-      client.uninstallPlugin("braid.collab", { purgeData: true }),
+      client.updatePlugin("braid.agent_team", { approve_access_growth: true }),
     ).resolves.toEqual(action);
-    await expect(client.getPluginSettings("braid.collab")).resolves.toEqual(
+    await expect(client.rollbackPlugin("braid.agent_team")).resolves.toEqual(
+      action,
+    );
+    await expect(
+      client.uninstallPlugin("braid.agent_team", { purgeData: true }),
+    ).resolves.toEqual(action);
+    await expect(client.getPluginSettings("braid.agent_team")).resolves.toEqual(
       settings,
     );
     await expect(
-      client.updatePluginSettings("braid.collab", { values: { on: true } }),
+      client.updatePluginSettings("braid.agent_team", { values: { on: true } }),
     ).resolves.toEqual(settings);
     await expect(
-      client.renderPluginPanel("braid.collab", "overview", {
+      client.renderPluginPanel("braid.agent_team", "overview", {
         thread_id: "thread-1",
         surface: "settings_section",
         scope: "project",
       }),
     ).resolves.toEqual(panel);
     await expect(
-      client.invokePluginPanelAction("braid.collab", "overview", {
+      client.invokePluginPanelAction("braid.agent_team", "overview", {
         action_id: "refresh",
         payload: { tab: "all" },
         surface: "settings_section",
@@ -206,7 +210,7 @@ describe("HttpClient plugin surface", () => {
       }),
     ).resolves.toEqual(panelAction);
     await expect(
-      client.invokePluginCommand("braid.collab", "collaboration.open_roles", {
+      client.invokePluginCommand("braid.agent_team", "agent-team.open_roles", {
         payload: { source: "palette" },
         project_id: "proj-1",
         thread_id: "thread-1",
@@ -235,34 +239,34 @@ describe("HttpClient plugin surface", () => {
       approve_access_growth: false,
     });
     expect(calls[3]?.url).toBe(
-      "http://127.0.0.1:9000/api/plugins/braid.collab/enable",
+      "http://127.0.0.1:9000/api/plugins/braid.agent_team/enable",
     );
     expect(calls[4]?.url).toBe(
-      "http://127.0.0.1:9000/api/plugins/braid.collab/disable",
+      "http://127.0.0.1:9000/api/plugins/braid.agent_team/disable",
     );
     expect(calls[5]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab/update",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team/update",
       method: "POST",
       body: { approve_access_growth: true },
     });
     expect(calls[6]?.url).toBe(
-      "http://127.0.0.1:9000/api/plugins/braid.collab/rollback",
+      "http://127.0.0.1:9000/api/plugins/braid.agent_team/rollback",
     );
     expect(calls[7]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab?purge_data=true",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team?purge_data=true",
       method: "DELETE",
       body: undefined,
     });
     expect(calls[8]?.url).toBe(
-      "http://127.0.0.1:9000/api/plugins/braid.collab/settings",
+      "http://127.0.0.1:9000/api/plugins/braid.agent_team/settings",
     );
     expect(calls[9]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab/settings",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team/settings",
       method: "PUT",
       body: { values: { on: true } },
     });
     expect(calls[10]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab/panels/overview/render",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team/panels/overview/render",
       method: "POST",
       body: {
         thread_id: "thread-1",
@@ -271,7 +275,7 @@ describe("HttpClient plugin surface", () => {
       },
     });
     expect(calls[11]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab/panels/overview/action",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team/panels/overview/action",
       method: "POST",
       body: {
         action_id: "refresh",
@@ -281,7 +285,7 @@ describe("HttpClient plugin surface", () => {
       },
     });
     expect(calls[12]).toEqual({
-      url: "http://127.0.0.1:9000/api/plugins/braid.collab/commands/collaboration.open_roles",
+      url: "http://127.0.0.1:9000/api/plugins/braid.agent_team/commands/agent-team.open_roles",
       method: "POST",
       body: {
         payload: { source: "palette" },

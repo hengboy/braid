@@ -62,7 +62,7 @@ const MAX_MODEL_PAGES: usize = 64;
 /// Model id of the neutral descriptor used when the CLI reports no model at all.
 const DEFAULT_MODEL_ID: &str = "codex/default";
 
-/// Terminal state of one provider-native child thread launched by a collab item.
+/// Terminal state of one provider-native child thread launched by a agent_team item.
 #[derive(Default)]
 struct ChildThreadState {
     completed: bool,
@@ -91,7 +91,7 @@ struct TurnRuntime {
     awaited: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     monitor: Arc<ActivityMonitor>,
     next_id: AtomicU64,
-    /// Child threads launched by collab items on this parent turn, keyed by thread id.
+    /// Child threads launched by agent_team items on this parent turn, keyed by thread id.
     children: Mutex<HashMap<String, ChildThreadState>>,
     /// Thread-wide token usage before the first observed request of this turn, inferred from the
     /// first `thread/tokenUsage/updated` frame.
@@ -669,11 +669,11 @@ impl ProviderAdapter for CodexAdapter {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
-            collab_leaf: ctx.collab_leaf,
-            collab_run_id: ctx.collab_run_id.clone(),
-            collab_depth: ctx.collab_depth,
-            collab_can_delegate: ctx.collab_can_delegate,
-            collab_max_child_depth: ctx.collab_max_child_depth,
+            agent_team_leaf: ctx.agent_team_leaf,
+            agent_team_run_id: ctx.agent_team_run_id.clone(),
+            agent_team_depth: ctx.agent_team_depth,
+            agent_team_can_delegate: ctx.agent_team_can_delegate,
+            agent_team_max_child_depth: ctx.agent_team_max_child_depth,
         };
         browser_mcp::apply_env_restrictions(&mut browser_binding, &ctx.env);
         let browser_access = browser_mcp::resolve_access(&browser_binding).await;
@@ -1217,7 +1217,7 @@ async fn handle_frame(
         }
         "item/started" => {
             if let Some(item) = params.get("item") {
-                register_collab_item(runtime, item, tx).await;
+                register_agent_team_item(runtime, item, tx).await;
                 if protocol::is_tool_item(item) {
                     runtime.monitor.set_stage(ActivityStage::ToolRunning);
                     send(
@@ -1249,7 +1249,7 @@ async fn handle_frame(
         }
         "item/completed" => {
             if let Some(item) = params.get("item") {
-                register_collab_item(runtime, item, tx).await;
+                register_agent_team_item(runtime, item, tx).await;
                 if protocol::is_tool_item(item) {
                     send(
                         tx,
@@ -1419,17 +1419,19 @@ async fn unknown_server_request(runtime: &TurnRuntime, frame: &Value, method: &s
     }
 }
 
-/// Launch details carried by a collab tool item that spawns a child thread.
-struct CollabLaunch {
+/// Launch details carried by a agent_team tool item that spawns a child thread.
+struct AgentTeamLaunch {
     child_thread_id: String,
     parent_tool_call_id: String,
     title: String,
     prompt: String,
 }
 
-/// Reads a collab tool item as a child-thread launch.
-fn collab_launch(item: &Value) -> Option<CollabLaunch> {
-    if item.get("type").and_then(Value::as_str) != Some("collabToolCall") {
+/// Reads a agent_team tool item as a child-thread launch.
+fn agent_team_launch(item: &Value) -> Option<AgentTeamLaunch> {
+    if item.get("type").and_then(Value::as_str)
+        != Some("__BRAID_EXTERNAL_CODEX_AGENT_TEAM_TOOL_CALL__")
+    {
         return None;
     }
     let child_thread_id = item
@@ -1458,7 +1460,7 @@ fn collab_launch(item: &Value) -> Option<CollabLaunch> {
     } else {
         prompt.clone()
     };
-    Some(CollabLaunch {
+    Some(AgentTeamLaunch {
         child_thread_id,
         parent_tool_call_id: protocol::item_own_id(item),
         title,
@@ -1466,13 +1468,13 @@ fn collab_launch(item: &Value) -> Option<CollabLaunch> {
     })
 }
 
-/// Registers a collab item's child thread and reports it once.
-async fn register_collab_item(
+/// Registers a agent_team item's child thread and reports it once.
+async fn register_agent_team_item(
     runtime: &TurnRuntime,
     item: &Value,
     tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) {
-    let Some(launch) = collab_launch(item) else {
+    let Some(launch) = agent_team_launch(item) else {
         return;
     };
     if !runtime.start_child(&launch.child_thread_id) {
@@ -1566,7 +1568,7 @@ async fn send_child_item(
         .await;
 }
 
-/// Capability bits a Codex collab child thread supports.
+/// Capability bits a Codex agent_team child thread supports.
 fn codex_child_capabilities() -> SubagentCapabilities {
     SubagentCapabilities {
         native_child_events: true,

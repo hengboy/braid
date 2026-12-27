@@ -86,7 +86,7 @@ const tileSvg = (children: ReactNode) => (
 );
 
 const TILE_STYLES: Record<string, TileStyle> = {
-  collaboration: {
+  "agent-team": {
     background: "linear-gradient(140deg,#3b82f6,#1d4ed8)",
     mark: tileSvg(
       <>
@@ -192,7 +192,7 @@ const TILE_STYLES: Record<string, TileStyle> = {
 };
 
 const FALLBACK_TILE_STYLES: Record<PluginCategoryGroup, TileStyle> = {
-  collaboration: TILE_STYLES.collaboration as TileStyle,
+  "agent-team": TILE_STYLES["agent-team"] as TileStyle,
   productivity: TILE_STYLES.quick as TileStyle,
   workspace: TILE_STYLES.notes as TileStyle,
   development: TILE_STYLES.qa as TileStyle,
@@ -232,8 +232,8 @@ function tileStyleFor(plugin: PluginSummary): TileStyle {
   if (haystack.includes("linear")) {
     return TILE_STYLES.linear as TileStyle;
   }
-  if (haystack.includes("collaboration")) {
-    return TILE_STYLES.collaboration as TileStyle;
+  if (haystack.includes("agent-team")) {
+    return TILE_STYLES["agent-team"] as TileStyle;
   }
   if (haystack.includes("browser-qa") || haystack.includes("qa")) {
     return TILE_STYLES.qa as TileStyle;

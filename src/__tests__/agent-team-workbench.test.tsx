@@ -1,8 +1,8 @@
 import type {
+  AgentTeamRoleProfile,
+  AgentTeamRunItem,
+  AgentTeamRunSummary,
   Approval,
-  CollabRoleProfile,
-  CollabRunItem,
-  CollabRunSummary,
   HostDescriptor,
   ProviderSummary,
   Thread,
@@ -17,12 +17,12 @@ import {
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActivePluginCommand } from "../features/plugins";
-import { collabTabId, upsertTab } from "../features/review/tabs";
+import { agentTeamTabId, upsertTab } from "../features/review/tabs";
 import {
-  CollabDiffPanel,
-  CollabRunPanel,
-} from "../features/thread/CollabRunPanel";
-import { CollabRunRow } from "../features/thread/CollabRunRow";
+  AgentTeamDiffPanel,
+  AgentTeamRunPanel,
+} from "../features/thread/AgentTeamRunPanel";
+import { AgentTeamRunRow } from "../features/thread/AgentTeamRunRow";
 import { Composer } from "../features/thread/Composer";
 import { SessionContextPanel } from "../features/thread/SessionContextPanel";
 import { ThreadRow } from "../features/thread/ThreadRow";
@@ -40,9 +40,9 @@ import {
   workspaceFixture,
 } from "./support/app-flow-harness";
 
-function collabRun(
-  overrides: Partial<CollabRunSummary> = {},
-): CollabRunSummary {
+function agentTeamRun(
+  overrides: Partial<AgentTeamRunSummary> = {},
+): AgentTeamRunSummary {
   return {
     run_id: "run-1",
     parent_thread_id: "thread-1",
@@ -57,7 +57,7 @@ function collabRun(
     permission_policy: "isolated_write",
     isolation_mode: "isolated_worktree",
     workspace_id: "ws-child",
-    worktree_branch: "braid/collab-run-1",
+    worktree_branch: "braid/agent-team-run-1",
     worktree_merge_state: "pending",
     merge_conflict: null,
     task_packet: {
@@ -89,10 +89,10 @@ function collabRun(
   };
 }
 
-function collabItem(
+function agentTeamItem(
   sequence: number,
-  overrides: Partial<CollabRunItem> = {},
-): CollabRunItem {
+  overrides: Partial<AgentTeamRunItem> = {},
+): AgentTeamRunItem {
   return {
     run_id: "run-1",
     sequence,
@@ -104,13 +104,13 @@ function collabItem(
   };
 }
 
-function collabApproval(overrides: Partial<Approval> = {}): Approval {
+function agentTeamApproval(overrides: Partial<Approval> = {}): Approval {
   return {
-    approval_id: "approval-collab",
+    approval_id: "approval-agent_team",
     thread_id: "thread-1",
     turn_id: "turn-1",
     subagent_id: null,
-    collab_run_id: "run-1",
+    agent_team_run_id: "run-1",
     kind: "tool_approval",
     status: "pending",
     request: {
@@ -178,7 +178,7 @@ function composerThread(): Thread {
     thread_id: "thread-1",
     project_id: "proj-1",
     workspace_id: "ws-1",
-    title: "Collab composer",
+    title: "Agent Team composer",
     status: "idle",
     provider: "codex",
     provider_session_id: null,
@@ -193,7 +193,7 @@ function composerThread(): Thread {
   };
 }
 
-const scoutRole: CollabRoleProfile = {
+const scoutRole: AgentTeamRoleProfile = {
   role_id: "scout",
   display_name: "Scout",
   builtin: true,
@@ -210,14 +210,14 @@ const scoutRole: CollabRoleProfile = {
   max_child_depth: 0,
 };
 
-describe("collaborative workbench UI", () => {
+describe("agent-team workbench UI", () => {
   beforeEach(() => {
     localStorage.clear();
   });
 
-  it("renders one flat agent session row per involved collab child", async () => {
+  it("renders one flat agent session row per involved agent_team child", async () => {
     const user = userEvent.setup();
-    const onOpenCollabRun = vi.fn();
+    const onOpenAgentTeamRun = vi.fn();
     const now = 1_700_000_260_000;
     const { container } = render(
       <ThreadRow
@@ -231,15 +231,15 @@ describe("collaborative workbench UI", () => {
         projectPath="/work/braid"
         branchName="braid/review"
         modelLabel="Codex Model"
-        collabRuns={[
-          collabRun({
+        agentTeamRuns={[
+          agentTeamRun({
             run_id: "run-1",
             title: "Review auth flow",
             status: "running",
             started_at: now - 120_000,
             finished_at: null,
           }),
-          collabRun({
+          agentTeamRun({
             run_id: "run-2",
             title: "Scout routes",
             provider: "codex",
@@ -248,15 +248,15 @@ describe("collaborative workbench UI", () => {
             finished_at: now - 90_000,
           }),
         ]}
-        onOpenCollabRun={onOpenCollabRun}
+        onOpenAgentTeamRun={onOpenAgentTeamRun}
         selected={false}
         nowMs={now}
       />,
     );
 
-    const lines = container.querySelectorAll("[data-collab-agent-line]");
+    const lines = container.querySelectorAll("[data-agent-team-agent-line]");
     expect(lines).toHaveLength(3);
-    const linesRoot = container.querySelector("[data-collab-agent-lines]");
+    const linesRoot = container.querySelector("[data-agent-team-agent-lines]");
     expect(linesRoot).not.toBeNull();
     expect(linesRoot?.textContent).toContain("Lead session");
     expect(linesRoot?.textContent).toContain("Review auth flow");
@@ -269,12 +269,12 @@ describe("collaborative workbench UI", () => {
     ).toBeGreaterThanOrEqual(3);
 
     const child = container.querySelector(
-      '[data-collab-agent-line="run-1"]',
+      '[data-agent-team-agent-line="run-1"]',
     ) as HTMLElement | null;
     expect(child).not.toBeNull();
     expect(child?.textContent).toContain("claude-sonnet-4-20250514");
     await user.click(child as HTMLElement);
-    expect(onOpenCollabRun).toHaveBeenCalledWith(
+    expect(onOpenAgentTeamRun).toHaveBeenCalledWith(
       "thread-1",
       "run-1",
       "Review auth flow",
@@ -294,7 +294,7 @@ describe("collaborative workbench UI", () => {
         nowMs={1_700_000_260_000}
       />,
     );
-    expect(container.querySelector("[data-collab-agent-lines]")).toBeNull();
+    expect(container.querySelector("[data-agent-team-agent-lines]")).toBeNull();
     expect(container.querySelector('[data-agent-line="codex"]')).not.toBeNull();
     expect(
       container.querySelectorAll("[data-agent-lines] [data-agent-line]"),
@@ -351,8 +351,8 @@ describe("collaborative workbench UI", () => {
             current: true,
           },
         ]}
-        collabRuns={[
-          collabRun({
+        agentTeamRuns={[
+          agentTeamRun({
             run_id: "run-antigravity",
             provider: "antigravity",
             model: "antigravity-model",
@@ -370,7 +370,7 @@ describe("collaborative workbench UI", () => {
     ) as HTMLElement;
     expect(card).toHaveAttribute("data-archived", "true");
     expect(card.querySelector("[data-agent-line]")).toBeNull();
-    expect(card.querySelector("[data-collab-agent-lines]")).toBeNull();
+    expect(card.querySelector("[data-agent-team-agent-lines]")).toBeNull();
     expect(card).not.toHaveTextContent("Claude Sonnet 4.6");
     expect(card).not.toHaveTextContent("Codex Model");
     expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
@@ -490,15 +490,15 @@ describe("collaborative workbench UI", () => {
     expect(card.querySelector("[data-compact-agent-overflow]")).toBeNull();
   });
 
-  it("answers collaborative approvals and merges, discards or hands off a run", async () => {
+  it("answers agent-team approvals and merges, discards or hands off a run", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
     const onOpenTrace = vi.fn();
     const onOpenDiff = vi.fn();
-    const approval = collabApproval();
+    const approval = agentTeamApproval();
     const { rerender } = render(
-      <CollabRunRow
-        run={collabRun({ status: "waiting_approval", finished_at: null })}
+      <AgentTeamRunRow
+        run={agentTeamRun({ status: "waiting_approval", finished_at: null })}
         approvals={[approval]}
         onOpenTrace={onOpenTrace}
         onOpenDiff={onOpenDiff}
@@ -511,7 +511,7 @@ describe("collaborative workbench UI", () => {
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
           method: "approval_respond",
-          approval_id: "approval-collab",
+          approval_id: "approval-agent_team",
           decision: expect.objectContaining({ outcome: "approved" }),
         }),
       ),
@@ -520,9 +520,9 @@ describe("collaborative workbench UI", () => {
     expect(onOpenTrace).toHaveBeenCalledWith("run-1", "Review auth flow");
 
     rerender(<div />);
-    const completed = collabRun();
+    const completed = agentTeamRun();
     const completedView = render(
-      <CollabRunRow
+      <AgentTeamRunRow
         run={completed}
         approvals={[]}
         onOpenTrace={onOpenTrace}
@@ -532,7 +532,7 @@ describe("collaborative workbench UI", () => {
     );
     const scope = within(completedView.container);
     await user.click(
-      scope.getByRole("button", { name: "Expand collaboration details" }),
+      scope.getByRole("button", { name: "Expand Agent Team details" }),
     );
     expect(
       scope.getByText("Review the auth flow for regressions"),
@@ -546,7 +546,7 @@ describe("collaborative workbench UI", () => {
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_worktree_merge",
+          method: "agent_team_worktree_merge",
           thread_id: "thread-1",
           run_id: "run-1",
         }),
@@ -556,7 +556,7 @@ describe("collaborative workbench UI", () => {
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_worktree_discard",
+          method: "agent_team_worktree_discard",
           run_id: "run-1",
         }),
       ),
@@ -567,7 +567,7 @@ describe("collaborative workbench UI", () => {
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_run_handoff",
+          method: "agent_team_run_handoff",
           thread_id: "thread-1",
           run_id: "run-1",
         }),
@@ -575,7 +575,7 @@ describe("collaborative workbench UI", () => {
     );
   });
 
-  it("inserts @agent and @role inline pills and extracts spawn targets on submit", async () => {
+  it("inserts a @role inline pill with its agent tool icon and extracts spawn targets on submit", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn(() => true);
     const { container } = render(
@@ -585,64 +585,54 @@ describe("collaborative workbench UI", () => {
         running={false}
         onSubmit={onSubmit}
         workspace={workspaceFixture()}
-        collabRoles={[scoutRole]}
+        agentTeamRoles={[scoutRole]}
       />,
     );
     const composer = screen.getByLabelText("Message");
     await user.click(composer);
     await user.keyboard("@");
-    const agentList = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    expect(
-      within(agentList).getByRole("group", { name: "Agents" }),
-    ).toBeVisible();
-    expect(
-      within(agentList).getByRole("group", { name: "Roles" }),
-    ).toBeVisible();
-    await user.keyboard("agent:claude");
-    await user.click(
-      within(agentList).getByRole("option", { name: /@agent:claude/ }),
-    );
-    const agentPill = composer.querySelector('[data-token="@agent:claude"]');
-    expect(agentPill).not.toBeNull();
-    expect(agentPill).toHaveAttribute("data-extension-kind", "agent");
-
-    await user.keyboard("@role:scout");
     const roleList = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await user.click(
-      within(roleList).getByRole("option", { name: /@role:scout/ }),
-    );
+    expect(
+      within(roleList).queryByRole("group", { name: "Agents" }),
+    ).toBeNull();
+    expect(
+      within(roleList).getByRole("group", { name: "Roles" }),
+    ).toBeVisible();
+    const scoutOption = within(roleList).getByRole("option", {
+      name: /@role:scout/,
+    });
+    expect(
+      scoutOption.querySelector('[data-agent-logo="claude"]'),
+    ).not.toBeNull();
+    await user.click(scoutOption);
     const rolePill = composer.querySelector('[data-token="@role:scout"]');
     expect(rolePill).not.toBeNull();
     expect(rolePill).toHaveAttribute("data-extension-kind", "role");
+    expect(
+      rolePill?.querySelector('[data-agent-logo="claude"]'),
+    ).not.toBeNull();
 
     await user.keyboard("audit auth{Enter}");
     expect(onSubmit).toHaveBeenCalledTimes(1);
     const draft = (
       onSubmit.mock.calls as unknown as Array<
-        [{ text: string; collabTargets?: Array<Record<string, unknown>> }]
+        [{ text: string; agentTeamTargets?: Array<Record<string, unknown>> }]
       >
     )[0]?.[0];
-    expect(draft?.text).toContain("@agent:claude");
     expect(draft?.text).toContain("@role:scout");
     expect(draft?.text).toContain("audit auth");
-    expect(draft?.collabTargets).toHaveLength(2);
-    expect(draft?.collabTargets?.[0]).toMatchObject({
-      provider: "claude",
-      permission_policy: "read_only",
-      task_packet: expect.objectContaining({ goal: "audit auth" }),
-    });
-    expect(draft?.collabTargets?.[1]).toMatchObject({
+    expect(draft?.agentTeamTargets).toHaveLength(1);
+    expect(draft?.agentTeamTargets?.[0]).toMatchObject({
       role_id: "scout",
       permission_policy: "read_only",
+      task_packet: expect.objectContaining({ goal: "audit auth" }),
     });
     expect(container.querySelectorAll("[data-extension-kind]")).toHaveLength(0);
   });
 
-  it("dispatches collab_run_spawn from the App composer instead of message_submit", async () => {
+  it("dispatches agent_team_run_spawn from the App composer instead of message_submit", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -650,41 +640,39 @@ describe("collaborative workbench UI", () => {
     client.http.listThreads.mockResolvedValue([harnessThread()]);
     (
       client.http as unknown as {
-        listCollabRoles: ReturnType<typeof vi.fn>;
+        listAgentTeamRoles: ReturnType<typeof vi.fn>;
       }
-    ).listCollabRoles = vi.fn(async () => [scoutRole]);
+    ).listAgentTeamRoles = vi.fn(async () => [scoutRole]);
     seedThread(client, {}, { turns: [] });
     renderApp(client);
     await openThread("Auth refactor");
 
     const composer = screen.getByLabelText("Message");
     await user.click(composer);
-    await user.keyboard("@agent:claude");
+    await user.keyboard("@role:scout");
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await user.click(
-      within(list).getByRole("option", { name: /@agent:claude/ }),
-    );
+    await user.click(within(list).getByRole("option", { name: /@role:scout/ }));
     await user.keyboard(" audit auth{Enter}");
     await waitFor(() =>
-      expect(dispatched(client, "collab_run_spawn")).toHaveLength(1),
+      expect(dispatched(client, "agent_team_run_spawn")).toHaveLength(1),
     );
     expect(dispatched(client, "message_submit")).toHaveLength(0);
-    expect(dispatched(client, "collab_run_spawn")[0]).toMatchObject({
-      method: "collab_run_spawn",
+    expect(dispatched(client, "agent_team_run_spawn")[0]).toMatchObject({
+      method: "agent_team_run_spawn",
       thread_id: "thread-1",
       trigger_source: "user_mention",
       targets: [
         expect.objectContaining({
-          provider: "claude",
+          role_id: "scout",
           permission_policy: "read_only",
         }),
       ],
     });
   });
 
-  it("reports a rejected collab_run_spawn instead of swallowing it", async () => {
+  it("reports a rejected agent_team_run_spawn instead of swallowing it", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -692,49 +680,47 @@ describe("collaborative workbench UI", () => {
     client.http.listThreads.mockResolvedValue([harnessThread()]);
     (
       client.http as unknown as {
-        listCollabRoles: ReturnType<typeof vi.fn>;
+        listAgentTeamRoles: ReturnType<typeof vi.fn>;
       }
-    ).listCollabRoles = vi.fn(async () => [scoutRole]);
+    ).listAgentTeamRoles = vi.fn(async () => [scoutRole]);
     seedThread(client, {}, { turns: [] });
     renderApp(client);
     await openThread("Auth refactor");
-    client.failMethod = "collab_run_spawn";
-    client.failMessage = "collab host refused";
+    client.failMethod = "agent_team_run_spawn";
+    client.failMessage = "agent_team host refused";
 
     const composer = screen.getByLabelText("Message");
     await user.click(composer);
-    await user.keyboard("@agent:claude");
+    await user.keyboard("@role:scout");
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await user.click(
-      within(list).getByRole("option", { name: /@agent:claude/ }),
-    );
+    await user.click(within(list).getByRole("option", { name: /@role:scout/ }));
     await user.keyboard(" audit auth{Enter}");
     await waitFor(() =>
-      expect(dispatched(client, "collab_run_spawn")).toHaveLength(1),
+      expect(dispatched(client, "agent_team_run_spawn")).toHaveLength(1),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "collab host refused",
+      "agent_team host refused",
     );
   });
 
-  it("steers, cancels, follows up and retries a run from CollabRunPanel", async () => {
+  it("steers, cancels, follows up and retries a run from AgentTeamRunPanel", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
     const onLoadHistory = vi.fn(async () => ({ items: [] }));
-    const running = collabRun({
+    const running = agentTeamRun({
       status: "running",
       finished_at: null,
       item_count: 2,
       last_sequence: 2,
     });
     const { container, rerender } = render(
-      <CollabRunPanel
+      <AgentTeamRunPanel
         threadId="thread-1"
         runId="run-1"
         run={running}
-        items={[collabItem(1, { text: "Reading auth files" })]}
+        items={[agentTeamItem(1, { text: "Reading auth files" })]}
         approvals={[]}
         roles={[scoutRole]}
         onCommand={onCommand}
@@ -751,14 +737,14 @@ describe("collaborative workbench UI", () => {
     ).toBeVisible();
     expect(container.querySelector('[data-primary-scroll="true"]')).toBeNull();
     await user.type(
-      screen.getByLabelText("Steer collaborative run"),
+      screen.getByLabelText("Steer Agent Team run"),
       "focus on tests",
     );
     await user.click(screen.getByRole("button", { name: "Send steer" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_run_steer",
+          method: "agent_team_run_steer",
           thread_id: "thread-1",
           run_id: "run-1",
           text: "focus on tests",
@@ -766,54 +752,54 @@ describe("collaborative workbench UI", () => {
       ),
     );
     await user.click(
-      screen.getByRole("button", { name: "Cancel collaborative run" }),
+      screen.getByRole("button", { name: "Cancel Agent Team run" }),
     );
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "collab_run_cancel" }),
+        expect.objectContaining({ method: "agent_team_run_cancel" }),
       ),
     );
 
-    const completed = collabRun({
+    const completed = agentTeamRun({
       status: "completed",
       item_count: 2,
       last_sequence: 2,
     });
     rerender(
-      <CollabRunPanel
+      <AgentTeamRunPanel
         threadId="thread-1"
         runId="run-1"
         run={completed}
-        items={[collabItem(1), collabItem(2, { text: "Final answer" })]}
+        items={[agentTeamItem(1), agentTeamItem(2, { text: "Final answer" })]}
         approvals={[]}
         roles={[scoutRole]}
         onCommand={onCommand}
       />,
     );
     await user.type(
-      screen.getByLabelText("Follow up with collaborative run"),
+      screen.getByLabelText("Follow up with Agent Team run"),
       "verify the fix",
     );
     await user.click(screen.getByRole("button", { name: "Send follow-up" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_run_followup",
+          method: "agent_team_run_followup",
           text: "verify the fix",
         }),
       ),
     );
 
-    const failed = collabRun({
+    const failed = agentTeamRun({
       status: "failed",
       finished_at: 1_700_000_200_000,
     });
     rerender(
-      <CollabRunPanel
+      <AgentTeamRunPanel
         threadId="thread-1"
         runId="run-1"
         run={failed}
-        items={[collabItem(1), collabItem(2)]}
+        items={[agentTeamItem(1), agentTeamItem(2)]}
         approvals={[]}
         roles={[scoutRole]}
         onCommand={onCommand}
@@ -822,7 +808,7 @@ describe("collaborative workbench UI", () => {
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "collab_run_retry" }),
+        expect.objectContaining({ method: "agent_team_run_retry" }),
       ),
     );
     await user.click(screen.getByRole("button", { name: "Switch agent" }));
@@ -830,7 +816,7 @@ describe("collaborative workbench UI", () => {
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_run_retry",
+          method: "agent_team_run_retry",
           provider: "claude",
           model: "claude-model",
           reasoning_effort: "high",
@@ -839,10 +825,10 @@ describe("collaborative workbench UI", () => {
     );
   });
 
-  it("loads and merges an isolated worktree diff in the collab diff tab", async () => {
+  it("loads and merges an isolated worktree diff in the agent_team diff tab", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
-    const getCollabRunDiff = vi.fn(async () => ({
+    const getAgentTeamRunDiff = vi.fn(async () => ({
       files: [{ path: "src/auth/fix.ts", additions: 2, deletions: 1 }],
       patches: [
         {
@@ -853,11 +839,11 @@ describe("collaborative workbench UI", () => {
       has_more: false,
     }));
     const { container } = render(
-      <CollabDiffPanel
+      <AgentTeamDiffPanel
         threadId="thread-1"
         runId="run-1"
         title="Review auth flow"
-        client={{ http: { getCollabRunDiff } }}
+        client={{ http: { getAgentTeamRunDiff } }}
         onCommand={onCommand}
       />,
     );
@@ -865,7 +851,7 @@ describe("collaborative workbench UI", () => {
       await screen.findByText("src/auth/fix.ts", { selector: "span" }),
     ).toBeVisible();
     expect(screen.getByText(/\+new/)).toBeVisible();
-    expect(getCollabRunDiff).toHaveBeenCalledWith("thread-1", "run-1");
+    expect(getAgentTeamRunDiff).toHaveBeenCalledWith("thread-1", "run-1");
     expect(container.querySelector('[data-primary-scroll="true"]')).toBeNull();
     await user.click(
       screen.getByRole("button", { name: "Confirm & Merge (with Checkpoint)" }),
@@ -873,7 +859,7 @@ describe("collaborative workbench UI", () => {
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "collab_worktree_merge",
+          method: "agent_team_worktree_merge",
           thread_id: "thread-1",
           run_id: "run-1",
         }),
@@ -882,22 +868,22 @@ describe("collaborative workbench UI", () => {
     await user.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "collab_worktree_discard" }),
+        expect.objectContaining({ method: "agent_team_worktree_discard" }),
       ),
     );
   });
 
-  it("merges collab runs into SessionContextPanel with slots and plugin commands", async () => {
+  it("merges agent_team runs into SessionContextPanel with slots and plugin commands", async () => {
     const user = userEvent.setup();
-    const onOpenCollabRun = vi.fn();
+    const onOpenAgentTeamRun = vi.fn();
     const onPluginCommand = vi.fn();
-    const collabCommand: ActivePluginCommand = {
+    const agentTeamCommand: ActivePluginCommand = {
       plugin: {
-        qualified_key: "braid.collaboration",
+        qualified_key: "braid.agent-team",
       } as ActivePluginCommand["plugin"],
       command: {
-        id: "collaboration.open_roles",
-        title: "Collaboration roles...",
+        id: "agent-team.open_roles",
+        title: "Agent Team roles...",
         surfaces: ["thread_actions", "session_context"],
       },
     };
@@ -907,47 +893,50 @@ describe("collaborative workbench UI", () => {
         hostStatus="connected"
         subagents={[]}
         onOpenSubagent={vi.fn()}
-        collabRuns={[
-          collabRun({
+        agentTeamRuns={[
+          agentTeamRun({
             run_id: "run-1",
             title: "Review auth flow",
             status: "running",
             finished_at: null,
           }),
         ]}
-        collabPolicy={{
+        agentTeamPolicy={{
           max_concurrency: 4,
           auto_merge_if_clean: false,
           review_rounds_used: 0,
           review_rounds_limit: 2,
         }}
-        onOpenCollabRun={onOpenCollabRun}
-        pluginCommands={[collabCommand]}
+        onOpenAgentTeamRun={onOpenAgentTeamRun}
+        pluginCommands={[agentTeamCommand]}
         onPluginCommand={onPluginCommand}
       />,
     );
     expect(screen.getByText("Subagents")).toBeVisible();
     expect(
-      screen.getByTestId("session-context-collab-slots"),
+      screen.getByTestId("session-context-agent-team-slots"),
     ).toHaveTextContent("1/4");
     await user.click(
-      screen.getByRole("button", { name: "Collaboration roles..." }),
+      screen.getByRole("button", { name: "Agent Team roles..." }),
     );
-    expect(onPluginCommand).toHaveBeenCalledWith(collabCommand);
+    expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
     await user.click(screen.getByRole("button", { name: /Review auth flow/ }));
-    expect(onOpenCollabRun).toHaveBeenCalledWith("run-1", "Review auth flow");
+    expect(onOpenAgentTeamRun).toHaveBeenCalledWith(
+      "run-1",
+      "Review auth flow",
+    );
   });
 
   it("offers plugin commands for an ordinary thread with no child runs", async () => {
     const user = userEvent.setup();
     const onPluginCommand = vi.fn();
-    const collabCommand: ActivePluginCommand = {
+    const agentTeamCommand: ActivePluginCommand = {
       plugin: {
-        qualified_key: "braid.collaboration",
+        qualified_key: "braid.agent-team",
       } as ActivePluginCommand["plugin"],
       command: {
-        id: "collaboration.open_roles",
-        title: "Collaboration roles...",
+        id: "agent-team.open_roles",
+        title: "Agent Team roles...",
         surfaces: ["thread_actions", "session_context"],
       },
     };
@@ -957,8 +946,8 @@ describe("collaborative workbench UI", () => {
         hostStatus="connected"
         subagents={[]}
         onOpenSubagent={vi.fn()}
-        collabRuns={[]}
-        pluginCommands={[collabCommand]}
+        agentTeamRuns={[]}
+        pluginCommands={[agentTeamCommand]}
         onPluginCommand={onPluginCommand}
       />,
     );
@@ -966,21 +955,21 @@ describe("collaborative workbench UI", () => {
     expect(screen.queryByText("No subagents")).toBeNull();
     expect(screen.getByText("Plugins")).toBeVisible();
     await user.click(
-      screen.getByRole("button", { name: "Collaboration roles..." }),
+      screen.getByRole("button", { name: "Agent Team roles..." }),
     );
-    expect(onPluginCommand).toHaveBeenCalledWith(collabCommand);
+    expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
   });
 
-  it("renders collaboration commands from pluginCommands in the top-bar overflow menu", async () => {
+  it("renders Agent Team commands from pluginCommands in the top-bar overflow menu", async () => {
     const user = userEvent.setup();
     const onPluginThreadAction = vi.fn();
-    const collabCommand: ActivePluginCommand = {
+    const agentTeamCommand: ActivePluginCommand = {
       plugin: {
-        qualified_key: "braid.collaboration",
+        qualified_key: "braid.agent-team",
       } as ActivePluginCommand["plugin"],
       command: {
-        id: "collaboration.open_roles",
-        title: "Collaboration roles...",
+        id: "agent-team.open_roles",
+        title: "Agent Team roles...",
         surfaces: ["thread_actions"],
       },
     };
@@ -995,28 +984,28 @@ describe("collaborative workbench UI", () => {
         onGetBlob={async () => new Blob()}
         reviewOpen={false}
         onToggleReview={() => undefined}
-        pluginThreadActionCommands={[collabCommand]}
+        pluginThreadActionCommands={[agentTeamCommand]}
         onPluginThreadAction={onPluginThreadAction}
       />,
     );
     await user.click(screen.getByRole("button", { name: "Thread actions" }));
     const item = await screen.findByRole("menuitem", {
-      name: "Collaboration roles...",
+      name: "Agent Team roles...",
     });
     await user.click(item);
     expect(onPluginThreadAction).toHaveBeenCalledWith(
-      "braid.collaboration",
-      "collaboration.open_roles",
+      "braid.agent-team",
+      "agent-team.open_roles",
     );
   });
 
-  it("deduplicates collab tabs by deterministic id", () => {
-    const id = collabTabId("thread-1", "run-1");
+  it("deduplicates agent_team tabs by deterministic id", () => {
+    const id = agentTeamTabId("thread-1", "run-1");
     const first = upsertTab(
       { tabs: [], activeTabId: null },
       {
         id,
-        kind: "collab",
+        kind: "agent_team",
         threadId: "thread-1",
         runId: "run-1",
         title: "Review auth flow",
@@ -1024,7 +1013,7 @@ describe("collaborative workbench UI", () => {
     );
     const second = upsertTab(first, {
       id,
-      kind: "collab",
+      kind: "agent_team",
       threadId: "thread-1",
       runId: "run-1",
       title: "Updated title",

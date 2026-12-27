@@ -6,10 +6,10 @@
 //! newer peer can never crash an older one.
 
 /// Current wire protocol version advertised by `/ws/rpc` hosts.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Oldest wire protocol version this build can still interoperate with.
-pub const MIN_COMPATIBLE_PROTOCOL: u32 = 3;
+pub const MIN_COMPATIBLE_PROTOCOL: u32 = 4;
 
 /// WebSocket subprotocol negotiated for JSON-RPC control traffic.
 pub const WS_SUBPROTOCOL: &str = "braid.v1";
@@ -66,8 +66,8 @@ macro_rules! wire_enum {
     };
 }
 
+pub mod agent_team;
 pub mod browser;
-pub mod collab;
 pub mod domain;
 pub mod error;
 pub mod host;
@@ -75,8 +75,8 @@ pub mod http;
 pub mod plugin;
 pub mod rpc;
 
+pub use agent_team::*;
 pub use browser::*;
-pub use collab::*;
 pub use domain::*;
 pub use error::*;
 pub use host::*;

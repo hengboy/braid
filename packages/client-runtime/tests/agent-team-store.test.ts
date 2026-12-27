@@ -1,8 +1,8 @@
 import type {
-  CollabPolicy,
-  CollabRoleProfile,
-  CollabRunItem,
-  CollabRunSummary,
+  AgentTeamPolicy,
+  AgentTeamRoleProfile,
+  AgentTeamRunItem,
+  AgentTeamRunSummary,
   EventEnvelope,
   HostDescriptor,
   Thread,
@@ -10,7 +10,7 @@ import type {
 } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import { HttpClient } from "../src/http-client";
-import { collabKeys } from "../src/queries";
+import { agentTeamKeys } from "../src/queries";
 import { RpcClient, type RpcSocket } from "../src/rpc-client";
 import { createBraidStore } from "../src/store";
 
@@ -36,8 +36,8 @@ function thread(threadId: string): Thread {
 
 function run(
   runId: string,
-  overrides: Partial<CollabRunSummary> = {},
-): CollabRunSummary {
+  overrides: Partial<AgentTeamRunSummary> = {},
+): AgentTeamRunSummary {
   return {
     run_id: runId,
     parent_thread_id: "t1",
@@ -83,8 +83,8 @@ function run(
 
 function item(
   sequence: number,
-  overrides: Partial<CollabRunItem> = {},
-): CollabRunItem {
+  overrides: Partial<AgentTeamRunItem> = {},
+): AgentTeamRunItem {
   return {
     run_id: "run-1",
     sequence,
@@ -96,7 +96,7 @@ function item(
   };
 }
 
-const policy: CollabPolicy = {
+const policy: AgentTeamPolicy = {
   max_concurrency: 4,
   auto_merge_if_clean: false,
   review_rounds_used: 0,
@@ -104,8 +104,8 @@ const policy: CollabPolicy = {
 };
 
 function snapshot(
-  collabRuns: CollabRunSummary[],
-  collabPolicy: CollabPolicy | null = policy,
+  agentTeamRuns: AgentTeamRunSummary[],
+  agentTeamPolicy: AgentTeamPolicy | null = policy,
   threadId = "t1",
 ): ThreadSubscribeResult {
   return {
@@ -122,8 +122,8 @@ function snapshot(
     background_tasks: [],
     replay_truncated: false,
     turns_truncated: false,
-    collab_runs: collabRuns,
-    collab_policy: collabPolicy,
+    agent_team_runs: agentTeamRuns,
+    agent_team_policy: agentTeamPolicy,
   };
 }
 
@@ -131,8 +131,8 @@ function event(seq: number, payload: EventEnvelope["event"]): EventEnvelope {
   return { seq, stream_id: "thread:t1", event: payload };
 }
 
-describe("collaborative client-runtime store", () => {
-  it("merges snapshot collaborative runs and policy into the host slice", () => {
+describe("agent-team client-runtime store", () => {
+  it("merges snapshot Agent Team runs and policy into the host slice", () => {
     const store = createBraidStore();
     store.applySnapshot(
       "h",
@@ -151,12 +151,11 @@ describe("collaborative client-runtime store", () => {
       ),
     );
     const host = store.getState().hosts.h;
-    expect(host.collabRunsByThread.t1?.map((entry) => entry.run_id)).toEqual([
-      "run-1",
-      "run-2",
-    ]);
-    expect(host.collabRunsByThread.t1?.[1]?.status).toBe("completed");
-    expect(host.collabPolicyByThread.t1?.max_concurrency).toBe(6);
+    expect(host.agentTeamRunsByThread.t1?.map((entry) => entry.run_id)).toEqual(
+      ["run-1", "run-2"],
+    );
+    expect(host.agentTeamRunsByThread.t1?.[1]?.status).toBe("completed");
+    expect(host.agentTeamPolicyByThread.t1?.max_concurrency).toBe(6);
   });
 
   it("replaces snapshot runs authoritatively and drops stale runs and traces", () => {
@@ -166,13 +165,13 @@ describe("collaborative client-runtime store", () => {
       "t1",
       snapshot([run("run-1"), run("run-2", { created_at: 200 })]),
     );
-    store.applyCollabHistory("h", {
+    store.applyAgentTeamHistory("h", {
       run_id: "run-1",
       items: [item(1)],
       has_more: false,
       next_after_sequence: 1,
     });
-    store.applyCollabHistory("h", {
+    store.applyAgentTeamHistory("h", {
       run_id: "run-2",
       items: [item(1, { run_id: "run-2" })],
       has_more: false,
@@ -184,11 +183,11 @@ describe("collaborative client-runtime store", () => {
       snapshot([run("run-2", { created_at: 200, status: "completed" })]),
     );
     const host = store.getState().hosts.h;
-    expect(host.collabRunsByThread.t1?.map((entry) => entry.run_id)).toEqual([
-      "run-2",
-    ]);
-    expect(host.collabItemsByRun["run-1"]).toBeUndefined();
-    expect(host.collabItemsByRun["run-2"]).toHaveLength(1);
+    expect(host.agentTeamRunsByThread.t1?.map((entry) => entry.run_id)).toEqual(
+      ["run-2"],
+    );
+    expect(host.agentTeamItemsByRun["run-1"]).toBeUndefined();
+    expect(host.agentTeamItemsByRun["run-2"]).toHaveLength(1);
   });
 
   it("folds run, item, guardrail and policy events without duplicating guardrail items", () => {
@@ -196,19 +195,19 @@ describe("collaborative client-runtime store", () => {
     store.applySnapshot("h", "t1", snapshot([]));
     store.applyEvent(
       "h",
-      event(1, { type: "collab_run_updated", run: run("run-1") }),
+      event(1, { type: "agent_team_run_updated", run: run("run-1") }),
     );
     store.applyEvent(
       "h",
       event(2, {
-        type: "collab_run_item_appended",
+        type: "agent_team_run_item_appended",
         item: item(2, { text: "second" }),
       }),
     );
     store.applyEvent(
       "h",
       event(3, {
-        type: "collab_run_item_appended",
+        type: "agent_team_run_item_appended",
         item: item(1, { text: "first" }),
       }),
     );
@@ -216,14 +215,14 @@ describe("collaborative client-runtime store", () => {
     store.applyEvent(
       "h",
       event(4, {
-        type: "collab_run_item_appended",
+        type: "agent_team_run_item_appended",
         item: item(1, { text: "duplicate" }),
       }),
     );
     store.applyEvent(
       "h",
       event(5, {
-        type: "collab_run_item_appended",
+        type: "agent_team_run_item_appended",
         item: item(3, {
           kind: "guardrail_blocked",
           text: "Blocked by read-only guardrail: write outside scope",
@@ -234,7 +233,7 @@ describe("collaborative client-runtime store", () => {
     store.applyEvent(
       "h",
       event(6, {
-        type: "collab_guardrail_blocked",
+        type: "agent_team_guardrail_blocked",
         run_id: "run-1",
         reason: "read_only_guardrail",
         detail: "write outside scope",
@@ -243,22 +242,22 @@ describe("collaborative client-runtime store", () => {
     store.applyEvent(
       "h",
       event(7, {
-        type: "collab_run_updated",
+        type: "agent_team_run_updated",
         run: run("run-1", { status: "completed", result_summary: "done" }),
       }),
     );
     store.applyEvent(
       "h",
       event(8, {
-        type: "collab_policy_updated",
+        type: "agent_team_policy_updated",
         thread_id: "t1",
         policy: { ...policy, review_rounds_used: 1 },
       }),
     );
     const host = store.getState().hosts.h;
-    expect(host.collabRunsByThread.t1?.[0]?.status).toBe("completed");
-    expect(host.collabRunsByThread.t1?.[0]?.result_summary).toBe("done");
-    const items = host.collabItemsByRun["run-1"] ?? [];
+    expect(host.agentTeamRunsByThread.t1?.[0]?.status).toBe("completed");
+    expect(host.agentTeamRunsByThread.t1?.[0]?.result_summary).toBe("done");
+    const items = host.agentTeamItemsByRun["run-1"] ?? [];
     expect(items.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(items[0]?.text).toBe("first");
     expect(items[2]).toMatchObject({
@@ -268,17 +267,17 @@ describe("collaborative client-runtime store", () => {
     expect(
       items.filter((entry) => entry.kind === "guardrail_blocked"),
     ).toHaveLength(1);
-    expect(host.collabPolicyByThread.t1?.review_rounds_used).toBe(1);
+    expect(host.agentTeamPolicyByThread.t1?.review_rounds_used).toBe(1);
   });
 
-  it("cleans collab slices on thread deletion and LRU eviction", () => {
+  it("cleans agent_team slices on thread deletion and LRU eviction", () => {
     const store = createBraidStore();
     store.applySnapshot(
       "h",
       "t1",
       snapshot([run("run-1", { parent_thread_id: "t1" })]),
     );
-    store.applyCollabHistory("h", {
+    store.applyAgentTeamHistory("h", {
       run_id: "run-1",
       items: [item(1)],
       has_more: false,
@@ -289,9 +288,9 @@ describe("collaborative client-runtime store", () => {
       event(2, { type: "thread_deleted", thread_id: "t1" }),
     );
     let host = store.getState().hosts.h;
-    expect(host.collabRunsByThread.t1).toBeUndefined();
-    expect(host.collabItemsByRun["run-1"]).toBeUndefined();
-    expect(host.collabPolicyByThread.t1).toBeUndefined();
+    expect(host.agentTeamRunsByThread.t1).toBeUndefined();
+    expect(host.agentTeamItemsByRun["run-1"]).toBeUndefined();
+    expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
 
     const ids = Array.from({ length: 14 }, (_, index) => `t${index + 1}`);
     for (const id of ids) {
@@ -300,7 +299,7 @@ describe("collaborative client-runtime store", () => {
         id,
         snapshot([run(`run-${id}`, { parent_thread_id: id })], policy, id),
       );
-      store.applyCollabHistory("h", {
+      store.applyAgentTeamHistory("h", {
         run_id: `run-${id}`,
         items: [item(1, { run_id: `run-${id}` })],
         has_more: false,
@@ -309,48 +308,48 @@ describe("collaborative client-runtime store", () => {
       store.touchThread("h", id);
     }
     host = store.getState().hosts.h;
-    expect(host.collabRunsByThread.t1).toBeUndefined();
-    expect(host.collabItemsByRun["run-t1"]).toBeUndefined();
-    expect(host.collabPolicyByThread.t1).toBeUndefined();
-    expect(host.collabRunsByThread.t2).toBeUndefined();
-    expect(host.collabRunsByThread.t3).toHaveLength(1);
-    expect(host.collabItemsByRun["run-t3"]).toHaveLength(1);
-    expect(host.collabPolicyByThread.t3).toEqual(policy);
+    expect(host.agentTeamRunsByThread.t1).toBeUndefined();
+    expect(host.agentTeamItemsByRun["run-t1"]).toBeUndefined();
+    expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
+    expect(host.agentTeamRunsByThread.t2).toBeUndefined();
+    expect(host.agentTeamRunsByThread.t3).toHaveLength(1);
+    expect(host.agentTeamItemsByRun["run-t3"]).toHaveLength(1);
+    expect(host.agentTeamPolicyByThread.t3).toEqual(policy);
   });
 
   it("merges paginated history items into the run slice", () => {
     const store = createBraidStore();
-    store.applyCollabHistory("h", {
+    store.applyAgentTeamHistory("h", {
       run_id: "run-1",
       items: [item(2), item(1)],
       has_more: false,
       next_after_sequence: 2,
     });
-    store.applyCollabHistory("h", {
+    store.applyAgentTeamHistory("h", {
       run_id: "run-1",
       items: [item(2, { text: "updated?" }), item(3)],
       has_more: false,
       next_after_sequence: 3,
     });
-    const items = store.getState().hosts.h.collabItemsByRun["run-1"] ?? [];
+    const items = store.getState().hosts.h.agentTeamItemsByRun["run-1"] ?? [];
     expect(items.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(items[1]?.text).toBe("item 2");
   });
 
-  it("exposes collab query keys and HTTP reads", async () => {
+  it("exposes agent_team query keys and HTTP reads", async () => {
     const calls: string[] = [];
     const http = new HttpClient({
       baseUrl: "https://host.example",
       fetchImpl: (async (url: string) => {
         calls.push(url);
-        if (url.includes("/api/collab/roles")) {
+        if (url.includes("/api/agent_team/roles")) {
           return new Response(
             JSON.stringify({
               roles: [
                 {
                   role_id: "scout",
                   display_name: "Scout",
-                } as CollabRoleProfile,
+                } as AgentTeamRoleProfile,
               ],
             }),
             { status: 200 },
@@ -363,33 +362,35 @@ describe("collaborative client-runtime store", () => {
       }) as typeof fetch,
     });
     // Detached methods keep their client binding.
-    const listRoles = http.listCollabRoles;
+    const listRoles = http.listAgentTeamRoles;
     const roles = await listRoles({ thread_id: "t1" });
     expect(roles).toHaveLength(1);
-    expect(calls[0]).toBe("https://host.example/api/collab/roles?thread_id=t1");
-    const diff = await http.getCollabRunDiff("t1", "run-1");
+    expect(calls[0]).toBe(
+      "https://host.example/api/agent_team/roles?thread_id=t1",
+    );
+    const diff = await http.getAgentTeamRunDiff("t1", "run-1");
     expect(diff.has_more).toBe(false);
     expect(calls[1]).toBe(
-      "https://host.example/api/threads/t1/collab-runs/run-1/diff",
+      "https://host.example/api/threads/t1/agent-team-runs/run-1/diff",
     );
-    expect(collabKeys.roles("h", { thread_id: "t1" }).queryKey).toEqual([
+    expect(agentTeamKeys.roles("h", { thread_id: "t1" }).queryKey).toEqual([
       "h",
-      "collab",
+      "agent_team",
       "roles",
       null,
       null,
       "t1",
     ]);
-    expect(collabKeys.runDiff("h", "t1", "run-1").queryKey).toEqual([
+    expect(agentTeamKeys.runDiff("h", "t1", "run-1").queryKey).toEqual([
       "h",
-      "collab",
+      "agent_team",
       "run-diff",
       "t1",
       "run-1",
     ]);
   });
 
-  it("sends every collab RPC method with its wire name", async () => {
+  it("sends every agent_team RPC method with its wire name", async () => {
     const frames: Array<{ method: string; params: Record<string, unknown> }> =
       [];
     const descriptor: HostDescriptor = {
@@ -399,8 +400,8 @@ describe("collaborative client-runtime store", () => {
       os: "macos",
       arch: "aarch64",
       server_version: "1",
-      protocol_version: 3,
-      min_compatible_protocol: 3,
+      protocol_version: 4,
+      min_compatible_protocol: 4,
       available_providers: [],
       capabilities: {
         supports_pty: true,
@@ -461,14 +462,17 @@ describe("collaborative client-runtime store", () => {
     });
     await client.connect();
     expect(socket?.readyState).toBe(1);
-    await client.collabRoleList({ project_id: "p1" });
-    await client.collabRoleUpsert({
+    await client.agentTeamRoleList({ project_id: "p1" });
+    await client.agentTeamRoleUpsert({
       input: { scope_kind: "global", role_id: "custom" },
     });
-    await client.collabRoleReset({ scope_kind: "global" });
-    await client.collabRoleDelete({ scope_kind: "global", role_id: "custom" });
-    await client.collabRolePreviewPrompt({ role_id: "scout" });
-    await client.collabRunSpawn({
+    await client.agentTeamRoleReset({ scope_kind: "global" });
+    await client.agentTeamRoleDelete({
+      scope_kind: "global",
+      role_id: "custom",
+    });
+    await client.agentTeamRolePreviewPrompt({ role_id: "scout" });
+    await client.agentTeamRunSpawn({
       thread_id: "t1",
       trigger_source: "user_mention",
       targets: [
@@ -484,52 +488,52 @@ describe("collaborative client-runtime store", () => {
         },
       ],
     });
-    await client.collabRunHistory({
+    await client.agentTeamRunHistory({
       thread_id: "t1",
       run_id: "r1",
       after_sequence: 0,
     });
-    await client.collabRunSteer({
+    await client.agentTeamRunSteer({
       thread_id: "t1",
       run_id: "r1",
       text: "steer",
     });
-    await client.collabRunFollowup({
+    await client.agentTeamRunFollowup({
       thread_id: "t1",
       run_id: "r1",
       text: "follow",
     });
-    await client.collabRunCancel({ thread_id: "t1", run_id: "r1" });
-    await client.collabRunRetry({ thread_id: "t1", run_id: "r1" });
-    await client.collabRunHandoff({ thread_id: "t1", run_id: "r1" });
-    await client.collabWorktreeMerge({ thread_id: "t1", run_id: "r1" });
-    await client.collabWorktreeDiscard({ thread_id: "t1", run_id: "r1" });
-    await client.collabPolicyUpdate({
+    await client.agentTeamRunCancel({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamRunRetry({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamRunHandoff({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamWorktreeMerge({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamWorktreeDiscard({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamPolicyUpdate({
       thread_id: "t1",
       max_concurrency: 2,
     });
     expect(frames.map((frame) => frame.method)).toEqual([
-      "collab_role_list",
-      "collab_role_upsert",
-      "collab_role_reset",
-      "collab_role_delete",
-      "collab_role_preview_prompt",
-      "collab_run_spawn",
-      "collab_run_history",
-      "collab_run_steer",
-      "collab_run_followup",
-      "collab_run_cancel",
-      "collab_run_retry",
-      "collab_run_handoff",
-      "collab_worktree_merge",
-      "collab_worktree_discard",
-      "collab_policy_update",
+      "agent_team_role_list",
+      "agent_team_role_upsert",
+      "agent_team_role_reset",
+      "agent_team_role_delete",
+      "agent_team_role_preview_prompt",
+      "agent_team_run_spawn",
+      "agent_team_run_history",
+      "agent_team_run_steer",
+      "agent_team_run_followup",
+      "agent_team_run_cancel",
+      "agent_team_run_retry",
+      "agent_team_run_handoff",
+      "agent_team_worktree_merge",
+      "agent_team_worktree_discard",
+      "agent_team_policy_update",
     ]);
     expect(frames[5]?.params.trigger_source).toBe("user_mention");
     expect(frames[14]?.params).toMatchObject({
       thread_id: "t1",
       max_concurrency: 2,
     });
-    expect(client.collabRunSpawn.name).toMatch(/^bound /);
+    expect(client.agentTeamRunSpawn.name).toMatch(/^bound /);
   });
 });

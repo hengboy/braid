@@ -1,5 +1,5 @@
 //! End-to-end coverage for the real assembly host bridge: a plugin sidecar reaches providers,
-//! workspace context, collaboration roles/policy and notifications through the real runtime and
+//! workspace context, Agent Team roles/policy and notifications through the real runtime and
 //! SQLite storage.
 
 use std::fs;
@@ -20,7 +20,7 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_plugins::host_version;
 use braid_plugins::{HostBridge, PluginService, PluginServiceConfig};
-use braid_protocol::collab::CollabRoleScopeKind;
+use braid_protocol::agent_team::AgentTeamRoleScopeKind;
 use braid_protocol::domain::{InteractionMode, PermissionMode, WorkspaceMode};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
@@ -34,7 +34,7 @@ use braid_server::assembly::{self, PluginServiceGate};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const PLUGIN_KEY: &str = "braid.collaboration";
+const PLUGIN_KEY: &str = "braid.agent-team";
 const PANEL_ID: &str = "bridge-panel";
 
 const BRIDGE_SCRIPT: &str = r#"
@@ -266,7 +266,7 @@ impl GitWorkspacePort for FakeGit {
 fn bridge_manifest() -> Value {
     json!({
         "schema": "braid-plugin",
-        "id": "collaboration",
+        "id": "agent-team",
         "publisher": "braid",
         "name": "Bridge Probe",
         "version": "1.0.0",
@@ -500,8 +500,8 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
     );
     assert_no_credentials(&workspace_result);
 
-    // 3. Collaboration roles route through the single authoritative runtime.
-    let roles_result = call_method(&plugin_service, "host.collab.roles.list", json!({})).await;
+    // 3. Agent Team roles route through the single authoritative runtime.
+    let roles_result = call_method(&plugin_service, "host.agent_team.roles.list", json!({})).await;
     let roles = roles_result["roles"].as_array().expect("roles array");
     for expected in ["orchestrator", "scout", "implementer", "reviewer"] {
         find_role(roles, expected);
@@ -509,7 +509,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
 
     let upserted = call_method(
         &plugin_service,
-        "host.collab.roles.upsert",
+        "host.agent_team.roles.upsert",
         json!({
             "input": {
                 "scope_kind": "global",
@@ -530,19 +530,19 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
     assert_eq!(builder["system_prompt"], json!("Build things carefully"));
     assert_eq!(builder["builtin"], json!(false));
     let records = storage
-        .list_collab_role_profiles(None, None)
+        .list_agent_team_role_profiles(None, None)
         .await
         .expect("role records");
     let builder_record = records
         .iter()
         .find(|record| record.role_id == "builder")
         .expect("builder persisted in storage");
-    assert_eq!(builder_record.scope_kind, CollabRoleScopeKind::Global);
+    assert_eq!(builder_record.scope_kind, AgentTeamRoleScopeKind::Global);
     assert_eq!(builder_record.display_name.as_deref(), Some("Builder"));
 
     let preview = call_method(
         &plugin_service,
-        "host.collab.roles.preview_prompt",
+        "host.agent_team.roles.preview_prompt",
         json!({
             "role_id": "reviewer",
             "thread_id": thread_id,
@@ -572,21 +572,21 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
 
     let deleted = call_method(
         &plugin_service,
-        "host.collab.roles.delete",
+        "host.agent_team.roles.delete",
         json!({ "scope_kind": "global", "role_id": "builder" }),
     )
     .await;
     assert_eq!(deleted["role_id"], json!("builder"));
     assert_eq!(deleted["deleted"], json!(true));
     let records = storage
-        .list_collab_role_profiles(None, None)
+        .list_agent_team_role_profiles(None, None)
         .await
         .expect("role records");
     assert!(
         !records.iter().any(|record| record.role_id == "builder"),
         "deleted custom role must be removed from storage"
     );
-    let roles_result = call_method(&plugin_service, "host.collab.roles.list", json!({})).await;
+    let roles_result = call_method(&plugin_service, "host.agent_team.roles.list", json!({})).await;
     assert!(
         !roles_result["roles"]
             .as_array()
@@ -598,7 +598,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
     // Built-in role override is reset back to the builtin prompt.
     let scout_override = call_method(
         &plugin_service,
-        "host.collab.roles.upsert",
+        "host.agent_team.roles.upsert",
         json!({
             "input": {
                 "scope_kind": "global",
@@ -616,22 +616,22 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
     assert_eq!(scout_override["role"]["prompt_source"], json!("global"));
     let reset = call_method(
         &plugin_service,
-        "host.collab.roles.reset",
+        "host.agent_team.roles.reset",
         json!({ "scope_kind": "global", "role_id": "scout" }),
     )
     .await;
     let reset_scout = find_role(reset["roles"].as_array().expect("reset roles"), "scout");
     assert_eq!(reset_scout["display_name"], json!("Scout"));
     assert_eq!(reset_scout["prompt_source"], json!("builtin"));
-    let roles_result = call_method(&plugin_service, "host.collab.roles.list", json!({})).await;
+    let roles_result = call_method(&plugin_service, "host.agent_team.roles.list", json!({})).await;
     let scout = find_role(roles_result["roles"].as_array().unwrap(), "scout");
     assert_eq!(scout["display_name"], json!("Scout"));
     assert_eq!(scout["prompt_source"], json!("builtin"));
 
-    // 4. Collaboration policy get/update clamps host limits and persists to thread storage.
+    // 4. Agent Team policy get/update clamps host limits and persists to thread storage.
     let policy_before = call_method(
         &plugin_service,
-        "host.collab.policy.get",
+        "host.agent_team.policy.get",
         json!({ "thread_id": thread_id }),
     )
     .await;
@@ -644,7 +644,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
 
     let updated = call_method(
         &plugin_service,
-        "host.collab.policy.update",
+        "host.agent_team.policy.update",
         json!({
             "thread_id": thread_id,
             "max_concurrency": 99,
@@ -662,14 +662,14 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
 
     let policy_after = call_method(
         &plugin_service,
-        "host.collab.policy.get",
+        "host.agent_team.policy.get",
         json!({ "thread_id": thread_id }),
     )
     .await;
     assert_eq!(policy_after["policy"], *updated_policy);
 
     let persisted = storage
-        .get_thread_collab_policy(&thread_id)
+        .get_thread_agent_team_policy(&thread_id)
         .await
         .expect("persisted policy");
     assert_eq!(persisted.max_concurrency, 16);
@@ -709,7 +709,10 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
         entry.outcome == "degraded" && entry.detail.contains("method host.notifications.show")
     }));
     assert!(bridge_entries.iter().any(|entry| {
-        entry.outcome == "ok" && entry.detail.contains("method host.collab.policy.update")
+        entry.outcome == "ok"
+            && entry
+                .detail
+                .contains("method host.agent_team.policy.update")
     }));
 
     plugin_service
@@ -720,7 +723,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
 }
 
 /// Sidecar whose `activate` handler reaches back into the host bridge: it lists providers and
-/// collaboration roles and only acknowledges activation when both callbacks succeed.
+/// Agent Team roles and only acknowledges activation when both callbacks succeed.
 const ACTIVATE_BRIDGE_SCRIPT: &str = r#"
 const ACKS = ["providers:read", "role:orchestrate"];
 let buffer = "";
@@ -764,14 +767,14 @@ async function handleActivate(message) {
     });
     return;
   }
-  const rolesReply = await callHost("host.collab.roles.list", {});
+  const rolesReply = await callHost("host.agent_team.roles.list", {});
   if (!rolesReply || rolesReply.error) {
     send({
       jsonrpc: "2.0",
       id: message.id,
       result: {
         ok: false,
-        message: "collab.roles.list failed during activate: " + JSON.stringify(rolesReply && rolesReply.error),
+        message: "agent_team.roles.list failed during activate: " + JSON.stringify(rolesReply && rolesReply.error),
       },
     });
     return;
@@ -782,7 +785,7 @@ async function handleActivate(message) {
     send({
       jsonrpc: "2.0",
       id: message.id,
-      result: { ok: false, message: "collab.roles.list returned no roles during activate" },
+      result: { ok: false, message: "agent_team.roles.list returned no roles during activate" },
     });
     return;
   }
@@ -898,7 +901,7 @@ async fn startup_activate_reaches_ready_host_bridge_through_deferred_startup() {
     fs::create_dir_all(source.join("bin")).expect("sidecar bin dir");
     let manifest = json!({
         "schema": "braid-plugin",
-        "id": "collaboration",
+        "id": "agent-team",
         "publisher": "braid",
         "name": "Activate Probe",
         "version": "1.0.0",
@@ -952,7 +955,7 @@ async fn startup_activate_reaches_ready_host_bridge_through_deferred_startup() {
     let audit = plugin_service.list_audit(200);
     for method in [
         "method host.providers.list",
-        "method host.collab.roles.list",
+        "method host.agent_team.roles.list",
     ] {
         assert!(
             audit.entries.iter().any(|entry| {

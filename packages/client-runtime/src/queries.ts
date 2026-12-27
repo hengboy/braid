@@ -1,10 +1,10 @@
 import type {
+  AgentTeamRoleListParams,
+  AgentTeamRoleProfile,
+  AgentTeamRoleScopeKind,
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
-  CollabRoleListParams,
-  CollabRoleProfile,
-  CollabRoleScopeKind,
   FileSearchResponse,
   FsListResponse,
   PaginatedDiffResponse,
@@ -144,24 +144,26 @@ export const threadKeys = {
     ),
 };
 
-/** Collaborative role and child-run queries for one host. */
-export const collabKeys = {
-  all: (hostId: HostId): BraidQueryKey => [hostId, "collab"],
+/** Agent Team role and child-run queries for one host. */
+export const agentTeamKeys = {
+  all: (hostId: HostId): BraidQueryKey => [hostId, "agent_team"],
   roles: (
     hostId: HostId,
-    params: CollabRoleListParams & { scope_kind?: CollabRoleScopeKind } = {},
+    params: AgentTeamRoleListParams & {
+      scope_kind?: AgentTeamRoleScopeKind;
+    } = {},
     client?: HttpClient,
-  ): QueryDescriptor<CollabRoleProfile[]> =>
+  ): QueryDescriptor<AgentTeamRoleProfile[]> =>
     descriptor(
       [
         hostId,
-        "collab",
+        "agent_team",
         "roles",
         params.scope_kind ?? null,
         params.project_id ?? null,
         params.thread_id ?? null,
       ],
-      async () => requireClient(client).listCollabRoles(params),
+      async () => requireClient(client).listAgentTeamRoles(params),
     ),
   runDiff: (
     hostId: HostId,
@@ -169,8 +171,8 @@ export const collabKeys = {
     runId: string,
     client?: HttpClient,
   ): QueryDescriptor<PaginatedDiffResponse> =>
-    descriptor([hostId, "collab", "run-diff", threadId, runId], async () =>
-      requireClient(client).getCollabRunDiff(threadId, runId),
+    descriptor([hostId, "agent_team", "run-diff", threadId, runId], async () =>
+      requireClient(client).getAgentTeamRunDiff(threadId, runId),
     ),
 };
 
