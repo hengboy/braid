@@ -9,9 +9,11 @@ import type {
   AgentTeamRoleListResult,
   AgentTeamRoleProfile,
   AgentTeamRunSpawnTarget,
+  AgentTeamRunSummary,
   AttachmentInfo,
   DeliveryIntent,
   DispatchMode,
+  FileSearchResponse,
   HostDescriptor,
   InteractionMode,
   PermissionMode,
@@ -24,6 +26,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  FileText,
   Folder,
   GitBranch,
   Monitor,
@@ -63,7 +66,10 @@ import {
   type ProviderQuotaHttp,
   useProviderQuotas,
 } from "../provider-quota";
-import { agentTeamTargetsForMessage } from "./agent-team-runs";
+import {
+  agentTeamStatusMeta,
+  agentTeamTargetsForMessage,
+} from "./agent-team-runs";
 import {
   type ComposerMention,
   type ComposerPill,
@@ -237,6 +243,13 @@ export type ComposerProps = {
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
   /** Effective Agent Team role profiles offered by `@role:` mentions. */
   agentTeamRoles?: readonly AgentTeamRoleProfile[];
+  /** Existing Agent Team child runs offered under Agents in the `@` menu. */
+  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  /**
+   * Bounded workspace/project file search for the Files group in the `@` menu.
+   * Absent hides file references.
+   */
+  onSearchFiles?: (query: string) => Promise<FileSearchResponse>;
   /**
    * Raw `@mention` tokens contributed by active plugins; shown in the `@`
    * menu and inserted verbatim into the draft.
@@ -606,6 +619,8 @@ export function Composer({
   onOpenUsage,
   onLoadAgentExtensions,
   agentTeamRoles,
+  agentTeamRuns = [],
+  onSearchFiles,
   pluginMentions = [],
   onLoadAgentTeamRoles,
   agentTeamMenuEnabled: agentTeamMenuEnabledProp = true,
@@ -669,6 +684,10 @@ export function Composer({
   >(null);
   const [extensionActive, setExtensionActive] = useState(0);
   const [extensionLoading, setExtensionLoading] = useState(false);
+  const [fileEntries, setFileEntries] = useState<FileSearchResponse["entries"]>(
+    [],
+  );
+  const [fileSearchFailed, setFileSearchFailed] = useState(false);
   // Skills and commands picked for this draft; each contributes its agent-native
   // invocation when the message is sent. A snapshot captured under a different
   // provider is dropped, because its invocations belong to that provider.
@@ -730,6 +749,7 @@ export function Composer({
   const permissionsListRef = useRef<HTMLDivElement | null>(null);
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
+  const fileSearchRequestRef = useRef(0);
   const agentTeamRolesRequestedRef = useRef(false);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
@@ -822,8 +842,11 @@ export function Composer({
     const token = raw.trim();
     return token.startsWith("@") && token.length > 1;
   });
-  const extensionMenuAvailable =
-    extensionsSupported || agentTeamMenuEnabled || hasPluginMentions;
+  const hasAgentRuns = agentTeamRuns.length > 0;
+  const hasFileSearch = Boolean(onSearchFiles);
+  const hasNonExtensionMentions =
+    agentTeamMenuEnabled || hasPluginMentions || hasAgentRuns || hasFileSearch;
+  const extensionMenuAvailable = extensionsSupported || hasNonExtensionMentions;
   // The orchestrator role leads the role list so the workflow coordinator is
   // the first delegation option, followed by the standard specialist roles.
   const rolePriority = (roleId: string): number => {
@@ -1011,13 +1034,49 @@ export function Composer({
       token,
     });
   }
+  const agentPills: ComposerPill[] = agentTeamRuns.map((run) => {
+    const label =
+      run.title.trim().replace(/\s+/g, " ") || run.role_id || run.run_id;
+    const status = t(agentTeamStatusMeta(run.status).label);
+    const role = run.role_id ? `${run.role_id} · ` : "";
+    return {
+      kind: "agent",
+      name: label,
+      token: `@${label} (Agent Team run ${run.run_id})`,
+      provider: run.provider,
+      description: `${role}${status} · ${run.provider}/${run.model}`,
+    };
+  });
   const visibleRoles = rolePills.filter(matchesPill);
+  const visibleAgents = agentPills.filter(matchesPill);
   const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
+  const visibleSkills = visibleExtensions.filter(
+    (entry) => entry.kind === "skill",
+  );
+  const visibleCommands = visibleExtensions.filter(
+    (entry) => entry.kind !== "skill",
+  );
+  const filePills: ComposerPill[] = onSearchFiles
+    ? fileEntries.map((entry) => ({
+        kind: "file",
+        name: entry.name,
+        token: `@${entry.path}`,
+      }))
+    : [];
+  const visibleFiles = filePills.filter(matchesPill);
   const visibleOptions: ComposerPill[] = [
     ...visibleRoles,
+    ...visibleAgents,
     ...visiblePluginMentions,
-    ...visibleExtensions,
+    ...visibleSkills,
+    ...visibleCommands,
+    ...visibleFiles,
   ];
+  const agentsOffset = visibleRoles.length;
+  const mentionsOffset = agentsOffset + visibleAgents.length;
+  const skillsOffset = mentionsOffset + visiblePluginMentions.length;
+  const commandsOffset = skillsOffset + visibleSkills.length;
+  const filesOffset = commandsOffset + visibleCommands.length;
   const activeExtensionIndex = Math.min(
     extensionActive,
     Math.max(visibleOptions.length - 1, 0),
@@ -1189,7 +1248,7 @@ export function Composer({
           return;
         }
         setExtensionEntries(list.extensions);
-        if (!list.supported && !agentTeamMenuEnabled && !hasPluginMentions) {
+        if (!list.supported && !hasNonExtensionMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1199,7 +1258,7 @@ export function Composer({
         }
         extensionRequestRef.current = null;
         setExtensionEntries([]);
-        if (!agentTeamMenuEnabled && !hasPluginMentions) {
+        if (!hasNonExtensionMentions) {
           setExtensionOpen(false);
         }
       })
@@ -1214,6 +1273,9 @@ export function Composer({
     agentTeamRoles,
     extensionMenuAvailable,
     extensionsSupported,
+    hasAgentRuns,
+    hasFileSearch,
+    hasNonExtensionMentions,
     hasPluginMentions,
     loadedAgentTeamRoles,
     onLoadAgentExtensions,
@@ -1222,6 +1284,43 @@ export function Composer({
     readOnly,
     text,
   ]);
+
+  // File references search the bound workspace or project as the `@query`
+  // changes, debounced and guarded so an earlier answer never replaces a newer
+  // query's results.
+  useEffect(() => {
+    const query = extensionQuery.trim();
+    if (!extensionOpen || !onSearchFiles || query.length === 0) {
+      fileSearchRequestRef.current += 1;
+      setFileEntries([]);
+      setFileSearchFailed(false);
+      return;
+    }
+    const request = fileSearchRequestRef.current + 1;
+    fileSearchRequestRef.current = request;
+    let cancelled = false;
+    setFileSearchFailed(false);
+    const timer = setTimeout(() => {
+      void onSearchFiles(query)
+        .then((response) => {
+          if (cancelled || fileSearchRequestRef.current !== request) {
+            return;
+          }
+          setFileEntries(response.entries);
+        })
+        .catch(() => {
+          if (cancelled || fileSearchRequestRef.current !== request) {
+            return;
+          }
+          setFileEntries([]);
+          setFileSearchFailed(true);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [extensionOpen, extensionQuery, onSearchFiles]);
 
   // Keep the keyboard-selected row inside the scrollable menu.
   useEffect(() => {
@@ -1570,19 +1669,30 @@ export function Composer({
   };
 
   const chooseMention = (pill: ComposerPill) => {
-    if (pill.kind !== "role") {
+    if (pill.kind !== "role" && pill.kind !== "agent") {
       return;
     }
-    const mention: ComposerMention = {
-      kind: "role",
-      name: pill.name,
-      ...(pill.provider ? { provider: pill.provider } : {}),
-    };
+    const mention: ComposerMention =
+      pill.kind === "agent"
+        ? {
+            kind: "agent",
+            name: pill.name,
+            token: extensionToken(pill),
+            ...(pill.provider ? { provider: pill.provider } : {}),
+          }
+        : {
+            kind: "role",
+            name: pill.name,
+            ...(pill.provider ? { provider: pill.provider } : {}),
+          };
     insertComposerPill(mention);
     setSelectedMentions((current) =>
       current.some(
         (candidate) =>
-          candidate.kind === mention.kind && candidate.name === mention.name,
+          candidate.kind === mention.kind &&
+          (candidate.kind === "agent" && mention.kind === "agent"
+            ? candidate.token === mention.token
+            : candidate.name === mention.name),
       )
         ? current
         : [...current, mention],
@@ -1590,11 +1700,11 @@ export function Composer({
   };
 
   const chooseOption = (option: ComposerPill) => {
-    if (option.kind === "role") {
+    if (option.kind === "role" || option.kind === "agent") {
       chooseMention(option);
       return;
     }
-    if (option.kind === "mention") {
+    if (option.kind === "mention" || option.kind === "file") {
       insertComposerPill(option);
       return;
     }
@@ -2015,14 +2125,17 @@ export function Composer({
 
   const renderExtensionMenuOption = (option: ComposerPill, index: number) => {
     const isAgentTeamMention = option.kind === "role";
+    const isAgentRun = option.kind === "agent";
     const isRawMention = option.kind === "mention";
-    const isMention = isAgentTeamMention || isRawMention;
+    const isFile = option.kind === "file";
+    const hideSource =
+      isAgentTeamMention || isAgentRun || isRawMention || isFile;
     const sourceLabel =
-      !isMention && option.source === "project" ? t("Project") : t("User");
+      !hideSource && option.source === "project" ? t("Project") : t("User");
     const description = option.description ?? "";
     return (
       <div
-        key={`${option.kind}:${isMention ? "" : `${option.source ?? ""}:`}${option.token ?? option.name}`}
+        key={`${option.kind}:${hideSource ? "" : `${option.source ?? ""}:`}${option.token ?? option.name}`}
         role="option"
         data-extension-row={index}
         data-extension-option-kind={option.kind}
@@ -2059,12 +2172,18 @@ export function Composer({
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : option.kind === "role" && option.provider ? (
+        ) : option.kind === "file" ? (
+          <FileText
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        ) : (option.kind === "role" || option.kind === "agent") &&
+          option.provider ? (
           <AgentLogo
             providerId={option.provider}
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : option.kind === "role" ? (
+        ) : option.kind === "role" || option.kind === "agent" ? (
           <Users
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
@@ -2075,25 +2194,42 @@ export function Composer({
             className="size-3.5 shrink-0 text-muted-foreground"
           />
         )}
-        {isRawMention ? (
-          <span className="shrink-0 font-mono text-xs">
-            <span className="font-semibold text-foreground">
-              {extensionToken(option)}
-            </span>
+        {isFile ? (
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+            {extensionToken(option)}
           </span>
         ) : (
-          <span className="shrink-0 font-mono text-xs">
-            <span className="text-muted-foreground">{`@${option.kind}:`}</span>
-            <span className="font-semibold text-foreground">{option.name}</span>
-          </span>
+          <>
+            {isRawMention ? (
+              <span className="shrink-0 font-mono text-xs">
+                <span className="font-semibold text-foreground">
+                  {extensionToken(option)}
+                </span>
+              </span>
+            ) : isAgentRun ? (
+              <span className="min-w-0 shrink truncate font-mono text-xs">
+                <span className="text-muted-foreground">@</span>
+                <span className="font-semibold text-foreground">
+                  {option.name}
+                </span>
+              </span>
+            ) : (
+              <span className="shrink-0 font-mono text-xs">
+                <span className="text-muted-foreground">{`@${option.kind}:`}</span>
+                <span className="font-semibold text-foreground">
+                  {option.name}
+                </span>
+              </span>
+            )}
+            <span
+              className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+              title={description}
+            >
+              {description || t("No description")}
+            </span>
+          </>
         )}
-        <span
-          className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
-          title={description}
-        >
-          {description || t("No description")}
-        </span>
-        {isMention ? null : (
+        {hideSource ? null : (
           <span className="shrink-0" title={sourceLabel}>
             {option.source === "project" ? (
               <Folder
@@ -2807,6 +2943,19 @@ export function Composer({
                     )}
                   </fieldset>
                 ) : null}
+                {visibleAgents.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Agents")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Agents")}
+                    </div>
+                    {visibleAgents.map((pill, index) =>
+                      renderExtensionMenuOption(pill, agentsOffset + index),
+                    )}
+                  </fieldset>
+                ) : null}
                 {visiblePluginMentions.length > 0 ? (
                   <fieldset
                     aria-label={t("Plugin mentions")}
@@ -2816,19 +2965,59 @@ export function Composer({
                       {t("Mentions")}
                     </div>
                     {visiblePluginMentions.map((pill, index) =>
-                      renderExtensionMenuOption(
-                        pill,
-                        visibleRoles.length + index,
-                      ),
+                      renderExtensionMenuOption(pill, mentionsOffset + index),
                     )}
                   </fieldset>
                 ) : null}
-                {visibleExtensions.map((entry, index) =>
-                  renderExtensionMenuOption(
-                    entry,
-                    visibleRoles.length + visiblePluginMentions.length + index,
-                  ),
-                )}
+                {visibleSkills.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Skills")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Skills")}
+                    </div>
+                    {visibleSkills.map((entry, index) =>
+                      renderExtensionMenuOption(entry, skillsOffset + index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleCommands.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Commands")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Commands")}
+                    </div>
+                    {visibleCommands.map((entry, index) =>
+                      renderExtensionMenuOption(entry, commandsOffset + index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleFiles.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Files")}
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Files")}
+                    </div>
+                    {visibleFiles.map((entry, index) =>
+                      renderExtensionMenuOption(entry, filesOffset + index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleFiles.length === 0 &&
+                fileSearchFailed &&
+                extensionQuery.trim().length > 0 ? (
+                  <p
+                    role="status"
+                    className="px-2 py-1.5 text-xs text-muted-foreground"
+                  >
+                    {t("Could not search files.")}
+                  </p>
+                ) : null}
               </div>
             </div>
           ) : null}

@@ -2496,6 +2496,31 @@ function AppContent({
   };
 
   const workspace = selectedThread ? workspaceFor(selectedThread) : null;
+  // The composer's FILES group searches the thread's live workspace, or the
+  // draft target project's root before a thread workspace binds one.
+  const composerSearchFiles = useMemo(() => {
+    const projectId =
+      selectedThread?.project_id ?? newThreadProjectTarget ?? null;
+    const workspaceId =
+      workspace?.workspace_id && workspace.worktree_path
+        ? workspace.workspace_id
+        : null;
+    const searchWorkspace = client.http.searchWorkspaceFiles;
+    const searchProject = client.http.searchProjectFiles;
+    if (workspaceId && searchWorkspace) {
+      return (query: string) => searchWorkspace(workspaceId, query, 20);
+    }
+    if (projectId && projectId !== NO_PROJECT_ID && searchProject) {
+      return (query: string) => searchProject(projectId, query, 20);
+    }
+    return undefined;
+  }, [
+    client,
+    newThreadProjectTarget,
+    selectedThread?.project_id,
+    workspace?.workspace_id,
+    workspace?.worktree_path,
+  ]);
   // A draft has no thread workspace yet, so its branch control follows the
   // target project's main checkout when this host has loaded it and otherwise
   // the registered default branch. The hidden space keeps its branch hidden.
@@ -5319,6 +5344,7 @@ function AppContent({
         onLoadSubagentHistory={loadSubagentHistory}
         onUploadAttachment={uploadAttachment}
         onGetAttachment={getAttachment}
+        onSearchFiles={composerSearchFiles}
         onRenameThread={renameThread}
         onPinThread={pinThread}
         onUnpinThread={unpinThread}

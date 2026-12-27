@@ -16,6 +16,7 @@ import type {
   ApprovalDecision,
   AttachmentInfo,
   BackgroundTaskSummary,
+  FileSearchResponse,
   HostDescriptor,
   PluginSummary,
   Project,
@@ -311,6 +312,8 @@ export type ThreadWorkspaceProps = {
   onGetAttachment?: (attachmentId: string) => Promise<Blob>;
   /** Lists the skills and commands the selected agent loads for this project. */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
+  /** Bounded file search for composer `@` file references. */
+  onSearchFiles?: (query: string) => Promise<FileSearchResponse>;
   reviewOpen: boolean;
   onToggleReview: () => void;
   /**
@@ -631,6 +634,7 @@ export function ThreadWorkspace({
   onGetAttachment,
   repositoryAvailable,
   onLoadAgentExtensions,
+  onSearchFiles,
   onToggleReview,
   drawerOpen = false,
   onToggleFiles,
@@ -1394,6 +1398,8 @@ export function ThreadWorkspace({
                   agentTeamRoles={
                     agentTeamEnabled ? visibleAgentTeamRoles : undefined
                   }
+                  agentTeamRuns={visibleAgentTeamRuns}
+                  onSearchFiles={onSearchFiles}
                   pluginMentions={pluginComposerMentions}
                   agentTeamMenuEnabled={agentTeamEnabled}
                   defaults={resolvedDefaults}
@@ -2180,6 +2186,8 @@ export function ThreadWorkspace({
                 agentTeamRoles={
                   agentTeamEnabled ? visibleAgentTeamRoles : undefined
                 }
+                agentTeamRuns={visibleAgentTeamRuns}
+                onSearchFiles={onSearchFiles}
                 pluginMentions={pluginComposerMentions}
                 agentTeamMenuEnabled={agentTeamEnabled}
                 onDefaultsChange={onComposerDefaultsChange}
