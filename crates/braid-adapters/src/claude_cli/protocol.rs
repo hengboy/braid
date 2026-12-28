@@ -288,8 +288,10 @@ pub(crate) fn assistant_context_tokens(frame: &Value) -> Option<u64> {
 
 /// The model context-window limit a `result` frame reports in its `modelUsage` map.
 ///
-/// The row of the turn's selected model wins when the provider reported one; otherwise the first
-/// row carrying a positive limit is used. Rows without a positive `contextWindow` are ignored.
+/// A known selected model only uses its own row: when the map has no row for it — or that row
+/// carries no positive `contextWindow` — no window is reported, so another model's limit is never
+/// borrowed for it. Only when the model is truly unknown is the first row with a positive limit
+/// used.
 pub(crate) fn model_context_window(frame: &Value, model: Option<&str>) -> Option<u64> {
     let map = frame.get("modelUsage")?.as_object()?;
     let window_of = |row: &Value| {
@@ -297,10 +299,10 @@ pub(crate) fn model_context_window(frame: &Value, model: Option<&str>) -> Option
             .and_then(Value::as_u64)
             .filter(|window| *window > 0)
     };
-    model
-        .and_then(|model| map.get(model))
-        .and_then(window_of)
-        .or_else(|| map.values().find_map(window_of))
+    match model {
+        Some(model) => map.get(model).and_then(window_of),
+        None => map.values().find_map(window_of),
+    }
 }
 
 /// Whether a result error message indicates missing or rejected credentials.

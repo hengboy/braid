@@ -3351,6 +3351,7 @@ rl.on("line", (line) => {
       result: "done",
       session_id: "session-switch",
       usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-haiku-4-5": { contextWindow: 150000 } },
     });
     return;
   }
@@ -3362,6 +3363,7 @@ rl.on("line", (line) => {
       result: "done",
       session_id: "session-switch",
       usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-haiku-4-5": { contextWindow: 150000 } },
     });
     return;
   }
@@ -3427,8 +3429,8 @@ async fn claude_context_usage_does_not_reuse_another_models_window_in_the_same_s
         "the assistant frame must not emit model A's window and the result publishes model B's: {events:?}"
     );
 
-    // Turn 3: a model with no reported window in the same session emits nothing at all instead of
-    // borrowing another model's cached window.
+    // Turn 3: model C's result carries only another model's row (`claude-haiku-4-5`). A known
+    // model must not borrow that row's limit, so nothing is emitted.
     let mut third = ctx(dir.path(), Some("session-switch"));
     third.turn_id = "turn-c".to_owned();
     third.model = "claude-model-c".to_owned();
@@ -3437,11 +3439,11 @@ async fn claude_context_usage_does_not_reuse_another_models_window_in_the_same_s
     let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
     assert!(
         usage_updates(&events).is_empty(),
-        "an unknown model window stays hidden without reusing another model's limit: {events:?}"
+        "a result naming only other models must not emit a borrowed window: {events:?}"
     );
 
     // Turn 4: back on model B, whose own window is cached, its assistant frame publishes live and
-    // the result falls back to the same-session, same-model cache.
+    // the result falls back to the same-session, same-model cache instead of the other model row.
     let mut fourth = ctx(dir.path(), Some("session-switch"));
     fourth.turn_id = "turn-b2".to_owned();
     fourth.model = "claude-model-b".to_owned();
@@ -3454,6 +3456,21 @@ async fn claude_context_usage_does_not_reuse_another_models_window_in_the_same_s
     assert_eq!(
         usage_updates(&events),
         vec![(400, 1_000_000), (400, 1_000_000)],
-        "model B's cached window is reused only for model B: {events:?}"
+        "model B keeps its own cached window and ignores the other model row: {events:?}"
+    );
+
+    // Turn 5: model C again. Turn 3 must not have cached the other model's window under C, so its
+    // assistant frame still publishes nothing.
+    let mut fifth = ctx(dir.path(), Some("session-switch"));
+    fifth.turn_id = "turn-c2".to_owned();
+    fifth.model = "claude-model-c".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(fifth, tx)
+        .await
+        .expect("start second model C turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        usage_updates(&events).is_empty(),
+        "an unmatched model result must not pollute model C's cache for later turns: {events:?}"
     );
 }
