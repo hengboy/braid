@@ -58,6 +58,7 @@ import { type ActivePluginCommand, getPluginSectionIcon } from "../plugins";
 import { agentTeamRunActive, agentTeamStatusMeta } from "./agent-team-runs";
 import {
   formatContextTokens,
+  formatContextWindowTokens,
   formatExactTokenCount,
   getContextRemainingTokens,
   getContextUsagePercent,
@@ -347,7 +348,7 @@ function ContextUsageSection({
   const percent = getContextUsagePercent(usage);
   const remaining = getContextRemainingTokens(usage);
   const usedLabel = formatContextTokens(usage.used_tokens);
-  const limitLabel = formatContextTokens(usage.window_tokens);
+  const limitLabel = formatContextWindowTokens(usage.window_tokens);
   const exactUsage = `${formatExactTokenCount(usage.used_tokens)} / ${formatExactTokenCount(usage.window_tokens)}`;
   const ariaLabel = t("Context: {used} / {limit} ({percent}%)", {
     used: usedLabel,

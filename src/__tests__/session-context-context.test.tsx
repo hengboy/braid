@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatContextTokens,
+  formatContextWindowTokens,
   formatExactTokenCount,
   getContextRemainingTokens,
   getContextUsagePercent,
@@ -60,9 +61,18 @@ describe("context usage formatting helpers", () => {
     expect(formatContextTokens(200_000)).toBe("200k");
     expect(formatContextTokens(923_776)).toBe("923.8k");
     expect(formatContextTokens(999)).toBe("999");
+    expect(formatContextTokens(999_949)).toBe("999.9k");
+    expect(formatContextTokens(999_950)).toBe("1M");
     expect(formatContextTokens(1_234_567)).toBe("1.23M");
-    expect(formatContextTokens(1_048_576)).toBe("1M");
+    expect(formatContextTokens(1_048_576)).toBe("1.05M");
     expect(formatContextTokens(0)).toBe("0");
+  });
+
+  it("special-cases only the 1,048,576 window limit as 1M", () => {
+    expect(formatContextWindowTokens(1_048_576)).toBe("1M");
+    expect(formatContextWindowTokens(200_000)).toBe("200k");
+    expect(formatContextWindowTokens(999)).toBe("999");
+    expect(formatContextWindowTokens(1_048_577)).toBe("1.05M");
   });
 
   it("formats exact grouped counts for the Usage row", () => {
@@ -348,6 +358,22 @@ describe("session context Context section", () => {
     expect(within(tooltip).getByText("12%")).toBeInTheDocument();
     expect(within(tooltip).getByText("1M tokens")).toBeInTheDocument();
     expect(within(tooltip).getByText("923.8k tokens")).toBeInTheDocument();
+  });
+
+  it("keeps the 1M window label while formatting a 1,048,576 remaining value by the general rule", async () => {
+    const user = userEvent.setup();
+    renderPanel({ contextUsage: usage(0, 1_048_576) });
+    expect(
+      screen.getByTestId("session-context-context-value").textContent,
+    ).toBe("0 / 1M");
+
+    await user.hover(screen.getByTestId("session-context-context-row"));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(
+      within(tooltip).getByText("0 / 1,048,576 tokens"),
+    ).toBeInTheDocument();
+    expect(within(tooltip).getByText("1M tokens")).toBeInTheDocument();
+    expect(within(tooltip).getByText("1.05M tokens")).toBeInTheDocument();
   });
 
   it("stays read-only when the Context row is clicked", async () => {
