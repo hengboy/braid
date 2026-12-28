@@ -1299,6 +1299,16 @@ impl TurnTable {
             .any(|entry| !entry.runtime.monitor.is_finished())
     }
 
+    /// Whether one tracked turn of `session` is still live.
+    fn has_live_turn_for_session(&self, session: &str) -> bool {
+        let mut turns = self.turns.lock_or_recover();
+        Self::prune_locked(&mut turns);
+        turns.values().any(|entry| {
+            !entry.runtime.monitor.is_finished()
+                && entry.runtime.session.as_deref() == Some(session)
+        })
+    }
+
     /// Removes and returns the turns bound to one provider session.
     fn take_session(&self, session: &str) -> Vec<Arc<TurnRuntime>> {
         let mut turns = self.turns.lock_or_recover();
@@ -2567,27 +2577,35 @@ impl ProviderAdapter for OpenCodeAdapter {
                 provider_session_id: Some(session_id.clone()),
             })
             .await;
-        let had_pending_interrupt = ctx
-            .provider_session_id
-            .as_deref()
-            .is_some_and(|session| self.take_pending_interrupt(session));
-        let inbox_id = self.send_message(&endpoint, &session_id, &ctx).await?;
-        let gate = match inbox_id {
-            Some(inbox_id) => TurnGate::AwaitingInboxDelivery { inbox_id },
-            None if had_pending_interrupt => TurnGate::IgnoringStaleInterrupt,
-            None => TurnGate::Open,
-        };
-
+        // Register the new turn before sending its prompt so an older turn's detached job watcher
+        // can see this session already has a live owner when the prompt's execution starts.
         let runtime = Arc::new(self.new_turn_runtime(
             &ctx.turn_id,
             Arc::clone(&endpoint),
             session_id.clone(),
         ));
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+        let had_pending_interrupt = ctx
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|session| self.take_pending_interrupt(session));
+        let inbox_id = match self.send_message(&endpoint, &session_id, &ctx).await {
+            Ok(inbox_id) => inbox_id,
+            Err(error) => {
+                self.turns.remove(&ctx.turn_id);
+                return Err(error);
+            }
+        };
+        let gate = match inbox_id {
+            Some(inbox_id) => TurnGate::AwaitingInboxDelivery { inbox_id },
+            None if had_pending_interrupt => TurnGate::IgnoringStaleInterrupt,
+            None => TurnGate::Open,
+        };
 
         let reader = TurnReader {
             client: self.client.clone(),
             endpoint,
+            turns: Arc::clone(&self.turns),
             runtime: runtime.clone(),
             session_id: session_id.clone(),
             gate,
@@ -2691,6 +2709,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         let slot = self.wake_pending.lock_or_recover().remove(wake_key);
         if let Some(slot) = slot
             && let Some(runtime) = slot.source_runtime.upgrade()
+            && !self.turns.has_live_turn_for_session(&slot.session_id)
         {
             let _ = interrupt_session_best_effort(
                 &self.client,
@@ -3172,6 +3191,7 @@ enum TurnGate {
 struct TurnReader {
     client: reqwest::Client,
     endpoint: Arc<ServerEndpoint>,
+    turns: Arc<TurnTable>,
     runtime: Arc<TurnRuntime>,
     session_id: String,
     gate: TurnGate,
@@ -3373,7 +3393,9 @@ impl TurnReader {
                 let Ok(frame) = serde_json::from_str::<Value>(&payload) else {
                     continue;
                 };
-                if protocol::is_new_execution_started(&frame, &self.session_id) {
+                if protocol::is_new_execution_started(&frame, &self.session_id)
+                    && !self.turns.has_live_turn_for_session(&self.session_id)
+                {
                     let mut initial = VecDeque::new();
                     initial.push_back(payload);
                     initial.extend(queued.drain(..));

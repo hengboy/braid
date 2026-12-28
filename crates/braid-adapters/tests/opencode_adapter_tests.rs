@@ -5806,6 +5806,287 @@ async fn new_turn_on_same_session_does_not_inherit_old_job_updates() {
     adapter.cancel(&handle1).await.expect("cancel first turn");
 }
 
+// A new user turn on the same OpenCode session is not a provider background wake while the
+// previous turn's job is still running: its execution.started must not emit WakeRequested.
+#[tokio::test]
+async fn new_user_turn_during_live_background_job_is_not_a_provider_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let mut first_ctx = ctx(dir.path(), None);
+    first_ctx.turn_id = "turn-1".to_owned();
+    let handle1 = adapter
+        .start_turn(first_ctx, tx1)
+        .await
+        .expect("start first turn");
+    let first = collect_to_completion(&mut rx1).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "first turn should complete while its job is live: {first:?}"
+    );
+
+    *server.state.script.lock().await = Vec::new();
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let mut second_ctx = ctx(dir.path(), Some("session-1"));
+    second_ctx.turn_id = "turn-2".to_owned();
+    let handle2 = adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second turn");
+    wait_started(&mut rx2).await;
+    server.send(parent_execution_started());
+    let woke = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(event) = rx1.recv().await {
+            if matches!(event, NormalizedAgentEvent::WakeRequested { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !woke,
+        "the new user execution must not be claimed as a provider wake"
+    );
+    assert!(
+        !server
+            .state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|request| request.path.ends_with("/interrupt")),
+        "no interrupt should be posted for the new user turn"
+    );
+
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-second",
+            "ordinal": 0,
+            "delta": "second turn answer",
+        }),
+    ));
+    server.send(parent_execution_succeeded());
+    let second = collect_to_completion(&mut rx2).await;
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "second turn answer"
+        )),
+        "the new turn should stream its own answer: {second:?}"
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the new turn must not fail: {second:?}"
+    );
+    adapter.cancel(&handle2).await.expect("cancel second turn");
+    adapter.cancel(&handle1).await.expect("cancel first turn");
+}
+
+// Even after the last job ended, a new user turn inside the wake grace is not a provider wake.
+#[tokio::test]
+async fn new_user_turn_during_wake_grace_is_not_a_provider_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let mut first_ctx = ctx(dir.path(), None);
+    first_ctx.turn_id = "turn-1".to_owned();
+    let handle1 = adapter
+        .start_turn(first_ctx, tx1)
+        .await
+        .expect("start first turn");
+    let _ = collect_to_completion(&mut rx1).await;
+    server.send(parent_job("job-1", "completed"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx1.recv().await {
+            if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                && update.status == BackgroundTaskStatus::Completed
+            {
+                return;
+            }
+        }
+        panic!("the job completion update should arrive");
+    })
+    .await
+    .expect("job completion arrived");
+
+    *server.state.script.lock().await = Vec::new();
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let mut second_ctx = ctx(dir.path(), Some("session-1"));
+    second_ctx.turn_id = "turn-2".to_owned();
+    let handle2 = adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second turn");
+    wait_started(&mut rx2).await;
+    server.send(parent_execution_started());
+    let woke = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(event) = rx1.recv().await {
+            if matches!(event, NormalizedAgentEvent::WakeRequested { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !woke,
+        "a user execution during the wake grace must not request a wake turn"
+    );
+    assert!(
+        !server
+            .state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|request| request.path.ends_with("/interrupt")),
+        "no interrupt should be posted for the new user turn"
+    );
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-second",
+            "ordinal": 0,
+            "delta": "grace turn answer",
+        }),
+    ));
+    server.send(parent_execution_succeeded());
+    let second = collect_to_completion(&mut rx2).await;
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "grace turn answer"
+        )),
+        "the new turn should complete normally: {second:?}"
+    );
+    adapter.cancel(&handle2).await.expect("cancel second turn");
+    adapter.cancel(&handle1).await.expect("cancel first turn");
+}
+
+// Cancelling a pending wake after another user turn became active must not interrupt that turn.
+#[tokio::test]
+async fn cancel_wake_leaves_a_new_active_turn_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![parent_job("job-1", "running"), parent_execution_succeeded()],
+        "recovered final",
+    )
+    .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let (tx1, mut rx1) = mpsc::channel(64);
+    let mut first_ctx = ctx(dir.path(), None);
+    first_ctx.turn_id = "turn-1".to_owned();
+    let handle1 = adapter
+        .start_turn(first_ctx, tx1)
+        .await
+        .expect("start first turn");
+    let _ = collect_to_completion(&mut rx1).await;
+    server.send(parent_job("job-1", "completed"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx1.recv().await {
+            if let Some(update) = background_job_updates(std::slice::from_ref(&event)).pop()
+                && update.status == BackgroundTaskStatus::Completed
+            {
+                return;
+            }
+        }
+        panic!("the job completion update should arrive");
+    })
+    .await
+    .expect("job completion arrived");
+    server.send(parent_execution_started());
+    let wake_key = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx1.recv().await {
+                Some(NormalizedAgentEvent::WakeRequested { wake_key, .. }) => return wake_key,
+                Some(_) => {}
+                None => panic!("the source sender closed before WakeRequested"),
+            }
+        }
+    })
+    .await
+    .expect("provider wake should be requested before a new user turn starts");
+
+    *server.state.script.lock().await = Vec::new();
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let mut second_ctx = ctx(dir.path(), Some("session-1"));
+    second_ctx.turn_id = "turn-2".to_owned();
+    let handle2 = adapter
+        .start_turn(second_ctx, tx2)
+        .await
+        .expect("start second turn");
+    wait_started(&mut rx2).await;
+    adapter
+        .cancel_wake(&wake_key)
+        .await
+        .expect("cancel the pending wake");
+    assert!(
+        !server
+            .state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|request| request.path.ends_with("/interrupt")),
+        "cancelling a wake must not interrupt the active user turn"
+    );
+    server.send(child_frame(
+        "session.text.delta",
+        json!({
+            "sessionID": "session-1",
+            "assistantMessageID": "msg-second",
+            "ordinal": 0,
+            "delta": "active turn answer",
+        }),
+    ));
+    server.send(parent_execution_succeeded());
+    let second = collect_to_completion(&mut rx2).await;
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "active turn answer"
+        )),
+        "the active user turn should stay unaffected: {second:?}"
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnFailed { .. })),
+        "the active user turn must not fail: {second:?}"
+    );
+    adapter.cancel(&handle2).await.expect("cancel second turn");
+    adapter.cancel(&handle1).await.expect("cancel first turn");
+}
+
 // A failed graceful cancel on a managed server with no live turn force-kills the managed process
 // and reports success so the task is marked cancelled.
 #[cfg(unix)]
