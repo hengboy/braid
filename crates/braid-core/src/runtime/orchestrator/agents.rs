@@ -336,6 +336,8 @@ impl Actor {
                 self.agent_context_compacted(
                     &thread_id,
                     &turn_id,
+                    &turn.provider,
+                    &turn.model,
                     ContextCompactionPayload {
                         before_tokens,
                         after_tokens,
@@ -350,8 +352,15 @@ impl Actor {
                 used_tokens,
                 window_tokens,
             } => {
-                self.agent_context_usage_updated(&thread_id, used_tokens, window_tokens, now)
-                    .await
+                self.agent_context_usage_updated(
+                    &thread_id,
+                    &turn.provider,
+                    &turn.model,
+                    used_tokens,
+                    window_tokens,
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::TurnCompleted { usage } => {
                 self.agent_turn_completed(turn, usage, now).await
@@ -1416,6 +1425,8 @@ impl Actor {
         &self,
         thread_id: &str,
         turn_id: &str,
+        turn_provider: &str,
+        turn_model: &str,
         payload: ContextCompactionPayload,
         now: i64,
     ) -> Result<(), CoreError> {
@@ -1442,6 +1453,8 @@ impl Actor {
             vec![("activity", ServerEvent::Activity { activity })];
         if let Some(after_tokens) = compacted_usage
             && let Some(thread) = load_thread(&mut transaction, thread_id).await?
+            && thread.provider == turn_provider
+            && thread.model == turn_model
             && let Some(current) = thread.context_usage
             && current.window_tokens > 0
             && current.used_tokens != after_tokens
@@ -1475,6 +1488,8 @@ impl Actor {
     pub(super) async fn agent_context_usage_updated(
         &self,
         thread_id: &str,
+        turn_provider: &str,
+        turn_model: &str,
         used_tokens: u64,
         window_tokens: u64,
         now: i64,
@@ -1490,6 +1505,11 @@ impl Actor {
         let Some(thread) = load_thread(&mut transaction, thread_id).await? else {
             return Ok(());
         };
+        // A provider/model switch can leave the replaced turn streaming briefly; its late usage
+        // belongs to the old tool and must not overwrite the new selection's projection.
+        if thread.provider != turn_provider || thread.model != turn_model {
+            return Ok(());
+        }
         if thread.context_usage.as_ref() == Some(&usage) {
             return Ok(());
         }
@@ -1635,14 +1655,30 @@ impl Actor {
             .bind(&promoted.turn_id)
             .execute(&mut *transaction)
             .await?;
-            sqlx::query(
-                "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
-                 updated_at = ? WHERE thread_id = ?",
-            )
-            .bind(now)
-            .bind(&thread_id)
-            .execute(&mut *transaction)
-            .await?;
+            if promoted.provider != current_thread.provider
+                || promoted.model != current_thread.model
+            {
+                sqlx::query(
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     provider = ?, model = ?, context_usage_json = NULL, updated_at = ? \
+                     WHERE thread_id = ?",
+                )
+                .bind(&promoted.provider)
+                .bind(&promoted.model)
+                .bind(now)
+                .bind(&thread_id)
+                .execute(&mut *transaction)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, \
+                     updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(now)
+                .bind(&thread_id)
+                .execute(&mut *transaction)
+                .await?;
+            }
             promoted.status = TurnStatus::Preparing;
             promoted.steer_when_ready_turn_id = None;
             promoted.queue_position = None;

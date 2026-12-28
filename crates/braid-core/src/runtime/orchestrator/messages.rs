@@ -1160,16 +1160,19 @@ impl Actor {
             .or_else(|| thread.reasoning_effort.clone());
         let context_usage_invalidated = provider != thread.provider || model != thread.model;
         if context_usage_invalidated {
+            sqlx::query(
+                "UPDATE proj_threads SET provider = ?, model = ?, context_usage_json = NULL, \
+                 updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(&provider)
+            .bind(&model)
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.provider = provider.clone();
+            thread_after.model = model.clone();
             thread_after.context_usage = None;
-            if thread.context_usage.is_some() {
-                Storage::update_thread_context_usage_in_tx(
-                    transaction,
-                    &thread.thread_id,
-                    None,
-                    now,
-                )
-                .await?;
-            }
         }
         if let Some((provider, session_id)) = replaced_session {
             // Runs before any dispatch of the new provider's turn.

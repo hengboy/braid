@@ -1309,6 +1309,256 @@ async fn thread_fork_does_not_copy_context_usage() {
     rig.handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn stale_context_usage_from_replaced_turn_is_ignored_after_model_switch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+    let provider = DrivingProvider::new(caps(false, true, true));
+    provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(DrivingRegistry {
+        provider: provider.clone(),
+    });
+    let handle = Runtime::spawn(
+        storage.clone(),
+        registry,
+        BlobStore::new(dir.path().join("blobs")),
+        RuntimeConfig::default(),
+    )
+    .await
+    .expect("runtime should spawn");
+    let pid = project(&storage).await;
+    let tid = create_thread(
+        &handle,
+        "stale-usage-create",
+        &pid,
+        "codex",
+        PermissionMode::Supervised,
+        InteractionMode::Normal,
+    )
+    .await;
+    let first = handle
+        .submit(envelope(
+            "stale-usage-first",
+            message(
+                &tid,
+                "first",
+                DispatchMode::StartImmediately,
+                DeliveryIntent::Auto,
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await
+        .expect("first submit");
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    let storage_running = storage.clone();
+    let turn_running = first_turn.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_running.clone();
+            let turn_id = turn_running.clone();
+            async move { turn_status(&storage, &turn_id).await == Some(TurnStatus::Running) }
+        })
+        .await,
+        "the first turn must be running before the switch"
+    );
+    let baseline = ContextUsage {
+        used_tokens: 1_000,
+        window_tokens: 100_000,
+    };
+    provider
+        .emit(NormalizedAgentEvent::ContextUsageUpdated {
+            used_tokens: baseline.used_tokens,
+            window_tokens: baseline.window_tokens,
+        })
+        .await;
+    let storage_baseline = storage.clone();
+    let tid_baseline = tid.clone();
+    let expected_baseline = baseline.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_baseline.clone();
+            let tid = tid_baseline.clone();
+            let expected = expected_baseline.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|thread| thread.context_usage)
+                    == Some(expected)
+            }
+        })
+        .await,
+        "the old turn usage must persist before the switch"
+    );
+
+    let switched = handle
+        .submit(envelope(
+            "stale-usage-switch",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: tid.clone(),
+                message: UserMessage {
+                    text: "second".to_owned(),
+                    attachments: vec![],
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: Some("model-b".to_owned()),
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        ))
+        .await
+        .expect("switch submit");
+    assert_eq!(switched.status, CommandStatus::Accepted, "{switched:?}");
+    assert_eq!(switched.data["dispatch"], "queue_after_active");
+    let after_switch = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(after_switch.model, "model-b");
+    assert_eq!(after_switch.context_usage, None);
+
+    provider
+        .emit(NormalizedAgentEvent::ContextUsageUpdated {
+            used_tokens: 77_777,
+            window_tokens: 100_000,
+        })
+        .await;
+    provider
+        .emit(NormalizedAgentEvent::ContextCompacted {
+            before_tokens: Some(1_000),
+            after_tokens: Some(42),
+            failed: false,
+            reason: None,
+        })
+        .await;
+    provider
+        .emit(NormalizedAgentEvent::TitleSuggested {
+            title: "stale-usage-fence".to_owned(),
+        })
+        .await;
+    let storage_fence = storage.clone();
+    let tid_fence = tid.clone();
+    assert!(
+        wait_until(move || {
+            let storage = storage_fence.clone();
+            let tid = tid_fence.clone();
+            async move {
+                storage
+                    .get_thread(&tid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| thread.title == "stale-usage-fence")
+            }
+        })
+        .await,
+        "the title fence must commit after the stale events were handled"
+    );
+    let after_stale = storage
+        .get_thread(&tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(after_stale.context_usage, None);
+    let payloads = committed_payloads(&storage, &tid, "thread_updated").await;
+    assert!(
+        payloads
+            .iter()
+            .all(|event| event["thread"]["context_usage"]["used_tokens"] != json!(77777)),
+        "a stale turn usage must never be persisted or broadcast: {payloads:?}"
+    );
+
+    let cancelled = handle
+        .submit(envelope(
+            "stale-usage-cancel",
+            Command::TurnCancel {
+                thread_id: tid.clone(),
+                turn_id: first_turn.clone(),
+                hold_queue: false,
+            },
+        ))
+        .await
+        .expect("cancel");
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_dequeue_across_models_clears_stale_context_usage() {
+    let rig = Rig::new(
+        caps(true, true, true),
+        Some(MockTurnScript {
+            events: vec![NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens: 9_000,
+                window_tokens: 100_000,
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO proj_turns \
+         (turn_id, thread_id, ordinal, status, queue_position, provider, model, \
+          user_message_json, created_at) \
+         VALUES ('queued-model-b', ?, 1, 'queued', 0, 'codex', 'model-b', \
+          '{\"text\":\"queued\",\"attachments\":[]}', ?)",
+    )
+    .bind(&rig.tid)
+    .bind(now_ms())
+    .execute(rig.storage.write_pool())
+    .await
+    .expect("seed a queued model switch");
+
+    let first = rig.send("auto-dequeue-first", "first").await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_turn = first.data["turn_id"].as_str().expect("turn id").to_owned();
+    assert!(rig.status(&first_turn, TurnStatus::Completed).await);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            async move {
+                turn_status(&storage, "queued-model-b").await == Some(TurnStatus::Completed)
+            }
+        })
+        .await,
+        "the queued model-b turn must dispatch through auto_dequeue"
+    );
+
+    let thread = rig
+        .storage
+        .get_thread(&rig.tid)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(thread.model, "model-b");
+    assert_eq!(
+        thread.context_usage, None,
+        "auto_dequeue across a model switch must clear the old context usage"
+    );
+    let payloads = committed_payloads(&rig.storage, &rig.tid, "thread_updated").await;
+    assert!(
+        payloads.iter().any(|event| {
+            event["thread"]["status"] == json!("preparing")
+                && event["thread"]["model"] == json!("model-b")
+                && event["thread"]["context_usage"].is_null()
+        }),
+        "the auto_dequeue thread_updated must project the cleared context usage: {payloads:?}"
+    );
+    rig.handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Current-state thread fork (AC-028/AC-029). The new command is decoded through JSON so the
 // assertions observe the public wire contract rather than a compile-time private type.

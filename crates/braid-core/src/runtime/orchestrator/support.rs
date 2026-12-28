@@ -1364,25 +1364,44 @@ pub(super) async fn auto_dequeue(
     else {
         return Ok(None);
     };
+    let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+        return Ok(None);
+    };
     sqlx::query(
         "UPDATE proj_turns SET status = 'preparing', queue_position = NULL WHERE turn_id = ?",
     )
     .bind(&next.turn_id)
     .execute(&mut **transaction)
     .await?;
-    sqlx::query(
-        "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
-         WHERE thread_id = ?",
-    )
-    .bind(now)
-    .bind(thread_id)
-    .execute(&mut **transaction)
-    .await?;
+    if next.provider != thread.provider || next.model != thread.model {
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, provider = ?, \
+             model = ?, context_usage_json = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(&next.provider)
+        .bind(&next.model)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.provider = next.provider.clone();
+        thread.model = next.model.clone();
+        thread.context_usage = None;
+    } else {
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
     next.status = TurnStatus::Preparing;
     next.queue_position = None;
-    let Some(thread) = load_thread(transaction, thread_id).await? else {
-        return Ok(None);
-    };
+    thread.status = ThreadStatus::Preparing;
+    thread.completed_at = None;
+    thread.updated_at = now;
     Ok(Some((next, thread)))
 }
 

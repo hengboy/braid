@@ -143,9 +143,10 @@ class SubagentTracker {
  *
  * The SDK reports the window limit on a turn's `result` frame and the current
  * occupancy on each main `assistant` message. The window is cached per SDK
- * session in the shared map so a later turn can publish live occupancy updates
- * from its assistant frames before its own result arrives. Values missing a
- * complete occupancy or a positive window are never published.
+ * session and model in the shared map so a later turn can publish live
+ * occupancy updates from its assistant frames before its own result arrives,
+ * while switching models never reuses the previous model's limit. Values
+ * missing a complete occupancy or a positive window are never published.
  */
 class ContextUsageTracker {
   private sessionKey = "";
@@ -155,7 +156,7 @@ class ContextUsageTracker {
 
   constructor(private readonly windows: Map<string, number>) {}
 
-  /** Records one main assistant message's occupancy and publishes it when the window is known. */
+  /** Records one main assistant message's occupancy and publishes it when its model's window is known. */
   observeAssistant(
     record: Record<string, unknown>,
     message: Record<string, unknown> | null,
@@ -168,7 +169,7 @@ class ContextUsageTracker {
     const used = contextUsedTokens(message?.usage);
     if (used === undefined) return null;
     this.lastUsed = used;
-    return this.publish(turnId, used, this.windows.get(this.sessionKey));
+    return this.publish(turnId, used, this.cachedWindow(this.model));
   }
 
   /** Caches the result's window limit and publishes the turn's final occupancy. */
@@ -178,8 +179,13 @@ class ContextUsageTracker {
   ): ContextUsageEvent | null {
     this.noteSession(record);
     const reported = resultContextWindow(record, this.model);
-    if (reported !== undefined) this.windows.set(this.sessionKey, reported);
-    const window = reported ?? this.windows.get(this.sessionKey);
+    if (reported !== undefined) {
+      this.windows.set(
+        windowCacheKey(this.sessionKey, reported.model),
+        reported.window,
+      );
+    }
+    const window = reported?.window ?? this.cachedWindow(this.model);
     const used = this.lastUsed ?? contextUsedTokens(record.usage);
     return this.publish(turnId, used, window);
   }
@@ -189,6 +195,11 @@ class ContextUsageTracker {
     if (typeof sessionId === "string" && sessionId.length > 0) {
       this.sessionKey = sessionId;
     }
+  }
+
+  private cachedWindow(model: string | undefined): number | undefined {
+    if (!model) return undefined;
+    return this.windows.get(windowCacheKey(this.sessionKey, model));
   }
 
   private publish(
@@ -1221,23 +1232,30 @@ function contextUsedTokens(usageValue: unknown): number | undefined {
   return sawInput ? used : undefined;
 }
 
-/** Context window of the preferred model's `modelUsage` entry, else the first positive one. */
+/**
+ * Context window of the turn's model in a `modelUsage` map, else the first
+ * positive entry when the turn never reported a model. A known turn model
+ * never borrows another model's window.
+ */
 function resultContextWindow(
   record: Record<string, unknown>,
   preferredModel: string | undefined,
-): number | undefined {
+): { model: string; window: number } | undefined {
   const modelUsage = asRecord(record.modelUsage);
   if (!modelUsage) return undefined;
   const entries = Object.entries(modelUsage).flatMap(([model, value]) => {
     const window = contextWindowOf(asRecord(value));
     return window === undefined ? [] : [{ model, window }];
   });
-  if (entries.length === 0) return undefined;
   if (preferredModel) {
-    const preferred = entries.find((entry) => entry.model === preferredModel);
-    if (preferred) return preferred.window;
+    return entries.find((entry) => entry.model === preferredModel);
   }
-  return entries[0].window;
+  return entries[0];
+}
+
+/** Stable cache key that isolates one session's model window from its siblings. */
+function windowCacheKey(sessionKey: string, model: string): string {
+  return `${sessionKey}\u0000${model}`;
 }
 
 function contextWindowOf(

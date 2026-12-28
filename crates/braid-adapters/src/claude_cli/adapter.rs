@@ -132,12 +132,13 @@ struct TurnRuntime {
     /// an empty `result` before processing the next user prompt; those replay frames are dropped
     /// until that result closes the replayed turn.
     replaying_notification: AtomicBool,
-    /// The model this turn selected, so its row of a `result` frame's `modelUsage` wins.
+    /// The model this turn selected, so its row of a `result` frame's `modelUsage` wins and a
+    /// cached context window is scoped to this model.
     model: Option<String>,
     /// Occupancy of the latest main `assistant` frame of this turn.
     context_used: Mutex<Option<u64>>,
-    /// Model context-window limits shared across turns, keyed by provider session id.
-    context_windows: Arc<Mutex<HashMap<String, u64>>>,
+    /// Model context-window limits shared across turns, keyed by provider session id and model id.
+    context_windows: Arc<Mutex<HashMap<(String, String), u64>>>,
 }
 
 /// Shell task correlation of one turn.
@@ -408,29 +409,45 @@ impl TurnRuntime {
         *self.context_used.lock_or_recover()
     }
 
-    /// Cached model context-window limit of the turn's provider session.
-    fn context_window(&self) -> Option<u64> {
-        let session = self.session.lock_or_recover().clone()?;
-        self.context_windows
-            .lock_or_recover()
-            .get(&session)
-            .copied()
-    }
-
-    /// Caches the context-window limit a `result` frame reported for its session.
-    ///
-    /// The frame's own `session_id` wins over the session the turn already knew, and a window the
-    /// frame does not report keeps the cached value instead of clearing it.
-    fn remember_context_window(&self, frame: &Value) -> Option<u64> {
-        let window = protocol::model_context_window(frame, self.model.as_deref())?;
-        let session = frame
+    /// The provider session a `result` frame belongs to: its own `session_id`, else the turn's.
+    fn result_session(&self, frame: &Value) -> Option<String> {
+        frame
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| self.session.lock_or_recover().clone())?;
+            .or_else(|| self.session.lock_or_recover().clone())
+    }
+
+    /// Cached model context-window limit for `session` and this turn's selected model.
+    ///
+    /// Windows are keyed by both session and model, so switching models in one session never
+    /// reuses the previous model's window.
+    fn cached_context_window(&self, session: Option<String>) -> Option<u64> {
+        let session = session.or_else(|| self.session.lock_or_recover().clone())?;
+        let model = self.model.clone()?;
         self.context_windows
             .lock_or_recover()
-            .insert(session, window);
+            .get(&(session, model))
+            .copied()
+    }
+
+    /// Cached context-window limit of the turn's own provider session and model.
+    fn context_window(&self) -> Option<u64> {
+        self.cached_context_window(None)
+    }
+
+    /// Caches the context-window limit a `result` frame reported for its session and model.
+    ///
+    /// The frame's own `session_id` wins over the session the turn already knew, and the entry is
+    /// scoped to this turn's model so another model's limit stays unknown until its own result
+    /// reports one.
+    fn remember_context_window(&self, frame: &Value) -> Option<u64> {
+        let window = protocol::model_context_window(frame, self.model.as_deref())?;
+        let session = self.result_session(frame)?;
+        let model = self.model.clone()?;
+        self.context_windows
+            .lock_or_recover()
+            .insert((session, model), window);
         Some(window)
     }
 }
@@ -541,8 +558,9 @@ pub struct ClaudeCliAdapter {
     /// Sequence of this instance's outbound `stop_task` control requests, so each id is unique per
     /// session and can be told apart from the CLI's own ids.
     stop_requests: Arc<AtomicU64>,
-    /// Model context-window limits reported by `result` frames, keyed by provider session id.
-    context_windows: Arc<Mutex<HashMap<String, u64>>>,
+    /// Model context-window limits reported by `result` frames, keyed by
+    /// `(provider session id, model id)`.
+    context_windows: Arc<Mutex<HashMap<(String, String), u64>>>,
 }
 
 impl Default for ClaudeCliAdapter {
@@ -1790,9 +1808,14 @@ async fn handle_frame(
                 // The result carries the model's window limit; the request's occupancy is the last
                 // main assistant frame's, or the result's own usage when no assistant frame
                 // reported one.
-                let window = runtime
-                    .remember_context_window(frame)
-                    .or_else(|| runtime.context_window());
+                let window = runtime.remember_context_window(frame).or_else(|| {
+                    runtime.cached_context_window(
+                        frame
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    )
+                });
                 let used = runtime
                     .context_used()
                     .or_else(|| frame.get("usage").and_then(protocol::context_tokens));
