@@ -175,6 +175,18 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Lifecycle of one browser human handoff request, independent of action approvals.
+    #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+    BrowserHandoffStatus {
+        Waiting => "waiting",
+        HumanProcessing => "human_processing",
+        Completed => "completed",
+        Cancelled => "cancelled",
+        Expired => "expired",
+    }
+}
+
+wire_enum! {
     /// Installation state of the managed browser runtime.
     #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
     BrowserRuntimeInstallStatus {
@@ -493,6 +505,10 @@ pub struct BrowserSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub last_error: Option<BrowserNavigationError>,
+    /// Latest human handoff of this session, if one has been requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub handoff: Option<BrowserHandoff>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -675,6 +691,39 @@ pub struct BrowserUploadStagedFile {
     pub sandbox_path: String,
     pub sha256: String,
     pub staged_at: i64,
+}
+
+/// One browser human handoff request awaiting, undergoing or finishing human work.
+///
+/// Handoffs are independent of [`BrowserApproval`]: they track whether a human finished a task,
+/// not whether an action is permitted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHandoff {
+    pub handoff_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub turn_id: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub next_step: Option<String>,
+    pub status: BrowserHandoffStatus,
+    pub requested_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub completed_by: Option<String>,
 }
 
 /// One browser approval request awaiting a human decision.
@@ -1400,6 +1449,58 @@ pub struct BrowserReleaseControlRequest {
 #[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
 pub struct BrowserLeaseResponse {
     pub session_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lease: Option<ControlLease>,
+    /// Whether the caller is waiting in the session control queue without a usable lease.
+    #[serde(default)]
+    pub queued: bool,
+    /// One-based queue position while `queued` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub queue_position: Option<u32>,
+}
+
+/// Request body for completing the active handoff and returning control to the agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHandoffCompleteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub by: Option<String>,
+}
+
+/// Request body for cancelling the active handoff without returning Agent control.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHandoffCancelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub by: Option<String>,
+}
+
+/// Request body for extending the active handoff deadline.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHandoffExtendRequest {
+    /// Milliseconds to add to the current deadline; omitted extends by the configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub extend_ms: Option<u64>,
+}
+
+/// Session, handoff and lease snapshot returned by handoff endpoints.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/browser.d.ts")]
+pub struct BrowserHandoffResponse {
+    pub session: BrowserSession,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub handoff: Option<BrowserHandoff>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub lease: Option<ControlLease>,
@@ -3141,6 +3242,158 @@ mod tests {
             )
             .unwrap(),
             extension
+        );
+    }
+
+    #[test]
+    fn browser_handoff_dtos_are_additive_and_round_trip() {
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("waiting")).unwrap(),
+            BrowserHandoffStatus::Waiting
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("human_processing")).unwrap(),
+            BrowserHandoffStatus::HumanProcessing
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("completed")).unwrap(),
+            BrowserHandoffStatus::Completed
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("cancelled")).unwrap(),
+            BrowserHandoffStatus::Cancelled
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("expired")).unwrap(),
+            BrowserHandoffStatus::Expired
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffStatus>(json!("future_status")).unwrap(),
+            BrowserHandoffStatus::Unknown
+        );
+
+        let legacy_session: BrowserSession = serde_json::from_value(json!({
+            "session_id": "s-legacy",
+            "space_id": "sp-1",
+            "url": "https://example.com",
+            "title": "Example",
+            "status": "active"
+        }))
+        .unwrap();
+        assert_eq!(legacy_session.handoff, None);
+        assert!(
+            serde_json::to_value(&legacy_session)
+                .unwrap()
+                .get("handoff")
+                .is_none()
+        );
+
+        let handoff = BrowserHandoff {
+            handoff_id: "h-1".to_owned(),
+            session_id: "s-1".to_owned(),
+            thread_id: Some("t-1".to_owned()),
+            turn_id: Some("turn-1".to_owned()),
+            reason: "finish 2FA".to_owned(),
+            next_step: Some("continue checkout".to_owned()),
+            status: BrowserHandoffStatus::HumanProcessing,
+            requested_by: "agent-1".to_owned(),
+            created_at: 1_000,
+            updated_at: 2_000,
+            expires_at: 901_000,
+            completed_at: None,
+            completed_by: None,
+        };
+        let encoded = serde_json::to_value(&handoff).unwrap();
+        assert_eq!(encoded["status"], json!("human_processing"));
+        assert!(
+            encoded.get("completed_at").is_none(),
+            "unset terminal fields stay omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoff>(encoded).unwrap(),
+            handoff
+        );
+        let minimal_handoff: BrowserHandoff = serde_json::from_value(json!({
+            "handoff_id": "h-legacy",
+            "session_id": "s-1",
+            "reason": "help",
+            "status": "waiting",
+            "requested_by": "agent",
+            "created_at": 1,
+            "updated_at": 1,
+            "expires_at": 2
+        }))
+        .unwrap();
+        assert_eq!(minimal_handoff.next_step, None);
+        assert_eq!(minimal_handoff.completed_at, None);
+        assert_eq!(minimal_handoff.completed_by, None);
+
+        let legacy_lease: BrowserLeaseResponse = serde_json::from_value(json!({
+            "session_id": "s-1",
+            "lease": null
+        }))
+        .unwrap();
+        assert!(!legacy_lease.queued);
+        assert_eq!(legacy_lease.queue_position, None);
+        let legacy_lease_json = serde_json::to_value(&legacy_lease).unwrap();
+        assert_eq!(legacy_lease_json["queued"], json!(false));
+        assert!(legacy_lease_json.get("queue_position").is_none());
+        let queued_lease = BrowserLeaseResponse {
+            session_id: "s-1".to_owned(),
+            lease: None,
+            queued: true,
+            queue_position: Some(2),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserLeaseResponse>(
+                serde_json::to_value(&queued_lease).unwrap()
+            )
+            .unwrap(),
+            queued_lease
+        );
+
+        let complete: BrowserHandoffCompleteRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(complete.by, None);
+        let complete = BrowserHandoffCompleteRequest {
+            by: Some("human:test".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffCompleteRequest>(
+                serde_json::to_value(&complete).unwrap()
+            )
+            .unwrap(),
+            complete
+        );
+        let cancel: BrowserHandoffCancelRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(cancel.by, None);
+        let extend: BrowserHandoffExtendRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(extend.extend_ms, None);
+        let extend = BrowserHandoffExtendRequest {
+            extend_ms: Some(60_000),
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffExtendRequest>(
+                serde_json::to_value(&extend).unwrap()
+            )
+            .unwrap(),
+            extend
+        );
+
+        let response = BrowserHandoffResponse {
+            session: BrowserSession {
+                session_id: "s-1".to_owned(),
+                handoff: Some(handoff),
+                ..Default::default()
+            },
+            handoff: Some(BrowserHandoff::default()),
+            lease: None,
+        };
+        assert_eq!(
+            serde_json::from_value::<BrowserHandoffResponse>(
+                serde_json::to_value(&response).unwrap()
+            )
+            .unwrap(),
+            response
         );
     }
 }

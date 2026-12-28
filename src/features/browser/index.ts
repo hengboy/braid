@@ -50,6 +50,8 @@ export type { BrowserCanvasProps } from "./BrowserCanvas";
 export { BrowserCanvas } from "./BrowserCanvas";
 export type { BrowserDownloadsDrawerProps } from "./BrowserDownloadsDrawer";
 export { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
+export type { BrowserHandoffCardProps } from "./BrowserHandoffCard";
+export { BrowserHandoffCard } from "./BrowserHandoffCard";
 export type {
   BrowserOpenUrlRequest,
   BrowserPanelClient,
@@ -99,6 +101,13 @@ export {
 } from "./downloads/BrowserDownloadShelf";
 export type { BrowserErrorOverlayProps } from "./errors/BrowserErrorOverlay";
 export { BrowserErrorOverlay } from "./errors/BrowserErrorOverlay";
+export {
+  BROWSER_FOLLOW_AGENT_EVENT,
+  BROWSER_FOLLOW_AGENT_STORAGE_KEY,
+  readBrowserFollowAgent,
+  useBrowserFollowAgent,
+  writeBrowserFollowAgent,
+} from "./follow-agent";
 export type { HumanSessionCandidate } from "./human-session";
 export { pickHumanBrowserSession } from "./human-session";
 export type { BrowserNewTabPageProps } from "./new-tab/BrowserNewTabPage";

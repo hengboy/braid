@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use braid_core::storage::Storage;
+use braid_core::storage::browser::BrowserHandoffCompletion;
 use braid_protocol::browser::{ControlLease, LeaseOwnerKind, LeaseStatus};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -96,6 +97,85 @@ impl BrowserLeaseManager {
                 .position(|entry| entry.owner_id == owner_id)
                 .and_then(|index| u32::try_from(index + 1).ok())
         })
+    }
+
+    /// Atomically complete one active handoff: restore the session, release human control and
+    /// issue a fresh agent lease with an advanced fencing token for the stored agent owner.
+    pub async fn complete_handoff(
+        &self,
+        session_id: &str,
+        handoff_id: &str,
+        completed_by: Option<&str>,
+        ttl_ms: Option<u64>,
+    ) -> BrowserResult<BrowserHandoffCompletion> {
+        let _guard = self.operation_lock.lock().await;
+        let now = braid_core::now_ms();
+        let ttl = self.effective_ttl_ms(ttl_ms);
+        let lease_id = Uuid::now_v7().to_string();
+        let completion = self
+            .storage
+            .complete_browser_handoff_atomic(handoff_id, &lease_id, ttl, completed_by, now)
+            .await?;
+        self.remove_queued(session_id, &completion.lease.owner_id);
+        self.broadcast(completion.lease.clone());
+        Ok(completion)
+    }
+
+    /// Add an owner to the session queue without claiming a lease, returning its 1-based position.
+    pub async fn queue_only(&self, session_id: &str, owner_id: &str, ttl_ms: Option<u64>) -> u32 {
+        let _guard = self.operation_lock.lock().await;
+        self.enqueue(session_id, owner_id, ttl_ms)
+    }
+
+    /// Release the active lease without promoting a queued owner, used when a handoff ends
+    /// without returning control to an agent.
+    pub async fn release_without_promote(
+        &self,
+        session_id: &str,
+        owner_id: Option<&str>,
+        fencing_token: Option<u64>,
+    ) -> BrowserResult<Option<ControlLease>> {
+        let _guard = self.operation_lock.lock().await;
+        let now = braid_core::now_ms();
+        if let Some(token) = fencing_token {
+            self.verify_fencing(session_id, token, now).await?;
+        }
+        if let Some(owner_id) = owner_id
+            && let Some(current) = self.storage.get_browser_lease(session_id).await?
+            && current.status == LeaseStatus::Active
+            && current.owner_id != owner_id
+        {
+            return Err(BrowserError::ControlRevoked);
+        }
+        let released = self.storage.release_browser_lease(session_id, now).await?;
+        if let Some(lease) = released.clone() {
+            self.broadcast(lease);
+        }
+        Ok(released)
+    }
+
+    /// Release any active lease without promoting a queued owner, used when a handoff is
+    /// cancelled, expires or its session closes without returning control to an agent.
+    ///
+    /// The release advances the fencing token so a pre-existing agent lease cannot act after the
+    /// handoff reached a terminal state.
+    pub async fn release_active_without_promote(
+        &self,
+        session_id: &str,
+    ) -> BrowserResult<Option<ControlLease>> {
+        let _guard = self.operation_lock.lock().await;
+        let Some(current) = self.storage.get_browser_lease(session_id).await? else {
+            return Ok(None);
+        };
+        if current.status != LeaseStatus::Active {
+            return Ok(None);
+        }
+        let now = braid_core::now_ms();
+        let released = self.storage.release_browser_lease(session_id, now).await?;
+        if let Some(lease) = released.clone() {
+            self.broadcast(lease);
+        }
+        Ok(released)
     }
 
     /// Atomically acquire control as an agent, queueing when another owner is active.

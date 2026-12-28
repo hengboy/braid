@@ -23,13 +23,14 @@ use braid_protocol::browser::{
     BrowserCookieImportRequest, BrowserCookieImportResponse, BrowserDownloadResponse,
     BrowserDownloadsResponse, BrowserExtensionEntry, BrowserExtensionsResponse, BrowserFindRequest,
     BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabRequest,
-    BrowserGrabResponse, BrowserHistoryResponse, BrowserIdentityRequest,
-    BrowserLocalServersResponse, BrowserMuteRequest, BrowserNavigateResponse,
-    BrowserNetworkResponse, BrowserPasswordSummary, BrowserPasswordsResponse,
-    BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest, BrowserPromptsResponse,
-    BrowserRuntimeStatusResponse, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSessionResponse, BrowserSessionsResponse, BrowserSnapshotRequest,
-    BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
+    BrowserGrabResponse, BrowserHandoffCancelRequest, BrowserHandoffCompleteRequest,
+    BrowserHandoffExtendRequest, BrowserHandoffResponse, BrowserHistoryResponse,
+    BrowserIdentityRequest, BrowserLocalServersResponse, BrowserMuteRequest,
+    BrowserNavigateResponse, BrowserNetworkResponse, BrowserPasswordSummary,
+    BrowserPasswordsResponse, BrowserPrepareRuntimeRequest, BrowserPromptRespondRequest,
+    BrowserPromptsResponse, BrowserRuntimeStatusResponse, BrowserScreenshotRequest,
+    BrowserScreenshotResponse, BrowserSessionResponse, BrowserSessionsResponse,
+    BrowserSnapshotRequest, BrowserSnapshotResponse, BrowserSpaceResponse, BrowserSpacesResponse,
     BrowserSubagentDetailResponse, BrowserSubagentMessageRequest, BrowserSubagentRunResponse,
     BrowserSubagentRunsResponse, BrowserTakeoverRequest, BrowserUploadStageRequest,
     BrowserUploadSubmitRequest, BrowserUploadSubmitResponse, BrowserUploadsResponse,
@@ -803,6 +804,64 @@ pub(crate) async fn release_control(
         gateway
             .service()
             .release_control(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn handoff(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<BrowserHandoffResponse>, ApiError> {
+    Ok(Json(gateway.service().current_handoff(&session_id).await?))
+}
+
+pub(crate) async fn handoff_complete(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserHandoffCompleteRequest>, JsonRejection>,
+) -> Result<Json<BrowserHandoffResponse>, ApiError> {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(_) => BrowserHandoffCompleteRequest::default(),
+    };
+    Ok(Json(
+        gateway
+            .service()
+            .complete_handoff(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn handoff_cancel(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserHandoffCancelRequest>, JsonRejection>,
+) -> Result<Json<BrowserHandoffResponse>, ApiError> {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(_) => BrowserHandoffCancelRequest::default(),
+    };
+    Ok(Json(
+        gateway
+            .service()
+            .cancel_handoff(&session_id, &request)
+            .await?,
+    ))
+}
+
+pub(crate) async fn handoff_extend(
+    Extension(gateway): Extension<Arc<BrowserGateway>>,
+    Path(session_id): Path<String>,
+    body: Result<Json<BrowserHandoffExtendRequest>, JsonRejection>,
+) -> Result<Json<BrowserHandoffResponse>, ApiError> {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(_) => BrowserHandoffExtendRequest::default(),
+    };
+    Ok(Json(
+        gateway
+            .service()
+            .extend_handoff(&session_id, &request)
             .await?,
     ))
 }

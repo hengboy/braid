@@ -2504,7 +2504,7 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C05-S05",
-            "MCP browser_navigate on an existing human session auto-opens and focuses its dynamic Browser tab",
+            "MCP browser_navigate on an existing human session records attention without stealing the active tab, and opens it from the notice",
             async ({ check }) => {
               if (!runtime.ready) return;
               const opened = await api(ctx, "POST", "/api/browser/sessions", {
@@ -2533,15 +2533,33 @@ export default defineSuite({
                 navigated.isError !== true,
                 `browser_navigate failed on the existing session: ${toolFailureText(navigated)}`,
               );
+              // Another Browser tab is active, so the agent navigation must not
+              // steal the current tab; it surfaces an attention notice instead.
+              await page
+                .getByText("Agent is working in the browser")
+                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              check(
+                (await browserTabs.count()) === 1,
+                "Agent navigation over an active Browser tab stole focus or opened a tab before the user chose it.",
+              );
+              await page
+                .getByRole("button", { name: "Open browser", exact: true })
+                .click();
+              const navigatedPanel = page.locator(ACTIVE_BROWSER_PANEL);
+              await navigatedPanel.waitFor({
+                state: "visible",
+                timeout: LONG_TIMEOUT,
+              });
+              await waitForBrowserSession(page);
               await waitForCondition(
                 async () =>
                   (await currentSessionId(page)) === existingSessionId,
-                "The agent-navigated existing session was not focused in the Browser tab.",
+                "Opening the attention notice did not focus the navigated session.",
               );
               await waitForAddress(page, `${local.origin}/page2`);
               check(
                 (await browserTabs.count()) === 2,
-                "The agent-navigated existing session did not add exactly one dynamic Browser tab.",
+                "Opening the attention notice did not add exactly one dynamic Browser tab.",
               );
               await waitForCondition(async () => {
                 const selected = page.locator(
@@ -2553,7 +2571,7 @@ export default defineSuite({
                     "Braid Browser Page Two",
                   )
                 );
-              }, "The auto-opened Browser tab was not selected with the page title.");
+              }, "The opened Browser tab was not selected with the page title.");
             },
             { page },
           );

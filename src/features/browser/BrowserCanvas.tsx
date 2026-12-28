@@ -7,15 +7,14 @@ import type {
 import type {
   BrowserDownloadProgress,
   BrowserGrabRect,
+  BrowserHandoff,
   BrowserRuntimeStatusResponse,
   BrowserSession,
 } from "@braid/protocol-ts";
 import {
   AlertTriangle,
-  Check,
   Download,
   Globe,
-  Hand,
   MonitorUp,
   MousePointer2,
   RefreshCw,
@@ -47,6 +46,7 @@ import {
 } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 import { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
 import type { BrowserGrabHoverStore } from "./annotate/grab/grab-hover-store";
+import { BrowserHandoffCard } from "./BrowserHandoffCard";
 import type { BrowserAiMode, BrowserControlMode } from "./BrowserToolbar";
 import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
@@ -56,6 +56,11 @@ export type BrowserCanvasProps = {
   streamStatus?: BrowserStreamStatus;
   controlMode: BrowserControlMode;
   sessionStatus?: BrowserSession["status"];
+  handoff?: BrowserHandoff | null;
+  handoffBusy?: boolean;
+  handoffError?: string | null;
+  onCancelHandoff?: () => void;
+  onExtendHandoff?: () => void;
   runtime?: BrowserRuntimeStatusResponse | null;
   runtimeProgress?: BrowserDownloadProgress | null;
   runtimeBusy?: boolean;
@@ -393,6 +398,11 @@ export function BrowserCanvas({
   streamStatus = "connecting",
   controlMode,
   sessionStatus,
+  handoff = null,
+  handoffBusy = false,
+  handoffError = null,
+  onCancelHandoff,
+  onExtendHandoff,
   runtime = null,
   runtimeProgress = null,
   runtimeBusy = false,
@@ -466,7 +476,6 @@ export function BrowserCanvas({
   const isComposingRef = useRef(false);
 
   const [imeBannerVisible, setImeBannerVisible] = useState(false);
-  const [waitingCardDismissed, setWaitingCardDismissed] = useState(false);
   const [cursorExpired, setCursorExpired] = useState(true);
   const [drawBackgroundUrl, setDrawBackgroundUrl] = useState<string | null>(
     null,
@@ -897,9 +906,8 @@ export function BrowserCanvas({
   }, [interactMode]);
 
   useEffect(() => {
-    setWaitingCardDismissed(false);
     setImeBannerVisible(false);
-  }, [sessionStatus]);
+  }, [sessionStatus, handoff?.handoff_id, handoff?.status]);
 
   useEffect(() => {
     return () => {
@@ -1531,54 +1539,17 @@ export function BrowserCanvas({
         </div>
       ) : null}
 
-      {sessionStatus === "waiting_human" && !waitingCardDismissed ? (
-        <section
-          aria-label="等待人工协作"
-          className="absolute inset-x-3 top-3 z-20 mx-auto flex max-w-md flex-col gap-2 rounded-card border border-warning/60 bg-surface-raised/95 p-3 text-xs shadow-2xl backdrop-blur"
-        >
-          <div className="flex items-start gap-2">
-            <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-warning-surface text-warning">
-              <Hand aria-hidden="true" className="size-3.5" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold text-foreground">
-                需要人工完成验证或登录
-              </p>
-              <p className="mt-0.5 text-muted-foreground">
-                登录、2FA / Passkey、支付确认或验证码请在原生窗口完成，Braid
-                不会向 Agent 暴露凭据。
-              </p>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭协作提示"
-              className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-surface-muted hover:text-foreground"
-              onClick={() => setWaitingCardDismissed(true)}
-            >
-              <X aria-hidden="true" className="size-3" />
-            </button>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={!nativeWindowSupported}
-              onClick={onOpenNativeWindow}
-            >
-              <MonitorUp aria-hidden="true" className="size-3.5" />
-              在原生窗口完成
-            </Button>
-            <Button
-              size="sm"
-              className="bg-success text-accent-foreground hover:bg-success/90"
-              onClick={onReturnControl}
-            >
-              <Check aria-hidden="true" className="size-3.5" />
-              已完成，交还 Agent 继续
-            </Button>
-          </div>
-        </section>
-      ) : null}
+      <BrowserHandoffCard
+        handoff={handoff}
+        legacyWaiting={sessionStatus === "waiting_human"}
+        handoffBusy={handoffBusy}
+        handoffError={handoffError}
+        nativeWindowSupported={nativeWindowSupported}
+        onOpenNativeWindow={onOpenNativeWindow}
+        onReturnControl={onReturnControl}
+        onCancelHandoff={onCancelHandoff}
+        onExtendHandoff={onExtendHandoff}
+      />
 
       {showRuntimeOnboarding ? (
         <div className="absolute inset-0 z-30 flex items-center justify-center overflow-auto bg-surface/95 p-4 backdrop-blur-sm">

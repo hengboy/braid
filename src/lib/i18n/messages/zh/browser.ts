@@ -8,6 +8,8 @@ export const zhBrowser: Record<string, string> = {
   "Browser needs you": "浏览器需要你处理",
   "Browser is waiting for you to sign in or take over.":
     "浏览器会话正在等待你登录或接管。",
+  "Agent is working in the browser": "Agent 正在浏览器中工作",
+  "Browser is working in the background.": "浏览器正在后台工作。",
   "Browser wants to run {action} on {origin}.":
     "浏览器想在 {origin} 上执行 {action}。",
 
@@ -59,6 +61,7 @@ export const zhBrowser: Record<string, string> = {
   "Agent is waiting for you to sign in or confirm":
     "Agent 正在等待你完成登录或确认",
   "Done, resume Agent": "已完成，交还 Agent 继续",
+  "Follow Agent": "跟随 Agent",
   "More browser actions": "更多浏览器操作",
   "Find in page": "在页面中查找",
   Zoom: "缩放",

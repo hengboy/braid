@@ -134,14 +134,18 @@ export async function rawRpc(page, method, params) {
               method: "session.hello",
               params: {
                 client_name: "e2e",
-                protocol_version: 3,
-                min_compatible_protocol: 1,
+                protocol_version: 4,
+                min_compatible_protocol: 4,
               },
             }),
           );
         socket.onmessage = (event) => {
           const frame = JSON.parse(event.data);
-          if (frame.id === 1 && frame.result) {
+          if (frame.id === 1 && frame.error) {
+            clearTimeout(timer);
+            socket.close();
+            resolve(frame.error);
+          } else if (frame.id === 1 && frame.result) {
             socket.send(
               JSON.stringify({
                 jsonrpc: "2.0",

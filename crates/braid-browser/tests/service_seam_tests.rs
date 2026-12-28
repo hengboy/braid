@@ -24,18 +24,20 @@ use braid_core::runtime::hooks::ObserverEventPublisher;
 use braid_core::storage::{Storage, StorageConfig};
 use braid_protocol::browser::{
     AllowLocalServerRequest, BrowserActRequest, BrowserActResponse, BrowserAction,
-    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserApprovalRespondRequest,
-    BrowserApprovalStatus, BrowserCapabilities, BrowserClearCookiesRequest, BrowserConsoleEntry,
-    BrowserConsoleLevel, BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode,
-    BrowserDownloadStatus, BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse,
-    BrowserGrabPayload, BrowserGrabRect, BrowserGrabRequest, BrowserHistoryResponse,
-    BrowserHostFacts, BrowserIdentityRequest, BrowserInputEvent, BrowserNavigationErrorKind,
-    BrowserPagePrompt, BrowserPolicy, BrowserProfileScope, BrowserPromptKind,
-    BrowserPromptRespondRequest, BrowserScreenshotRequest, BrowserScreenshotResponse,
-    BrowserSession, BrowserSessionStatus, BrowserSnapshot, BrowserSnapshotFormat,
-    BrowserSnapshotNode, BrowserSubagentAction, BrowserUploadStageRequest,
-    BrowserUploadSubmitRequest, BrowserUserAgentMode, BrowserViewportRequest, BrowserZoomRequest,
-    CreateBrowserSpaceRequest, HostToClient, LoadBrowserExtensionRequest, NavigateBrowserRequest,
+    BrowserActionKind, BrowserActionResult, BrowserAppearanceMode, BrowserCapabilities,
+    BrowserClearCookiesRequest, BrowserConsoleEntry, BrowserConsoleLevel,
+    BrowserCookieImportRequest, BrowserCookieInput, BrowserDisplayMode, BrowserDownloadStatus,
+    BrowserFindRequest, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabPayload,
+    BrowserGrabRect, BrowserGrabRequest, BrowserHandoffCancelRequest,
+    BrowserHandoffCompleteRequest, BrowserHandoffExtendRequest, BrowserHandoffStatus,
+    BrowserHistoryResponse, BrowserHostFacts, BrowserIdentityRequest, BrowserInputEvent,
+    BrowserNavigationErrorKind, BrowserPagePrompt, BrowserPolicy, BrowserProfileScope,
+    BrowserPromptKind, BrowserPromptRespondRequest, BrowserReleaseControlRequest,
+    BrowserScreenshotRequest, BrowserScreenshotResponse, BrowserSession, BrowserSessionStatus,
+    BrowserSnapshot, BrowserSnapshotFormat, BrowserSnapshotNode, BrowserSubagentAction,
+    BrowserTakeoverRequest, BrowserUploadStageRequest, BrowserUploadSubmitRequest,
+    BrowserUserAgentMode, BrowserViewportRequest, BrowserZoomRequest, CreateBrowserSpaceRequest,
+    HostToClient, LeaseOwnerKind, LeaseStatus, LoadBrowserExtensionRequest, NavigateBrowserRequest,
     OpenBrowserSessionRequest, PolicyDecision, SaveBrowserPasswordRequest,
     StartBrowserSubagentRequest, ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
 };
@@ -3689,63 +3691,966 @@ async fn browser_events_route_through_observer_publisher_and_keep_wire_frames() 
                 "confirm upload",
                 Some("thread-route".to_owned()),
                 Some("turn-route".to_owned()),
+                Some("continue after human confirmation".to_owned()),
+                None,
+                Some("agent-route"),
             )
             .await
     });
-    let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let handoff_id = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let pending = {
                 let recorded = publisher.events.lock_or_recover();
                 recorded.iter().find_map(|event| match event {
-                    ServerEvent::BrowserApprovalRequested { approval }
-                        if approval.status == BrowserApprovalStatus::Pending =>
+                    ServerEvent::BrowserSessionUpdated { session }
+                        if session.handoff.as_ref().is_some_and(|handoff| {
+                            handoff.status == BrowserHandoffStatus::Waiting
+                        }) =>
                     {
-                        Some(approval.approval_id.clone())
+                        session
+                            .handoff
+                            .as_ref()
+                            .map(|handoff| handoff.handoff_id.clone())
                     }
                     _ => None,
                 })
             };
-            if let Some(approval_id) = pending {
-                return approval_id;
+            if let Some(handoff_id) = pending {
+                return handoff_id;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("browser approval request published through the publisher");
+    .expect("handoff session update published through the publisher");
+    assert!(
+        service
+            .approvals()
+            .await
+            .expect("approvals")
+            .approvals
+            .is_empty(),
+        "request_human_handoff must not create a BrowserApproval row"
+    );
     let response = service
-        .respond_approval(
-            &approval_id,
-            &BrowserApprovalRespondRequest {
-                approved: true,
-                decided_by: Some("human:test".to_owned()),
+        .complete_handoff(
+            &session.session_id,
+            &BrowserHandoffCompleteRequest {
+                by: Some("human:test".to_owned()),
             },
         )
         .await
-        .expect("approval responds");
-    assert_eq!(response.approval.status, BrowserApprovalStatus::Approved);
+        .expect("handoff completes");
+    assert_eq!(
+        response.handoff.expect("handoff").status,
+        BrowserHandoffStatus::Completed
+    );
+    let lease = response.lease.expect("new agent lease");
+    assert_eq!(lease.owner_kind, LeaseOwnerKind::Agent);
+    assert_eq!(lease.owner_id, "agent-route");
+    assert_eq!(lease.status, LeaseStatus::Active);
+    assert!(lease.fencing_token >= 1);
     let resolved = handoff
         .await
         .expect("handoff task joins")
         .expect("handoff resolves");
-    assert_eq!(resolved.status, BrowserApprovalStatus::Approved);
+    let resolved_handoff = resolved.handoff.expect("resolved handoff");
+    assert_eq!(resolved_handoff.handoff_id, handoff_id);
+    assert_eq!(resolved_handoff.status, BrowserHandoffStatus::Completed);
+    assert_eq!(resolved.session.status, BrowserSessionStatus::Active);
 
     let recorded = publisher.events.lock_or_recover();
     assert!(
         recorded.iter().any(|event| matches!(
             event,
-            ServerEvent::BrowserApprovalRequested { approval }
-                if approval.approval_id == approval_id
+            ServerEvent::BrowserSessionUpdated { session }
+                if session.handoff.as_ref().is_some_and(|handoff| handoff.handoff_id == handoff_id
+                    && handoff.status == BrowserHandoffStatus::Completed)
         )),
-        "BrowserApprovalRequested must route through the publisher"
+        "BrowserSessionUpdated with the completed handoff must route through the publisher"
     );
     assert!(
-        recorded.iter().any(|event| matches!(
-            event,
-            ServerEvent::BrowserApprovalResolved { approval }
-                if approval.approval_id == approval_id
-                    && approval.status == BrowserApprovalStatus::Approved
-        )),
-        "BrowserApprovalResolved must route through the publisher"
+        !recorded
+            .iter()
+            .any(|event| matches!(event, ServerEvent::BrowserApprovalRequested { .. })),
+        "human handoff must not emit BrowserApprovalRequested"
+    );
+}
+
+async fn wait_for_handoff_status(
+    service: &BrowserService,
+    session_id: &str,
+    status: BrowserHandoffStatus,
+) -> braid_protocol::browser::BrowserHandoff {
+    for _ in 0..200 {
+        let current = service
+            .current_handoff(session_id)
+            .await
+            .expect("current handoff");
+        if let Some(handoff) = current.handoff
+            && handoff.status == status
+        {
+            return handoff;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("handoff for session `{session_id}` never reached {status:?}");
+}
+
+#[tokio::test]
+async fn handoff_request_takeover_complete_wakes_waiter_with_fresh_token() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+
+    let acquired = service
+        .acquire_control(&session_id, "agent-1", false, Some(60_000))
+        .await
+        .expect("agent acquires primary control");
+    assert!(!acquired.queued);
+    let first_token = acquired.lease.expect("active lease").fencing_token;
+
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "complete the login challenge",
+                None,
+                Some("turn-login".to_owned()),
+                Some("continue checkout after login".to_owned()),
+                None,
+                Some("agent-1"),
+            )
+            .await
+    });
+
+    let handoff =
+        wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    assert_eq!(handoff.reason, "complete the login challenge");
+    assert_eq!(
+        handoff.next_step.as_deref(),
+        Some("continue checkout after login")
+    );
+    assert_eq!(handoff.requested_by, "agent-1");
+    assert_eq!(handoff.turn_id.as_deref(), Some("turn-login"));
+    assert_eq!(
+        handoff.expires_at - handoff.created_at,
+        15 * 60 * 1000,
+        "default handoff timeout must be 15 minutes"
+    );
+    assert!(
+        service
+            .approvals()
+            .await
+            .expect("approvals")
+            .approvals
+            .is_empty(),
+        "request_human_handoff must not create BrowserApproval rows"
+    );
+    let waiting_session = service.get_session(&session_id).await.expect("session");
+    assert_eq!(waiting_session.status, BrowserSessionStatus::WaitingHuman);
+    assert_eq!(
+        waiting_session
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Waiting)
+    );
+    let blocked = service
+        .act_as(
+            &session_id,
+            &BrowserActRequest {
+                fencing_token: first_token,
+                kind: BrowserActionKind::Click,
+                ..Default::default()
+            },
+            "agent-1",
+            "test.act",
+        )
+        .await
+        .expect_err("agent actions pause while a handoff is active");
+    assert!(
+        matches!(blocked, BrowserError::HumanHandoffRequired(_)),
+        "expected HumanHandoffRequired, got {blocked:?}"
+    );
+
+    let takeover = service
+        .takeover(
+            &session_id,
+            &BrowserTakeoverRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human takeover");
+    assert_eq!(
+        takeover.lease.as_ref().map(|lease| lease.owner_kind),
+        Some(LeaseOwnerKind::Human)
+    );
+    let processing =
+        wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::HumanProcessing).await;
+    assert_eq!(processing.handoff_id, handoff.handoff_id);
+    let processing_session = service.get_session(&session_id).await.expect("session");
+    assert_eq!(
+        processing_session.status,
+        BrowserSessionStatus::WaitingHuman
+    );
+
+    let completed = service
+        .complete_handoff(
+            &session_id,
+            &BrowserHandoffCompleteRequest {
+                by: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("complete handoff");
+    let completed_handoff = completed.handoff.clone().expect("handoff");
+    assert_eq!(completed_handoff.status, BrowserHandoffStatus::Completed);
+    assert_eq!(
+        completed_handoff.completed_by.as_deref(),
+        Some("human:test")
+    );
+    assert!(completed_handoff.completed_at.is_some());
+    assert_eq!(completed.session.status, BrowserSessionStatus::Active);
+    assert_eq!(
+        completed
+            .session
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Completed)
+    );
+    let new_lease = completed.lease.clone().expect("fresh agent lease");
+    assert_eq!(new_lease.owner_kind, LeaseOwnerKind::Agent);
+    assert_eq!(new_lease.owner_id, "agent-1");
+    assert_eq!(new_lease.status, LeaseStatus::Active);
+    assert!(
+        new_lease.fencing_token > first_token,
+        "completion must issue a fresh fencing token"
+    );
+    storage
+        .validate_browser_lease(&session_id, new_lease.fencing_token, braid_core::now_ms())
+        .await
+        .expect("new token must validate");
+    assert!(
+        storage
+            .validate_browser_lease(&session_id, first_token, braid_core::now_ms())
+            .await
+            .is_err(),
+        "old token must be fenced out"
+    );
+
+    let duplicate = service
+        .complete_handoff(&session_id, &BrowserHandoffCompleteRequest::default())
+        .await
+        .expect("duplicate complete is idempotent");
+    let duplicate_lease = duplicate.lease.expect("existing lease");
+    assert_eq!(duplicate_lease.fencing_token, new_lease.fencing_token);
+    assert_eq!(duplicate_lease.lease_id, new_lease.lease_id);
+    assert_eq!(
+        duplicate.handoff.map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Completed)
+    );
+
+    let resolved = waiting
+        .await
+        .expect("waiting task joins")
+        .expect("handoff resolves");
+    let resolved_handoff = resolved.handoff.expect("resolved handoff");
+    assert_eq!(resolved_handoff.handoff_id, handoff.handoff_id);
+    assert_eq!(resolved_handoff.status, BrowserHandoffStatus::Completed);
+    assert_eq!(resolved.session.status, BrowserSessionStatus::Active);
+    let resolved_lease = resolved.lease.expect("resolved lease");
+    assert_eq!(resolved_lease.fencing_token, new_lease.fencing_token);
+    assert_eq!(resolved_lease.owner_id, "agent-1");
+}
+
+#[tokio::test]
+async fn handoff_extend_cancel_and_expire_keep_terminal_states_without_agent_lease() {
+    let (_dir, service, _engine, _storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "solve captcha",
+                None,
+                None,
+                None,
+                Some(5_000),
+                Some("agent-1"),
+            )
+            .await
+    });
+    let handoff =
+        wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+
+    let queued_during_handoff = service
+        .acquire_control(&session_id, "agent-x", false, None)
+        .await
+        .expect("acquire while handoff active");
+    assert!(queued_during_handoff.queued);
+    assert!(queued_during_handoff.lease.is_none());
+    assert!(queued_during_handoff.queue_position.is_some());
+
+    let extended = service
+        .extend_handoff(
+            &session_id,
+            &BrowserHandoffExtendRequest {
+                extend_ms: Some(60_000),
+            },
+        )
+        .await
+        .expect("extend handoff");
+    let extended_handoff = extended.handoff.expect("extended handoff");
+    assert_eq!(extended_handoff.status, BrowserHandoffStatus::Waiting);
+    assert_eq!(extended_handoff.handoff_id, handoff.handoff_id);
+    assert_eq!(
+        extended_handoff.expires_at,
+        handoff.expires_at + 60_000,
+        "extend must move the deadline without ending the handoff"
+    );
+    assert!(
+        service
+            .current_handoff(&session_id)
+            .await
+            .expect("current")
+            .handoff
+            .is_some_and(|current| current.status == BrowserHandoffStatus::Waiting)
+    );
+
+    let cancelled = service
+        .cancel_handoff(
+            &session_id,
+            &BrowserHandoffCancelRequest {
+                by: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("cancel handoff");
+    assert_eq!(
+        cancelled.handoff.as_ref().map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Cancelled)
+    );
+    assert_eq!(cancelled.session.status, BrowserSessionStatus::Active);
+    assert!(
+        cancelled.lease.is_none(),
+        "cancel must not auto-grant an agent lease"
+    );
+    let resolved = waiting
+        .await
+        .expect("waiting task joins")
+        .expect("handoff resolves");
+    assert_eq!(
+        resolved.handoff.map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Cancelled)
+    );
+    assert!(resolved.lease.is_none());
+
+    // A human takeover before cancelling releases the human lease without promoting anyone.
+    let service_for_cancel = service.clone();
+    let session_for_cancel = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_cancel
+            .request_human_handoff(
+                &session_for_cancel,
+                "second handoff",
+                None,
+                None,
+                None,
+                Some(5_000),
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    service
+        .takeover(
+            &session_id,
+            &BrowserTakeoverRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human takeover");
+    let cancelled = service
+        .cancel_handoff(&session_id, &BrowserHandoffCancelRequest::default())
+        .await
+        .expect("cancel after takeover");
+    assert!(
+        cancelled
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active
+                && lease.owner_kind != LeaseOwnerKind::Agent),
+        "cancel must release human control without granting an agent lease: {:?}",
+        cancelled.lease
+    );
+    assert_eq!(cancelled.session.status, BrowserSessionStatus::Active);
+    let _ = waiting.await.expect("joins").expect("resolves");
+
+    // Expiry after human takeover releases human control but never returns the page to an agent.
+    let service_for_expire = service.clone();
+    let session_for_expire = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_expire
+            .request_human_handoff(
+                &session_for_expire,
+                "expire this handoff",
+                None,
+                None,
+                None,
+                Some(400),
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    service
+        .takeover(
+            &session_id,
+            &BrowserTakeoverRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human takeover");
+    let expired = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("handoff expires")
+        .expect("task joins")
+        .expect("expire resolves");
+    assert_eq!(
+        expired.handoff.map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Expired)
+    );
+    assert_eq!(expired.session.status, BrowserSessionStatus::Active);
+    assert!(
+        expired
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active
+                && lease.owner_kind != LeaseOwnerKind::Agent),
+        "expiry must not auto-return the page to an agent: {:?}",
+        expired.lease
+    );
+    assert!(
+        service
+            .approvals()
+            .await
+            .expect("approvals")
+            .approvals
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn control_acquire_wait_queue_and_renew_match_real_state() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+
+    let first = service
+        .acquire_control(&session_id, "agent-a", false, Some(60_000))
+        .await
+        .expect("agent-a acquires");
+    assert!(!first.queued);
+    let first_token = first.lease.expect("lease").fencing_token;
+
+    let queued = service
+        .acquire_control(&session_id, "agent-b", false, None)
+        .await
+        .expect("agent-b queues");
+    assert!(queued.queued);
+    assert!(
+        queued.lease.is_none(),
+        "queued acquire must not expose a lease"
+    );
+    assert_eq!(queued.queue_position, Some(1));
+
+    let timed_out = service
+        .wait_for_control(&session_id, "agent-b", Some(60), None)
+        .await
+        .expect("wait times out queued");
+    assert!(timed_out.queued);
+    assert!(timed_out.lease.is_none());
+    assert_eq!(timed_out.queue_position, Some(1));
+
+    let human = service
+        .takeover(
+            &session_id,
+            &BrowserTakeoverRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human takeover");
+    let human_token = human.lease.expect("human lease").fencing_token;
+    assert!(human_token > first_token);
+
+    let service_for_wait = service.clone();
+    let session_for_wait = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_wait
+            .wait_for_control(&session_for_wait, "agent-b", Some(2_000), None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    service
+        .release_control(
+            &session_id,
+            &BrowserReleaseControlRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human releases");
+    let acquired = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("wait resolves after release")
+        .expect("task joins")
+        .expect("wait succeeds");
+    assert!(!acquired.queued);
+    let lease = acquired.lease.expect("wait returns active lease");
+    assert_eq!(lease.owner_kind, LeaseOwnerKind::Agent);
+    assert_eq!(lease.owner_id, "agent-b");
+    assert_eq!(lease.status, LeaseStatus::Active);
+    assert!(lease.fencing_token > human_token);
+
+    let renewed = service
+        .renew_control(&session_id, lease.fencing_token, Some(5_000))
+        .await
+        .expect("renew lease");
+    let renewed_lease = renewed.lease.expect("renewed lease");
+    assert_eq!(renewed_lease.status, LeaseStatus::Active);
+    assert_eq!(renewed_lease.owner_id, "agent-b");
+    assert!(renewed_lease.fencing_token > lease.fencing_token);
+    storage
+        .validate_browser_lease(
+            &session_id,
+            renewed_lease.fencing_token,
+            braid_core::now_ms(),
+        )
+        .await
+        .expect("renewed token validates");
+    assert!(
+        storage
+            .validate_browser_lease(&session_id, lease.fencing_token, braid_core::now_ms())
+            .await
+            .is_err(),
+        "renew advances the fencing token"
+    );
+    let error = service
+        .renew_control(&session_id, lease.fencing_token, None)
+        .await
+        .expect_err("stale token cannot renew");
+    let message = error.to_string();
+    assert!(message.contains("browser_control"), "{message}");
+    assert!(
+        message.contains("renew") || message.contains("acquire"),
+        "revoked errors must include recovery hints: {message}"
+    );
+}
+
+#[tokio::test]
+async fn handoff_expiry_and_cancel_release_pre_existing_agent_lease_without_promoting() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+
+    // Expiry while an agent lease was active before the handoff started.
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+    let acquired = service
+        .acquire_control(&session_id, "agent-1", false, Some(60_000))
+        .await
+        .expect("agent acquires primary control");
+    let old_token = acquired.lease.expect("active lease").fencing_token;
+
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "complete login",
+                None,
+                None,
+                None,
+                Some(250),
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    let queued = service
+        .acquire_control(&session_id, "agent-2", false, None)
+        .await
+        .expect("second agent queues during handoff");
+    assert!(queued.queued);
+    assert!(queued.lease.is_none());
+
+    let expired = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("handoff expires")
+        .expect("task joins")
+        .expect("handoff resolves");
+    assert_eq!(
+        expired.handoff.map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Expired)
+    );
+    assert!(
+        expired
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "expiry must not leave an active lease: {:?}",
+        expired.lease
+    );
+    let persisted = storage
+        .get_browser_lease(&session_id)
+        .await
+        .expect("lease read");
+    assert!(
+        persisted
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "queued agent-2 must not be promoted by expiry: {persisted:?}"
+    );
+    assert!(
+        storage
+            .validate_browser_lease(&session_id, old_token, braid_core::now_ms())
+            .await
+            .is_err(),
+        "pre-existing agent fencing token must be invalidated on expiry"
+    );
+    let rejected = service
+        .act_as(
+            &session_id,
+            &BrowserActRequest {
+                fencing_token: old_token,
+                kind: BrowserActionKind::Click,
+                ..Default::default()
+            },
+            "agent-1",
+            "test.act",
+        )
+        .await
+        .expect_err("old agent token must not act after handoff expiry");
+    assert!(
+        matches!(rejected, BrowserError::ControlRevoked),
+        "expected ControlRevoked, got {rejected:?}"
+    );
+
+    // Cancellation during a handoff also invalidates a pre-existing agent lease.
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+    let acquired = service
+        .acquire_control(&session_id, "agent-1", false, Some(60_000))
+        .await
+        .expect("agent acquires primary control");
+    let old_token = acquired.lease.expect("active lease").fencing_token;
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "complete captcha",
+                None,
+                None,
+                None,
+                None,
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    let cancelled = service
+        .cancel_handoff(&session_id, &BrowserHandoffCancelRequest::default())
+        .await
+        .expect("cancel handoff");
+    assert_eq!(
+        cancelled.handoff.as_ref().map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Cancelled)
+    );
+    assert!(
+        cancelled
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "cancel must release the active lease: {:?}",
+        cancelled.lease
+    );
+    assert!(
+        storage
+            .validate_browser_lease(&session_id, old_token, braid_core::now_ms())
+            .await
+            .is_err(),
+        "pre-existing agent fencing token must be invalidated on cancel"
+    );
+    let resolved = waiting
+        .await
+        .expect("task joins")
+        .expect("handoff resolves");
+    assert_eq!(
+        resolved.handoff.map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn overdue_handoff_expires_before_complete_or_extend() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+
+    // complete_handoff on an overdue handoff expires it and refuses to issue an agent lease.
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiter = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "overdue complete",
+                None,
+                None,
+                None,
+                Some(300),
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    waiter.abort();
+    let _ = waiter.await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let error = service
+        .complete_handoff(&session_id, &BrowserHandoffCompleteRequest::default())
+        .await
+        .expect_err("overdue handoff cannot be completed");
+    assert!(
+        matches!(error, BrowserError::InvalidRequest(_)),
+        "expected InvalidRequest, got {error:?}"
+    );
+    assert!(error.to_string().contains("expired"), "{error}");
+    let current = service
+        .current_handoff(&session_id)
+        .await
+        .expect("current handoff");
+    assert_eq!(
+        current.handoff.as_ref().map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Expired)
+    );
+    assert_eq!(current.session.status, BrowserSessionStatus::Active);
+    assert!(
+        current
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "expired completion must not issue an agent lease: {:?}",
+        current.lease
+    );
+    assert!(
+        storage
+            .get_browser_lease(&session_id)
+            .await
+            .expect("lease read")
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "no active lease may be persisted after overdue completion"
+    );
+
+    // extend_handoff on an overdue handoff expires it instead of moving the deadline.
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiter = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "overdue extend",
+                None,
+                None,
+                None,
+                Some(300),
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    waiter.abort();
+    let _ = waiter.await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let error = service
+        .extend_handoff(
+            &session_id,
+            &BrowserHandoffExtendRequest {
+                extend_ms: Some(60_000),
+            },
+        )
+        .await
+        .expect_err("overdue handoff cannot be extended");
+    assert!(
+        matches!(error, BrowserError::InvalidRequest(_)),
+        "expected InvalidRequest, got {error:?}"
+    );
+    assert!(error.to_string().contains("expired"), "{error}");
+    let current = service
+        .current_handoff(&session_id)
+        .await
+        .expect("current handoff");
+    let handoff = current.handoff.expect("handoff");
+    assert_eq!(handoff.status, BrowserHandoffStatus::Expired);
+    assert_eq!(current.session.status, BrowserSessionStatus::Active);
+    assert!(
+        current
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "overdue extend must not issue an agent lease: {:?}",
+        current.lease
+    );
+    assert!(
+        storage
+            .get_browser_lease(&session_id)
+            .await
+            .expect("lease read")
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "no active lease may be persisted after overdue extend"
+    );
+}
+
+#[tokio::test]
+async fn close_session_cancels_active_handoff_and_wakes_waiter() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "wait before close",
+                None,
+                None,
+                None,
+                None,
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    service
+        .close_session(&session_id)
+        .await
+        .expect("session closes");
+
+    let resolved = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("handoff waiter must exit when the session closes")
+        .expect("task joins")
+        .expect("handoff resolves");
+    let handoff = resolved.handoff.expect("handoff");
+    assert_eq!(handoff.status, BrowserHandoffStatus::Cancelled);
+    assert_eq!(handoff.completed_by.as_deref(), Some("session_closed"));
+    assert_eq!(resolved.session.status, BrowserSessionStatus::Closed);
+    assert!(
+        resolved
+            .lease
+            .as_ref()
+            .is_none_or(|lease| lease.status != LeaseStatus::Active),
+        "closed session must have no active lease: {:?}",
+        resolved.lease
+    );
+    let stored = service.get_session(&session_id).await.expect("session");
+    assert_eq!(stored.status, BrowserSessionStatus::Closed);
+    assert_eq!(
+        stored.handoff.as_ref().map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Cancelled)
+    );
+    assert!(
+        storage
+            .get_browser_lease(&session_id)
+            .await
+            .expect("lease read")
+            .is_none_or(|lease| lease.status != LeaseStatus::Active)
+    );
+}
+
+#[tokio::test]
+async fn release_control_completes_active_handoff_and_returns_agent_lease() {
+    let (_dir, service, _engine, storage) = service_rig().await;
+    let session = open_session(&service).await;
+    let session_id = session.session_id.clone();
+
+    let service_for_handoff = service.clone();
+    let session_for_handoff = session_id.clone();
+    let waiting = tokio::spawn(async move {
+        service_for_handoff
+            .request_human_handoff(
+                &session_for_handoff,
+                "legacy done resumes agent",
+                None,
+                None,
+                None,
+                None,
+                Some("agent-1"),
+            )
+            .await
+    });
+    wait_for_handoff_status(&service, &session_id, BrowserHandoffStatus::Waiting).await;
+    service
+        .takeover(
+            &session_id,
+            &BrowserTakeoverRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("human takeover");
+
+    let released = service
+        .release_control(
+            &session_id,
+            &BrowserReleaseControlRequest {
+                actor_id: Some("human:test".to_owned()),
+            },
+        )
+        .await
+        .expect("legacy release completes the active handoff");
+    assert!(!released.queued);
+    let lease = released.lease.expect("fresh agent lease");
+    assert_eq!(lease.owner_kind, LeaseOwnerKind::Agent);
+    assert_eq!(lease.owner_id, "agent-1");
+    assert_eq!(lease.status, LeaseStatus::Active);
+    storage
+        .validate_browser_lease(&session_id, lease.fencing_token, braid_core::now_ms())
+        .await
+        .expect("returned agent token validates");
+
+    let resolved = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("handoff waiter wakes after legacy release")
+        .expect("task joins")
+        .expect("handoff resolves");
+    let handoff = resolved.handoff.expect("handoff");
+    assert_eq!(handoff.status, BrowserHandoffStatus::Completed);
+    assert_eq!(handoff.completed_by.as_deref(), Some("human:test"));
+    assert_eq!(
+        resolved
+            .session
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.status),
+        Some(BrowserHandoffStatus::Completed)
     );
 }

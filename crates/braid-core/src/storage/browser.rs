@@ -7,9 +7,9 @@
 
 use braid_protocol::browser::{
     BrowserAction, BrowserActionResult, BrowserApproval, BrowserApprovalStatus, BrowserDownload,
-    BrowserHostFacts, BrowserSession, BrowserSnapshot, BrowserSnapshotFormat, BrowserSpace,
-    BrowserSubagentRun, BrowserSubagentStatus, BrowserSubagentStep, BrowserVisitEntry,
-    ControlLease, LeaseOwnerKind, LeaseStatus,
+    BrowserHandoff, BrowserHandoffStatus, BrowserHostFacts, BrowserSession, BrowserSnapshot,
+    BrowserSnapshotFormat, BrowserSpace, BrowserSubagentRun, BrowserSubagentStatus,
+    BrowserSubagentStep, BrowserVisitEntry, ControlLease, LeaseOwnerKind, LeaseStatus,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -40,6 +40,10 @@ const DOWNLOAD_COLUMNS: &str = "download_id, session_id, url, redirect_origin, f
 
 const APPROVAL_COLUMNS: &str = "approval_id, session_id, thread_id, turn_id, action_kind, \
      target_origin, payload_summary_json, status, decided_by, created_at, decided_at";
+
+const HANDOFF_COLUMNS: &str = "handoff_id, session_id, thread_id, turn_id, reason, next_step, \
+     status, requested_by, agent_owner, created_at, updated_at, expires_at, completed_at, \
+     completed_by";
 
 const SUBAGENT_RUN_COLUMNS: &str = "run_id, space_id, session_id, project_id, thread_id, \
      parent_turn_id, actor, task, status, fencing_token, isolated_tools_only, step_count, \
@@ -114,8 +118,58 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserSession, Cor
         status: decode_wire_enum(&row.try_get::<String, _>("status")?)?,
         last_snapshot_id: row.try_get("last_snapshot_id")?,
         last_error: None,
+        handoff: None,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+    })
+}
+
+/// Stored handoff row together with its internal owning agent id (never exposed on the wire).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserHandoffRecord {
+    pub handoff: BrowserHandoff,
+    pub agent_owner: String,
+}
+
+/// Handoff and session after a non-complete terminal transition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserHandoffTransition {
+    pub handoff: BrowserHandoff,
+    pub session: BrowserSession,
+}
+
+/// Handoff, session and freshly issued agent lease after an atomic completion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserHandoffCompletion {
+    pub handoff: BrowserHandoff,
+    pub session: BrowserSession,
+    pub lease: ControlLease,
+}
+
+fn handoff_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<BrowserHandoff, CoreError> {
+    Ok(BrowserHandoff {
+        handoff_id: row.try_get("handoff_id")?,
+        session_id: row.try_get("session_id")?,
+        thread_id: row.try_get("thread_id")?,
+        turn_id: row.try_get("turn_id")?,
+        reason: row.try_get("reason")?,
+        next_step: row.try_get("next_step")?,
+        status: decode_wire_enum(&row.try_get::<String, _>("status")?)?,
+        requested_by: row.try_get("requested_by")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        expires_at: row.try_get("expires_at")?,
+        completed_at: row.try_get("completed_at")?,
+        completed_by: row.try_get("completed_by")?,
+    })
+}
+
+fn handoff_record_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<BrowserHandoffRecord, CoreError> {
+    Ok(BrowserHandoffRecord {
+        handoff: handoff_from_row(row)?,
+        agent_owner: row.try_get("agent_owner")?,
     })
 }
 
@@ -935,6 +989,330 @@ impl Storage {
         )))
     }
 
+    /// Create one human handoff row and mark its session as waiting for the human atomically.
+    pub async fn create_browser_handoff(
+        &self,
+        handoff: &BrowserHandoff,
+        agent_owner: &str,
+    ) -> Result<BrowserHandoffTransition, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let insert_sql = format!(
+            "INSERT INTO browser_handoffs ({HANDOFF_COLUMNS}) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(insert_sql))
+            .bind(&handoff.handoff_id)
+            .bind(&handoff.session_id)
+            .bind(&handoff.thread_id)
+            .bind(&handoff.turn_id)
+            .bind(&handoff.reason)
+            .bind(&handoff.next_step)
+            .bind(wire_string(&handoff.status)?)
+            .bind(&handoff.requested_by)
+            .bind(agent_owner)
+            .bind(handoff.created_at)
+            .bind(handoff.updated_at)
+            .bind(handoff.expires_at)
+            .bind(handoff.completed_at)
+            .bind(&handoff.completed_by)
+            .execute(&mut *transaction)
+            .await?;
+        let session_sql = format!(
+            "UPDATE browser_sessions SET status = 'waiting_human', updated_at = ? \
+             WHERE session_id = ? RETURNING {SESSION_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(session_sql))
+            .bind(handoff.updated_at)
+            .bind(&handoff.session_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(CoreError::NotFound);
+        };
+        let session = session_from_row(row)?;
+        transaction.commit().await?;
+        Ok(BrowserHandoffTransition {
+            handoff: handoff.clone(),
+            session,
+        })
+    }
+
+    /// Look up one browser handoff together with its internal owning agent id.
+    pub async fn get_browser_handoff_record(
+        &self,
+        handoff_id: &str,
+    ) -> Result<Option<BrowserHandoffRecord>, CoreError> {
+        let sql = format!("SELECT {HANDOFF_COLUMNS} FROM browser_handoffs WHERE handoff_id = ?");
+        let rows = self
+            .fetch_all_read(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(handoff_id))
+            .await?;
+        rows.first().map(handoff_record_from_row).transpose()
+    }
+
+    /// Look up one browser handoff by identifier.
+    pub async fn get_browser_handoff(
+        &self,
+        handoff_id: &str,
+    ) -> Result<Option<BrowserHandoff>, CoreError> {
+        Ok(self
+            .get_browser_handoff_record(handoff_id)
+            .await?
+            .map(|record| record.handoff))
+    }
+
+    /// Latest browser handoff of one session, regardless of status.
+    pub async fn get_latest_browser_handoff_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BrowserHandoffRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {HANDOFF_COLUMNS} FROM browser_handoffs WHERE session_id = ? \
+             ORDER BY created_at DESC, handoff_id DESC LIMIT 1"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(session_id))
+            .await?;
+        rows.first().map(handoff_record_from_row).transpose()
+    }
+
+    /// Latest browser handoff of one session, regardless of status.
+    pub async fn get_latest_browser_handoff(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BrowserHandoff>, CoreError> {
+        Ok(self
+            .get_latest_browser_handoff_record(session_id)
+            .await?
+            .map(|record| record.handoff))
+    }
+
+    /// Active (waiting or human-processing) handoff of one session, if any.
+    pub async fn get_active_browser_handoff_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BrowserHandoffRecord>, CoreError> {
+        let sql = format!(
+            "SELECT {HANDOFF_COLUMNS} FROM browser_handoffs \
+             WHERE session_id = ? AND status IN ('waiting', 'human_processing') \
+             ORDER BY created_at DESC, handoff_id DESC LIMIT 1"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(session_id))
+            .await?;
+        rows.first().map(handoff_record_from_row).transpose()
+    }
+
+    /// Move a waiting handoff to human processing after a human takeover.
+    pub async fn mark_browser_handoff_human_processing(
+        &self,
+        handoff_id: &str,
+        now: i64,
+    ) -> Result<BrowserHandoff, CoreError> {
+        let sql = format!(
+            "UPDATE browser_handoffs SET status = 'human_processing', updated_at = ? \
+             WHERE handoff_id = ? AND status = 'waiting' RETURNING {HANDOFF_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(handoff_id)
+            .fetch_all(self.write_pool())
+            .await?;
+        if let Some(row) = rows.first() {
+            return handoff_from_row(row);
+        }
+        if self.get_browser_handoff(handoff_id).await?.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        Err(CoreError::InvalidState(format!(
+            "cannot move browser handoff `{handoff_id}` to human_processing from its current status"
+        )))
+    }
+
+    /// Extend the deadline of an active handoff without changing its status.
+    pub async fn extend_browser_handoff(
+        &self,
+        handoff_id: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<BrowserHandoff, CoreError> {
+        let sql = format!(
+            "UPDATE browser_handoffs SET expires_at = ?, updated_at = ? \
+             WHERE handoff_id = ? AND status IN ('waiting', 'human_processing') \
+             RETURNING {HANDOFF_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(expires_at)
+            .bind(now)
+            .bind(handoff_id)
+            .fetch_all(self.write_pool())
+            .await?;
+        if let Some(row) = rows.first() {
+            return handoff_from_row(row);
+        }
+        if self.get_browser_handoff(handoff_id).await?.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        Err(CoreError::InvalidState(format!(
+            "browser handoff `{handoff_id}` is no longer active"
+        )))
+    }
+
+    /// Finish an active handoff as cancelled or expired, restoring a waiting session to active.
+    ///
+    /// This never issues an agent lease; the caller must not promote queued owners.
+    pub async fn finish_browser_handoff_without_agent_lease(
+        &self,
+        handoff_id: &str,
+        status: BrowserHandoffStatus,
+        decided_by: Option<&str>,
+        now: i64,
+    ) -> Result<BrowserHandoffTransition, CoreError> {
+        if !matches!(
+            status,
+            BrowserHandoffStatus::Cancelled | BrowserHandoffStatus::Expired
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "cannot finish browser handoff `{handoff_id}` with this status"
+            )));
+        }
+        let mut transaction = self.begin_write().await?;
+        let handoff_sql = format!(
+            "UPDATE browser_handoffs SET status = ?, completed_by = ?, completed_at = ?, \
+             updated_at = ? WHERE handoff_id = ? AND status IN ('waiting', 'human_processing') \
+             RETURNING {HANDOFF_COLUMNS}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(handoff_sql))
+            .bind(wire_string(&status)?)
+            .bind(decided_by)
+            .bind(now)
+            .bind(now)
+            .bind(handoff_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(CoreError::InvalidState(format!(
+                "browser handoff `{handoff_id}` is no longer active"
+            )));
+        };
+        let handoff = handoff_from_row(row)?;
+        let session_sql = format!(
+            "UPDATE browser_sessions SET \
+             status = CASE WHEN status = 'waiting_human' THEN 'active' ELSE status END, \
+             updated_at = ? WHERE session_id = ? RETURNING {SESSION_COLUMNS}"
+        );
+        let session_rows = sqlx::query(sqlx::AssertSqlSafe(session_sql))
+            .bind(now)
+            .bind(&handoff.session_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(session_row) = session_rows.first() else {
+            return Err(CoreError::NotFound);
+        };
+        let session = session_from_row(session_row)?;
+        transaction.commit().await?;
+        Ok(BrowserHandoffTransition { handoff, session })
+    }
+
+    /// Complete an active handoff, restore its session, and issue a fresh agent lease atomically.
+    ///
+    /// The conditional handoff update, session restore and fencing-token-advancing lease claim all
+    /// commit in one transaction, so a failure leaves no misleading completed state and duplicate
+    /// calls can never rotate the token twice.
+    pub async fn complete_browser_handoff_atomic(
+        &self,
+        handoff_id: &str,
+        lease_id: &str,
+        ttl_ms: i64,
+        completed_by: Option<&str>,
+        now: i64,
+    ) -> Result<BrowserHandoffCompletion, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let select_sql =
+            format!("SELECT {HANDOFF_COLUMNS} FROM browser_handoffs WHERE handoff_id = ?");
+        let record_rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
+            .bind(handoff_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(record_row) = record_rows.first() else {
+            return Err(CoreError::NotFound);
+        };
+        let record = handoff_record_from_row(record_row)?;
+        if !matches!(
+            record.handoff.status,
+            BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "browser handoff `{handoff_id}` is not active"
+            )));
+        }
+        let handoff_sql = format!(
+            "UPDATE browser_handoffs SET status = 'completed', completed_by = ?, completed_at = ?, \
+             updated_at = ? WHERE handoff_id = ? AND status IN ('waiting', 'human_processing') \
+             RETURNING {HANDOFF_COLUMNS}"
+        );
+        let handoff_rows = sqlx::query(sqlx::AssertSqlSafe(handoff_sql))
+            .bind(completed_by)
+            .bind(now)
+            .bind(now)
+            .bind(handoff_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(handoff_row) = handoff_rows.first() else {
+            return Err(CoreError::InvalidState(format!(
+                "browser handoff `{handoff_id}` is no longer active"
+            )));
+        };
+        let handoff = handoff_from_row(handoff_row)?;
+        let session_sql = format!(
+            "UPDATE browser_sessions SET status = 'active', updated_at = ? \
+             WHERE session_id = ? RETURNING {SESSION_COLUMNS}"
+        );
+        let session_rows = sqlx::query(sqlx::AssertSqlSafe(session_sql))
+            .bind(now)
+            .bind(&handoff.session_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(session_row) = session_rows.first() else {
+            return Err(CoreError::NotFound);
+        };
+        let session = session_from_row(session_row)?;
+        let lease_sql = format!(
+            "INSERT INTO browser_leases ({LEASE_COLUMNS}) VALUES (?, ?, ?, ?, 1, 'active', ?, ?, ?) \
+             ON CONFLICT(session_id) DO UPDATE SET owner_kind = excluded.owner_kind, \
+             owner_id = excluded.owner_id, lease_id = excluded.lease_id, \
+             fencing_token = browser_leases.fencing_token + 1, status = 'active', \
+             acquired_at = excluded.acquired_at, expires_at = excluded.expires_at, \
+             updated_at = excluded.updated_at RETURNING {LEASE_COLUMNS}"
+        );
+        let owner_agent = if record.agent_owner.trim().is_empty() {
+            handoff.requested_by.clone()
+        } else {
+            record.agent_owner.clone()
+        };
+        let lease_rows = sqlx::query(sqlx::AssertSqlSafe(lease_sql))
+            .bind(&handoff.session_id)
+            .bind(lease_id)
+            .bind(wire_string(&LeaseOwnerKind::Agent)?)
+            .bind(owner_agent)
+            .bind(now)
+            .bind(now.saturating_add(ttl_ms))
+            .bind(now)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let Some(lease_row) = lease_rows.first() else {
+            return Err(CoreError::Internal(
+                "completing browser handoff returned no lease".to_owned(),
+            ));
+        };
+        let lease = lease_from_row(lease_row)?;
+        transaction.commit().await?;
+        Ok(BrowserHandoffCompletion {
+            handoff,
+            session,
+            lease,
+        })
+    }
+
     /// Record one isolated browser subagent run row.
     pub async fn insert_browser_subagent_run(
         &self,
@@ -1551,6 +1929,7 @@ mod tests {
             "browser_snapshots",
             "browser_downloads",
             "browser_approvals",
+            "browser_handoffs",
             "browser_subagent_runs",
             "browser_subagent_steps",
             "browser_visit_history",
@@ -1577,6 +1956,8 @@ mod tests {
             "idx_browser_downloads_session",
             "idx_browser_approvals_pending",
             "idx_browser_approvals_session",
+            "idx_browser_handoffs_session",
+            "idx_browser_handoffs_status",
             "idx_browser_subagent_runs_session",
             "idx_browser_subagent_runs_project",
             "idx_browser_subagent_runs_thread",
@@ -1597,6 +1978,7 @@ mod tests {
             "browser_snapshots",
             "browser_downloads",
             "browser_approvals",
+            "browser_handoffs",
             "browser_subagent_runs",
             "browser_subagent_steps",
             "browser_visit_history",

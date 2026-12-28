@@ -15,6 +15,7 @@ import {
   Download,
   Ellipsis,
   ExternalLink,
+  Eye,
   Globe,
   Hand,
   Lock,
@@ -45,6 +46,7 @@ import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useBrowserFollowAgent } from "./follow-agent";
 import {
   BrowserOmnibox,
   type FormattedUnfocusedUrl,
@@ -308,6 +310,7 @@ export function BrowserToolbar({
   onReturnControl,
 }: BrowserToolbarProps) {
   const t = useT();
+  const { followAgent, setFollowAgent } = useBrowserFollowAgent();
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [reloadMenuOpen, setReloadMenuOpen] = useState(false);
   const [siteControlsOpen, setSiteControlsOpen] = useState(false);
@@ -568,6 +571,21 @@ export function BrowserToolbar({
             )}
           </button>
         ) : null}
+
+        <button
+          type="button"
+          aria-label={t("Follow Agent")}
+          title={t("Follow Agent")}
+          aria-pressed={followAgent}
+          data-testid="browser-follow-agent-toggle"
+          onClick={() => setFollowAgent(!followAgent)}
+          className={cn(
+            iconButtonClass,
+            followAgent && "bg-accent/15 text-accent",
+          )}
+        >
+          <Eye aria-hidden="true" className="size-4" />
+        </button>
 
         <button
           type="button"

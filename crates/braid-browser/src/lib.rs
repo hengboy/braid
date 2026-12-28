@@ -48,7 +48,7 @@ pub use memory_saver::{
 pub use passwords::PasswordVault;
 pub use policy::{PolicyEngine, PolicyEvaluation};
 pub use sandbox::{BrowserSandbox, BrowserSandboxConfig};
-pub use service::{BrowserService, BrowserServiceConfig, detect_auth_notice};
+pub use service::{BrowserHandoffConfig, BrowserService, BrowserServiceConfig, detect_auth_notice};
 pub use session::{BrowserSessionConfig, BrowserSessionManager};
 pub use snapshot::{SnapshotConfig, SnapshotEngine, SnapshotRequest};
 pub use space::{BrowserSpaceConfig, BrowserSpaceManager};

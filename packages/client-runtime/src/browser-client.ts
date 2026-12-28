@@ -27,6 +27,10 @@ import type {
   BrowserGrabHoverResponse,
   BrowserGrabRequest,
   BrowserGrabResponse,
+  BrowserHandoffCancelRequest,
+  BrowserHandoffCompleteRequest,
+  BrowserHandoffExtendRequest,
+  BrowserHandoffResponse,
   BrowserHistoryResponse,
   BrowserIdentityRequest,
   BrowserInputEvent,
@@ -1329,6 +1333,46 @@ export class BrowserClient {
     return this.send<BrowserLeaseResponse>(
       "POST",
       `/api/browser/sessions/${encodeURIComponent(sessionId)}/release-control`,
+      request,
+    );
+  }
+
+  getHandoff(sessionId: string): Promise<BrowserHandoffResponse> {
+    return this.send<BrowserHandoffResponse>(
+      "GET",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/handoff`,
+    );
+  }
+
+  completeHandoff(
+    sessionId: string,
+    request: BrowserHandoffCompleteRequest = {},
+  ): Promise<BrowserHandoffResponse> {
+    return this.send<BrowserHandoffResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/handoff/complete`,
+      request,
+    );
+  }
+
+  cancelHandoff(
+    sessionId: string,
+    request: BrowserHandoffCancelRequest = {},
+  ): Promise<BrowserHandoffResponse> {
+    return this.send<BrowserHandoffResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/handoff/cancel`,
+      request,
+    );
+  }
+
+  extendHandoff(
+    sessionId: string,
+    request: BrowserHandoffExtendRequest = {},
+  ): Promise<BrowserHandoffResponse> {
+    return this.send<BrowserHandoffResponse>(
+      "POST",
+      `/api/browser/sessions/${encodeURIComponent(sessionId)}/handoff/extend`,
       request,
     );
   }
