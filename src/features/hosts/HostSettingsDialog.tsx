@@ -176,6 +176,10 @@ export type HostSettingsDialogProps = {
   newThreadShortcut?: string;
   /** Applies a recorded New Thread chord. */
   onChangeNewThreadShortcut?: (shortcut: string) => void;
+  /** Persisted composer undo chord; omitted hides the undo row. */
+  composerUndoShortcut?: string;
+  /** Applies a recorded composer undo chord. */
+  onChangeComposerUndoShortcut?: (shortcut: string) => void;
   /** Persisted seasonal composer effect; omitted hides its Appearance switch. */
   seasonalEffects?: boolean;
   /** Applies the seasonal composer effect switch. */
@@ -446,6 +450,8 @@ export function HostSettingsDialog({
   onLanguagePreferenceChange,
   newThreadShortcut,
   onChangeNewThreadShortcut,
+  composerUndoShortcut,
+  onChangeComposerUndoShortcut,
   seasonalEffects = true,
   onSeasonalEffectsChange,
   initialCategory,
@@ -1021,6 +1027,8 @@ export function HostSettingsDialog({
           <ShortcutSettings
             newThreadShortcut={newThreadShortcut}
             onChangeNewThreadShortcut={onChangeNewThreadShortcut}
+            composerUndoShortcut={composerUndoShortcut}
+            onChangeComposerUndoShortcut={onChangeComposerUndoShortcut}
           />
         ) : (
           <p className="text-xs text-muted-foreground">

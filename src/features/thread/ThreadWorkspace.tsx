@@ -557,6 +557,8 @@ export type ThreadWorkspaceProps = {
   composerDefaults?: ComposerDefaultPreferences;
   /** Records an explicit composer selection for the next fresh draft. */
   onComposerDefaultsChange?: (defaults: ComposerDefaultPreferences) => void;
+  /** Persisted chord that undoes the last composer input batch. */
+  composerUndoShortcut?: string;
   /** Whether the composer shows its seasonal snowfall, snow cap and frost. */
   seasonalEffects?: boolean;
   /** Persists the seasonal effect's dismissal from the composer corner control. */
@@ -791,6 +793,7 @@ export function ThreadWorkspace({
   onOpenFork,
   composerDefaults,
   onComposerDefaultsChange,
+  composerUndoShortcut,
   seasonalEffects,
   onDisableSeasonalEffects,
   onEditAnnotation,
@@ -1539,6 +1542,7 @@ export function ThreadWorkspace({
                   adoptDefaultsOnChange
                   restorePosture={false}
                   onDefaultsChange={onComposerDefaultsChange}
+                  undoShortcut={composerUndoShortcut}
                   initialInput={initialComposerInput}
                   onInputChange={rememberComposerInput}
                   onEditAnnotation={onEditAnnotation}
@@ -2353,6 +2357,7 @@ export function ThreadWorkspace({
                 pluginMentions={pluginComposerMentions}
                 agentTeamMenuEnabled={agentTeamEnabled}
                 onDefaultsChange={onComposerDefaultsChange}
+                undoShortcut={composerUndoShortcut}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}
                 userInputHistory={userInputHistory}

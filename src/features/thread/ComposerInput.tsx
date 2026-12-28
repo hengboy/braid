@@ -3,6 +3,7 @@
 import { Sparkles, SquareSlash, Users } from "lucide-react";
 import {
   type ClipboardEvent,
+  type CompositionEvent,
   type DragEvent,
   type FormEvent,
   type HTMLAttributes,
@@ -37,6 +38,13 @@ export function isComposingKey(event: {
   return event.isComposing || event.keyCode === 229;
 }
 
+/** How one field change reached the draft, for undo batch grouping. */
+export type ComposerInputChangeKind =
+  | "typing"
+  | "paste"
+  | "insert"
+  | "composition";
+
 export type ComposerInputProps = {
   value: string;
   tokens: ComposerPill[];
@@ -46,8 +54,14 @@ export type ComposerInputProps = {
   disabled?: boolean;
   /** Focuses the field once on mount, with the caret after any restored text. */
   focusOnMount?: boolean;
-  onChange: (value: string, caret: number) => void;
+  onChange: (
+    value: string,
+    caret: number,
+    kind?: ComposerInputChangeKind,
+  ) => void;
   onCaretChange: (caret: number) => void;
+  onCompositionStart?: () => void;
+  onCompositionEnd?: (value: string, caret: number) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
@@ -491,6 +505,8 @@ export function ComposerInput({
   focusOnMount = false,
   onChange,
   onCaretChange,
+  onCompositionStart,
+  onCompositionEnd,
   onKeyDown,
   onDragOver,
   onDrop,
@@ -500,6 +516,11 @@ export function ComposerInput({
   const rootRef = useRef<HTMLDivElement>(null);
   const builtRevision = useRef<number | null>(null);
   const appliedNonce = useRef<number | null>(null);
+  const composingRef = useRef(false);
+  const justEndedCompositionRef = useRef(false);
+  const compositionResetRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const [pillHosts, setPillHosts] = useState<PillHost[]>([]);
 
   useLayoutEffect(() => {
@@ -552,12 +573,54 @@ export function ComposerInput({
     onCaretChange(end);
   }, []);
 
+  useEffect(
+    () => () => {
+      if (compositionResetRef.current !== null) {
+        clearTimeout(compositionResetRef.current);
+      }
+    },
+    [],
+  );
+
   function handleInput(event: FormEvent<HTMLDivElement>): void {
     const root = event.currentTarget;
+    const kind: ComposerInputChangeKind =
+      composingRef.current || justEndedCompositionRef.current
+        ? "composition"
+        : "typing";
+    justEndedCompositionRef.current = false;
     autosize(root);
     const offset = caretOffset(root);
+    onChange(serializeComposerInput(root), offset, kind);
     onCaretChange(offset);
-    onChange(serializeComposerInput(root), offset);
+  }
+
+  function handleCompositionStart(): void {
+    composingRef.current = true;
+    justEndedCompositionRef.current = false;
+    if (compositionResetRef.current !== null) {
+      clearTimeout(compositionResetRef.current);
+      compositionResetRef.current = null;
+    }
+    onCompositionStart?.();
+  }
+
+  function handleCompositionEnd(event: CompositionEvent<HTMLDivElement>): void {
+    composingRef.current = false;
+    justEndedCompositionRef.current = true;
+    if (compositionResetRef.current !== null) {
+      clearTimeout(compositionResetRef.current);
+    }
+    // The input event paired with compositionend arrives in the same turn;
+    // after that the flag drops so the next real keystroke is plain typing.
+    compositionResetRef.current = setTimeout(() => {
+      justEndedCompositionRef.current = false;
+      compositionResetRef.current = null;
+    }, 0);
+    const root = event.currentTarget;
+    const offset = caretOffset(root);
+    onCaretChange(offset);
+    onCompositionEnd?.(serializeComposerInput(root), offset);
   }
 
   function handleCaret(event: SyntheticEvent<HTMLDivElement>): void {
@@ -597,7 +660,7 @@ export function ComposerInput({
     target.node.remove();
     autosize(root);
     placeCaret(root, target.start);
-    onChange(serializeComposerInput(root), target.start);
+    onChange(serializeComposerInput(root), target.start, "typing");
     return true;
   }
 
@@ -612,7 +675,7 @@ export function ComposerInput({
   }
 
   /** Inserts accepted plain text and reports the new draft and caret. */
-  function acceptPlainText(text: string): void {
+  function acceptPlainText(text: string, kind: "paste" | "insert"): void {
     const root = rootRef.current;
     if (!root || text.length === 0) {
       return;
@@ -620,8 +683,8 @@ export function ComposerInput({
     insertPlainText(root, text);
     autosize(root);
     const offset = caretOffset(root);
+    onChange(serializeComposerInput(root), offset, kind);
     onCaretChange(offset);
-    onChange(serializeComposerInput(root), offset);
   }
 
   /** Clipboard files, so a screenshot or Finder copy becomes an attachment. */
@@ -657,7 +720,7 @@ export function ComposerInput({
       return;
     }
     event.preventDefault();
-    acceptPlainText(event.clipboardData.getData("text/plain"));
+    acceptPlainText(event.clipboardData.getData("text/plain"), "paste");
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>): void {
@@ -671,7 +734,7 @@ export function ComposerInput({
     if (disabled) {
       return;
     }
-    acceptPlainText(event.dataTransfer.getData("text/plain"));
+    acceptPlainText(event.dataTransfer.getData("text/plain"), "insert");
   }
 
   const rootAttributes: HTMLAttributes<HTMLDivElement> & {
@@ -697,6 +760,8 @@ export function ComposerInput({
         onInput={handleInput}
         onKeyDown={handleKeyDown}
         onKeyUp={handleCaret}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
         onMouseUp={handleCaret}
         onPaste={handlePaste}
         onDragOver={onDragOver}

@@ -14,6 +14,7 @@ import {
   type BrowserState,
   type ComposerDefaultPreferences,
   checkpointKeys,
+  DEFAULT_COMPOSER_UNDO_SHORTCUT,
   DEFAULT_NEW_THREAD_SHORTCUT,
   diffKeys,
   EMPTY_PLUGIN_STATE,
@@ -247,6 +248,7 @@ import {
   eventMatchesShortcut,
   formatShortcut,
   isMacPlatform,
+  resolvedComposerUndoShortcut,
   resolvedNewThreadShortcut,
 } from "./keyboard-shortcuts";
 import { MultiHostSidebarHydrator } from "./multi-host-sidebar-hydrator";
@@ -5870,6 +5872,9 @@ function AppContent({
         onRefreshProviders={() => void refreshProviders()}
         composerDefaults={preferences.composerDefaults}
         onComposerDefaultsChange={updateComposerDefaults}
+        composerUndoShortcut={resolvedComposerUndoShortcut(
+          preferences.shortcuts?.composerUndo,
+        )}
         seasonalEffects={seasonalEffects}
         onDisableSeasonalEffects={() => setSeasonalEffects(false)}
         offlineReadOnly={
@@ -6583,6 +6588,15 @@ function AppContent({
             onChangeNewThreadShortcut={(shortcut) =>
               client.store.setPreferences({
                 shortcuts: { newThread: shortcut },
+              })
+            }
+            composerUndoShortcut={
+              preferences.shortcuts?.composerUndo ??
+              DEFAULT_COMPOSER_UNDO_SHORTCUT
+            }
+            onChangeComposerUndoShortcut={(shortcut) =>
+              client.store.setPreferences({
+                shortcuts: { composerUndo: shortcut },
               })
             }
             seasonalEffects={seasonalEffects}

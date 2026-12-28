@@ -1,4 +1,5 @@
 import {
+  DEFAULT_COMPOSER_UNDO_SHORTCUT,
   DEFAULT_NEW_THREAD_SHORTCUT,
   serializeShortcut,
 } from "@braid/client-runtime";
@@ -8,6 +9,7 @@ import {
   eventMatchesShortcut,
   formatShortcut,
   reservedShortcutReason,
+  resolvedComposerUndoShortcut,
   resolvedNewThreadShortcut,
 } from "../app/keyboard-shortcuts";
 
@@ -159,11 +161,27 @@ describe("keyboard shortcut matching", () => {
       DEFAULT_NEW_THREAD_SHORTCUT,
     );
     expect(resolvedNewThreadShortcut("Alt+K")).toBe("Alt+K");
+    expect(resolvedComposerUndoShortcut(undefined)).toBe(
+      DEFAULT_COMPOSER_UNDO_SHORTCUT,
+    );
+    expect(resolvedComposerUndoShortcut("Mod+Space")).toBe(
+      DEFAULT_COMPOSER_UNDO_SHORTCUT,
+    );
+    expect(resolvedComposerUndoShortcut("Mod+U")).toBe("Mod+U");
   });
 
   it("names the surface that already owns a reserved chord", () => {
     expect(reservedShortcutReason("Mod+K")).toBe("Command palette");
     expect(reservedShortcutReason("Mod+B")).toBe("Collapse sidebar");
+    expect(reservedShortcutReason("Mod+Z")).toBe("Undo input");
+    expect(
+      reservedShortcutReason("Mod+Z", undefined, { allowUndo: true }),
+    ).toBeNull();
+    expect(
+      reservedShortcutReason("Mod+U", undefined, {
+        taken: [{ shortcut: "Mod+U", name: "New thread" }],
+      }),
+    ).toBe("New thread");
     expect(reservedShortcutReason("Mod+Shift+K")).toBeNull();
     expect(reservedShortcutReason("Mod+U")).toBeNull();
   });
