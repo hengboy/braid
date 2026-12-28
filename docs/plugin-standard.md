@@ -660,7 +660,7 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 | `workbench.tabs` | `contributes.panels` | Dynamic right-hand workbench tabs; generic `plugin_panel` tabs mount `PluginPanelView` for one panel alongside specialized tabs. |
 | `command.palette` | `contributes.commands` entries with `palette` in `surfaces` | Palette entries invoke `POST /api/plugins/{key}/commands/{command_id}` through the command route; declarative actions navigate directly. |
 | `thread.actions` | `contributes.commands` entries with `thread_actions` in `surfaces` | Thread header actions; invocation sends `project_id` and `thread_id`. |
-| `session.context` | installed plugins from the live plugin store, plus `contributes.commands` entries with `session_context` in `surfaces` nested under their plugin | Session context panel `Plugins` section (configurable in the panel customize popover); command invocation sends `project_id` and `thread_id`. |
+| `session.context` | installed plugins from the live plugin store, plus `contributes.commands` entries with `session_context` in `surfaces` nested under their plugin | Session context panel compact `Plugins` row (configurable in the panel customize popover, hidden with no installed plugins); hovering or focusing opens a portal list with each plugin and its commands, and clicking a plugin icon opens that plugin's primary settings page; command invocation sends `project_id` and `thread_id`. |
 | `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@role:*`, …), deduplicated in contribution order. |
 | `sidebar.plugins` | live plugin store | Left sidebar `Plugins` entry and `PluginMarketplacePage`. |
 

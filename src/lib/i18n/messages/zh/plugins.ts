@@ -80,6 +80,7 @@ export const zhPlugins: Record<string, string> = {
   "Installed view": "已安装视图",
   "Filter installed plugins": "筛选已安装插件",
   "Installed plugins": "已安装插件",
+  "Open {name} settings": "打开 {name} 设置",
   All: "全部",
   Updates: "更新",
   Errors: "错误",

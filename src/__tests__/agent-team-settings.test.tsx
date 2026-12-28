@@ -483,6 +483,9 @@ describe("Agent Team plugin command slots", () => {
     await openThread("Auth refactor");
 
     const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
     const commandButton = await within(
       screen.getByTestId("session-context-plugin-commands"),
     ).findByRole("button", { name: "Agent Team settings..." });
@@ -576,6 +579,10 @@ describe("Agent Team plugin command slots", () => {
     );
     await openThread("Auth refactor");
 
+    const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
     const commandButton = await within(
       screen.getByTestId("session-context-plugin-commands"),
     ).findByRole("button", { name: "Agent Team settings..." });
@@ -651,6 +658,10 @@ describe("Agent Team plugin command slots", () => {
     );
     await openThread("Auth refactor");
 
+    const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
     await user.click(
       await within(
         screen.getByTestId("session-context-plugin-commands"),
@@ -689,6 +700,10 @@ describe("Agent Team plugin command slots", () => {
     );
     await openThread("Auth refactor");
 
+    const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
     const contextButton = await within(
       screen.getByTestId("session-context-plugin-commands"),
     ).findByRole("button", { name: "Agent Team 设置…" });

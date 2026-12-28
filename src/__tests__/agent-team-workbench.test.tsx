@@ -925,8 +925,9 @@ describe("agent-team workbench UI", () => {
     expect(
       screen.getByTestId("session-context-agent-team-slots"),
     ).toHaveTextContent("1/4");
+    await user.hover(screen.getByTestId("session-context-plugins"));
     await user.click(
-      screen.getByRole("button", { name: "Agent Team settings..." }),
+      await screen.findByRole("button", { name: "Agent Team settings..." }),
     );
     expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
     await user.click(screen.getByRole("button", { name: /Review auth flow/ }));
@@ -963,8 +964,9 @@ describe("agent-team workbench UI", () => {
     expect(screen.queryByText("Subagents")).toBeNull();
     expect(screen.queryByText("No subagents")).toBeNull();
     expect(screen.getByText("Plugins")).toBeVisible();
+    await user.hover(screen.getByTestId("session-context-plugins"));
     await user.click(
-      screen.getByRole("button", { name: "Agent Team settings..." }),
+      await screen.findByRole("button", { name: "Agent Team settings..." }),
     );
     expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
   });

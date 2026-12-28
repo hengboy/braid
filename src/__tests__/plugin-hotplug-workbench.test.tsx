@@ -457,8 +457,14 @@ describe("plugin hot-plug workbench wiring", () => {
         sidebar.querySelector("[data-agent-team-agent-lines]"),
       ).not.toBeNull(),
     );
+    const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
     expect(
-      within(screen.getByTestId("session-context-panel")).getByRole("button", {
+      within(
+        await screen.findByTestId("session-context-plugins-popover"),
+      ).getByRole("button", {
         name: "Agent Team settings...",
       }),
     ).toBeInTheDocument();
@@ -652,8 +658,14 @@ describe("plugin hot-plug workbench wiring", () => {
         sidebar.querySelector("[data-agent-team-agent-lines]"),
       ).not.toBeNull(),
     );
+    const restoredContextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(restoredContextPanel).getByTestId("session-context-plugins"),
+    );
     expect(
-      within(screen.getByTestId("session-context-panel")).getByRole("button", {
+      within(
+        await screen.findByTestId("session-context-plugins-popover"),
+      ).getByRole("button", {
         name: "Agent Team settings...",
       }),
     ).toBeInTheDocument();

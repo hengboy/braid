@@ -300,6 +300,8 @@ export type ThreadWorkspaceProps = {
     pluginKey: string,
     commandId: string,
   ) => void;
+  /** Opens the Settings page of one installed plugin. */
+  onOpenPluginSettings?: (plugin: PluginSummary) => void;
   /** Raw `@mention` tokens contributed by active plugins for the composer. */
   pluginComposerMentions?: readonly string[];
   /** Reads one child run's ordered history and applies it to the store. */
@@ -626,6 +628,7 @@ export function ThreadWorkspace({
   onPluginThreadAction,
   pluginSessionContextCommands,
   onPluginSessionContextCommand,
+  onOpenPluginSettings,
   pluginComposerMentions,
   backgroundTasks = [],
   onOpenBackgroundTask,
@@ -2041,6 +2044,14 @@ export function ThreadWorkspace({
                           entry.plugin.qualified_key,
                           entry.command.id,
                         )
+                    : undefined
+                }
+                onOpenPluginSettings={
+                  onOpenPluginSettings
+                    ? (plugin) => {
+                        setContextOpen(false);
+                        onOpenPluginSettings(plugin);
+                      }
                     : undefined
                 }
                 backgroundTasks={backgroundTasks}

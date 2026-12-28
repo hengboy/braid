@@ -427,8 +427,12 @@ describe("plugin command slot components", () => {
       />,
     );
 
-    const actions = screen.getByTestId("session-context-plugins");
-    expect(within(actions).getByText("Plugins")).toBeInTheDocument();
+    const section = screen.getByTestId("session-context-plugins");
+    expect(within(section).getByText("Plugins")).toBeInTheDocument();
+    await user.hover(section);
+    const actions = await screen.findByTestId(
+      "session-context-plugins-popover",
+    );
     expect(within(actions).getByText("Quick Plugin")).toBeInTheDocument();
     const button = within(actions).getByRole("button", {
       name: "Open action board",
@@ -437,7 +441,58 @@ describe("plugin command slot components", () => {
     expect(onPluginCommand).toHaveBeenCalledWith(entries[1]);
   });
 
-  it("lists installed plugins in the session context panel and ignores available ones", () => {
+  it("reveals installed plugins on hover and opens settings from a plugin icon", async () => {
+    const user = userEvent.setup();
+    const onOpenPluginSettings = vi.fn();
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        plugins={[quickPlugin()]}
+        onOpenPluginSettings={onOpenPluginSettings}
+      />,
+    );
+
+    const section = screen.getByTestId("session-context-plugins");
+    expect(screen.queryByTestId("session-context-plugins-popover")).toBeNull();
+    expect(screen.queryByText("Quick Plugin")).toBeNull();
+    await user.hover(section);
+    expect(
+      within(
+        await screen.findByTestId("session-context-plugins-popover"),
+      ).getByText("Quick Plugin"),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Open Quick Plugin settings" }),
+    );
+    expect(onOpenPluginSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ qualified_key: "acme.quick" }),
+    );
+    expect(screen.queryByTestId("session-context-plugins-popover")).toBeNull();
+  });
+
+  it("hides the Plugins section when no installed plugins are available", () => {
+    const available = pluginSummary({
+      qualified_key: "acme.available",
+      id: "available",
+      name: "Available Plugin",
+      installed: false,
+      status: "available",
+    });
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        plugins={[available]}
+      />,
+    );
+    expect(screen.queryByTestId("session-context-plugins")).toBeNull();
+  });
+
+  it("lists installed plugins in the session context panel and ignores available ones", async () => {
+    const user = userEvent.setup();
     const available = pluginSummary({
       qualified_key: "acme.available",
       id: "available",
@@ -456,10 +511,14 @@ describe("plugin command slot components", () => {
 
     const section = screen.getByTestId("session-context-plugins");
     expect(within(section).getByText("Plugins")).toBeInTheDocument();
-    expect(within(section).getByText("Quick Plugin")).toBeInTheDocument();
-    expect(within(section).getByText("Hidden Plugin")).toBeInTheDocument();
-    expect(within(section).getByText("Disabled")).toBeInTheDocument();
-    expect(within(section).queryByText("Available Plugin")).toBeNull();
+    await user.hover(section);
+    const popover = await screen.findByTestId(
+      "session-context-plugins-popover",
+    );
+    expect(within(popover).getByText("Quick Plugin")).toBeInTheDocument();
+    expect(within(popover).getByText("Hidden Plugin")).toBeInTheDocument();
+    expect(within(popover).getByText("Disabled")).toBeInTheDocument();
+    expect(within(popover).queryByText("Available Plugin")).toBeNull();
   });
 });
 
@@ -487,10 +546,16 @@ describe("App plugin command surfaces", () => {
 
     const contextPanel = screen.getByTestId("session-context-panel");
     expect(within(contextPanel).getByText("Plugins")).toBeInTheDocument();
-    expect(within(contextPanel).getByText("Quick Plugin")).toBeInTheDocument();
-    expect(within(contextPanel).getByText("Hidden Plugin")).toBeInTheDocument();
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
+    const popover = await screen.findByTestId(
+      "session-context-plugins-popover",
+    );
+    expect(within(popover).getByText("Quick Plugin")).toBeInTheDocument();
+    expect(within(popover).getByText("Hidden Plugin")).toBeInTheDocument();
     await user.click(
-      within(contextPanel).getByRole("button", {
+      within(popover).getByRole("button", {
         name: "Open quick settings",
       }),
     );
@@ -574,6 +639,32 @@ describe("App plugin command surfaces", () => {
     expect(composer.textContent).not.toContain("@mention:");
   });
 
+  it("opens plugin settings from the session context plugin icon", async () => {
+    const user = userEvent.setup();
+    const { client } = installPluginHarness([quickPlugin(), disabledPlugin()]);
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+    await waitForPlugins(sidebar);
+    await openThread("Auth refactor");
+
+    const contextPanel = screen.getByTestId("session-context-panel");
+    await user.click(
+      within(contextPanel).getByRole("button", {
+        name: "Open Quick Plugin settings",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(
+      await within(dialog).findByRole("heading", {
+        level: 2,
+        name: "Quick Settings",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("session-context-plugins-popover")).toBeNull();
+  });
+
   it("opens Settings at a plugin category with navigation scope and context", async () => {
     const user = userEvent.setup();
     const { client, invokePluginCommand } = installPluginHarness([
@@ -597,8 +688,14 @@ describe("App plugin command surfaces", () => {
     await openThread("Auth refactor");
 
     const contextPanel = screen.getByTestId("session-context-panel");
+    await user.hover(
+      within(contextPanel).getByTestId("session-context-plugins"),
+    );
+    const popover = await screen.findByTestId(
+      "session-context-plugins-popover",
+    );
     await user.click(
-      within(contextPanel).getByRole("button", {
+      within(popover).getByRole("button", {
         name: "Open quick settings",
       }),
     );

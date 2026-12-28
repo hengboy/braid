@@ -51,7 +51,12 @@ import { isRejectedCommandResult } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { HostConnectionStatus } from "../hosts";
-import { type ActivePluginCommand, getPluginSectionIcon } from "../plugins";
+import {
+  type ActivePluginCommand,
+  getPluginPrimarySettingsCategory,
+  getPluginSectionIcon,
+  getPluginSettingsCategoryEntries,
+} from "../plugins";
 import { agentTeamRunActive, agentTeamStatusMeta } from "./agent-team-runs";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
@@ -128,6 +133,8 @@ export type SessionContextPanelProps = {
   pluginCommands?: readonly ActivePluginCommand[];
   /** Invoked with the selected plugin command entry. */
   onPluginCommand?: (command: ActivePluginCommand) => void;
+  /** Opens the Settings page of one installed plugin. */
+  onOpenPluginSettings?: (plugin: PluginSummary) => void;
   /** Background tasks the selected thread projected. */
   backgroundTasks?: BackgroundTaskSummary[];
   /** Opens or focuses one background task in the right-hand workbench panel. */
@@ -352,6 +359,7 @@ export function SessionContextPanel({
   plugins = [],
   pluginCommands = [],
   onPluginCommand,
+  onOpenPluginSettings,
   backgroundTasks = [],
   onOpenBackgroundTask,
   onCancelBackgroundTask,
@@ -374,6 +382,14 @@ export function SessionContextPanel({
   });
   const customizeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const customizePopoverRef = useRef<HTMLDivElement | null>(null);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [pluginsPosition, setPluginsPosition] = useState({
+    top: 0,
+    right: 8,
+  });
+  const pluginsSectionRef = useRef<HTMLFieldSetElement | null>(null);
+  const pluginsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const pluginsCloseTimerRef = useRef<number | null>(null);
   const [backgroundTasksOpen, setBackgroundTasksOpen] = useState(true);
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
   const [hostServicesOpen, setHostServicesOpen] = useState(false);
@@ -577,6 +593,79 @@ export function SessionContextPanel({
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
   const showsSubagentsSection =
     subagents.length > 0 || (agentTeamEnabled && agentTeamRuns.length > 0);
+  const showsPluginsSection =
+    installedPlugins.length > 0 && !hiddenSet.has("plugins");
+  const clearPluginsCloseTimer = () => {
+    if (pluginsCloseTimerRef.current !== null) {
+      window.clearTimeout(pluginsCloseTimerRef.current);
+      pluginsCloseTimerRef.current = null;
+    }
+  };
+  const closePluginsPopover = () => {
+    clearPluginsCloseTimer();
+    setPluginsOpen(false);
+  };
+  const schedulePluginsClose = () => {
+    clearPluginsCloseTimer();
+    pluginsCloseTimerRef.current = window.setTimeout(() => {
+      pluginsCloseTimerRef.current = null;
+      setPluginsOpen(false);
+    }, 120);
+  };
+  const openPluginsPopover = () => {
+    clearPluginsCloseTimer();
+    const rect = pluginsSectionRef.current?.getBoundingClientRect();
+    if (rect) {
+      const viewport = window.innerWidth || 0;
+      setPluginsPosition({
+        top: rect.bottom + 4,
+        right: Math.max(8, viewport - rect.right),
+      });
+    }
+    setPluginsOpen(true);
+  };
+  const handlePluginsBlur = (event: { relatedTarget: EventTarget | null }) => {
+    const next = event.relatedTarget as Node | null;
+    if (
+      next &&
+      (pluginsSectionRef.current?.contains(next) ||
+        pluginsPopoverRef.current?.contains(next))
+    ) {
+      return;
+    }
+    schedulePluginsClose();
+  };
+  useEscapeDismiss(pluginsOpen, closePluginsPopover);
+  useEffect(() => {
+    if (showsPluginsSection) {
+      return;
+    }
+    closePluginsPopover();
+  }, [showsPluginsSection]);
+  useEffect(
+    () => () => {
+      clearPluginsCloseTimer();
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!pluginsOpen) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (pluginsSectionRef.current?.contains(target) ||
+          pluginsPopoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setPluginsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [pluginsOpen]);
   useEscapeDismiss(customizeOpen, () => setCustomizeOpen(false));
   useEffect(() => {
     if (!customizeOpen) {
@@ -1380,94 +1469,185 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {installedPlugins.length > 0 && !hiddenSet.has("plugins") ? (
-        <div
-          className="border-t border-border"
+      {showsPluginsSection ? (
+        <fieldset
+          ref={pluginsSectionRef}
+          aria-label={t("Plugins")}
+          className="m-0 min-w-0 border-0 border-t border-border p-0"
           data-testid="session-context-plugins"
+          onMouseEnter={openPluginsPopover}
+          onMouseLeave={schedulePluginsClose}
+          onFocusCapture={openPluginsPopover}
+          onBlurCapture={handlePluginsBlur}
         >
-          <div className="px-2.5 pt-2 pb-1 text-xs font-semibold text-foreground">
-            {t("Plugins")}
-          </div>
-          <ul
-            aria-label={t("Installed plugins")}
-            className="flex flex-col pb-1"
+          <div
+            data-testid="session-context-plugins-row"
+            className="flex min-w-0 items-center gap-1.5 px-2.5 py-2 text-xs"
           >
-            {installedPlugins.map((plugin) => {
-              const commands = commandsByPlugin.get(plugin.qualified_key) ?? [];
-              const pluginName = plugin.name || plugin.qualified_key;
-              return (
-                <li
-                  key={plugin.qualified_key}
-                  data-plugin-key={plugin.qualified_key}
-                >
-                  <div
-                    data-testid="session-context-plugin"
-                    title={plugin.description || undefined}
-                    className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
-                  >
-                    <Puzzle
-                      aria-hidden="true"
-                      className="size-3.5 shrink-0 text-muted-foreground"
-                    />
+            <Puzzle
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+            <span className="shrink-0 text-xs text-foreground">
+              {t("Plugins")}
+            </span>
+            <span className="ml-auto flex min-w-0 items-center gap-0.5 overflow-hidden">
+              {installedPlugins.map((plugin) => {
+                const pluginName = plugin.name || plugin.qualified_key;
+                const settingsCategory =
+                  plugin.enabled !== false
+                    ? getPluginPrimarySettingsCategory(plugin)
+                    : null;
+                const Icon = getPluginSectionIcon(
+                  getPluginSettingsCategoryEntries(plugin)[0]?.icon,
+                );
+                if (!settingsCategory || !onOpenPluginSettings) {
+                  return (
                     <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate text-foreground",
-                        plugin.enabled === false && "text-muted-foreground",
-                      )}
+                      key={plugin.qualified_key}
+                      data-testid="session-context-plugin"
+                      data-plugin-key={plugin.qualified_key}
+                      title={
+                        plugin.enabled === false
+                          ? `${pluginName} · ${t("Disabled")}`
+                          : pluginName
+                      }
+                      className="inline-flex size-5 shrink-0 items-center justify-center text-muted-foreground"
                     >
-                      {pluginName}
+                      <Icon aria-hidden="true" className="size-3.5" />
                     </span>
-                    {plugin.enabled === false ? (
-                      <span className="shrink-0 text-2xs text-muted-foreground">
-                        {t("Disabled")}
-                      </span>
-                    ) : null}
-                  </div>
-                  {commands.length > 0 && onPluginCommand ? (
-                    <div
-                      data-testid="session-context-plugin-commands"
-                      className="flex flex-col"
-                    >
-                      {commands.map((entry) => {
-                        const Icon = entry.command.icon
-                          ? getPluginSectionIcon(entry.command.icon)
-                          : null;
-                        return (
-                          <button
-                            key={`${entry.plugin.qualified_key}:${entry.command.id}`}
-                            type="button"
-                            data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
-                            title={
-                              entry.command.description
-                                ? t(entry.command.description)
-                                : undefined
-                            }
-                            onClick={() => onPluginCommand(entry)}
-                            className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  );
+                }
+                const label = t("Open {name} settings", {
+                  name: pluginName,
+                });
+                return (
+                  <button
+                    key={plugin.qualified_key}
+                    type="button"
+                    data-testid="session-context-plugin"
+                    data-plugin-key={plugin.qualified_key}
+                    aria-label={label}
+                    title={label}
+                    onClick={() => {
+                      closePluginsPopover();
+                      onOpenPluginSettings(plugin);
+                    }}
+                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  >
+                    <Icon aria-hidden="true" className="size-3.5" />
+                  </button>
+                );
+              })}
+            </span>
+          </div>
+          {pluginsOpen
+            ? createPortal(
+                <div
+                  ref={pluginsPopoverRef}
+                  role="dialog"
+                  aria-label={t("Installed plugins")}
+                  data-testid="session-context-plugins-popover"
+                  style={{
+                    top: pluginsPosition.top,
+                    right: pluginsPosition.right,
+                  }}
+                  onMouseEnter={clearPluginsCloseTimer}
+                  onMouseLeave={schedulePluginsClose}
+                  className="fixed z-50 flex max-h-[240px] w-[224px] flex-col overflow-y-auto overscroll-y-none rounded-card border border-border-strong bg-surface-raised p-1 text-xs shadow-2xl"
+                >
+                  <ul
+                    aria-label={t("Installed plugins")}
+                    className="flex flex-col"
+                  >
+                    {installedPlugins.map((plugin) => {
+                      const commands =
+                        commandsByPlugin.get(plugin.qualified_key) ?? [];
+                      const pluginName = plugin.name || plugin.qualified_key;
+                      const PluginIcon = getPluginSectionIcon(
+                        getPluginSettingsCategoryEntries(plugin)[0]?.icon,
+                      );
+                      return (
+                        <li
+                          key={plugin.qualified_key}
+                          data-plugin-key={plugin.qualified_key}
+                        >
+                          <div
+                            data-testid="session-context-plugin-item"
+                            title={plugin.description || undefined}
+                            className="flex items-center gap-1.5 px-1.5 py-1.5 text-xs"
                           >
-                            {Icon ? (
-                              <Icon
-                                aria-hidden="true"
-                                className="size-3.5 shrink-0 text-muted-foreground"
-                              />
-                            ) : null}
-                            <span className="min-w-0 flex-1 truncate text-foreground">
-                              {t(entry.command.title)}
-                            </span>
-                            <ChevronRight
+                            <PluginIcon
                               aria-hidden="true"
-                              className="size-3 shrink-0 text-muted-foreground"
+                              className="size-3.5 shrink-0 text-muted-foreground"
                             />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        </div>
+                            <span
+                              className={cn(
+                                "min-w-0 flex-1 truncate text-foreground",
+                                plugin.enabled === false &&
+                                  "text-muted-foreground",
+                              )}
+                            >
+                              {pluginName}
+                            </span>
+                            {plugin.enabled === false ? (
+                              <span className="shrink-0 text-2xs text-muted-foreground">
+                                {t("Disabled")}
+                              </span>
+                            ) : null}
+                          </div>
+                          {commands.length > 0 && onPluginCommand ? (
+                            <div
+                              data-testid="session-context-plugin-commands"
+                              className="flex flex-col"
+                            >
+                              {commands.map((entry) => {
+                                const CommandIcon = entry.command.icon
+                                  ? getPluginSectionIcon(entry.command.icon)
+                                  : null;
+                                return (
+                                  <button
+                                    key={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                                    type="button"
+                                    data-plugin-command={`${entry.plugin.qualified_key}:${entry.command.id}`}
+                                    title={
+                                      entry.command.description
+                                        ? t(entry.command.description)
+                                        : undefined
+                                    }
+                                    onClick={() => {
+                                      closePluginsPopover();
+                                      onPluginCommand(entry);
+                                    }}
+                                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-1.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                                  >
+                                    {CommandIcon ? (
+                                      <CommandIcon
+                                        aria-hidden="true"
+                                        className="size-3.5 shrink-0 text-muted-foreground"
+                                      />
+                                    ) : null}
+                                    <span className="min-w-0 flex-1 truncate text-foreground">
+                                      {t(entry.command.title)}
+                                    </span>
+                                    <ChevronRight
+                                      aria-hidden="true"
+                                      className="size-3 shrink-0 text-muted-foreground"
+                                    />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>,
+                document.body,
+              )
+            : null}
+        </fieldset>
       ) : null}
 
       {customizeOpen

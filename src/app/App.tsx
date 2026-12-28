@@ -5439,6 +5439,15 @@ function AppContent({
             threadId: selectedThread?.thread_id ?? null,
           });
         }}
+        onOpenPluginSettings={(plugin) => {
+          const category = getPluginPrimarySettingsCategory(plugin);
+          if (!category) {
+            return;
+          }
+          setToolNavTarget(null);
+          setToolPage(null);
+          openSettingsCategory(category);
+        }}
         pluginComposerMentions={pluginComposerMentions}
         backgroundTasks={backgroundTasks}
         onOpenBackgroundTask={handleOpenBackgroundTask}
