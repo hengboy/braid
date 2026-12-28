@@ -1911,16 +1911,19 @@ impl Actor {
                     .map(|turn| turn.turn_id.clone())
                     .collect();
                 let had_session = plan.thread.provider_session_id.is_some();
+                let had_context_usage = plan.thread.context_usage.is_some();
                 let mut thread = plan.thread.clone();
                 let mut warning = None;
                 match rewind {
                     ProviderRewind::Cleared => {
                         clear_provider_session(&mut transaction, &thread_id, plan.now).await?;
                         thread.provider_session_id = None;
+                        thread.context_usage = None;
                     }
                     ProviderRewind::Failed(message) => {
                         clear_provider_session(&mut transaction, &thread_id, plan.now).await?;
                         thread.provider_session_id = None;
+                        thread.context_usage = None;
                         warning = Some(Activity {
                             activity_id: uuid::Uuid::now_v7().to_string(),
                             thread_id: thread_id.clone(),
@@ -1952,7 +1955,9 @@ impl Actor {
                         ServerEvent::TurnUpdated { turn: turn.clone() },
                     ));
                 }
-                if had_session && thread.provider_session_id.is_none() {
+                if (had_session && thread.provider_session_id.is_none())
+                    || (had_context_usage && thread.context_usage.is_none())
+                {
                     thread.updated_at = plan.now;
                     events.push((
                         "thread_updated",
@@ -2180,6 +2185,7 @@ impl Actor {
                 if thread.provider_session_id.is_some() {
                     clear_provider_session(&mut transaction, &thread_id, plan.now).await?;
                     thread.provider_session_id = None;
+                    thread.context_usage = None;
                 }
                 thread.updated_at = plan.now;
                 let mut events: Vec<(&'static str, ServerEvent)> = vec![(

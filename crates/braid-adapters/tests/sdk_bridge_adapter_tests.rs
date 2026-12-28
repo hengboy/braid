@@ -1797,3 +1797,94 @@ async fn bridge_forwards_turn_completion_usage() {
     assert_eq!(usage.output_tokens, 1);
     assert_eq!(usage.total_tokens, 2);
 }
+
+// Context usage notifications map to ContextUsageUpdated; malformed frames and
+// zero windows are ignored, and context.usage is not a terminal event.
+#[cfg(unix)]
+#[tokio::test]
+async fn bridge_maps_context_usage_and_ignores_incomplete_frames() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("context-usage-bridge.mjs");
+    let mut f = std::fs::File::create(&script).expect("script");
+    writeln!(
+        f,
+        r#"import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+function emit(frame) {{ process.stdout.write(JSON.stringify(frame) + "\n"); }}
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method !== "turn.start") return;
+  const turnId = msg.params.turn_id;
+  emit({{ jsonrpc:"2.0", method:"turn.started", params:{{ turn_id: turnId }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", params:{{ turn_id: turnId, used_tokens: 1234, window_tokens: 200000 }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", params:{{ turn_id: turnId, used_tokens: 5000, window_tokens: 0 }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", params:{{ turn_id: turnId, used_tokens: "bad", window_tokens: 1000 }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", params:{{ turn_id: turnId, window_tokens: 1000 }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", params:{{ turn_id: turnId, used_tokens: 100, window_tokens: -1 }} }});
+  emit({{ jsonrpc:"2.0", method:"context.usage", type:"context.usage", turn_id: turnId, used_tokens: 2000, window_tokens: 100000 }});
+  emit({{ jsonrpc:"2.0", method:"text.delta", params:{{ turn_id: turnId, text: "ok" }} }});
+  emit({{ jsonrpc:"2.0", method:"turn.completed", params:{{ turn_id: turnId, usage:{{ input_tokens: 10, output_tokens: 2 }} }} }});
+}});"#
+    )
+    .expect("write script");
+
+    let adapter =
+        ClaudeSdkBridgeAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(32);
+    adapter
+        .start_turn(ctx(dir.path(), "turn-context-usage", Vec::new()), tx)
+        .await
+        .expect("start turn");
+
+    let mut events = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            let terminal = matches!(
+                event,
+                NormalizedAgentEvent::TurnCompleted { .. }
+                    | NormalizedAgentEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal event");
+
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        vec![(1234, 200000), (2000, 100000)],
+        "valid context.usage frames map and incomplete ones are ignored: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedAgentEvent::TextDelta { text, .. } if text == "ok"
+        )),
+        "context.usage must not close the turn stream: {events:?}"
+    );
+    let completed_usage = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedAgentEvent::TurnCompleted { usage } => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("turn.completed must arrive after context.usage")
+        .expect("turn.completed carries usage");
+    assert_eq!(completed_usage.input_tokens, 10);
+    assert_eq!(completed_usage.output_tokens, 2);
+    assert_eq!(completed_usage.total_tokens, 12);
+}

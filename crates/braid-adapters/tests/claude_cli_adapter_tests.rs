@@ -3080,3 +3080,397 @@ async fn resumed_cli_replayed_task_notification_does_not_seal_the_turn_empty() {
         "an unmapped replayed notification must not update a background task: {events:?}"
     );
 }
+
+/// A fake CLI that reports context occupancy on its main assistant frame and the model window on
+/// its result frame.
+const CONTEXT_USAGE_FIXTURE: &str = r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== "user") return;
+  emit({ type: "system", subtype: "init", session_id: "session-context", model: "claude-fake" });
+  emit({
+    type: "assistant",
+    message: {
+      id: "msg-1",
+      role: "assistant",
+      content: [{ type: "text", text: "hello" }],
+      usage: {
+        input_tokens: 100,
+        cache_creation_input_tokens: 200,
+        cache_read_input_tokens: 300,
+        output_tokens: 40,
+      },
+    },
+    session_id: "session-context",
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: "session-context",
+    usage: { input_tokens: 5, output_tokens: 7 },
+    modelUsage: {
+      "aaa-other": { contextWindow: 100000 },
+      "claude-fake": { contextWindow: 200000 },
+    },
+  });
+});
+"#;
+
+#[tokio::test]
+async fn claude_context_usage_emits_assistant_occupancy_with_result_model_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("fake_claude_context.mjs");
+    std::fs::write(&fixture_path, CONTEXT_USAGE_FIXTURE).expect("write context fixture");
+    let cli =
+        ClaudeCliAdapter::with_command("node", vec![fixture_path.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start claude turn");
+
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let usage_updates: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    // Occupancy is the assistant frame's whole request (input + both caches + output), not the
+    // result's own usage; the window comes from the row of the turn's selected model.
+    assert_eq!(usage_updates, vec![(640, 200_000)], "events: {events:?}");
+    let update_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::ContextUsageUpdated { .. }))
+        .expect("context usage update");
+    let completed_index = events
+        .iter()
+        .position(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+        .expect("turn completion");
+    assert!(
+        update_index < completed_index,
+        "context usage must precede turn completion: {events:?}"
+    );
+}
+
+/// A resumed fake that streams a main assistant usage frame while its result omits the model
+/// window. The first, non-resumed turn reports the window only.
+const RESUMED_CONTEXT_USAGE_FIXTURE: &str = r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const resumed = process.argv.includes("--resume");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== "user") return;
+  emit({ type: "system", subtype: "init", session_id: "session-resumed", model: "claude-fake" });
+  if (!resumed) {
+    emit({
+      type: "result",
+      subtype: "success",
+      result: "done",
+      session_id: "session-resumed",
+      usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-fake": { contextWindow: 200000 } },
+    });
+    return;
+  }
+  emit({
+    type: "assistant",
+    message: {
+      id: "msg-2",
+      role: "assistant",
+      content: [{ type: "text", text: "resumed" }],
+      usage: {
+        input_tokens: 1500,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 400,
+        output_tokens: 100,
+      },
+    },
+    session_id: "session-resumed",
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "resumed",
+    session_id: "session-resumed",
+    usage: { input_tokens: 3, output_tokens: 4 },
+  });
+});
+"#;
+
+#[tokio::test]
+async fn claude_context_usage_reports_live_assistant_frame_with_cached_session_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("fake_claude_context_resumed.mjs");
+    std::fs::write(&fixture_path, RESUMED_CONTEXT_USAGE_FIXTURE).expect("write fixture");
+    let cli =
+        ClaudeCliAdapter::with_command("node", vec![fixture_path.to_string_lossy().into_owned()]);
+
+    // First turn learns the window from the result frame and falls back to the result's usage.
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start first claude turn");
+    let first = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let first_updates: Vec<(u64, u64)> = first
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_updates, vec![(12, 200_000)], "events: {first:?}");
+
+    // The resumed turn reuses the cached window, so its assistant frame publishes occupancy even
+    // though the result carries neither `modelUsage` nor the occupancy.
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), Some("session-resumed")), tx)
+        .await
+        .expect("start resumed claude turn");
+    let resumed = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let resumed_updates: Vec<(u64, u64)> = resumed
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resumed_updates,
+        vec![(2000, 200_000), (2000, 200_000)],
+        "the assistant frame and the closing result both publish the assistant occupancy: {resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn claude_context_usage_skips_without_a_usable_model_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("fake_claude_context_windowless.mjs");
+    std::fs::write(
+        &fixture_path,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const resumed = process.argv.includes("--resume");
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== "user") return;
+  emit({ type: "system", subtype: "init", session_id: "session-windowless", model: "claude-fake" });
+  emit({
+    type: "assistant",
+    message: {
+      id: "msg-1",
+      role: "assistant",
+      content: [{ type: "text", text: "hello" }],
+      usage: { input_tokens: 100, output_tokens: 20 },
+    },
+    session_id: "session-windowless",
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: "session-windowless",
+    usage: { input_tokens: 5, output_tokens: 7 },
+    modelUsage: resumed ? { "claude-fake": { contextWindow: 0 } } : undefined,
+  });
+});
+"#,
+    )
+    .expect("write windowless fixture");
+    let cli =
+        ClaudeCliAdapter::with_command("node", vec![fixture_path.to_string_lossy().into_owned()]);
+
+    for session in [None, Some("session-windowless")] {
+        let (tx, mut rx) = mpsc::channel(64);
+        cli.start_turn(ctx(dir.path(), session), tx)
+            .await
+            .expect("start claude turn");
+        let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, NormalizedAgentEvent::ContextUsageUpdated { .. })),
+            "no usable model window must emit no context usage: {events:?}"
+        );
+    }
+}
+
+/// A fake CLI that reports the model window for the selected model, keyed by `--model`, so a
+/// session resumed under another model never receives the previous model's limit.
+const MODEL_SWITCH_CONTEXT_FIXTURE: &str = r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const args = process.argv.slice(2);
+const model = args.includes("--model") ? args[args.indexOf("--model") + 1] : null;
+const effort = args.includes("--effort") ? args[args.indexOf("--effort") + 1] : null;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function emit(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function assistant(usage) {
+  emit({
+    type: "assistant",
+    message: { id: "msg", role: "assistant", content: [{ type: "text", text: "ok" }], usage },
+    session_id: "session-switch",
+  });
+}
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== "user") return;
+  emit({ type: "system", subtype: "init", session_id: "session-switch", model });
+  if (model === "claude-model-a") {
+    emit({
+      type: "result",
+      subtype: "success",
+      result: "done",
+      session_id: "session-switch",
+      usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-model-a": { contextWindow: 200000 } },
+    });
+    return;
+  }
+  if (model === "claude-model-c") {
+    assistant({ input_tokens: 300, output_tokens: 0 });
+    emit({
+      type: "result",
+      subtype: "success",
+      result: "done",
+      session_id: "session-switch",
+      usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-haiku-4-5": { contextWindow: 150000 } },
+    });
+    return;
+  }
+  if (effort === "low") {
+    assistant({ input_tokens: 400, output_tokens: 0 });
+    emit({
+      type: "result",
+      subtype: "success",
+      result: "done",
+      session_id: "session-switch",
+      usage: { input_tokens: 5, output_tokens: 7 },
+      modelUsage: { "claude-haiku-4-5": { contextWindow: 150000 } },
+    });
+    return;
+  }
+  assistant({ input_tokens: 100, output_tokens: 20 });
+  emit({
+    type: "result",
+    subtype: "success",
+    result: "done",
+    session_id: "session-switch",
+    usage: { input_tokens: 5, output_tokens: 7 },
+    modelUsage: { "claude-model-b": { contextWindow: 1000000 } },
+  });
+});
+"#;
+
+#[tokio::test]
+async fn claude_context_usage_does_not_reuse_another_models_window_in_the_same_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture_path = dir.path().join("fake_claude_context_model_switch.mjs");
+    std::fs::write(&fixture_path, MODEL_SWITCH_CONTEXT_FIXTURE).expect("write fixture");
+    let cli =
+        ClaudeCliAdapter::with_command("node", vec![fixture_path.to_string_lossy().into_owned()]);
+
+    let usage_updates = |events: &[NormalizedAgentEvent]| -> Vec<(u64, u64)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                NormalizedAgentEvent::ContextUsageUpdated {
+                    used_tokens,
+                    window_tokens,
+                } => Some((*used_tokens, *window_tokens)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Turn 1: model A reports its 200k window, cached under (session, model A).
+    let mut first = ctx(dir.path(), None);
+    first.turn_id = "turn-a".to_owned();
+    first.model = "claude-model-a".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(first, tx).await.expect("start model A turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(
+        usage_updates(&events),
+        vec![(12, 200_000)],
+        "model A publishes its own window: {events:?}"
+    );
+
+    // Turn 2: same session switched to model B. Its assistant frame must not reuse model A's
+    // window; the final result reports model B's own 1M window.
+    let mut second = ctx(dir.path(), Some("session-switch"));
+    second.turn_id = "turn-b".to_owned();
+    second.model = "claude-model-b".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(second, tx)
+        .await
+        .expect("start model B turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(
+        usage_updates(&events),
+        vec![(120, 1_000_000)],
+        "the assistant frame must not emit model A's window and the result publishes model B's: {events:?}"
+    );
+
+    // Turn 3: model C's result carries only another model's row (`claude-haiku-4-5`). A known
+    // model must not borrow that row's limit, so nothing is emitted.
+    let mut third = ctx(dir.path(), Some("session-switch"));
+    third.turn_id = "turn-c".to_owned();
+    third.model = "claude-model-c".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(third, tx).await.expect("start model C turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        usage_updates(&events).is_empty(),
+        "a result naming only other models must not emit a borrowed window: {events:?}"
+    );
+
+    // Turn 4: back on model B, whose own window is cached, its assistant frame publishes live and
+    // the result falls back to the same-session, same-model cache instead of the other model row.
+    let mut fourth = ctx(dir.path(), Some("session-switch"));
+    fourth.turn_id = "turn-b2".to_owned();
+    fourth.model = "claude-model-b".to_owned();
+    fourth.reasoning_effort = Some("low".to_owned());
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(fourth, tx)
+        .await
+        .expect("start second model B turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(
+        usage_updates(&events),
+        vec![(400, 1_000_000), (400, 1_000_000)],
+        "model B keeps its own cached window and ignores the other model row: {events:?}"
+    );
+
+    // Turn 5: model C again. Turn 3 must not have cached the other model's window under C, so its
+    // assistant frame still publishes nothing.
+    let mut fifth = ctx(dir.path(), Some("session-switch"));
+    fifth.turn_id = "turn-c2".to_owned();
+    fifth.model = "claude-model-c".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(fifth, tx)
+        .await
+        .expect("start second model C turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        usage_updates(&events).is_empty(),
+        "an unmatched model result must not pollute model C's cache for later turns: {events:?}"
+    );
+}

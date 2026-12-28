@@ -1,11 +1,11 @@
 use serde_json::{Value, json};
 
 use braid_protocol::domain::{
-    Activity, Approval, ApprovalDecision, ApprovalStatus, InteractionMode, PermissionMode,
-    ServerEvent, SubagentRun, Thread, ThreadStatus, ToolCallCategory, ToolCallMetadata,
-    ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange, ToolSearchMetadata,
-    ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata, ToolWebResult, Turn,
-    TurnStatus,
+    Activity, Approval, ApprovalDecision, ApprovalStatus, ContextUsage, InteractionMode,
+    PermissionMode, ServerEvent, SubagentRun, Thread, ThreadStatus, ToolCallCategory,
+    ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolCompactionMetadata, ToolFileChange,
+    ToolSearchMetadata, ToolSkillMetadata, ToolTodoItem, ToolTodoStatus, ToolWebMetadata,
+    ToolWebResult, Turn, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -252,6 +252,42 @@ fn thread_keeps_permission_and_interaction_modes_orthogonal() {
     let back = serde_json::to_value(&thread).unwrap();
     assert_eq!(back["permission_mode"], json!("supervised"));
     assert_eq!(back["interaction_mode"], json!("plan"));
+}
+
+#[test]
+fn legacy_thread_without_context_usage_defaults_to_none() {
+    let thread: Thread = serde_json::from_value(json!({
+        "thread_id": "t-1",
+        "provider": "codex",
+        "model": "gpt-5",
+        "future_context": { "used_tokens": 99 }
+    }))
+    .unwrap();
+
+    assert_eq!(thread.context_usage, None);
+    assert_eq!(thread.provider, "codex");
+}
+
+#[test]
+fn thread_context_usage_round_trips_through_wire_shape() {
+    let thread: Thread = serde_json::from_value(json!({
+        "thread_id": "t-1",
+        "context_usage": { "used_tokens": 12000, "window_tokens": 200000 }
+    }))
+    .unwrap();
+
+    assert_eq!(
+        thread.context_usage,
+        Some(ContextUsage {
+            used_tokens: 12000,
+            window_tokens: 200000,
+        })
+    );
+    let back = serde_json::to_value(&thread).unwrap();
+    assert_eq!(
+        back["context_usage"],
+        json!({ "used_tokens": 12000, "window_tokens": 200000 })
+    );
 }
 
 #[test]

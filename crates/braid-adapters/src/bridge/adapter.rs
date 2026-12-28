@@ -685,6 +685,25 @@ async fn dispatch(turns: &TurnSenders, frame: &Value) {
                 .unwrap_or(false),
             reason: string_field(&params, frame, "reason").map(str::to_owned),
         },
+        "context.usage" => {
+            let used_tokens = params
+                .get("used_tokens")
+                .or_else(|| frame.get("used_tokens"))
+                .and_then(Value::as_u64);
+            let window_tokens = params
+                .get("window_tokens")
+                .or_else(|| frame.get("window_tokens"))
+                .and_then(Value::as_u64);
+            match (used_tokens, window_tokens) {
+                (Some(used_tokens), Some(window_tokens)) if window_tokens > 0 => {
+                    NormalizedAgentEvent::ContextUsageUpdated {
+                        used_tokens,
+                        window_tokens,
+                    }
+                }
+                _ => return,
+            }
+        }
         "turn.completed" => NormalizedAgentEvent::TurnCompleted {
             usage: usage(params.get("usage").or_else(|| frame.get("usage"))),
         },

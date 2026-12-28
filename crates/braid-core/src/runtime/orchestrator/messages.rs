@@ -1158,6 +1158,22 @@ impl Actor {
             .reasoning_effort
             .clone()
             .or_else(|| thread.reasoning_effort.clone());
+        let context_usage_invalidated = provider != thread.provider || model != thread.model;
+        if context_usage_invalidated {
+            sqlx::query(
+                "UPDATE proj_threads SET provider = ?, model = ?, context_usage_json = NULL, \
+                 updated_at = ? WHERE thread_id = ?",
+            )
+            .bind(&provider)
+            .bind(&model)
+            .bind(now)
+            .bind(&thread.thread_id)
+            .execute(&mut **transaction)
+            .await?;
+            thread_after.provider = provider.clone();
+            thread_after.model = model.clone();
+            thread_after.context_usage = None;
+        }
         if let Some((provider, session_id)) = replaced_session {
             // Runs before any dispatch of the new provider's turn.
             outcome.actions.push(Action::CloseProviderSession {
@@ -1250,6 +1266,14 @@ impl Actor {
                         resolved_attachments,
                     },
                 });
+                if context_usage_invalidated {
+                    outcome.events.push((
+                        "thread_updated",
+                        ServerEvent::ThreadUpdated {
+                            thread: thread_after.clone(),
+                        },
+                    ));
+                }
                 outcome.data = json!({
                     "dispatch": "steer_active",
                     "turn_id": target_turn_id,
@@ -1290,6 +1314,14 @@ impl Actor {
                                 local_handoff,
                                 now,
                             ),
+                        },
+                    ));
+                }
+                if context_usage_invalidated {
+                    outcome.events.push((
+                        "thread_updated",
+                        ServerEvent::ThreadUpdated {
+                            thread: thread_after.clone(),
                         },
                     ));
                 }
@@ -2202,6 +2234,8 @@ impl Actor {
             text: turn.user_message.text.clone(),
         };
         let decision = dispatch_policy::decide(active.as_ref(), &caps, &request, &thread.provider);
+        let context_usage_invalidated =
+            turn.provider != thread.provider || turn.model != thread.model;
 
         let mut outcome = Outcome::accepted(thread_id);
         match decision {
@@ -2319,6 +2353,10 @@ impl Actor {
                 .bind(thread_id)
                 .execute(&mut **transaction)
                 .await?;
+                if context_usage_invalidated {
+                    Storage::update_thread_context_usage_in_tx(transaction, thread_id, None, now)
+                        .await?;
+                }
                 compact_ordinary_queue(transaction, thread_id).await?;
                 let promoted = load_turn(transaction, turn_id)
                     .await?
@@ -2378,6 +2416,10 @@ impl Actor {
                 .bind(thread_id)
                 .execute(&mut **transaction)
                 .await?;
+                if context_usage_invalidated {
+                    Storage::update_thread_context_usage_in_tx(transaction, thread_id, None, now)
+                        .await?;
+                }
                 compact_ordinary_queue(transaction, thread_id).await?;
                 let promoted = load_turn(transaction, turn_id)
                     .await?

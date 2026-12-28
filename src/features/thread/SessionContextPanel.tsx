@@ -1,3 +1,4 @@
+import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip";
 import {
   CONTEXT_PANEL_ITEMS,
   type ContextPanelItem,
@@ -6,6 +7,7 @@ import type {
   AgentTeamPolicy,
   AgentTeamRunSummary,
   BackgroundTaskSummary,
+  ContextUsage,
   PluginSummary,
   SubagentSummary,
   ToolTodoItem,
@@ -18,6 +20,7 @@ import {
   FileDiff,
   FileText,
   FolderTree,
+  Gauge,
   GitCommitHorizontal,
   Globe,
   Laptop,
@@ -29,7 +32,7 @@ import {
   Square,
   TriangleAlert,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { BackgroundTaskStatusIcon } from "@/components/agentic/background-task-status-icon";
@@ -58,6 +61,13 @@ import {
   getPluginSettingsCategoryEntries,
 } from "../plugins";
 import { agentTeamRunActive, agentTeamStatusMeta } from "./agent-team-runs";
+import {
+  formatContextTokens,
+  formatContextWindowTokens,
+  formatExactTokenCount,
+  getContextRemainingTokens,
+  getContextUsagePercent,
+} from "./context-usage";
 import type { SessionArtifact } from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
@@ -96,6 +106,13 @@ export type SessionContextPanelProps = {
    * session even after every step completed.
    */
   todos?: ToolTodoItem[] | null;
+  /**
+   * Latest main-conversation context occupancy; absent, `null` or an empty
+   * window hides the Context section entirely.
+   */
+  contextUsage?: ContextUsage | null;
+  /** Whether the main conversation is running, so the tooltip footnote is live. */
+  contextUsageLive?: boolean;
   /**
    * Whether the conversation's step list is still being read from the host;
    * renders a bounded skeleton and placeholder count in place of the rows.
@@ -319,6 +336,128 @@ function artifactPathParts(path: string): { name: string; directory: string } {
 }
 
 /**
+ * Read-only main-conversation context occupancy: one compact `used / limit`
+ * line over a 3px progress bar. Hovering or focusing the row portals the full
+ * breakdown so the panel's `overflow-hidden` cannot clip it; the row itself
+ * triggers no workbench or business action. Callers hide it entirely when the
+ * usage or its window is missing.
+ */
+function ContextUsageSection({
+  usage,
+  live,
+}: {
+  usage: ContextUsage;
+  live: boolean;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const tooltipId = useId();
+  const percent = getContextUsagePercent(usage);
+  const remaining = getContextRemainingTokens(usage);
+  const usedLabel = formatContextTokens(usage.used_tokens);
+  const limitLabel = formatContextWindowTokens(usage.window_tokens);
+  const exactUsage = `${formatExactTokenCount(usage.used_tokens)} / ${formatExactTokenCount(usage.window_tokens)}`;
+  const ariaLabel = t("Context: {used} / {limit} ({percent}%)", {
+    used: usedLabel,
+    limit: limitLabel,
+    percent,
+  });
+  return (
+    <div
+      className="border-t border-border"
+      data-testid="session-context-context"
+    >
+      <BaseTooltip.Root open={open} onOpenChange={setOpen}>
+        <BaseTooltip.Trigger
+          delay={120}
+          closeOnClick={false}
+          render={
+            <button
+              type="button"
+              aria-label={ariaLabel}
+              aria-describedby={open ? tooltipId : undefined}
+              data-testid="session-context-context-row"
+              className="flex w-full min-w-0 cursor-default items-center gap-1.5 px-2.5 pt-2 pb-1.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            />
+          }
+        >
+          <Gauge
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+          <span className="shrink-0 text-xs font-semibold text-foreground">
+            {t("Context")}
+          </span>
+          <span
+            data-testid="session-context-context-value"
+            className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums whitespace-nowrap"
+          >
+            {`${usedLabel} / ${limitLabel}`}
+          </span>
+        </BaseTooltip.Trigger>
+        <BaseTooltip.Portal>
+          <BaseTooltip.Positioner
+            side="bottom"
+            align="start"
+            sideOffset={6}
+            className="pointer-events-none z-50"
+          >
+            <BaseTooltip.Popup
+              id={tooltipId}
+              role="tooltip"
+              data-testid="session-context-context-tooltip"
+              className="w-56 max-w-64 rounded-card border border-border-strong/80 bg-surface-raised p-2 text-[10.5px] text-foreground shadow-2xl outline-none"
+            >
+              <div className="mb-1.5 text-[11px] font-semibold">
+                {t("Context")}
+              </div>
+              <dl className="flex flex-col gap-1">
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="text-muted-foreground">{t("Usage")}</dt>
+                  <dd className="shrink-0 font-semibold tabular-nums">
+                    {`${exactUsage} ${t("tokens")}`}
+                  </dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="text-muted-foreground">{t("Percentage")}</dt>
+                  <dd className="shrink-0 font-semibold tabular-nums">
+                    {`${percent}%`}
+                  </dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="text-muted-foreground">
+                    {t("Model context limit")}
+                  </dt>
+                  <dd className="shrink-0 font-semibold tabular-nums">
+                    {`${limitLabel} ${t("tokens")}`}
+                  </dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="text-muted-foreground">{t("Remaining")}</dt>
+                  <dd className="shrink-0 font-semibold tabular-nums">
+                    {`${formatContextTokens(remaining)} ${t("tokens")}`}
+                  </dd>
+                </div>
+              </dl>
+              <div className="mt-1.5 border-t border-border pt-1 text-[9.5px] text-muted-foreground">
+                {live ? t("Live · updating") : t("Updated just now")}
+              </div>
+            </BaseTooltip.Popup>
+          </BaseTooltip.Positioner>
+        </BaseTooltip.Portal>
+      </BaseTooltip.Root>
+      <div className="mx-2.5 mb-1.5 h-[3px] overflow-hidden rounded-full bg-surface-muted">
+        <div
+          data-testid="session-context-context-progress"
+          className="h-full rounded-full bg-accent transition-[width] duration-200"
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
  * Read-only session context card pinned above the conversation. Every row is
  * one line: it names the host and its status, shows the checkout's live
  * uncommitted `Changes` file count and totals for every reported Git checkout,
@@ -345,6 +484,8 @@ export function SessionContextPanel({
   onOpenChanges,
   push,
   todos,
+  contextUsage = null,
+  contextUsageLive = false,
   stepsLoading = false,
   stepsStale = false,
   onRetrySteps,
@@ -928,6 +1069,10 @@ export function SessionContextPanel({
             ) : null}
           </div>
         </div>
+      ) : null}
+
+      {contextUsage && contextUsage.window_tokens > 0 ? (
+        <ContextUsageSection usage={contextUsage} live={contextUsageLive} />
       ) : null}
 
       {showsSteps && !hiddenSet.has("steps") ? (

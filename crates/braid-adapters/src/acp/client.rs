@@ -463,7 +463,7 @@ impl AcpClientEngine {
                 &protocol::request_frame(INITIALIZE_ID, &init_req)?,
             )
             .await?;
-            expect_response(&mut stdin, &mut stdout, INITIALIZE_ID).await
+            expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None).await
         })
         .await;
         process.terminate().await;
@@ -538,13 +538,16 @@ impl AcpClientEngine {
         let mut stdin = io.stdin;
         let mut stdout = io.stdout;
         let mut next_id = INITIALIZE_ID;
+        // Latest context window usage a handshake notification reported; it is published once the
+        // turn runtime exists because no streaming reader is running during the handshake.
+        let mut handshake_usage: Option<(u64, u64)> = None;
 
         let init_result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let init_req = protocol::build_initialize_request();
             let init_id = next_id;
             next_id += 1;
             process::write_frame(&mut stdin, &protocol::request_frame(init_id, &init_req)?).await?;
-            expect_response(&mut stdin, &mut stdout, init_id).await
+            expect_response(&mut stdin, &mut stdout, init_id, Some(&mut handshake_usage)).await
         })
         .await
         {
@@ -601,6 +604,7 @@ impl AcpClientEngine {
                 supports_resume,
                 supports_load,
                 &mcp_servers,
+                &mut handshake_usage,
             ),
         )
         .await
@@ -633,6 +637,7 @@ impl AcpClientEngine {
                     result,
                     &launch,
                     &ctx,
+                    &mut handshake_usage,
                 ),
             )
             .await
@@ -719,6 +724,16 @@ impl AcpClientEngine {
         let reader_turn_id = ctx.turn_id.clone();
         let provider = launch.provider_id;
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
+        if let Some((used_tokens, window_tokens)) = handshake_usage {
+            send(
+                &tx,
+                NormalizedAgentEvent::ContextUsageUpdated {
+                    used_tokens,
+                    window_tokens,
+                },
+            )
+            .await;
+        }
         tokio::spawn(async move {
             loop {
                 if reader_monitor.is_cancelled() {
@@ -937,7 +952,7 @@ impl AcpClientEngine {
                 &protocol::request_frame(INITIALIZE_ID, &init_req)?,
             )
             .await?;
-            let init_res = expect_response(&mut stdin, &mut stdout, INITIALIZE_ID).await?;
+            let init_res = expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None).await?;
             let capabilities = protocol::parse_initialize_capabilities(&init_res)?;
             if !capabilities.fork {
                 return Err(AdapterError::Unsupported(format!(
@@ -954,7 +969,7 @@ impl AcpClientEngine {
                 .mcp_servers(mcp_servers);
             let fork_id = INITIALIZE_ID + 1;
             process::write_frame(&mut stdin, &protocol::request_frame(fork_id, &fork_req)?).await?;
-            let fork_res = expect_response(&mut stdin, &mut stdout, fork_id).await?;
+            let fork_res = expect_response(&mut stdin, &mut stdout, fork_id, None).await?;
             protocol::extract_session_id(&fork_res).ok_or_else(|| {
                 AdapterError::Protocol("session/fork response carried no sessionId".to_owned())
             })
@@ -1008,6 +1023,7 @@ async fn establish_session(
     supports_resume: bool,
     supports_load: bool,
     mcp_servers: &[agent_client_protocol::v1::schema::McpServer],
+    handshake_usage: &mut Option<(u64, u64)>,
 ) -> Result<(String, Option<Value>), AdapterError> {
     match existing_session {
         Some(existing) if supports_resume => {
@@ -1016,7 +1032,7 @@ async fn establish_session(
             let req = ResumeSessionRequest::new(existing.to_owned(), cwd.to_path_buf())
                 .mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id).await?;
+            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
             Ok((existing.to_owned(), Some(result)))
         }
         Some(existing) if supports_load => {
@@ -1025,7 +1041,7 @@ async fn establish_session(
             let req = LoadSessionRequest::new(existing.to_owned(), cwd.to_path_buf())
                 .mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id).await?;
+            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
             Ok((existing.to_owned(), Some(result)))
         }
         Some(_) => Err(AdapterError::Unsupported(
@@ -1037,7 +1053,7 @@ async fn establish_session(
             *next_id += 1;
             let req = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id).await?;
+            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
             let session_id = protocol::extract_session_id(&result).ok_or_else(|| {
                 AdapterError::Protocol("session/new response carried no sessionId".to_owned())
             })?;
@@ -1054,6 +1070,7 @@ async fn apply_session_configuration(
     session_result: &Value,
     launch: &AcpTurnLaunch,
     ctx: &TurnContext,
+    handshake_usage: &mut Option<(u64, u64)>,
 ) -> Result<(), AdapterError> {
     let modes = protocol::parse_modes(session_result);
     if let Some(target_mode) =
@@ -1063,7 +1080,7 @@ async fn apply_session_configuration(
         *next_id += 1;
         let req = SetSessionModeRequest::new(session_id.to_owned(), target_mode.clone());
         process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-        match expect_response(stdin, stdout, id).await {
+        match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await {
             Ok(_) => {}
             Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
             Err(error) => {
@@ -1104,7 +1121,8 @@ async fn apply_session_configuration(
             let frame =
                 protocol::set_config_option_frame(id, session_id, &model_opt.id, desired_model);
             process::write_frame(stdin, &frame).await?;
-            let result = match expect_response(stdin, stdout, id).await {
+            let result = match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await
+            {
                 Ok(result) => result,
                 Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
                 Err(error) => {
@@ -1148,7 +1166,7 @@ async fn apply_session_configuration(
             let frame =
                 protocol::set_config_option_frame(id, session_id, &effort_opt.id, desired_effort);
             process::write_frame(stdin, &frame).await?;
-            match expect_response(stdin, stdout, id).await {
+            match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await {
                 Ok(_) => {}
                 Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
                 Err(error) => {
@@ -1164,14 +1182,32 @@ async fn apply_session_configuration(
     Ok(())
 }
 
+/// Context window occupancy reported by a handshake `session/update` notification.
+///
+/// Only a typed `usage_update` carrying a positive window size is meaningful; every other
+/// notification reports nothing.
+fn handshake_usage_update(frame: &Value) -> Option<(u64, u64)> {
+    if frame.get("method").and_then(Value::as_str) != Some(SESSION_UPDATE) {
+        return None;
+    }
+    let (_, update) = protocol::session_update(frame)?;
+    match update {
+        SessionUpdate::UsageUpdate(usage) if usage.size > 0 => Some((usage.used, usage.size)),
+        _ => None,
+    }
+}
+
 /// Reads frames until the response answering `id` arrives and returns its `result`.
 ///
 /// Reverse requests that arrive during the handshake are answered immediately so a conforming
-/// agent never waits forever on a client that has not started its streaming reader yet.
+/// agent never waits forever on a client that has not started its streaming reader yet. A
+/// `session/update` notification carrying `usage_update` is recorded into `usage` instead of being
+/// dropped, because no streaming reader is running while the handshake is in flight.
 async fn expect_response(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
     id: u64,
+    mut usage: Option<&mut Option<(u64, u64)>>,
 ) -> Result<Value, AdapterError> {
     loop {
         let Some(line) = process::read_line(stdout)
@@ -1189,6 +1225,11 @@ async fn expect_response(
             continue;
         };
         if frame.get("method").is_some() {
+            if let Some(update) = handshake_usage_update(&frame)
+                && let Some(slot) = usage.as_deref_mut()
+            {
+                *slot = Some(update);
+            }
             if let Some(raw_id) = frame.get("id").cloned() {
                 let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
                 let reply = if method == ELICITATION_CREATE {
@@ -1811,6 +1852,16 @@ async fn apply_update(
                 && cost.currency.eq_ignore_ascii_case("USD")
             {
                 *runtime.session_cost_usd.lock_or_recover() = Some(cost.amount);
+            }
+            if usage.size > 0 {
+                send(
+                    tx,
+                    NormalizedAgentEvent::ContextUsageUpdated {
+                        used_tokens: usage.used,
+                        window_tokens: usage.size,
+                    },
+                )
+                .await;
             }
         }
         SessionUpdate::SessionInfoUpdate(info) => {

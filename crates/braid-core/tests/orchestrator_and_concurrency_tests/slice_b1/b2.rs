@@ -1360,6 +1360,90 @@ async fn b2_undo_restore_survives_checkpoint_ref_deletion_failure() {
     rig.handle.shutdown().await;
 }
 
+// Rollback clearing the provider session also clears the reported main-context occupancy.
+#[tokio::test]
+async fn b2_conversation_rollback_clears_context_usage() {
+    let rig = b2_rig_with_rewind_failure(RewindFailure::Unsupported).await;
+    let thread = &rig.tid;
+    sqlx::query(
+        "UPDATE proj_threads SET provider_session_id = ?, context_usage_json = ? \
+         WHERE thread_id = ?",
+    )
+    .bind("b2-context-session")
+    .bind(json!({ "used_tokens": 9000, "window_tokens": 200000 }).to_string())
+    .bind(thread)
+    .execute(rig.storage.write_pool())
+    .await
+    .expect("seed session and context usage");
+    insert_turn(
+        &rig.storage,
+        thread,
+        "b2-context-1",
+        1,
+        TurnStatus::Completed,
+        None,
+        None,
+        "target",
+        &[],
+    )
+    .await;
+    insert_turn(
+        &rig.storage,
+        thread,
+        "b2-context-2",
+        2,
+        TurnStatus::Completed,
+        None,
+        None,
+        "later",
+        &[],
+    )
+    .await;
+    b2_set_turn_provider(&rig.storage, "b2-context-1", "claude").await;
+    b2_set_turn_provider(&rig.storage, "b2-context-2", "claude").await;
+    let mut subscription = rig
+        .handle
+        .bus()
+        .open_subscription(&rig.storage, thread, 0)
+        .await
+        .expect("subscribe rollback thread");
+    let response = rig
+        .submit(
+            "b2-context-restore",
+            b2_restore_command(
+                thread,
+                "b2-context-1",
+                RestoreMode::ConversationOnly,
+                None,
+                true,
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let after = rig
+        .storage
+        .get_thread(thread)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(after.provider_session_id, None);
+    assert_eq!(
+        after.context_usage, None,
+        "clearing the rollback session must also clear context usage"
+    );
+    let expected_thread_id = thread.clone();
+    let envelope = recv_event(&mut subscription.rx, |event| {
+        matches!(&event.event, ServerEvent::ThreadUpdated { thread }
+            if thread.thread_id == expected_thread_id)
+    })
+    .await;
+    let ServerEvent::ThreadUpdated { thread: updated } = &envelope.event else {
+        panic!("expected thread_updated");
+    };
+    assert_eq!(updated.context_usage, None);
+    rig.handle.shutdown().await;
+}
+
 // REQ-003 / AC-006: a conversation-only rollback rewinds only the newly rolled-back terminal
 // turns belonging to the thread's current provider after a provider switch.
 #[tokio::test]

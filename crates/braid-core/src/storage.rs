@@ -10,9 +10,9 @@ use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskClass,
     BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
-    BackgroundTaskWakePolicy, CheckpointKind, InteractionMode, MergeConflict, PermissionMode,
-    Project, QuickActionCommand, ReviewNote, ReviewNoteSide, ReviewNoteStatus, ServerEvent,
-    SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
+    BackgroundTaskWakePolicy, CheckpointKind, ContextUsage, InteractionMode, MergeConflict,
+    PermissionMode, Project, QuickActionCommand, ReviewNote, ReviewNoteSide, ReviewNoteStatus,
+    ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
     SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnOrigin,
     TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage, Workspace, WorkspaceKind,
     WorkspaceStatus,
@@ -67,7 +67,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
      queue_held, last_event_seq, updated_at, archived_at, pinned_at, completed_at, \
-     forked_from_thread_id, \
+     forked_from_thread_id, context_usage_json, \
      (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
      AND qt.status = 'queued' AND qt.origin != 'background_wake') AS queued_count";
 
@@ -3270,6 +3270,25 @@ impl Storage {
         turn_from_row(&row)
     }
 
+    /// Persist a thread's latest context-window occupancy inside `transaction`.
+    pub(crate) async fn update_thread_context_usage_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        context_usage: Option<&ContextUsage>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let context_usage_json = context_usage.map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            "UPDATE proj_threads SET context_usage_json = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(context_usage_json)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
     /// Turns still waiting in a thread's queue, in dequeue order.
     pub async fn list_queued_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
         let sql = format!(
@@ -4201,6 +4220,10 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         pinned_at: row.try_get("pinned_at")?,
         completed_at: row.try_get("completed_at")?,
         forked_from_thread_id: row.try_get("forked_from_thread_id")?,
+        context_usage: row
+            .try_get::<Option<String>, _>("context_usage_json")?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?,
         queued_count: u32::try_from(row.try_get::<i64, _>("queued_count")?).map_err(|_| {
             CoreError::Internal("queued turn count must not be negative".to_owned())
         })?,

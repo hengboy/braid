@@ -623,6 +623,35 @@ pub(crate) fn thread_token_usage(params: &Value) -> Option<(TurnUsage, TurnUsage
     Some((total, last))
 }
 
+/// Current context-window occupancy of a `thread/tokenUsage/updated` notification.
+///
+/// Occupancy is the latest request's `last.totalTokens`; a payload that omits the total falls back
+/// to `last.inputTokens + last.outputTokens`. The thread-wide `total` is cumulative spend, not the
+/// current window occupancy, so it is never used. A payload without `last` reports nothing.
+pub(crate) fn last_context_tokens(params: &Value) -> Option<u64> {
+    let last = params.get("tokenUsage")?.get("last")?;
+    if let Some(total) = last.get("totalTokens").and_then(Value::as_u64) {
+        return Some(total);
+    }
+    let input = last.get("inputTokens").and_then(Value::as_u64);
+    let output = last.get("outputTokens").and_then(Value::as_u64);
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(input.unwrap_or_default() + output.unwrap_or_default())
+}
+
+/// The model's context-window limit a `thread/tokenUsage/updated` notification reports.
+///
+/// `null` and non-positive values mean the provider did not report a usable window.
+pub(crate) fn context_window(params: &Value) -> Option<u64> {
+    params
+        .get("tokenUsage")?
+        .get("modelContextWindow")
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0)
+}
+
 /// The non-empty page cursor a `model/list` reply reports for the next page.
 ///
 /// Both the current camelCase spelling and an older snake_case spelling are accepted; an absent,

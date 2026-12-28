@@ -852,12 +852,17 @@ pub(super) async fn insert_thread(
     transaction: &mut Transaction<'_, Sqlite>,
     thread: &Thread,
 ) -> Result<(), CoreError> {
+    let context_usage_json = thread
+        .context_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     sqlx::query(
         "INSERT INTO proj_threads \
          (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model, \
           reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, \
-          updated_at, forked_from_thread_id, completed_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, forked_from_thread_id, completed_at, context_usage_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&thread.thread_id)
     .bind(&thread.project_id)
@@ -875,6 +880,7 @@ pub(super) async fn insert_thread(
     .bind(thread.updated_at)
     .bind(&thread.forked_from_thread_id)
     .bind(thread.completed_at)
+    .bind(context_usage_json)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1231,7 +1237,8 @@ pub(super) async fn clear_provider_session(
     now: i64,
 ) -> Result<(), CoreError> {
     sqlx::query(
-        "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? WHERE thread_id = ?",
+        "UPDATE proj_threads SET provider_session_id = NULL, context_usage_json = NULL, \
+         updated_at = ? WHERE thread_id = ?",
     )
     .bind(now)
     .bind(thread_id)
@@ -1357,25 +1364,44 @@ pub(super) async fn auto_dequeue(
     else {
         return Ok(None);
     };
+    let Some(mut thread) = load_thread(transaction, thread_id).await? else {
+        return Ok(None);
+    };
     sqlx::query(
         "UPDATE proj_turns SET status = 'preparing', queue_position = NULL WHERE turn_id = ?",
     )
     .bind(&next.turn_id)
     .execute(&mut **transaction)
     .await?;
-    sqlx::query(
-        "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
-         WHERE thread_id = ?",
-    )
-    .bind(now)
-    .bind(thread_id)
-    .execute(&mut **transaction)
-    .await?;
+    if next.provider != thread.provider || next.model != thread.model {
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, provider = ?, \
+             model = ?, context_usage_json = NULL, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(&next.provider)
+        .bind(&next.model)
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.provider = next.provider.clone();
+        thread.model = next.model.clone();
+        thread.context_usage = None;
+    } else {
+        sqlx::query(
+            "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
+             WHERE thread_id = ?",
+        )
+        .bind(now)
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+    }
     next.status = TurnStatus::Preparing;
     next.queue_position = None;
-    let Some(thread) = load_thread(transaction, thread_id).await? else {
-        return Ok(None);
-    };
+    thread.status = ThreadStatus::Preparing;
+    thread.completed_at = None;
+    thread.updated_at = now;
     Ok(Some((next, thread)))
 }
 

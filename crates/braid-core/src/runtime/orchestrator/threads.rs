@@ -1316,6 +1316,7 @@ fn created_thread(plan: &ThreadCreatePlan, workspace_id: &str, now: i64) -> Thre
         pinned_at: None,
         completed_at: None,
         forked_from_thread_id: None,
+        context_usage: None,
         queued_count: 0,
     }
 }

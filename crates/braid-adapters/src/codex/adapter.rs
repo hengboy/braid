@@ -98,6 +98,8 @@ struct TurnRuntime {
     usage_baseline: Mutex<Option<TurnUsage>>,
     /// Latest per-turn usage derived from `thread/tokenUsage/updated`.
     last_usage: Mutex<Option<TurnUsage>>,
+    /// Latest non-empty model context window reported by `thread/tokenUsage/updated`.
+    context_window: Mutex<Option<u64>>,
 }
 
 impl TurnRuntime {
@@ -178,6 +180,17 @@ impl TurnRuntime {
     /// Latest per-turn usage derived from token usage notifications.
     fn last_usage(&self) -> Option<TurnUsage> {
         self.last_usage.lock_or_recover().clone()
+    }
+
+    /// Records the model context window a notification reported, returning the latest known one.
+    ///
+    /// A frame without a usable window reuses the last non-empty value instead of dropping it.
+    fn remember_context_window(&self, window: Option<u64>) -> Option<u64> {
+        let mut cached = self.context_window.lock_or_recover();
+        if let Some(window) = window {
+            *cached = Some(window);
+        }
+        *cached
     }
 }
 
@@ -767,6 +780,7 @@ impl ProviderAdapter for CodexAdapter {
             children: Mutex::new(HashMap::new()),
             usage_baseline: Mutex::new(None),
             last_usage: Mutex::new(None),
+            context_window: Mutex::new(None),
         });
 
         let turn_start_id = runtime.next_request_id();
@@ -1344,6 +1358,19 @@ async fn handle_frame(
         "thread/tokenUsage/updated" => {
             if let Some((total, last)) = protocol::thread_token_usage(&params) {
                 runtime.record_token_usage(&total, &last);
+            }
+            let window = runtime.remember_context_window(protocol::context_window(&params));
+            if let (Some(used_tokens), Some(window_tokens)) =
+                (protocol::last_context_tokens(&params), window)
+            {
+                send(
+                    tx,
+                    NormalizedAgentEvent::ContextUsageUpdated {
+                        used_tokens,
+                        window_tokens,
+                    },
+                )
+                .await;
             }
             false
         }

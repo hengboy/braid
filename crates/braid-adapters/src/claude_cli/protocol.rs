@@ -260,6 +260,51 @@ pub(crate) fn usage(value: Option<&Value>) -> Option<TurnUsage> {
     })
 }
 
+/// Current context-window occupancy of one request's `usage` object.
+///
+/// A request's context is its whole prompt — fresh input plus both cache buckets — together with
+/// its completion; a field the provider omits counts as zero. An object carrying none of the four
+/// token fields reports nothing.
+pub(crate) fn context_tokens(usage: &Value) -> Option<u64> {
+    let tokens: Vec<u64> = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
+    .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(tokens.iter().sum())
+}
+
+/// Occupancy reported by a main `assistant` frame's `message.usage`.
+pub(crate) fn assistant_context_tokens(frame: &Value) -> Option<u64> {
+    frame.pointer("/message/usage").and_then(context_tokens)
+}
+
+/// The model context-window limit a `result` frame reports in its `modelUsage` map.
+///
+/// A known selected model only uses its own row: when the map has no row for it — or that row
+/// carries no positive `contextWindow` — no window is reported, so another model's limit is never
+/// borrowed for it. Only when the model is truly unknown is the first row with a positive limit
+/// used.
+pub(crate) fn model_context_window(frame: &Value, model: Option<&str>) -> Option<u64> {
+    let map = frame.get("modelUsage")?.as_object()?;
+    let window_of = |row: &Value| {
+        row.get("contextWindow")
+            .and_then(Value::as_u64)
+            .filter(|window| *window > 0)
+    };
+    match model {
+        Some(model) => map.get(model).and_then(window_of),
+        None => map.values().find_map(window_of),
+    }
+}
+
 /// Whether a result error message indicates missing or rejected credentials.
 pub(crate) fn mentions_auth(message: &str) -> bool {
     let lowered = message.to_lowercase();

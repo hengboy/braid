@@ -453,9 +453,22 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub forked_from_thread_id: Option<String>,
+    /// Latest reported occupancy of the thread's current model context window.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_usage: Option<ContextUsage>,
     /// Queued turns waiting behind the active run.
     #[serde(default)]
     pub queued_count: u32,
+}
+
+/// Current context-window usage reported by an agent tool for the main session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
 }
 
 wire_enum! {

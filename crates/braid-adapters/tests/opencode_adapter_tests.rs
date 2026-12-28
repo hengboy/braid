@@ -2288,6 +2288,135 @@ async fn step_ended_usage_is_summed_without_waiting_for_usage_updated() {
 }
 
 #[tokio::test]
+async fn step_ended_reports_current_context_occupancy_with_catalog_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            // The session-wide cumulative counter is spend, never current occupancy.
+            json!({"type":"session.usage.updated","data":{"sessionID":"session-1","cost":0.25,"tokens":{"input":90000,"output":10000,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+            json!({"type":"session.step.ended","created":2600,"data":{"sessionID":"session-1","assistantMessageID":"msg-1","cost":0.25,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":300,"write":10}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .set_catalog(json!({
+            "data": [{
+                "id": "deepseek-v4.1-flash",
+                "modelID": "deepseek-v4.1-flash",
+                "providerID": "gateway",
+                "name": "DeepSeek V4.1 Flash (latest)",
+                "enabled": true,
+                "limit": { "context": 200000, "output": 8192 },
+                "variants": [{ "id": "high" }],
+            }]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), None);
+    turn.model = "gateway/deepseek-v4.1-flash".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start context usage turn");
+    let events = collect_to_completion(&mut rx).await;
+    let usage_updates: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage_updates,
+        vec![(435, 200_000)],
+        "the step occupancy is input + output + reasoning + both cache buckets: {events:?}"
+    );
+
+    // A later step in the same session reuses the cached window and reports its own new occupancy.
+    *server.state.script.lock().await = vec![
+        json!({"type":"session.step.ended","created":3000,"data":{"sessionID":"session-1","assistantMessageID":"msg-2","cost":0.1,"tokens":{"input":50,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}).to_string(),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+    ];
+    let mut next = ctx(dir.path(), Some("session-1"));
+    next.turn_id = "turn-2".to_owned();
+    next.model = "gateway/deepseek-v4.1-flash".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(next, tx)
+        .await
+        .expect("start second context usage turn");
+    let events = collect_to_completion(&mut rx).await;
+    let usage_updates: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage_updates,
+        vec![(60, 200_000)],
+        "each finished step reports its own occupancy with the cached window: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn step_ended_context_usage_is_skipped_without_catalog_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "secret",
+        vec![
+            json!({"type":"session.step.ended","created":2600,"data":{"sessionID":"session-1","assistantMessageID":"msg-1","cost":0.25,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":300,"write":10}}}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .set_catalog(json!({
+            "data": [{
+                "id": "deepseek-v4.1-flash",
+                "modelID": "deepseek-v4.1-flash",
+                "providerID": "gateway",
+                "name": "DeepSeek V4.1 Flash (latest)",
+                "enabled": true,
+                "limit": { "context": 0 },
+                "variants": [],
+            }]
+        }))
+        .await;
+    let adapter = OpenCodeAdapter::new()
+        .with_server_url(server.url.clone())
+        .with_password("secret".to_owned());
+    let mut turn = ctx(dir.path(), None);
+    turn.model = "gateway/deepseek-v4.1-flash".to_owned();
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(turn, tx)
+        .await
+        .expect("start windowless context usage turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, NormalizedAgentEvent::ContextUsageUpdated { .. })),
+        "a missing or zero catalog window must emit no context usage: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn cumulative_session_usage_is_reported_as_a_per_turn_delta() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_mock(

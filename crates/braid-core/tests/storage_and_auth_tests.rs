@@ -1255,7 +1255,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
         .await
         .expect("applied migration count");
-    assert_eq!(applied, 40, "all forty migrations must be recorded once");
+    assert_eq!(
+        applied, 41,
+        "all forty-one migrations must be recorded once"
+    );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
         .await
@@ -1302,9 +1305,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "37".to_string(),
             "38".to_string(),
             "39".to_string(),
-            "40".to_string()
+            "40".to_string(),
+            "41".to_string()
         ],
-        "all forty migrations must be recorded once"
+        "all forty-one migrations must be recorded once"
     );
 
     let decoded = second
@@ -1751,8 +1755,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        40,
-        "all forty migrations must be recorded"
+        41,
+        "all forty-one migrations must be recorded"
     );
 }
 
@@ -3948,6 +3952,12 @@ async fn migration_adds_defaulted_thread_fork_link_and_legacy_row_stays_readable
             .any(|name| name == "forked_from_thread_id"),
         "proj_threads must carry a nullable fork source link: {thread_columns:?}"
     );
+    assert!(
+        thread_columns
+            .iter()
+            .any(|name| name == "context_usage_json"),
+        "proj_threads must carry nullable context occupancy: {thread_columns:?}"
+    );
 
     let created = now_ms();
     insert_project_row(&storage, "project-fork-link", "Fork link", created).await;
@@ -3974,6 +3984,10 @@ async fn migration_adds_defaulted_thread_fork_link_and_legacy_row_stays_readable
             .get("forked_from_thread_id")
             .is_some_and(serde_json::Value::is_null),
         "an ordinary thread must report no fork source: {value}"
+    );
+    assert_eq!(
+        fetched.context_usage, None,
+        "a legacy thread must read back with no context occupancy"
     );
     assert_eq!(
         storage

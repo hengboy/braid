@@ -19,6 +19,7 @@ const completeToolAtStart = process.env.FAKE_ACP_COMPLETE_TOOL_AT_START === "1";
 const lateToolInput = process.env.FAKE_ACP_LATE_TOOL_INPUT === "1";
 const emitPlan = process.env.FAKE_ACP_PLAN === "1";
 const usageCost = process.env.FAKE_ACP_USAGE_COST;
+const usageZeroWindow = process.env.FAKE_ACP_USAGE_ZERO_WINDOW === "1";
 const initProbe = process.env.FAKE_ACP_INIT_PROBE === "1";
 
 function log(entry) {
@@ -167,6 +168,9 @@ rl.on("line", (line) => {
           size: 100,
           cost: { amount: Number(usageCost), currency: "USD" },
         });
+      }
+      if (usageZeroWindow) {
+        update({ sessionUpdate: "usage_update", used: 12, size: 0 });
       }
       update({
         sessionUpdate: "agent_message_chunk",
