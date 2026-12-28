@@ -7,6 +7,7 @@ import {
 } from "@braid/client-runtime";
 import type {
   CheckpointRecord,
+  CommitMessageResponse,
   DiffFileSummary,
   PaginatedDiffResponse,
   Workspace,
@@ -36,6 +37,7 @@ import { useResolvedTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { AgentFilesRail } from "./AgentFilesRail";
 import { FileKindIcon, fileKind } from "./fileIcons";
+import { ReviewCommitControl } from "./ReviewCommitControl";
 import { ReviewNoteCard, ReviewNoteEditor } from "./ReviewNoteThread";
 import {
   buildReviewPrompt,
@@ -936,6 +938,14 @@ export type DiffViewerProps = {
   view: DiffViewSettings;
   onViewChange: (view: DiffViewSettings) => void;
   onCommand?: (command: Record<string, unknown>) => unknown;
+  /**
+   * Generates a commit message from the working-tree diff. Resolving `null`
+   * means the diff is empty.
+   */
+  onGenerateCommitMessage?: (
+    workspaceId: string,
+    threadId: string,
+  ) => Promise<CommitMessageResponse | null>;
   /** Thread checkpoints, newest last. */
   checkpoints?: CheckpointRecord[];
   /** Whether this thread solely owns an active isolated worktree. */
@@ -1017,6 +1027,7 @@ export function DiffViewer({
   view,
   onViewChange,
   onCommand,
+  onGenerateCommitMessage,
   checkpoints = [],
   workspaceExclusive = true,
   focusPath = null,
@@ -1024,13 +1035,6 @@ export function DiffViewer({
   onError,
 }: DiffViewerProps) {
   const t = useT();
-  const [selection, setSelection] = useState<{
-    scope: string;
-    id: string | null;
-  }>(() => ({
-    scope: `${workspace.workspace_id}|${checkpointId ?? ""}`,
-    id: null,
-  }));
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [refreshNote, setRefreshNote] = useState<{
     scope: string;
@@ -1103,13 +1107,10 @@ export function DiffViewer({
     () => 0,
   );
 
-  const selectionScope = `${workspace.workspace_id}|${checkpointId ?? ""}`;
-  const selectedCheckpoint =
-    selection.scope === selectionScope ? selection.id : null;
   const latestCheckpoint =
     checkpoints[checkpoints.length - 1]?.checkpoint_id ?? null;
   const effectiveCheckpointId =
-    checkpointId ?? selectedCheckpoint ?? (inactive ? latestCheckpoint : null);
+    checkpointId ?? (inactive ? latestCheckpoint : null);
 
   const scopeKey = `${workspace.workspace_id}|${effectiveCheckpointId ?? "live"}`;
   const note = refreshNote.scope === scopeKey ? refreshNote.note : null;
@@ -2052,32 +2053,18 @@ export function DiffViewer({
               {t("Split")}
             </button>
           </fieldset>
-          {checkpoints.length > 0 ? (
-            <label className="flex items-center gap-1 text-xs text-muted-foreground">
-              {t("Checkpoint")}
-              <select
-                aria-label={t("Checkpoint")}
-                className="rounded-md border border-border bg-surface px-1 py-0.5 text-xs text-foreground"
-                value={effectiveCheckpointId ?? ""}
-                onChange={(event) =>
-                  setSelection({
-                    scope: selectionScope,
-                    id: event.target.value || null,
-                  })
-                }
-              >
-                {live ? <option value="">{t("Live workspace")}</option> : null}
-                {checkpoints.map((checkpoint) => (
-                  <option
-                    key={checkpoint.checkpoint_id}
-                    value={checkpoint.checkpoint_id}
-                  >
-                    {checkpoint.checkpoint_id}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
+          <ReviewCommitControl
+            key={`${threadId}|${workspace.workspace_id}`}
+            projectId={projectId}
+            threadId={threadId}
+            workspace={workspace}
+            onCommand={onCommand}
+            onGenerateCommitMessage={onGenerateCommitMessage}
+            onError={onError}
+            totalFiles={totalFiles}
+            totalAdditions={totalAdditions}
+            totalDeletions={totalDeletions}
+          />
         </div>
       </div>
 

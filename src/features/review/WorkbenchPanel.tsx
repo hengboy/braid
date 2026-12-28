@@ -42,8 +42,7 @@ import { StatusIcon } from "@/components/agentic/status-icon";
 import { subagentStatusMeta } from "@/components/agentic/subagent-row";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuItem } from "@/components/ui/context-menu";
-import { describeError, failureOf } from "@/lib/errors";
-import { type Translate, useT } from "@/lib/i18n";
+import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   type BrowserOpenUrlRequest,
@@ -205,12 +204,6 @@ export type WorkbenchPanelProps = {
   /** Browser sessions whose tab pill should show a compact attention dot. */
   browserAttentionSessionIds?: ReadonlySet<string>;
 };
-
-function commitMessageFailure(error: unknown, t: Translate): string {
-  return error instanceof Error && error.message
-    ? error.message
-    : t("Could not generate a commit message.");
-}
 
 /** Whether a stored diff view preference applies. */
 export function readDiffView(client: ReviewClient): DiffViewSettings {
@@ -443,43 +436,6 @@ export function WorkbenchPanel({
     [threadScope],
   );
 
-  const [commitDraft, setCommitDraft] = useState<{
-    scope: string;
-    value: string;
-  }>({ scope: threadScope, value: "" });
-  const commitInput =
-    commitDraft.scope === threadScope ? commitDraft.value : "";
-  const [commitNotice, setCommitNotice] = useState<{
-    scope: string;
-    status: "idle" | "empty" | "error";
-    message: string;
-  }>({ scope: threadScope, status: "idle", message: "" });
-  const commitState =
-    commitNotice.scope === threadScope
-      ? commitNotice
-      : { scope: threadScope, status: "idle" as const, message: "" };
-  const [commitPending, setCommitPending] = useState<{
-    scope: string;
-    action: "commit" | "push" | null;
-  }>({ scope: threadScope, action: null });
-  const [commitGenerating, setCommitGenerating] = useState<string | null>(null);
-  const commitEditedRef = useRef<string | null>(null);
-  const autoCommitScopeRef = useRef<string | null>(null);
-  const activeCommitScopeRef = useRef(threadScope);
-  const commitGenerationRef = useRef<{
-    scope: string;
-    promise: Promise<CommitMessageResponse | null>;
-  } | null>(null);
-  const pendingAction =
-    commitPending.scope === threadScope ? commitPending.action : null;
-  const pendingCommit = pendingAction !== null;
-  const workspaceActive =
-    workspace !== undefined &&
-    workspace.status === "active" &&
-    (workspace.kind === "worktree" || workspace.kind === "main");
-  const commitDisabled =
-    !onCommand || !workspaceActive || pendingCommit || !threadId || !workspace;
-
   const activeTab =
     tabs.find((tab) => tab.id === activeTabId) ??
     (tabs.length > 0 ? tabs[tabs.length - 1] : null);
@@ -498,236 +454,6 @@ export function WorkbenchPanel({
   const changeView = (next: DiffViewSettings) => {
     setView(next);
     client.store?.setPreferences({ diff: { view: next } });
-  };
-
-  const requestCommitMessage = (
-    scope: string,
-    workspaceId: string,
-    targetThreadId: string,
-  ): Promise<CommitMessageResponse | null> => {
-    const existing = commitGenerationRef.current;
-    if (existing && existing.scope === scope) {
-      return existing.promise;
-    }
-    if (!onGenerateCommitMessage) {
-      return Promise.resolve(null);
-    }
-    const entry: {
-      scope: string;
-      promise: Promise<CommitMessageResponse | null>;
-    } = { scope, promise: Promise.resolve(null) };
-    entry.promise = Promise.resolve()
-      .then(() => onGenerateCommitMessage(workspaceId, targetThreadId))
-      .finally(() => {
-        if (commitGenerationRef.current === entry) {
-          commitGenerationRef.current = null;
-        }
-      });
-    commitGenerationRef.current = entry;
-    return entry.promise;
-  };
-
-  useEffect(() => {
-    activeCommitScopeRef.current = threadScope;
-  }, [threadScope]);
-
-  const reviewActive =
-    open &&
-    activeTab?.kind === "diff" &&
-    workspaceActive &&
-    Boolean(threadId && workspace && onGenerateCommitMessage);
-
-  useEffect(() => {
-    if (!reviewActive) {
-      autoCommitScopeRef.current = null;
-      return;
-    }
-    if (!workspace || !threadId || !onGenerateCommitMessage) {
-      return;
-    }
-    const scope = threadScope;
-    if (autoCommitScopeRef.current === scope) {
-      return;
-    }
-    if (commitDraft.scope === scope && commitDraft.value.trim().length > 0) {
-      return;
-    }
-    autoCommitScopeRef.current = scope;
-    commitEditedRef.current = null;
-    const workspaceId = workspace.workspace_id;
-    setCommitNotice({ scope, status: "idle", message: "" });
-    setCommitGenerating(scope);
-    void (async () => {
-      try {
-        const generated = await requestCommitMessage(
-          scope,
-          workspaceId,
-          threadId,
-        );
-        if (
-          activeCommitScopeRef.current !== scope ||
-          commitEditedRef.current === scope
-        ) {
-          return;
-        }
-        if (!generated) {
-          setCommitNotice({ scope, status: "empty", message: "" });
-          return;
-        }
-        const message = generated.message.trim();
-        if (!message) {
-          setCommitNotice({
-            scope,
-            status: "error",
-            message: t("Could not generate a commit message."),
-          });
-          return;
-        }
-        setCommitDraft((current) =>
-          current.scope === scope && current.value.trim().length > 0
-            ? current
-            : { scope, value: message },
-        );
-      } catch (error) {
-        if (
-          activeCommitScopeRef.current !== scope ||
-          commitEditedRef.current === scope
-        ) {
-          return;
-        }
-        setCommitNotice({
-          scope,
-          status: "error",
-          message: commitMessageFailure(error, t),
-        });
-      } finally {
-        setCommitGenerating((current) => (current === scope ? null : current));
-      }
-    })();
-  }, [
-    commitDraft,
-    onGenerateCommitMessage,
-    reviewActive,
-    t,
-    threadId,
-    threadScope,
-    workspace,
-  ]);
-
-  const commitChanges = async () => {
-    if (
-      !onCommand ||
-      !threadId ||
-      !workspace ||
-      !workspaceActive ||
-      pendingCommit
-    ) {
-      return;
-    }
-    const scope = threadScope;
-    setCommitNotice({ scope, status: "idle", message: "" });
-    setCommitPending({ scope, action: "commit" });
-    let message = commitInput.trim();
-    try {
-      if (!message) {
-        if (!onGenerateCommitMessage) {
-          setCommitNotice({
-            scope,
-            status: "error",
-            message: t("Enter a commit message."),
-          });
-          return;
-        }
-        try {
-          const generated = await requestCommitMessage(
-            scope,
-            workspace.workspace_id,
-            threadId,
-          );
-          if (!generated) {
-            setCommitNotice({ scope, status: "empty", message: "" });
-            return;
-          }
-          message = generated.message.trim();
-          if (!message) {
-            setCommitNotice({
-              scope,
-              status: "error",
-              message: t("Could not generate a commit message."),
-            });
-            return;
-          }
-          setCommitDraft({ scope, value: message });
-        } catch (error) {
-          setCommitNotice({
-            scope,
-            status: "error",
-            message: commitMessageFailure(error, t),
-          });
-          return;
-        }
-      }
-      const result = await onCommand({
-        method: "workspace_commit",
-        project_id: projectId ?? "",
-        workspace_id: workspace.workspace_id,
-        message,
-      });
-      const failure = failureOf(result, t);
-      if (failure) {
-        setCommitNotice({ scope, status: "error", message: failure });
-      }
-    } catch (error) {
-      setCommitNotice({
-        scope,
-        status: "error",
-        message: describeError(error),
-      });
-    } finally {
-      setCommitPending((current) =>
-        current.scope === scope && current.action === "commit"
-          ? { scope, action: null }
-          : current,
-      );
-    }
-  };
-
-  const pushChanges = async () => {
-    if (
-      !onCommand ||
-      !threadId ||
-      !workspace ||
-      !workspaceActive ||
-      pendingCommit
-    ) {
-      return;
-    }
-    const scope = threadScope;
-    setCommitNotice({ scope, status: "idle", message: "" });
-    setCommitPending({ scope, action: "push" });
-    try {
-      const result = await onCommand({
-        method: "workspace_push",
-        project_id: projectId ?? "",
-        workspace_id: workspace.workspace_id,
-      });
-      const failure = failureOf(result, t);
-      if (failure) {
-        setCommitNotice({ scope, status: "error", message: failure });
-      }
-    } catch (error) {
-      setCommitNotice({
-        scope,
-        status: "error",
-        message: describeError(error),
-      });
-    } finally {
-      setCommitPending((current) =>
-        current.scope === scope && current.action === "push"
-          ? { scope, action: null }
-          : current,
-      );
-    }
   };
 
   // While the dynamic panel is open and focus sits outside editable fields,
@@ -1011,78 +737,22 @@ export function WorkbenchPanel({
       <div className="relative flex min-h-0 flex-1 flex-col">
         {activeTab.kind === "diff" ? (
           threadId && workspace ? (
-            <>
-              <div className="mx-2 mt-2 flex flex-col gap-1 rounded-lg border border-border bg-surface px-2 py-1.5">
-                <div className="flex items-center gap-1.5">
-                  <textarea
-                    rows={1}
-                    aria-label={t("Commit message")}
-                    aria-busy={
-                      commitGenerating === threadScope ||
-                      pendingAction === "commit"
-                    }
-                    placeholder={
-                      commitGenerating === threadScope
-                        ? t("Generating commit message…")
-                        : t("Commit message")
-                    }
-                    value={commitInput}
-                    disabled={pendingCommit}
-                    onChange={(event) => {
-                      commitEditedRef.current = threadScope;
-                      setCommitDraft({
-                        scope: threadScope,
-                        value: event.target.value,
-                      });
-                    }}
-                    className="min-w-0 flex-1 resize-none rounded-md border border-border bg-surface-raised px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={commitDisabled}
-                    aria-busy={pendingAction === "commit"}
-                    onClick={() => void commitChanges()}
-                  >
-                    {t("Commit")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={commitDisabled}
-                    aria-busy={pendingAction === "push"}
-                    onClick={() => void pushChanges()}
-                  >
-                    {t("Push")}
-                  </Button>
-                </div>
-                {commitState.status === "empty" ? (
-                  <p className="text-xs text-muted-foreground">
-                    {t("No uncommitted changes to summarize.")}
-                  </p>
-                ) : null}
-                {commitState.status === "error" ? (
-                  <p role="alert" className="text-xs text-danger">
-                    {commitState.message}
-                  </p>
-                ) : null}
-              </div>
-              <DiffViewer
-                client={client}
-                projectId={projectId ?? ""}
-                threadId={threadId}
-                workspace={workspace}
-                checkpointId={activeTab.checkpointId ?? checkpointId}
-                view={view}
-                onViewChange={changeView}
-                onCommand={onCommand}
-                checkpoints={checkpoints}
-                workspaceExclusive={workspaceExclusive}
-                focusPath={activeTab.focusPath ?? null}
-                focusNonce={activeTab.focusNonce}
-                onError={reportError}
-              />
-            </>
+            <DiffViewer
+              client={client}
+              projectId={projectId ?? ""}
+              threadId={threadId}
+              workspace={workspace}
+              checkpointId={activeTab.checkpointId ?? checkpointId}
+              view={view}
+              onViewChange={changeView}
+              onCommand={onCommand}
+              onGenerateCommitMessage={onGenerateCommitMessage}
+              checkpoints={checkpoints}
+              workspaceExclusive={workspaceExclusive}
+              focusPath={activeTab.focusPath ?? null}
+              focusNonce={activeTab.focusNonce}
+              onError={reportError}
+            />
           ) : (
             <p className="px-3 pt-2 text-xs text-muted-foreground">
               {t("Diff needs an active thread workspace.")}
