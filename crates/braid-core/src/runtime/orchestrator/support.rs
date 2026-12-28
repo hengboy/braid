@@ -852,12 +852,17 @@ pub(super) async fn insert_thread(
     transaction: &mut Transaction<'_, Sqlite>,
     thread: &Thread,
 ) -> Result<(), CoreError> {
+    let context_usage_json = thread
+        .context_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     sqlx::query(
         "INSERT INTO proj_threads \
          (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model, \
           reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, \
-          updated_at, forked_from_thread_id, completed_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, forked_from_thread_id, completed_at, context_usage_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&thread.thread_id)
     .bind(&thread.project_id)
@@ -875,6 +880,7 @@ pub(super) async fn insert_thread(
     .bind(thread.updated_at)
     .bind(&thread.forked_from_thread_id)
     .bind(thread.completed_at)
+    .bind(context_usage_json)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1231,7 +1237,8 @@ pub(super) async fn clear_provider_session(
     now: i64,
 ) -> Result<(), CoreError> {
     sqlx::query(
-        "UPDATE proj_threads SET provider_session_id = NULL, updated_at = ? WHERE thread_id = ?",
+        "UPDATE proj_threads SET provider_session_id = NULL, context_usage_json = NULL, \
+         updated_at = ? WHERE thread_id = ?",
     )
     .bind(now)
     .bind(thread_id)

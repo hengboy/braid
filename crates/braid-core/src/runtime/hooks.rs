@@ -1889,6 +1889,7 @@ fn sample_thread(status: &str) -> Value {
         "pinned_at": null,
         "completed_at": null,
         "forked_from_thread_id": null,
+        "context_usage": null,
         "queued_count": 0,
     })
 }

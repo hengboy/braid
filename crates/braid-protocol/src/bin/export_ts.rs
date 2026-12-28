@@ -247,6 +247,7 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<BackgroundTaskSummary>(cfg),
         chunk::<BackgroundTaskWakePolicy>(cfg),
         chunk::<ContextCompactionPayload>(cfg),
+        chunk::<ContextUsage>(cfg),
         chunk::<Approval>(cfg),
         chunk::<ApprovalDecision>(cfg),
         chunk::<ApprovalKind>(cfg),

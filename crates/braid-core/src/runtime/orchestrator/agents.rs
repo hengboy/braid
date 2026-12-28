@@ -3,7 +3,7 @@ use crate::sync::MutexRecovery;
 
 use crate::ports::WaitOutcome;
 use crate::storage::{TurnWaitStart, TurnWaitUpdate};
-use braid_protocol::domain::TurnWaitKind;
+use braid_protocol::domain::{ContextUsage, TurnWaitKind};
 
 /// Minimum spacing between two persisted non-terminal progress events of the same tool call.
 const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
@@ -345,6 +345,13 @@ impl Actor {
                     now,
                 )
                 .await
+            }
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => {
+                self.agent_context_usage_updated(&thread_id, used_tokens, window_tokens, now)
+                    .await
             }
             NormalizedAgentEvent::TurnCompleted { usage } => {
                 self.agent_turn_completed(turn, usage, now).await
@@ -1412,6 +1419,11 @@ impl Actor {
         payload: ContextCompactionPayload,
         now: i64,
     ) -> Result<(), CoreError> {
+        let compacted_usage = if payload.failed {
+            None
+        } else {
+            payload.after_tokens
+        };
         let activity = Activity {
             activity_id: uuid::Uuid::now_v7().to_string(),
             thread_id: thread_id.to_owned(),
@@ -1425,11 +1437,76 @@ impl Actor {
             payload: serde_json::to_value(payload)?,
             created_at: now,
         };
-        let transaction = self.storage.begin_write().await?;
+        let mut transaction = self.storage.begin_write().await?;
+        let mut events: Vec<(&'static str, ServerEvent)> =
+            vec![("activity", ServerEvent::Activity { activity })];
+        if let Some(after_tokens) = compacted_usage
+            && let Some(thread) = load_thread(&mut transaction, thread_id).await?
+            && let Some(current) = thread.context_usage
+            && current.window_tokens > 0
+            && current.used_tokens != after_tokens
+        {
+            let usage = ContextUsage {
+                used_tokens: after_tokens,
+                window_tokens: current.window_tokens,
+            };
+            Storage::update_thread_context_usage_in_tx(
+                &mut transaction,
+                thread_id,
+                Some(&usage),
+                now,
+            )
+            .await?;
+            let thread_after = load_thread(&mut transaction, thread_id)
+                .await?
+                .ok_or(CoreError::NotFound)?;
+            events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            ));
+        }
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await
+    }
+
+    /// Persist the latest context-window occupancy reported by the main turn's provider.
+    pub(super) async fn agent_context_usage_updated(
+        &self,
+        thread_id: &str,
+        used_tokens: u64,
+        window_tokens: u64,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        if window_tokens == 0 {
+            return Ok(());
+        }
+        let usage = ContextUsage {
+            used_tokens,
+            window_tokens,
+        };
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(thread) = load_thread(&mut transaction, thread_id).await? else {
+            return Ok(());
+        };
+        if thread.context_usage.as_ref() == Some(&usage) {
+            return Ok(());
+        }
+        Storage::update_thread_context_usage_in_tx(&mut transaction, thread_id, Some(&usage), now)
+            .await?;
+        let thread_after = load_thread(&mut transaction, thread_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
         self.finalize(
             transaction,
             thread_id,
-            &[("activity", ServerEvent::Activity { activity })],
+            &[(
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread_after,
+                },
+            )],
             None,
             now,
         )

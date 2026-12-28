@@ -74,6 +74,11 @@ export type BackgroundTaskWakePolicy = "never" | "notify_only" | "on_completion"
 export type ContextCompactionPayload = { before_tokens?: number | null, after_tokens?: number | null, failed: boolean, reason?: string | null, };
 
 /**
+ * Current context-window usage reported by an agent tool for the main session.
+ */
+export type ContextUsage = { used_tokens: number, window_tokens: number, };
+
+/**
  * A pending or resolved human-in-the-loop request.
  */
 export type Approval = { approval_id: string, thread_id: string, turn_id: string, 
@@ -397,6 +402,10 @@ completed_at?: number | null,
  * Thread this conversation was forked from, when it was created by a fork.
  */
 forked_from_thread_id?: string | null, 
+/**
+ * Latest reported occupancy of the thread's current model context window.
+ */
+context_usage?: ContextUsage | null, 
 /**
  * Queued turns waiting behind the active run.
  */

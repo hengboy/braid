@@ -216,6 +216,11 @@ pub enum NormalizedAgentEvent {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// The provider reported the current context-window occupancy for the active turn.
+    ContextUsageUpdated {
+        used_tokens: u64,
+        window_tokens: u64,
+    },
     /// The turn finished successfully, optionally reporting token usage.
     TurnCompleted { usage: Option<TurnUsage> },
     /// The turn stopped because of a provider or protocol error.

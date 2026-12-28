@@ -246,6 +246,7 @@ impl Actor {
             pinned_at: None,
             completed_at: None,
             forked_from_thread_id: Some(current.thread_id.clone()),
+            context_usage: None,
             queued_count: 0,
         };
         insert_thread(&mut transaction, &target).await?;
