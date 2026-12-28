@@ -829,7 +829,7 @@ export default defineSuite({
 
         await ctx.step(
           "S03-C05-S02",
-          "Unchanged ArrowUp steps back to the first prompt and stops",
+          "Unchanged ArrowUp and ArrowDown step through prompts and stop at each boundary",
           async ({ check }) => {
             await textbox.press("ArrowUp");
             const second = await composerText(textbox);
@@ -849,6 +849,25 @@ export default defineSuite({
               boundary === "history prompt one",
               `ArrowUp past the first prompt changed the field to ${JSON.stringify(boundary)}.`,
             );
+
+            await textbox.press("ArrowDown");
+            const next = await composerText(textbox);
+            check(
+              next === "history prompt two",
+              `ArrowDown filled ${JSON.stringify(next)}.`,
+            );
+            await textbox.press("ArrowDown");
+            const newest = await composerText(textbox);
+            check(
+              newest === "history prompt three",
+              `The second ArrowDown filled ${JSON.stringify(newest)}.`,
+            );
+            await textbox.press("ArrowDown");
+            const newestBoundary = await composerText(textbox);
+            check(
+              newestBoundary === "history prompt three",
+              `ArrowDown past the newest prompt changed the field to ${JSON.stringify(newestBoundary)}.`,
+            );
           },
         );
 
@@ -859,7 +878,7 @@ export default defineSuite({
             await page.keyboard.type(" edited");
             const edited = await composerText(textbox);
             check(
-              edited === "history prompt one edited",
+              edited === "history prompt three edited",
               `Typing after recall produced ${JSON.stringify(edited)}.`,
             );
             await textbox.press("ArrowUp");
@@ -868,11 +887,23 @@ export default defineSuite({
               afterEdit === edited,
               `ArrowUp overwrote the edited recalled text with ${JSON.stringify(afterEdit)}.`,
             );
+            await textbox.press("ArrowDown");
+            const afterEditDown = await composerText(textbox);
+            check(
+              afterEditDown === edited,
+              `ArrowDown overwrote the edited recalled text with ${JSON.stringify(afterEditDown)}.`,
+            );
 
             await textbox.fill("");
             check(
               (await composerText(textbox)) === "",
               "Clearing the composer did not empty the field.",
+            );
+            await textbox.press("ArrowDown");
+            const emptyDown = await composerText(textbox);
+            check(
+              emptyDown === "",
+              `ArrowDown on an empty composer filled ${JSON.stringify(emptyDown)}.`,
             );
             await textbox.press("ArrowUp");
             const restarted = await composerText(textbox);

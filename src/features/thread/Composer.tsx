@@ -806,8 +806,9 @@ export function Composer({
   // Whether the operator changed the posture in this composer, so a later resolved
   // default never overrides a choice made here.
   const postureTouched = useRef(false);
-  // Last recalled user prompt while ArrowUp steps through history; any edit
-  // clears it so the next Up only recalls again from a completely empty field.
+  // Last recalled user prompt while ArrowUp/ArrowDown step through history;
+  // any edit clears it so the next Up only recalls again from a completely
+  // empty field.
   const historyBrowsingRef = useRef<{
     offsetFromNewest: number;
     text: string;
@@ -3566,6 +3567,30 @@ export function Composer({
                   }
                   event.preventDefault();
                   recallHistoryEntry(0);
+                  return;
+                }
+                if (
+                  event.key === "ArrowDown" &&
+                  !event.shiftKey &&
+                  !event.altKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey
+                ) {
+                  if (readOnly) {
+                    return;
+                  }
+                  const browsing = historyBrowsingRef.current;
+                  if (!browsing) {
+                    return;
+                  }
+                  if (text !== browsing.text) {
+                    historyBrowsingRef.current = null;
+                    return;
+                  }
+                  event.preventDefault();
+                  if (browsing.offsetFromNewest > 0) {
+                    recallHistoryEntry(browsing.offsetFromNewest - 1);
+                  }
                   return;
                 }
                 if (event.key !== "Enter") {

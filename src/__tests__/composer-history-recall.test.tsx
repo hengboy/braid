@@ -101,7 +101,7 @@ function composerElement(
   );
 }
 
-describe("composer ArrowUp history recall", () => {
+describe("composer history recall", () => {
   it("steps from the newest user prompt to the oldest while the recalled text stays untouched", async () => {
     const user = userEvent.setup();
     render(composerElement(["first prompt", "second prompt", "third prompt"]));
@@ -119,6 +119,24 @@ describe("composer ArrowUp history recall", () => {
     // The oldest user prompt is the boundary.
     await user.keyboard("{ArrowUp}");
     expect(fieldText(field)).toBe("first prompt");
+  });
+
+  it("steps forward through newer prompts with ArrowDown and stops at the newest", async () => {
+    const user = userEvent.setup();
+    render(composerElement(["first prompt", "second prompt", "third prompt"]));
+    const field = screen.getByRole("textbox", { name: "Message" });
+
+    await user.keyboard("{ArrowUp}{ArrowUp}{ArrowUp}");
+    expect(fieldText(field)).toBe("first prompt");
+
+    await user.keyboard("{ArrowDown}");
+    expect(fieldText(field)).toBe("second prompt");
+
+    await user.keyboard("{ArrowDown}");
+    expect(fieldText(field)).toBe("third prompt");
+
+    await user.keyboard("{ArrowDown}");
+    expect(fieldText(field)).toBe("third prompt");
   });
 
   it("keeps the caret at the end of the recalled prompt", async () => {
@@ -154,15 +172,19 @@ describe("composer ArrowUp history recall", () => {
     render(composerElement(["first", "second", "third"]));
     const field = screen.getByRole("textbox", { name: "Message" });
 
-    await user.keyboard("{ArrowUp}");
-    expect(fieldText(field)).toBe("third");
+    await user.keyboard("{ArrowUp}{ArrowUp}");
+    expect(fieldText(field)).toBe("second");
 
     await user.keyboard(" edited");
-    expect(fieldText(field)).toBe("third edited");
+    expect(fieldText(field)).toBe("second edited");
     await user.keyboard("{ArrowUp}");
-    expect(fieldText(field)).toBe("third edited");
+    expect(fieldText(field)).toBe("second edited");
+    await user.keyboard("{ArrowDown}");
+    expect(fieldText(field)).toBe("second edited");
 
     await user.clear(field);
+    expect(fieldText(field)).toBe("");
+    await user.keyboard("{ArrowDown}");
     expect(fieldText(field)).toBe("");
     await user.keyboard("{ArrowUp}");
     expect(fieldText(field)).toBe("third");
