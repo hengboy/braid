@@ -2589,4 +2589,89 @@ rl.on("line", (line) => {
     assert_eq!(usage.input_tokens, 150);
     assert_eq!(usage.output_tokens, 80);
     assert_eq!(usage.total_tokens, 230);
+    // Both frames report a `null` context window, so no occupancy is emitted.
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, NormalizedAgentEvent::ContextUsageUpdated { .. })),
+        "a null modelContextWindow must not emit context usage"
+    );
+}
+
+#[tokio::test]
+async fn codex_token_usage_notification_reports_context_usage_from_last_and_window() {
+    let dir = temp_dir("context-usage");
+    let script = dir.join("fake-codex-context-usage.mjs");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function reply(id, result) { send({ jsonrpc: "2.0", id, result }); }
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return reply(msg.id, { capabilities: {} });
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    return reply(msg.id, { thread: { id: "t1" } });
+  }
+  if (msg.method !== "turn/start") return;
+  notify("turn/started", { threadId: "t1" });
+  notify("thread/tokenUsage/updated", {
+    threadId: "t1",
+    turnId: "codex-turn",
+    tokenUsage: {
+      total: { inputTokens: 9000, cachedInputTokens: 0, outputTokens: 900, reasoningOutputTokens: 0, totalTokens: 9900 },
+      last: { inputTokens: 400, cachedInputTokens: 50, outputTokens: 2100, reasoningOutputTokens: 100, totalTokens: 2500 },
+      modelContextWindow: 200000,
+    },
+  });
+  // A later frame without a usable window keeps the cached limit and reports the summed fields
+  // when `totalTokens` is omitted.
+  notify("thread/tokenUsage/updated", {
+    threadId: "t1",
+    turnId: "codex-turn",
+    tokenUsage: {
+      total: { inputTokens: 9100, cachedInputTokens: 60, outputTokens: 1000, reasoningOutputTokens: 100, totalTokens: 10100 },
+      last: { inputTokens: 500, cachedInputTokens: 60, outputTokens: 2400, reasoningOutputTokens: 100 },
+      modelContextWindow: null,
+    },
+  });
+  // A frame without `last` reports no occupancy.
+  notify("thread/tokenUsage/updated", {
+    threadId: "t1",
+    turnId: "codex-turn",
+    tokenUsage: {
+      total: { inputTokens: 9100, cachedInputTokens: 60, outputTokens: 1000, reasoningOutputTokens: 100, totalTokens: 10100 },
+      modelContextWindow: 200000,
+    },
+  });
+  notify("turn/completed", { threadId: "t1" });
+});
+"#,
+    )
+    .expect("write context usage script");
+    let adapter = CodexAdapter::with_command("node", vec![script.to_string_lossy().into_owned()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<NormalizedAgentEvent>(64);
+    let _handle = adapter
+        .start_turn(ctx(&dir, None), tx)
+        .await
+        .expect("start_turn");
+    let events = collect_until_completed(&mut rx).await;
+    let usage_updates: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage_updates,
+        vec![(2500, 200_000), (2900, 200_000)],
+        "occupancy comes from `last`, never the cumulative `total`, with a cached window"
+    );
 }

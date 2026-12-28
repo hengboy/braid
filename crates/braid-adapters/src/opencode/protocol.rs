@@ -203,6 +203,27 @@ fn descriptor_of(row: &Value, providers: Option<&EnabledProviders>) -> Option<Mo
     })
 }
 
+/// Maps each catalog row's `<providerID>/<modelID>` to the model's `limit.context` window.
+///
+/// Rows without both ids or without a positive `limit.context` report no window, so a model the
+/// catalog does not describe stays unknown instead of receiving a guessed limit.
+pub fn catalog_context_windows(response: &Value) -> HashMap<String, u64> {
+    let Some(rows) = response.get("data").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let provider = non_blank(row.get("providerID"))?;
+            let model = non_blank(row.get("modelID"))?;
+            let window = row
+                .pointer("/limit/context")
+                .and_then(Value::as_u64)
+                .filter(|window| *window > 0)?;
+            Some((format!("{provider}/{model}"), window))
+        })
+        .collect()
+}
+
 /// Builds the permission ruleset a session carries for one permission mode.
 ///
 /// The v2 server applies rules in order and the last matching rule wins, so one catch-all rule
@@ -856,6 +877,40 @@ pub fn step_usage(frame: &Value, session_id: &str) -> Option<TurnUsage> {
         cost_usd: data.get("cost").and_then(Value::as_f64),
         generation_ms: None,
     })
+}
+
+/// Current context-window occupancy of the model step a durable `session.step.ended` frame closes.
+///
+/// A step's context is its prompt `input` plus its `output` and `reasoning` completion tokens and
+/// both `cache` buckets; fields the server omits count as zero. A step whose `tokens` object
+/// carries none of those fields reports nothing. The session-wide `session.usage.updated` counter
+/// is cumulative spend across the session and never describes current occupancy.
+pub fn step_context_tokens(frame: &Value, session_id: &str) -> Option<u64> {
+    if frame.get("type").and_then(Value::as_str) != Some("session.step.ended") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    if data.get("sessionID").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    let tokens = data.get("tokens")?;
+    let mut seen = false;
+    let mut total = 0u64;
+    for value in [
+        tokens.get("input"),
+        tokens.get("output"),
+        tokens.get("reasoning"),
+        tokens.pointer("/cache/read"),
+        tokens.pointer("/cache/write"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_u64)
+    {
+        seen = true;
+        total = total.saturating_add(value);
+    }
+    seen.then_some(total)
 }
 
 /// Parses the running token accounting a `session.usage.updated` frame carries.

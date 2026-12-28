@@ -1852,6 +1852,42 @@ async fn acp_plan_and_usage_updates_project_to_steps_and_cost() {
         .expect("completed usage");
     assert_eq!(usage.total_tokens, 15);
     assert_eq!(usage.cost_usd, Some(1.25));
+
+    let context = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        context,
+        vec![(12, 100)],
+        "the usage_update occupancy and window publish as ContextUsageUpdated: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn acp_usage_update_without_a_window_emits_no_context_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("usage-zero-window.log");
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_USAGE_ZERO_WINDOW".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&adapter(), turn_ctx, None).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, NormalizedAgentEvent::ContextUsageUpdated { .. })),
+        "a zero-size usage_update must not emit context usage: {events:?}"
+    );
 }
 
 #[tokio::test]

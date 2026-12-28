@@ -832,6 +832,10 @@ struct TurnRuntime {
     wake_serial: Arc<AtomicU64>,
     /// Active live-child wait of this turn, if the parent is idle waiting for its children.
     wait: Mutex<Option<ActiveWait>>,
+    /// Model selected for this turn, matching the qualified `<providerID>/<modelID>` catalog id.
+    model: String,
+    /// Adapter-level model context windows, keyed by `<providerID>/<modelID>`.
+    context_windows: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl TurnRuntime {
@@ -864,6 +868,14 @@ impl TurnRuntime {
 
     fn record_usage(&self, usage: &Option<TurnUsage>) {
         *self.last_usage.lock_or_recover() = usage.clone();
+    }
+
+    /// Context-window limit of this turn's selected model, when the catalog reported one.
+    fn context_window(&self) -> Option<u64> {
+        self.context_windows
+            .lock_or_recover()
+            .get(&self.model)
+            .copied()
     }
 
     fn last_usage(&self) -> Option<TurnUsage> {
@@ -1356,6 +1368,8 @@ pub struct OpenCodeAdapter {
     /// Latest cumulative OpenCode session usage reported per session, so each turn reports only
     /// the tokens it generated itself.
     session_usages: Arc<Mutex<HashMap<String, TurnUsage>>>,
+    /// Model context windows read from the catalog, keyed by `<providerID>/<modelID>`.
+    context_windows: Arc<Mutex<HashMap<String, u64>>>,
     /// Idle budget after which a managed server with no active turn is reaped.
     idle_reap: Duration,
     /// Time a managed server was last spawned or reused, so a fresh sink is never reaped at once.
@@ -1403,6 +1417,7 @@ impl OpenCodeAdapter {
             pending_interrupts: Arc::new(Mutex::new(HashSet::new())),
             session_setups: Mutex::new(HashMap::new()),
             session_usages: Arc::new(Mutex::new(HashMap::new())),
+            context_windows: Arc::new(Mutex::new(HashMap::new())),
             idle_reap: process::DEFAULT_IDLE_REAP,
             last_used: Mutex::new(Instant::now()),
             extension_home: braid_core::storage::default_home_directory(),
@@ -1700,6 +1715,9 @@ impl OpenCodeAdapter {
             if protocol::catalog_has_rows(&response) {
                 if previous.as_ref() == Some(&response) {
                     let providers = self.settle_providers(endpoint).await;
+                    self.context_windows
+                        .lock_or_recover()
+                        .extend(protocol::catalog_context_windows(&response));
                     return Ok(protocol::catalog_models(&response, providers.as_ref()));
                 }
                 previous = Some(response);
@@ -1719,6 +1737,32 @@ impl OpenCodeAdapter {
             Ok(Ok(models)) if !models.is_empty() => models,
             _ => vec![fallback_model()],
         })
+    }
+
+    /// Warms the model context windows from one catalog read when the turn's model is unknown.
+    ///
+    /// The host may start a turn without ever reading the catalog, so a missing window triggers one
+    /// best-effort `GET /api/model` read; a failure leaves the window unknown instead of guessing.
+    async fn ensure_context_window(&self, endpoint: &ServerEndpoint, model: &str) {
+        if self.context_windows.lock_or_recover().contains_key(model) {
+            return;
+        }
+        let Ok(response) = self
+            .call(
+                endpoint,
+                reqwest::Method::GET,
+                "/api/model",
+                None,
+                "model catalog",
+            )
+            .await
+        else {
+            return;
+        };
+        let windows = protocol::catalog_context_windows(&response);
+        if !windows.is_empty() {
+            self.context_windows.lock_or_recover().extend(windows);
+        }
     }
 
     /// Starts `opencode serve` in `cwd` and waits until it announces its URL and password.
@@ -2308,6 +2352,7 @@ impl OpenCodeAdapter {
         turn_id: &str,
         endpoint: Arc<ServerEndpoint>,
         session_id: String,
+        model: String,
     ) -> TurnRuntime {
         let usage_baseline = self
             .session_usages
@@ -2346,6 +2391,8 @@ impl OpenCodeAdapter {
             wake_pending: Arc::clone(&self.wake_pending),
             wake_serial: Arc::clone(&self.wake_serial),
             wait: Mutex::new(None),
+            model,
+            context_windows: Arc::clone(&self.context_windows),
         }
     }
 
@@ -2572,6 +2619,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             }
         };
         let session_id = prepared_session?;
+        self.ensure_context_window(&endpoint, &ctx.model).await;
         let _ = tx
             .send(NormalizedAgentEvent::TurnStarted {
                 provider_session_id: Some(session_id.clone()),
@@ -2583,6 +2631,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             &ctx.turn_id,
             Arc::clone(&endpoint),
             session_id.clone(),
+            ctx.model.clone(),
         ));
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         let had_pending_interrupt = ctx
@@ -2665,6 +2714,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             &ctx.turn_id,
             Arc::clone(&old_runtime.endpoint),
             session_id.clone(),
+            ctx.model.clone(),
         ));
         if let Some(abort) = old_runtime.abort.lock_or_recover().clone() {
             *runtime.abort.lock_or_recover() = Some(abort);
@@ -3807,6 +3857,17 @@ async fn ingest(
     }
     if let Some(step) = protocol::step_usage(&frame, session_id) {
         runtime.finish_step(step, protocol::frame_created(&frame));
+        if let (Some(used_tokens), Some(window_tokens)) = (
+            protocol::step_context_tokens(&frame, session_id),
+            runtime.context_window(),
+        ) {
+            let _ = tx
+                .send(NormalizedAgentEvent::ContextUsageUpdated {
+                    used_tokens,
+                    window_tokens,
+                })
+                .await;
+        }
         return false;
     }
     if let Some(cumulative) = protocol::usage_update(&frame, session_id) {
@@ -4529,6 +4590,8 @@ mod tests {
             wake_pending: Arc::new(Mutex::new(HashMap::new())),
             wake_serial: Arc::new(AtomicU64::new(0)),
             wait: Mutex::new(None),
+            model: String::new(),
+            context_windows: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 

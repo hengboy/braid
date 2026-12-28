@@ -310,6 +310,47 @@ async fn antigravity_applies_model_effort_permission_and_emits_diff_and_usage() 
 }
 
 #[tokio::test]
+async fn antigravity_resume_handshake_usage_update_publishes_context_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("resume-usage.log");
+    let adapter = fake_adapter(Vec::new());
+    let mut ctx = make_ctx(dir.path(), &log);
+    ctx.provider_session_id = Some("agy-session-1".to_owned());
+
+    let (_handle, events) = run_turn(
+        &adapter,
+        ctx,
+        Some(ApprovalDecision {
+            outcome: ApprovalOutcome::Approved,
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let context = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::ContextUsageUpdated {
+                used_tokens,
+                window_tokens,
+            } => Some((*used_tokens, *window_tokens)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        context,
+        vec![(0, 1_048_576)],
+        "the usage_update sent before the session/resume response must publish once the runtime exists: {events:?}"
+    );
+    assert!(
+        log_lines(&log)
+            .iter()
+            .any(|entry| entry.get("method").and_then(Value::as_str) == Some("session/resume")),
+        "the turn must resume the provider session"
+    );
+}
+
+#[tokio::test]
 async fn antigravity_maps_auto_accept_edits_plan_and_full_access_modes() {
     let dir = tempfile::tempdir().expect("tempdir");
 

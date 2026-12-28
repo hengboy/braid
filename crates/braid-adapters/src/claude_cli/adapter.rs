@@ -132,6 +132,12 @@ struct TurnRuntime {
     /// an empty `result` before processing the next user prompt; those replay frames are dropped
     /// until that result closes the replayed turn.
     replaying_notification: AtomicBool,
+    /// The model this turn selected, so its row of a `result` frame's `modelUsage` wins.
+    model: Option<String>,
+    /// Occupancy of the latest main `assistant` frame of this turn.
+    context_used: Mutex<Option<u64>>,
+    /// Model context-window limits shared across turns, keyed by provider session id.
+    context_windows: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// Shell task correlation of one turn.
@@ -391,6 +397,42 @@ impl TurnRuntime {
             let _ = sender.send(result);
         }
     }
+
+    /// Records the main `assistant` frame's context occupancy for this turn.
+    fn record_context_used(&self, used: u64) {
+        *self.context_used.lock_or_recover() = Some(used);
+    }
+
+    /// Occupancy last reported by a main `assistant` frame of this turn.
+    fn context_used(&self) -> Option<u64> {
+        *self.context_used.lock_or_recover()
+    }
+
+    /// Cached model context-window limit of the turn's provider session.
+    fn context_window(&self) -> Option<u64> {
+        let session = self.session.lock_or_recover().clone()?;
+        self.context_windows
+            .lock_or_recover()
+            .get(&session)
+            .copied()
+    }
+
+    /// Caches the context-window limit a `result` frame reported for its session.
+    ///
+    /// The frame's own `session_id` wins over the session the turn already knew, and a window the
+    /// frame does not report keeps the cached value instead of clearing it.
+    fn remember_context_window(&self, frame: &Value) -> Option<u64> {
+        let window = protocol::model_context_window(frame, self.model.as_deref())?;
+        let session = frame
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.session.lock_or_recover().clone())?;
+        self.context_windows
+            .lock_or_recover()
+            .insert(session, window);
+        Some(window)
+    }
 }
 
 /// Live turns of one adapter instance, keyed by Braid turn id.
@@ -499,6 +541,8 @@ pub struct ClaudeCliAdapter {
     /// Sequence of this instance's outbound `stop_task` control requests, so each id is unique per
     /// session and can be told apart from the CLI's own ids.
     stop_requests: Arc<AtomicU64>,
+    /// Model context-window limits reported by `result` frames, keyed by provider session id.
+    context_windows: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for ClaudeCliAdapter {
@@ -518,6 +562,7 @@ impl ClaudeCliAdapter {
             idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
             stop_requests: Arc::new(AtomicU64::new(0)),
+            context_windows: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -531,6 +576,7 @@ impl ClaudeCliAdapter {
             idle_reap: process::DEFAULT_IDLE_REAP,
             turns: Arc::new(TurnTable::default()),
             stop_requests: Arc::new(AtomicU64::new(0)),
+            context_windows: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1121,6 +1167,9 @@ impl ProviderAdapter for ClaudeCliAdapter {
             children: Mutex::new(HashMap::new()),
             shell_tasks: Mutex::new(ShellTasks::default()),
             replaying_notification: AtomicBool::new(false),
+            model: Some(ctx.model.clone()).filter(|model| !model.is_empty()),
+            context_used: Mutex::new(None),
+            context_windows: self.context_windows.clone(),
         });
 
         let reader_runtime = runtime.clone();
@@ -1488,6 +1537,21 @@ async fn handle_frame(
             false
         }
         "assistant" => {
+            // A main assistant frame reports the occupancy of the request that produced it; once
+            // the session's window limit is cached the value publishes immediately.
+            if let Some(used_tokens) = protocol::assistant_context_tokens(frame) {
+                runtime.record_context_used(used_tokens);
+                if let Some(window_tokens) = runtime.context_window() {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ContextUsageUpdated {
+                            used_tokens,
+                            window_tokens,
+                        },
+                    )
+                    .await;
+                }
+            }
             let msg_id = frame
                 .pointer("/message/id")
                 .and_then(Value::as_str)
@@ -1723,6 +1787,25 @@ async fn handle_frame(
                     .await;
                 }
                 runtime.monitor.finish();
+                // The result carries the model's window limit; the request's occupancy is the last
+                // main assistant frame's, or the result's own usage when no assistant frame
+                // reported one.
+                let window = runtime
+                    .remember_context_window(frame)
+                    .or_else(|| runtime.context_window());
+                let used = runtime
+                    .context_used()
+                    .or_else(|| frame.get("usage").and_then(protocol::context_tokens));
+                if let (Some(used_tokens), Some(window_tokens)) = (used, window) {
+                    send(
+                        tx,
+                        NormalizedAgentEvent::ContextUsageUpdated {
+                            used_tokens,
+                            window_tokens,
+                        },
+                    )
+                    .await;
+                }
                 send(
                     tx,
                     NormalizedAgentEvent::TurnCompleted {
