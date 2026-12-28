@@ -1,5 +1,6 @@
 import type {
   BackgroundJobStatus,
+  ContextUsageEvent,
   JsonRpcId,
   PermissionRequestedEvent,
   SubagentCompletedEvent,
@@ -134,6 +135,78 @@ class SubagentTracker {
       });
     }
     return events;
+  }
+}
+
+/**
+ * Tracks the current context-window occupancy of one turn's main session.
+ *
+ * The SDK reports the window limit on a turn's `result` frame and the current
+ * occupancy on each main `assistant` message. The window is cached per SDK
+ * session in the shared map so a later turn can publish live occupancy updates
+ * from its assistant frames before its own result arrives. Values missing a
+ * complete occupancy or a positive window are never published.
+ */
+class ContextUsageTracker {
+  private sessionKey = "";
+  private model: string | undefined;
+  private lastUsed: number | undefined;
+  private lastEmitted: { used: number; window: number } | undefined;
+
+  constructor(private readonly windows: Map<string, number>) {}
+
+  /** Records one main assistant message's occupancy and publishes it when the window is known. */
+  observeAssistant(
+    record: Record<string, unknown>,
+    message: Record<string, unknown> | null,
+    turnId: string,
+  ): ContextUsageEvent | null {
+    this.noteSession(record);
+    if (typeof message?.model === "string" && message.model.length > 0) {
+      this.model = message.model;
+    }
+    const used = contextUsedTokens(message?.usage);
+    if (used === undefined) return null;
+    this.lastUsed = used;
+    return this.publish(turnId, used, this.windows.get(this.sessionKey));
+  }
+
+  /** Caches the result's window limit and publishes the turn's final occupancy. */
+  observeResult(
+    record: Record<string, unknown>,
+    turnId: string,
+  ): ContextUsageEvent | null {
+    this.noteSession(record);
+    const reported = resultContextWindow(record, this.model);
+    if (reported !== undefined) this.windows.set(this.sessionKey, reported);
+    const window = reported ?? this.windows.get(this.sessionKey);
+    const used = this.lastUsed ?? contextUsedTokens(record.usage);
+    return this.publish(turnId, used, window);
+  }
+
+  private noteSession(record: Record<string, unknown>): void {
+    const sessionId = record.session_id;
+    if (typeof sessionId === "string" && sessionId.length > 0) {
+      this.sessionKey = sessionId;
+    }
+  }
+
+  private publish(
+    turnId: string,
+    used: number | undefined,
+    window: number | undefined,
+  ): ContextUsageEvent | null {
+    if (used === undefined || window === undefined || window <= 0) return null;
+    if (this.lastEmitted?.used === used && this.lastEmitted.window === window) {
+      return null;
+    }
+    this.lastEmitted = { used, window };
+    return {
+      type: "context.usage",
+      turn_id: turnId,
+      used_tokens: used,
+      window_tokens: window,
+    };
   }
 }
 
@@ -374,6 +447,8 @@ export class SessionManager {
   /** Still-running background tasks of turns that already ended, keyed by turn then job id. */
   private readonly retainedTasks = new Map<string, Map<string, RetainedTask>>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  /** Last reported context-window limit per SDK session id. */
+  private readonly contextWindows = new Map<string, number>();
   private permissionCounter = 0;
 
   constructor(options: SessionManagerOptions) {
@@ -388,6 +463,7 @@ export class SessionManager {
     const controller = new AbortController();
     this.activeTurns.set(params.turn_id, controller);
     const tracker = new SubagentTracker();
+    const contextUsage = new ContextUsageTracker(this.contextWindows);
     const runtime: TurnRuntime = {
       tasks: new BackgroundTaskTracker(),
       stopTask: null,
@@ -430,6 +506,7 @@ export class SessionManager {
           params.turn_id,
           tracker,
           runtime.tasks,
+          contextUsage,
         )) {
           if (controller.signal.aborted) break;
           handleEvent(event);
@@ -704,6 +781,7 @@ function mapSdkMessage(
   turnId: string,
   tracker: SubagentTracker,
   tasks: BackgroundTaskTracker,
+  contextUsage: ContextUsageTracker,
 ): TurnEvent[] {
   const record = asRecord(message);
   if (!record) return [];
@@ -713,7 +791,7 @@ function mapSdkMessage(
   }
 
   if (record.type === "assistant") {
-    return mapAssistantMessage(record, turnId, tracker);
+    return mapAssistantMessage(record, turnId, tracker, contextUsage);
   }
 
   if (record.type === "user") {
@@ -726,10 +804,13 @@ function mapSdkMessage(
 
   if (record.type === "result") {
     const succeeded = record.subtype === "success" && record.is_error !== true;
+    const usageEvent = contextUsage.observeResult(record, turnId);
+    const contextEvents: TurnEvent[] = usageEvent ? [usageEvent] : [];
     if (succeeded) {
       const usage = resultTurnUsage(record);
       return [
         ...tracker.completeOpen(turnId, "completed"),
+        ...contextEvents,
         {
           type: "turn.completed",
           turn_id: turnId,
@@ -739,6 +820,7 @@ function mapSdkMessage(
     }
     return [
       ...tracker.completeOpen(turnId, "failed"),
+      ...contextEvents,
       { type: "turn.failed", turn_id: turnId, message: resultFailure(record) },
     ];
   }
@@ -820,61 +902,67 @@ function mapAssistantMessage(
   record: Record<string, unknown>,
   turnId: string,
   tracker: SubagentTracker,
+  contextUsage: ContextUsageTracker,
 ): TurnEvent[] {
   const message = asRecord(record.message);
-  const content = message?.content;
-  if (!Array.isArray(content)) return [];
-  const msgId = typeof message?.id === "string" ? message.id : "msg";
   const parent = parentToolUseId(record);
   const run = parent ? tracker.get(parent) : undefined;
   if (parent && !run) return [];
   const events: TurnEvent[] = [];
-  for (let index = 0; index < content.length; index++) {
-    const block = content[index];
-    const entry = asRecord(block);
-    if (!entry) continue;
-    if (run) {
-      pushChildBlock(events, run, entry, turnId);
-      continue;
-    }
-    const segmentId = `${msgId}:${index}`;
-    if (entry.type === "text" && typeof entry.text === "string") {
-      events.push({
-        type: "text.delta",
-        turn_id: turnId,
-        text: entry.text,
-        segment_id: segmentId,
-      });
-    } else if (
-      entry.type === "thinking" &&
-      typeof entry.thinking === "string"
-    ) {
-      events.push({
-        type: "reasoning.delta",
-        turn_id: turnId,
-        text: entry.thinking,
-        segment_id: segmentId,
-      });
-    } else if (entry.type === "tool_use") {
-      const started: ToolStartedEvent = {
-        type: "tool.started",
-        turn_id: turnId,
-        tool_call_id: typeof entry.id === "string" ? entry.id : "",
-        name: typeof entry.name === "string" ? entry.name : "tool",
-        input: asRecord(entry.input) ?? {},
-      };
-      events.push(started);
-      const launch = taskLaunch(entry);
-      if (launch) {
-        const child = tracker.start(
-          turnId,
-          launch.toolCallId,
-          launch.title,
-          launch.prompt,
-        );
-        if (child) events.push(child);
+  const content = message?.content;
+  if (Array.isArray(content)) {
+    const msgId = typeof message?.id === "string" ? message.id : "msg";
+    for (let index = 0; index < content.length; index++) {
+      const block = content[index];
+      const entry = asRecord(block);
+      if (!entry) continue;
+      if (run) {
+        pushChildBlock(events, run, entry, turnId);
+        continue;
+      }
+      const segmentId = `${msgId}:${index}`;
+      if (entry.type === "text" && typeof entry.text === "string") {
+        events.push({
+          type: "text.delta",
+          turn_id: turnId,
+          text: entry.text,
+          segment_id: segmentId,
+        });
+      } else if (
+        entry.type === "thinking" &&
+        typeof entry.thinking === "string"
+      ) {
+        events.push({
+          type: "reasoning.delta",
+          turn_id: turnId,
+          text: entry.thinking,
+          segment_id: segmentId,
+        });
+      } else if (entry.type === "tool_use") {
+        const started: ToolStartedEvent = {
+          type: "tool.started",
+          turn_id: turnId,
+          tool_call_id: typeof entry.id === "string" ? entry.id : "",
+          name: typeof entry.name === "string" ? entry.name : "tool",
+          input: asRecord(entry.input) ?? {},
+        };
+        events.push(started);
+        const launch = taskLaunch(entry);
+        if (launch) {
+          const child = tracker.start(
+            turnId,
+            launch.toolCallId,
+            launch.title,
+            launch.prompt,
+          );
+          if (child) events.push(child);
+        }
       }
     }
+  }
+  if (!parent) {
+    const usage = contextUsage.observeAssistant(record, message, turnId);
+    if (usage) events.push(usage);
   }
   return events;
 }
@@ -1099,6 +1187,65 @@ function nonNegativeInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.trunc(value)
     : undefined;
+}
+
+/** Usage counters that add up to the current context-window occupancy of one report. */
+const CONTEXT_USAGE_FIELDS = [
+  "input_tokens",
+  "cache_creation_input_tokens",
+  "cache_read_input_tokens",
+  "output_tokens",
+] as const;
+
+/**
+ * Current context-window occupancy of one SDK usage report.
+ *
+ * `input_tokens` must be present so an unrelated partial usage object is not
+ * reported as an empty context; missing cache and output counters count as 0.
+ * Any present counter that is not a non-negative integer makes the report
+ * incomplete, so no estimate is published.
+ */
+function contextUsedTokens(usageValue: unknown): number | undefined {
+  const usage = asRecord(usageValue);
+  if (!usage) return undefined;
+  let used = 0;
+  let sawInput = false;
+  for (const field of CONTEXT_USAGE_FIELDS) {
+    const raw = usage[field];
+    if (raw === undefined || raw === null) continue;
+    const value = nonNegativeInteger(raw);
+    if (value === undefined) return undefined;
+    if (field === "input_tokens") sawInput = true;
+    used += value;
+  }
+  return sawInput ? used : undefined;
+}
+
+/** Context window of the preferred model's `modelUsage` entry, else the first positive one. */
+function resultContextWindow(
+  record: Record<string, unknown>,
+  preferredModel: string | undefined,
+): number | undefined {
+  const modelUsage = asRecord(record.modelUsage);
+  if (!modelUsage) return undefined;
+  const entries = Object.entries(modelUsage).flatMap(([model, value]) => {
+    const window = contextWindowOf(asRecord(value));
+    return window === undefined ? [] : [{ model, window }];
+  });
+  if (entries.length === 0) return undefined;
+  if (preferredModel) {
+    const preferred = entries.find((entry) => entry.model === preferredModel);
+    if (preferred) return preferred.window;
+  }
+  return entries[0].window;
+}
+
+function contextWindowOf(
+  modelUsage: Record<string, unknown> | null,
+): number | undefined {
+  if (!modelUsage) return undefined;
+  const window = nonNegativeInteger(modelUsage.contextWindow);
+  return window !== undefined && window > 0 ? window : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

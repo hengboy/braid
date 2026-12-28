@@ -1601,3 +1601,281 @@ test("restricted browser subagent turns only expose the braid-browser MCP server
   expect(containsInjectedServer(options, false)).toBe(false);
   expect(options.env.BRAID_BROWSER_SUBAGENT_ID).toBe("run-1");
 });
+
+function usageAssistantMessage(
+  usage: Record<string, unknown>,
+  options: {
+    model?: string;
+    sessionId?: string;
+    blocks?: Record<string, unknown>[];
+    parentToolUseId?: string;
+  } = {},
+): Record<string, unknown> {
+  return {
+    type: "assistant",
+    message: {
+      id: "msg-usage",
+      role: "assistant",
+      model: options.model ?? "claude-test",
+      content: options.blocks ?? [{ type: "text", text: "answer" }],
+      usage,
+    },
+    parent_tool_use_id: options.parentToolUseId ?? null,
+    uuid: "u-usage",
+    session_id: options.sessionId ?? "s",
+  };
+}
+
+function usageResult(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: "result",
+    subtype: "success",
+    result: "ok",
+    usage: { input_tokens: 1, output_tokens: 1 },
+    session_id: "s",
+    ...overrides,
+  };
+}
+
+function contextUsageEvents(events: TurnEvent[]): Array<{
+  type: string;
+  turn_id: string;
+  used_tokens: number;
+  window_tokens: number;
+}> {
+  return events.filter((event) => event.type === "context.usage") as Array<{
+    type: string;
+    turn_id: string;
+    used_tokens: number;
+    window_tokens: number;
+  }>;
+}
+
+test("result modelUsage window and assistant usage emit context.usage before turn.completed", async () => {
+  const manager = new SessionManager({
+    createMcpServer: emptyMcpServer,
+    queryFn: () =>
+      (async function* () {
+        yield usageAssistantMessage(
+          {
+            input_tokens: 100,
+            cache_creation_input_tokens: 20,
+            cache_read_input_tokens: 30,
+            output_tokens: 5,
+          },
+          { model: "claude-current", sessionId: "session-one" },
+        );
+        yield usageResult({
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 999, output_tokens: 1 },
+          modelUsage: {
+            "claude-other": { contextWindow: 128000 },
+            "claude-current": { contextWindow: 200000 },
+          },
+          session_id: "session-one",
+        });
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-context", "/repo")),
+    2000,
+    "context usage turn",
+  );
+  expect(contextUsageEvents(events)).toEqual([
+    {
+      type: "context.usage",
+      turn_id: "turn-context",
+      used_tokens: 155,
+      window_tokens: 200000,
+    },
+  ]);
+  const usageIndex = events.findIndex(
+    (event) => event.type === "context.usage",
+  );
+  const completedIndex = events.findIndex(
+    (event) => event.type === "turn.completed",
+  );
+  expect(usageIndex).toBeGreaterThanOrEqual(0);
+  expect(usageIndex).toBeLessThan(completedIndex);
+  expect((events[completedIndex] as any).usage).toMatchObject({
+    input_tokens: 999,
+    output_tokens: 1,
+    total_tokens: 1000,
+  });
+});
+
+test("result.usage fallback emits context.usage from a single modelUsage entry", async () => {
+  const manager = new SessionManager({
+    createMcpServer: emptyMcpServer,
+    queryFn: () =>
+      (async function* () {
+        yield usageResult({
+          usage: {
+            input_tokens: 10,
+            cache_creation_input_tokens: 2,
+            cache_read_input_tokens: 3,
+            output_tokens: 5,
+          },
+          modelUsage: { "claude-only": { contextWindow: 50000 } },
+          session_id: "session-fallback",
+        });
+      })(),
+  });
+
+  const events = await withTimeout(
+    runTurn(manager, paramsFor("turn-fallback", "/repo")),
+    2000,
+    "fallback usage turn",
+  );
+  expect(contextUsageEvents(events)).toEqual([
+    {
+      type: "context.usage",
+      turn_id: "turn-fallback",
+      used_tokens: 20,
+      window_tokens: 50000,
+    },
+  ]);
+  expect(
+    events.findIndex((event) => event.type === "context.usage"),
+  ).toBeLessThan(events.findIndex((event) => event.type === "turn.completed"));
+});
+
+test("missing or zero context window does not emit context.usage", async () => {
+  let call = 0;
+  const manager = new SessionManager({
+    createMcpServer: emptyMcpServer,
+    queryFn: () => {
+      call += 1;
+      return (async function* () {
+        yield usageAssistantMessage(
+          { input_tokens: 50, output_tokens: 5 },
+          { sessionId: "session-zero" },
+        );
+        if (call === 1) {
+          yield usageResult({
+            usage: { input_tokens: 50, output_tokens: 5 },
+            modelUsage: { "claude-zero": { contextWindow: 0 } },
+            session_id: "session-zero",
+          });
+        } else {
+          yield usageResult({
+            usage: { input_tokens: 50, output_tokens: 5 },
+            session_id: "session-zero",
+          });
+        }
+      })();
+    },
+  });
+
+  const zeroWindow = await withTimeout(
+    runTurn(manager, paramsFor("turn-zero", "/repo")),
+    2000,
+    "zero window turn",
+  );
+  expect(contextUsageEvents(zeroWindow)).toHaveLength(0);
+  expect(zeroWindow.some((event) => event.type === "turn.completed")).toBe(
+    true,
+  );
+
+  const absentWindow = await withTimeout(
+    runTurn(manager, paramsFor("turn-absent", "/repo")),
+    2000,
+    "absent window turn",
+  );
+  expect(contextUsageEvents(absentWindow)).toHaveLength(0);
+  expect(absentWindow.some((event) => event.type === "turn.completed")).toBe(
+    true,
+  );
+});
+
+test("cached session window emits live assistant context.usage on a later turn", async () => {
+  let call = 0;
+  const manager = new SessionManager({
+    createMcpServer: emptyMcpServer,
+    queryFn: () => {
+      call += 1;
+      const turn = call;
+      return (async function* () {
+        if (turn === 1) {
+          yield usageAssistantMessage(
+            { input_tokens: 100, output_tokens: 10 },
+            { model: "claude-live", sessionId: "session-cache" },
+          );
+          yield usageResult({
+            usage: { input_tokens: 100, output_tokens: 10 },
+            modelUsage: { "claude-live": { contextWindow: 50000 } },
+            session_id: "session-cache",
+          });
+          return;
+        }
+        yield usageAssistantMessage(
+          { input_tokens: 50, cache_read_input_tokens: 20, output_tokens: 10 },
+          { model: "claude-live", sessionId: "session-cache" },
+        );
+        // A child run's assistant message carries its own usage and must not
+        // overwrite the main session occupancy.
+        yield usageAssistantMessage(
+          { input_tokens: 40000, output_tokens: 1 },
+          {
+            model: "claude-child",
+            sessionId: "session-cache",
+            parentToolUseId: "toolu-child",
+          },
+        );
+        yield textDelta("after assistant");
+        yield usageResult({
+          usage: {
+            input_tokens: 50,
+            cache_read_input_tokens: 20,
+            output_tokens: 10,
+          },
+          session_id: "session-cache",
+        });
+      })();
+    },
+  });
+
+  const firstTurn = await withTimeout(
+    runTurn(manager, paramsFor("turn-cache-1", "/repo")),
+    2000,
+    "first cached turn",
+  );
+  expect(contextUsageEvents(firstTurn)).toEqual([
+    {
+      type: "context.usage",
+      turn_id: "turn-cache-1",
+      used_tokens: 110,
+      window_tokens: 50000,
+    },
+  ]);
+
+  const secondTurn = await withTimeout(
+    runTurn(manager, paramsFor("turn-cache-2", "/repo")),
+    2000,
+    "second cached turn",
+  );
+  expect(contextUsageEvents(secondTurn)).toEqual([
+    {
+      type: "context.usage",
+      turn_id: "turn-cache-2",
+      used_tokens: 80,
+      window_tokens: 50000,
+    },
+  ]);
+  const usageIndex = secondTurn.findIndex(
+    (event) => event.type === "context.usage",
+  );
+  const textIndex = secondTurn.findIndex(
+    (event) =>
+      event.type === "text.delta" && (event as any).text === "after assistant",
+  );
+  const completedIndex = secondTurn.findIndex(
+    (event) => event.type === "turn.completed",
+  );
+  expect(usageIndex).toBeGreaterThanOrEqual(0);
+  expect(usageIndex).toBeLessThan(textIndex);
+  expect(textIndex).toBeLessThan(completedIndex);
+});

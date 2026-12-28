@@ -64,6 +64,14 @@ export interface TurnCancelledEvent {
   turn_id: string;
 }
 
+/** Current context-window occupancy reported for the main session of a turn. */
+export interface ContextUsageEvent {
+  type: "context.usage";
+  turn_id: string;
+  used_tokens: number;
+  window_tokens: number;
+}
+
 /** A tool call the SDK wants to run and the host has to approve first. */
 export interface PermissionRequestedEvent {
   type: "permission.requested";
@@ -181,6 +189,7 @@ export type TurnEvent =
   | SubagentDeltaEvent
   | SubagentCompletedEvent
   | BackgroundJobUpdatedEvent
+  | ContextUsageEvent
   | TurnCompletedEvent
   | TurnFailedEvent
   | TurnCancelledEvent
