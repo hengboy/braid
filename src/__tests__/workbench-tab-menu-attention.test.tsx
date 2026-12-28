@@ -612,6 +612,61 @@ describe("thread-scoped browser attention", () => {
     );
   });
 
+  it("keeps another project's thread selectable after an agent browser session names an unknown thread", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    const alphaProject = project();
+    const betaProject = {
+      ...project(),
+      project_id: "proj-2",
+      name: "Beta Project",
+    };
+    const alpha = thread({
+      thread_id: "thread-1",
+      title: "Alpha",
+      project_id: alphaProject.project_id,
+    });
+    const beta = thread({
+      thread_id: "thread-2",
+      title: "Beta",
+      project_id: betaProject.project_id,
+    });
+    client.http.listProjects.mockResolvedValue([alphaProject, betaProject]);
+    client.http.listThreads.mockImplementation(async (projectId: string) =>
+      projectId === alphaProject.project_id ? [alpha] : [beta],
+    );
+    seedThread(client, alpha, { turns: [persistedTurn()] });
+    seedThread(client, beta, { turns: [persistedTurn()] });
+    const emit = eventEmitter(client);
+
+    renderApp(client);
+    await openThread("Alpha");
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-synthetic-thread",
+        thread_id: "braid-lightweight-6",
+        title: "HTML preview",
+      }),
+      project_id: alphaProject.project_id,
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Beta" }));
+    expect(
+      await screen.findByRole("heading", { name: "Beta" }),
+    ).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-thread-card][data-thread-id="thread-2"]'),
+    ).toHaveAttribute("aria-current", "true");
+  });
+
   it("switches to the opener thread and binds an agent-opened session there instead of the viewed thread", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();

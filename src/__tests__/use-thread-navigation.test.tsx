@@ -105,4 +105,48 @@ describe("useThreadNavigation pending jump", () => {
     expect(markSeen).toHaveBeenCalledWith("host-b", "archived-thread");
     expect(revealProject).toHaveBeenCalledWith("proj-1");
   });
+
+  it("lets an explicit selection of another project's thread supersede an unresolved jump", async () => {
+    const store = createBraidStore();
+    const base = {
+      markSeen: vi.fn(),
+      revealProject: vi.fn(),
+      leaveToolPage: vi.fn(),
+    };
+    const alphaProject = project("proj-1", "Alpha");
+    const betaProject = project("proj-2", "Beta");
+    const alphaThread = thread("alpha-thread", "proj-1");
+    const betaThread = thread("beta-thread", "proj-2");
+    const { result } = renderHook(() =>
+      useThreadNavigation({
+        ...base,
+        client: { hostId: "host-a", store },
+        threads: [alphaThread, betaThread],
+        knownThreadRows: [alphaThread, betaThread],
+        knownProjects: [alphaProject, betaProject],
+      }),
+    );
+
+    act(() => {
+      result.current.setPendingJump({
+        hostId: "host-a",
+        threadId: "missing-synthetic-thread",
+        workspaceId: null,
+        projectId: "proj-1",
+      });
+    });
+    expect(result.current.pendingJump?.threadId).toBe(
+      "missing-synthetic-thread",
+    );
+
+    act(() => {
+      result.current.selectThread("beta-thread", "proj-2");
+    });
+
+    await waitFor(() =>
+      expect(result.current.selectedThreadId).toBe("beta-thread"),
+    );
+    expect(result.current.selectedProjectId).toBe("proj-2");
+    expect(result.current.pendingJump).toBeNull();
+  });
 });

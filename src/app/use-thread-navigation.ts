@@ -147,6 +147,10 @@ export function useThreadNavigation(input: {
 
   /** Opens one thread row and leaves the empty home workspace. */
   const selectThread = (threadId: string, projectId: string) => {
+    // An explicit selection supersedes any held jump, including one whose
+    // target thread never hydrates; a stale jump must not pull the operator
+    // back to its project on subsequent selections.
+    setPendingJump(null);
     markSeen(client.hostId, threadId);
     setAtHome(false);
     leaveToolPage();
@@ -220,6 +224,7 @@ export function useThreadNavigation(input: {
 
   /** Opens the threadless New Thread draft targeting one project. */
   const openNewThreadDraft = (projectId: string) => {
+    setPendingJump(null);
     leaveToolPage();
     revealProject(projectId);
     setNewThreadProjectId(projectId);
@@ -230,6 +235,7 @@ export function useThreadNavigation(input: {
 
   /** Returns the New Thread action to the No Project draft workspace. */
   const goToHome = () => {
+    setPendingJump(null);
     setAtHome(true);
     setNewThreadProjectId(NO_PROJECT_ID);
     setExplicitThreadId(null);
