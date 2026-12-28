@@ -2012,6 +2012,8 @@ export function ThreadWorkspace({
                 stepsLoading={stepsLoading}
                 stepsStale={stepsStale}
                 onRetrySteps={onRetrySteps}
+                contextUsage={thread.context_usage ?? null}
+                contextUsageLive={running}
                 workspace={hiddenSpace ? null : workspace}
                 changes={sessionChanges}
                 changesStatus={changesStatus}
