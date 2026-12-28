@@ -285,6 +285,12 @@ export type ComposerProps = {
   initialInput?: Partial<ComposerInputState>;
   /** Captures local input so an unsent draft survives a remount. */
   onInputChange?: (input: ComposerInputState) => void;
+  /** Earlier user prompts, oldest first, recalled with ArrowUp when empty. */
+  userInputHistory?: readonly string[];
+  /** Whether turns older than the loaded window remain available. */
+  hasOlderTurns?: boolean;
+  /** Requests the older turn page when recall reaches the loaded boundary. */
+  onLoadOlderTurns?: () => void;
   /** Focuses the message field once on mount for an unstarted conversation. */
   focusOnMount?: boolean;
   /** Whether the seasonal snowfall, snow cap and frost decorate this composer. */
@@ -631,6 +637,9 @@ export function Composer({
   restorePosture = true,
   initialInput,
   onInputChange,
+  userInputHistory = [],
+  hasOlderTurns = false,
+  onLoadOlderTurns,
   focusOnMount = false,
   seasonalEffects = true,
   onDisableSeasonalEffects,
@@ -756,6 +765,12 @@ export function Composer({
   // Whether the operator changed the posture in this composer, so a later resolved
   // default never overrides a choice made here.
   const postureTouched = useRef(false);
+  // Last recalled user prompt while ArrowUp steps through history; any edit
+  // clears it so the next Up only recalls again from a completely empty field.
+  const historyBrowsingRef = useRef<{
+    offsetFromNewest: number;
+    text: string;
+  } | null>(null);
   // The provider of the previous render, so a restored draft is not cleared by
   // the mount-time run of the provider-change effect below.
   const extensionProviderRef = useRef(providerId);
@@ -1091,6 +1106,7 @@ export function Composer({
     }
     extensionProviderRef.current = providerId;
     if (selectedExtensions.length > 0) {
+      historyBrowsingRef.current = null;
       setText((current) => removeExtensionTokens(current, selectedExtensions));
       // The visible pills live in the same DOM, so the field must rebuild from
       // the stripped text even though the tokens are also dropped below.
@@ -1622,11 +1638,7 @@ export function Composer({
     );
   };
 
-  /**
-   * Rewrites the draft from plain text and lets the rich field rebuild its DOM,
-   * placing the caret when an offset is given.
-   */
-  const rewrite = (next: string, caretOffset: number | null) => {
+  const applyDraftText = (next: string, caretOffset: number | null) => {
     setText(next);
     if (caretOffset !== null) {
       setCaret(caretOffset);
@@ -1638,6 +1650,35 @@ export function Composer({
           ? null
           : { offset: caretOffset, nonce: current.revision + 1 },
     }));
+  };
+
+  /**
+   * Rewrites the draft from plain text and lets the rich field rebuild its DOM,
+   * placing the caret when an offset is given.
+   */
+  const rewrite = (next: string, caretOffset: number | null) => {
+    historyBrowsingRef.current = null;
+    applyDraftText(next, caretOffset);
+  };
+
+  const recalledHistory = userInputHistory.filter(
+    (entry) => entry.trim().length > 0,
+  );
+
+  /**
+   * Fills the field with the history entry at `offsetFromNewest` (0 is the
+   * newest prompt) with the caret at the end. Returns false past the oldest
+   * loaded entry.
+   */
+  const recallHistoryEntry = (offsetFromNewest: number): boolean => {
+    const entry =
+      recalledHistory[recalledHistory.length - 1 - offsetFromNewest];
+    if (entry === undefined) {
+      return false;
+    }
+    historyBrowsingRef.current = { offsetFromNewest, text: entry };
+    applyDraftText(entry, entry.length);
+    return true;
   };
 
   /** Replaces the typed `@query` with the visible token at that position. */
@@ -3041,6 +3082,7 @@ export function Composer({
               disabled={readOnly}
               focusOnMount={focusOnMount}
               onChange={(next, nextCaret) => {
+                historyBrowsingRef.current = null;
                 setText(next);
                 setCaret(nextCaret);
               }}
@@ -3097,6 +3139,42 @@ export function Composer({
                     setExtensionOpen(false);
                     return;
                   }
+                }
+                if (
+                  event.key === "ArrowUp" &&
+                  !event.shiftKey &&
+                  !event.altKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey
+                ) {
+                  if (readOnly) {
+                    return;
+                  }
+                  const browsing = historyBrowsingRef.current;
+                  if (browsing && text === browsing.text) {
+                    event.preventDefault();
+                    if (
+                      !recallHistoryEntry(browsing.offsetFromNewest + 1) &&
+                      hasOlderTurns
+                    ) {
+                      onLoadOlderTurns?.();
+                    }
+                    return;
+                  }
+                  historyBrowsingRef.current = null;
+                  if (text.length > 0) {
+                    return;
+                  }
+                  if (recalledHistory.length === 0) {
+                    if (hasOlderTurns) {
+                      event.preventDefault();
+                      onLoadOlderTurns?.();
+                    }
+                    return;
+                  }
+                  event.preventDefault();
+                  recallHistoryEntry(0);
+                  return;
                 }
                 if (event.key !== "Enter") {
                   return;

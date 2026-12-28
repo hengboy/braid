@@ -23,10 +23,12 @@ import {
   newThreadButton,
   projectByName,
   projectIdByName,
+  projectThreads,
   readDownload,
   selectCodexModel,
   selectProject,
   submitViaForm,
+  waitForNewThread,
   waitForThreadIdle,
   waitHello,
 } from "../helpers.js";
@@ -40,7 +42,7 @@ const PNG_PIXEL = Buffer.from(
   "base64",
 );
 
-/** Reads the composer's visible text, mapping <br> to newlines. */
+/** Reads the composer's visible text like its own serializer, mapping <br> to newlines. */
 async function composerText(locator) {
   return locator.evaluate((element) => {
     let text = "";
@@ -49,6 +51,7 @@ async function composerText(locator) {
         if (child.nodeType === 3) {
           text += child.data ?? "";
         } else if (child.nodeName === "BR") {
+          if (child.hasAttribute("data-composer-placeholder")) continue;
           text += "\n";
         } else if (child.nodeType === 1) {
           if (child.tagName === "DIV" || child.tagName === "P") {
@@ -59,6 +62,12 @@ async function composerText(locator) {
       }
     };
     visit(element);
+    if (
+      element.childNodes.length === 1 &&
+      element.firstChild?.nodeName === "BR"
+    ) {
+      return "";
+    }
     return text;
   });
 }
@@ -742,6 +751,142 @@ export default defineSuite({
             check(
               (await activePermission(page)) === "Supervised",
               "Supervised did not survive the reload.",
+            );
+          },
+        );
+      },
+    }),
+
+    defineCase({
+      id: "S03-C05",
+      title: "ArrowUp recalls prior user prompts from the composer",
+      tags: ["composer", "history"],
+      async run(ctx) {
+        const page = await ensureBaseline(ctx);
+        const projectId = await projectIdByName(page, "e2e-repo");
+        const prompts = [
+          "history prompt one",
+          "history prompt two",
+          "history prompt three",
+        ];
+        await selectProject(page, "e2e-repo");
+        await newDraftThread(page);
+        const textbox = page.getByRole("textbox", { name: "Message" });
+        await selectCodexModel(page);
+        const known = new Set(
+          (await projectThreads(page, projectId)).map((row) => row.thread_id),
+        );
+        let created = null;
+
+        await ctx.step(
+          "S03-C05-S01",
+          "Sent prompts persist and a reloaded empty composer recalls the latest",
+          async ({ check }) => {
+            let hello = await helloCount(page);
+            for (const prompt of prompts) {
+              await submitViaForm(page, prompt);
+              await waitHello(page, hello + 1);
+              await waitForThreadIdle(page);
+              hello += 1;
+            }
+            created = await waitForNewThread(page, projectId, known);
+            const listing = await apiJson(
+              page,
+              `/api/threads/${created.thread_id}/turns`,
+            );
+            const persisted = (listing.turns ?? []).map(
+              (turn) => turn.user_message.text,
+            );
+            check(
+              JSON.stringify(persisted) === JSON.stringify(prompts),
+              `Persisted user prompts were ${JSON.stringify(persisted)}.`,
+            );
+
+            await page.reload({ waitUntil: "networkidle" });
+            await page
+              .getByRole("button", { name: "Search threads", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await selectProject(page, "e2e-repo");
+            await page
+              .locator(`[data-thread-id="${created.thread_id}"]`)
+              .locator("xpath=./button")
+              .first()
+              .click();
+            await textbox.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await textbox.click();
+            check(
+              (await composerText(textbox)) === "",
+              "The reopened composer must be empty before ArrowUp.",
+            );
+            await textbox.press("ArrowUp");
+            const recalled = await composerText(textbox);
+            check(
+              recalled === "history prompt three",
+              `The first ArrowUp filled ${JSON.stringify(recalled)}.`,
+            );
+          },
+        );
+
+        await ctx.step(
+          "S03-C05-S02",
+          "Unchanged ArrowUp steps back to the first prompt and stops",
+          async ({ check }) => {
+            await textbox.press("ArrowUp");
+            const second = await composerText(textbox);
+            check(
+              second === "history prompt two",
+              `The second ArrowUp filled ${JSON.stringify(second)}.`,
+            );
+            await textbox.press("ArrowUp");
+            const first = await composerText(textbox);
+            check(
+              first === "history prompt one",
+              `The third ArrowUp filled ${JSON.stringify(first)}.`,
+            );
+            await textbox.press("ArrowUp");
+            const boundary = await composerText(textbox);
+            check(
+              boundary === "history prompt one",
+              `ArrowUp past the first prompt changed the field to ${JSON.stringify(boundary)}.`,
+            );
+          },
+        );
+
+        await ctx.step(
+          "S03-C05-S03",
+          "Editing recalled text stops stepping, clearing restarts and drafts stay intact",
+          async ({ check }) => {
+            await page.keyboard.type(" edited");
+            const edited = await composerText(textbox);
+            check(
+              edited === "history prompt one edited",
+              `Typing after recall produced ${JSON.stringify(edited)}.`,
+            );
+            await textbox.press("ArrowUp");
+            const afterEdit = await composerText(textbox);
+            check(
+              afterEdit === edited,
+              `ArrowUp overwrote the edited recalled text with ${JSON.stringify(afterEdit)}.`,
+            );
+
+            await textbox.fill("");
+            check(
+              (await composerText(textbox)) === "",
+              "Clearing the composer did not empty the field.",
+            );
+            await textbox.press("ArrowUp");
+            const restarted = await composerText(textbox);
+            check(
+              restarted === "history prompt three",
+              `ArrowUp after clearing filled ${JSON.stringify(restarted)}.`,
+            );
+
+            await textbox.fill("unsent draft text");
+            await textbox.press("ArrowUp");
+            const draft = await composerText(textbox);
+            check(
+              draft === "unsent draft text",
+              `ArrowUp overwrote a non-empty draft with ${JSON.stringify(draft)}.`,
             );
           },
         );

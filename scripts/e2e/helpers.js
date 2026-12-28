@@ -134,8 +134,8 @@ export async function rawRpc(page, method, params) {
               method: "session.hello",
               params: {
                 client_name: "e2e",
-                protocol_version: 3,
-                min_compatible_protocol: 1,
+                protocol_version: 4,
+                min_compatible_protocol: 4,
               },
             }),
           );

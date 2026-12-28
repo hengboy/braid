@@ -70,6 +70,7 @@ import {
   readThreadInput,
   writeThreadInput,
 } from "./composer-drafts";
+import { composerUserInputHistory } from "./composer-history";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
@@ -1016,6 +1017,12 @@ export function ThreadWorkspace({
   const sessionTodos = useMemo(
     () => latestSessionTodos(turns, hotToolsSnapshot),
     [turns, hotToolsSnapshot],
+  );
+
+  /** Prompts recalled with ArrowUp in the composer, oldest first. */
+  const userInputHistory = useMemo(
+    () => composerUserInputHistory(turns, queuedTurns),
+    [turns, queuedTurns],
   );
 
   /** The conversation's markdown deliverables, newest first. */
@@ -2206,6 +2213,9 @@ export function ThreadWorkspace({
                 onDefaultsChange={onComposerDefaultsChange}
                 initialInput={initialComposerInput}
                 onInputChange={rememberComposerInput}
+                userInputHistory={userInputHistory}
+                hasOlderTurns={hasOlderTurns}
+                onLoadOlderTurns={onLoadOlderTurns}
                 onEditAnnotation={onEditAnnotation}
                 seasonalEffects={seasonalEffects}
                 // The floating dismissal control lives in the same band as the
