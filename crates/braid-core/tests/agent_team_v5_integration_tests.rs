@@ -48,6 +48,8 @@ use braid_protocol::rpc::{
 };
 use tempfile::TempDir;
 
+use serde_json::json;
+
 fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
     CommandEnvelope {
         command_id: command_id.to_owned(),
@@ -578,6 +580,11 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
             NormalizedAgentEvent::TextDelta {
                 text: "Implemented the feature\nVERDICT: done".to_owned(),
                 segment_id: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "tc-write".to_owned(),
+                name: "edit".to_owned(),
+                input: json!({ "path": "src/feature.rs" }),
             },
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id: "tc-write".to_owned(),

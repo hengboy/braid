@@ -440,6 +440,58 @@ fn heterogeneous_provider_selection_switches_and_degrades() {
 }
 
 #[test]
+fn heterogeneous_provider_selection_prefers_the_configured_default_model() {
+    let summaries = vec![
+        provider_summary(
+            "opencode",
+            ProviderHealthStatus::Ready,
+            vec![model_desc("opencode/default", &["medium"], Some("medium"))],
+        ),
+        provider_summary(
+            "codex",
+            ProviderHealthStatus::Ready,
+            vec![
+                // The Codex adapter orders the user's configured model (gpt-6-luna) first.
+                model_desc("gpt-6-luna", &["low", "medium", "high"], Some("medium")),
+                model_desc("gpt-6.3-astra", &["low"], Some("low")),
+            ],
+        ),
+    ];
+
+    let switched = select_heterogeneous_provider(
+        "opencode",
+        "opencode/default",
+        Some("medium"),
+        true,
+        &["opencode".to_owned()],
+        &summaries,
+    );
+    assert_eq!(switched.provider, "codex");
+    assert_eq!(switched.model, "gpt-6-luna");
+    assert_eq!(switched.reasoning_effort.as_deref(), Some("medium"));
+
+    // A summary whose first row carries no id still resolves to the next usable descriptor.
+    let unnamed_first = vec![provider_summary(
+        "codex",
+        ProviderHealthStatus::Ready,
+        vec![
+            model_desc("", &[], None),
+            model_desc("gpt-6-luna", &["medium"], Some("medium")),
+        ],
+    )];
+    let resolved = select_heterogeneous_provider(
+        "opencode",
+        "opencode/default",
+        None,
+        true,
+        &["opencode".to_owned()],
+        &unnamed_first,
+    );
+    assert_eq!(resolved.provider, "codex");
+    assert_eq!(resolved.model, "gpt-6-luna");
+}
+
+#[test]
 fn compose_effective_prompt_and_preview_preserve_immutable_guardrails() {
     let guardrails = host_guardrail_block(
         BUILTIN_AGENT_REVIEWER,

@@ -12,8 +12,8 @@ use braid_protocol::agent_team::{
     AgentTeamWorkerTurnDelta,
 };
 use braid_protocol::domain::{
-    ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolFileChange, TurnItem, TurnItemKind,
-    TurnStatus,
+    ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolFileChange, TurnItem,
+    TurnItemKind, TurnStatus,
 };
 use serde_json::Value;
 
@@ -609,14 +609,23 @@ fn tail_window(value: &str, max_bytes: usize) -> String {
     value[start..].to_owned()
 }
 
-/// Collect every changed file reported by completed worker tool calls, deduplicated by path.
+/// Collect every changed file reported by completed file-change tool calls, deduplicated by path.
+///
+/// Only real write tools contribute: read-only and search tools may report the paths they touched
+/// in their metadata, but those are never changed files. Blank paths are dropped as well.
 pub(crate) fn collect_tool_changed_files(tool_calls: &[ToolCallProgress]) -> Vec<ToolFileChange> {
     let mut by_path: HashMap<String, ToolFileChange> = HashMap::new();
     for tool in tool_calls {
+        if tool.category != Some(ToolCallCategory::FileChange) {
+            continue;
+        }
         let Some(metadata) = &tool.metadata else {
             continue;
         };
         for file in &metadata.files {
+            if file.path.trim().is_empty() {
+                continue;
+            }
             let entry = by_path
                 .entry(file.path.clone())
                 .or_insert_with(|| file.clone());
@@ -650,9 +659,15 @@ pub(crate) fn merge_changed_files(
 ) -> Vec<ToolFileChange> {
     let mut merged: HashMap<String, ToolFileChange> = HashMap::new();
     for file in tool_files {
+        if file.path.trim().is_empty() {
+            continue;
+        }
         merged.insert(file.path.clone(), file);
     }
     for file in worktree_files {
+        if file.path.trim().is_empty() {
+            continue;
+        }
         match merged.get_mut(&file.path) {
             Some(existing) => {
                 existing.additions = file.additions.or(existing.additions);
@@ -672,4 +687,76 @@ pub(crate) fn merge_changed_files(
     let mut files: Vec<ToolFileChange> = merged.into_values().collect();
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(category: Option<ToolCallCategory>, files: Vec<ToolFileChange>) -> ToolCallProgress {
+        ToolCallProgress {
+            tool_call_id: "tc".to_owned(),
+            name: "tool".to_owned(),
+            status: ToolCallStatus::Completed,
+            category,
+            metadata: Some(ToolCallMetadata {
+                files,
+                ..ToolCallMetadata::default()
+            }),
+            ..ToolCallProgress::default()
+        }
+    }
+
+    fn file(path: &str) -> ToolFileChange {
+        ToolFileChange {
+            path: path.to_owned(),
+            additions: Some(1),
+            deletions: None,
+            diff: None,
+            is_new: None,
+            edit_count: None,
+        }
+    }
+
+    #[test]
+    fn collect_tool_changed_files_ignores_read_tools_and_blank_paths() {
+        let tool_calls = vec![
+            tool(Some(ToolCallCategory::FileRead), vec![file("src/math.js")]),
+            tool(
+                Some(ToolCallCategory::FileSearch),
+                vec![file("docs/spec.md")],
+            ),
+            tool(
+                Some(ToolCallCategory::FileChange),
+                vec![
+                    file(""),
+                    file("   "),
+                    file("src/math.js"),
+                    file("docs/report.md"),
+                ],
+            ),
+        ];
+        let changed = collect_tool_changed_files(&tool_calls);
+        let paths: Vec<&str> = changed.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["docs/report.md", "src/math.js"]);
+    }
+
+    #[test]
+    fn merge_changed_files_drops_blank_paths() {
+        let merged = merge_changed_files(
+            vec![file("docs/report.md"), file("")],
+            vec![file("src/lib.rs"), file("  ")],
+        );
+        let paths: Vec<&str> = merged.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["docs/report.md", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn classify_read_tool_keeps_its_category_for_collection_filtering() {
+        let classified = classify("read", &json!({ "path": "src/math.js" }));
+        assert_eq!(classified.category, ToolCallCategory::FileRead);
+        let progress = tool(Some(classified.category), Vec::new());
+        assert!(collect_tool_changed_files(&[progress]).is_empty());
+    }
 }

@@ -1299,7 +1299,7 @@ fn default_model_for_provider(
     summaries
         .iter()
         .find(|summary| summary.provider_id.eq_ignore_ascii_case(provider))
-        .and_then(|summary| summary.models.first())
+        .and_then(agent_team_agents::default_model_descriptor)
         .map(|model| model.model_id.trim().to_owned())
         .filter(|model| !model.is_empty())
 }
@@ -1683,17 +1683,6 @@ fn approval_request_is_mutating(request: &ApprovalRequest) -> bool {
     ) {
         return true;
     }
-    if let Some(command) = request
-        .command
-        .as_deref()
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-        .map(str::to_owned)
-        .or_else(|| payload_command(&request.payload))
-        && command_is_mutating(&command)
-    {
-        return true;
-    }
     if matches!(
         category,
         ToolCallCategory::FileRead
@@ -1705,6 +1694,17 @@ fn approval_request_is_mutating(request: &ApprovalRequest) -> bool {
             | ToolCallCategory::Skill
     ) {
         return false;
+    }
+    if let Some(command) = request
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(str::to_owned)
+        .or_else(|| payload_command(&request.payload))
+        && command_is_mutating(&command)
+    {
+        return true;
     }
     if matches!(category, ToolCallCategory::Command) {
         return request
@@ -1820,8 +1820,11 @@ fn agent_team_feedback_message(run: &AgentTeamWorkerSummary) -> String {
             message.push('\n');
         }
     }
-    message
-        .push_str("\nReview this Agent Team result and continue processing the parent thread.\n");
+    message.push_str(
+        "\nSummarize this Agent Worker's output and conclusions, and delegate downstream Agent Team \
+         members when follow-up work is needed. Unless the user explicitly instructs otherwise, do \
+         not modify code files directly in the main session.\n",
+    );
     message
 }
 
@@ -4957,15 +4960,21 @@ impl Actor {
             if !is_document_path(&file.path) || file.is_new == Some(false) {
                 continue;
             }
-            let title = document_title_for_path(&file.path);
+            let Some(artifact_path) = workspace_relative_path(&file.path, &cwd) else {
+                continue;
+            };
+            if !is_document_path(&artifact_path) {
+                continue;
+            }
+            let title = document_title_for_path(&artifact_path);
             let artifact = crate::storage::artifacts::upsert_thread_artifact_on(
                 &mut transaction,
                 &worker.parent_thread_id,
                 &crate::storage::ThreadArtifactUpsert {
                     artifact_id: None,
-                    path: &file.path,
+                    path: &artifact_path,
                     title: &title,
-                    kind: document_kind_for_path(&file.path),
+                    kind: document_kind_for_path(&artifact_path),
                     source: braid_protocol::agent_team::ThreadArtifactSource::AgentWorker,
                     source_worker_id: Some(&worker.worker_id),
                     pinned: false,
@@ -5698,6 +5707,44 @@ fn is_document_path(path: &str) -> bool {
     .any(|extension| lower.ends_with(extension))
 }
 
+/// Normalises one changed-file path to a workspace-relative `/`-separated path.
+///
+/// Absolute paths inside `workspace_root` (comparing canonical paths when needed) are stripped to
+/// their workspace-relative form; relative paths are normalised lexically. Blank paths, paths that
+/// escape the workspace and absolute paths outside it yield `None` so no external absolute path
+/// can become a thread artifact.
+fn workspace_relative_path(path: &str, workspace_root: &Path) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    let relative = if candidate.is_absolute() {
+        if let Ok(relative) = candidate.strip_prefix(workspace_root) {
+            relative.to_path_buf()
+        } else {
+            let root = workspace_root.canonicalize().ok()?;
+            let full = candidate.canonicalize().ok()?;
+            full.strip_prefix(&root).ok()?.to_path_buf()
+        }
+    } else {
+        candidate.to_path_buf()
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 fn document_title_for_path(path: &str) -> String {
     Path::new(path)
         .file_stem()
@@ -5722,4 +5769,29 @@ fn document_kind_for_path(path: &str) -> braid_protocol::agent_team::ThreadArtif
 
 fn provider_equals(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_relative_path_normalises_paths_inside_the_workspace() {
+        let root = Path::new("/private/tmp/live-repo");
+        assert_eq!(
+            workspace_relative_path("/private/tmp/live-repo/docs/spec.md", root).as_deref(),
+            Some("docs/spec.md")
+        );
+        assert_eq!(
+            workspace_relative_path("./docs//spec.md", root).as_deref(),
+            Some("docs/spec.md")
+        );
+        assert_eq!(workspace_relative_path("", root), None);
+        assert_eq!(workspace_relative_path("   ", root), None);
+        assert_eq!(
+            workspace_relative_path("/private/tmp/other/docs/spec.md", root),
+            None
+        );
+        assert_eq!(workspace_relative_path("../outside.md", root), None);
+    }
 }

@@ -299,7 +299,7 @@ pub fn select_heterogeneous_provider(
     let candidate = find_healthy_alternative(normalized_preferred, avoid_providers, summaries);
     match candidate {
         Some(alt) => {
-            let model_desc = alt.models.first();
+            let model_desc = default_model_descriptor(alt);
             let model = model_desc
                 .map(|descriptor| descriptor.model_id.trim())
                 .filter(|id| !id.is_empty())
@@ -716,7 +716,7 @@ fn fill_default_provider_and_model(
         .find(|summary| summary.provider_id.eq_ignore_ascii_case(&resolved_provider))
         .or(default_summary);
 
-    let default_model_desc = matched_summary.and_then(|summary| summary.models.first());
+    let default_model_desc = matched_summary.and_then(default_model_descriptor);
 
     let resolved_model = model.unwrap_or_else(|| {
         default_model_desc
@@ -777,6 +777,19 @@ fn find_healthy_alternative<'a>(
         .iter()
         .find(|summary| is_eligible(summary) && !summary.models.is_empty())
         .or_else(|| summaries.iter().find(is_eligible))
+}
+
+/// The default model of one provider summary.
+///
+/// Model discovery orders the provider's configured default model first, so the first descriptor
+/// with a non-empty id is that default; a summary without a named row falls back to whichever
+/// descriptor the provider listed first.
+pub(crate) fn default_model_descriptor(summary: &ProviderSummary) -> Option<&ModelDescriptor> {
+    summary
+        .models
+        .iter()
+        .find(|descriptor| !descriptor.model_id.trim().is_empty())
+        .or_else(|| summary.models.first())
 }
 
 fn select_effort_for_model(

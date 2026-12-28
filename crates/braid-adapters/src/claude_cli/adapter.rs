@@ -808,11 +808,30 @@ struct ModelRow {
 /// `list_models` returns every alias the CLI accepts, so rows are collapsed on the model they
 /// resolve to and the alias naming that model's family wins. `set_model` plus `get_settings` are
 /// how the CLI reports the effort it actually applies; the settings payload also carries user
-/// configuration and credentials, so only `applied.effort` is read from it and it is never logged.
+/// configuration and credentials, so only `applied.model` and `applied.effort` are read from it
+/// and never logged. The user's initially applied model is ordered first so default-model
+/// selection follows that configuration.
 async fn discover_through_control(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
 ) -> Result<Vec<ModelDescriptor>, AdapterError> {
+    let default_id = "braid-models-default";
+    process::write_frame(
+        stdin,
+        &protocol::control_request(default_id, json!({ "subtype": "get_settings" })),
+    )
+    .await?;
+    let applied_model = protocol::await_control_response(stdout, default_id)
+        .await
+        .ok()
+        .and_then(|settings| {
+            settings
+                .pointer("/applied/model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned)
+        });
     let list_id = "braid-models-list";
     process::write_frame(
         stdin,
@@ -880,6 +899,15 @@ async fn discover_through_control(
             reasoning_efforts: winner.efforts,
             default_reasoning_effort,
         });
+    }
+    if let Some(default_model) = applied_model
+        && let Some(index) = models
+            .iter()
+            .position(|model| model.model_id == default_model)
+        && index > 0
+    {
+        let model = models.remove(index);
+        models.insert(0, model);
     }
     Ok(models)
 }

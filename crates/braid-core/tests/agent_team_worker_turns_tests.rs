@@ -822,6 +822,11 @@ async fn verification_changed_files_artifact_and_review_mount() {
                 text: "VERDICT: changes_requested".to_owned(),
                 segment_id: None,
             },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "tc-edit".to_owned(),
+                name: "edit".to_owned(),
+                input: json!({ "path": "src/lib.rs" }),
+            },
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id: "tc-edit".to_owned(),
                 status: ToolCallStatus::Completed,
@@ -1194,5 +1199,152 @@ async fn review_mount_falls_back_to_source_workspace_when_port_is_unavailable() 
     assert!(reviewer.task_packet.workspace_from_worker_id.is_none());
     let finished = wait_worker(&rig, &reviewer.worker_id).await;
     assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_scout_reads_leave_changed_files_and_artifacts_empty() {
+    let alpha = provider("alpha");
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: "VERDICT: done".to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "tc-read".to_owned(),
+                name: "read".to_owned(),
+                input: json!({ "path": "docs/spec.md" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "tc-read".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("spec".to_owned()),
+                exit_code: Some(0),
+                metadata: Some(ToolCallMetadata {
+                    files: vec![ToolFileChange {
+                        path: "/private/tmp/live-repo/docs/spec.md".to_owned(),
+                        additions: Some(1),
+                        deletions: Some(0),
+                        diff: None,
+                        is_new: Some(true),
+                        edit_count: Some(1),
+                    }],
+                    ..ToolCallMetadata::default()
+                }),
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    rig.git.set_changed_files(Vec::new());
+    let response = rig
+        .submit(
+            "spawn-read-scout",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(Some("scout"), Some("alpha"), "inspect docs", None)],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let scout = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &scout.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    assert!(
+        finished.changed_files.is_empty(),
+        "read-only scout reads must not become changed_files: {:?}",
+        finished.changed_files
+    );
+    let artifacts = rig
+        .submit(
+            "list-artifacts-read-scout",
+            Command::ThreadArtifactList(ThreadArtifactListParams {
+                thread_id: rig.thread_id.clone(),
+            }),
+        )
+        .await;
+    let artifacts: ThreadArtifactListResult =
+        serde_json::from_value(artifacts.data).expect("artifacts");
+    assert!(
+        artifacts.artifacts.is_empty(),
+        "read-only scout reads must not create artifacts: {:?}",
+        artifacts.artifacts
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn blank_edit_paths_are_filtered_from_changed_files() {
+    let alpha = provider("alpha");
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: "VERDICT: done".to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "tc-edit".to_owned(),
+                name: "edit".to_owned(),
+                input: json!({ "path": "src/math.js" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "tc-edit".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("updated".to_owned()),
+                exit_code: Some(0),
+                metadata: Some(ToolCallMetadata {
+                    files: vec![
+                        ToolFileChange {
+                            path: String::new(),
+                            additions: Some(10),
+                            deletions: None,
+                            diff: None,
+                            is_new: None,
+                            edit_count: None,
+                        },
+                        ToolFileChange {
+                            path: "src/math.js".to_owned(),
+                            additions: Some(3),
+                            deletions: Some(1),
+                            diff: None,
+                            is_new: Some(false),
+                            edit_count: Some(1),
+                        },
+                    ],
+                    ..ToolCallMetadata::default()
+                }),
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    rig.git.set_changed_files(Vec::new());
+    let response = rig
+        .submit(
+            "spawn-edit-worker",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    "edit math",
+                    None,
+                )],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    let paths: Vec<&str> = finished
+        .changed_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["src/math.js"]);
     rig.handle.shutdown().await;
 }

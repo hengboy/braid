@@ -102,7 +102,8 @@ process.on("SIGINT", shutdown);
 
 let firstUserSeen = false;
 let resolveControl = null;
-let selectedModel = "claude-sonnet-5-5";
+let selectedModel =
+  process.env.FAKE_CLAUDE_DEFAULT_MODEL === "haiku" ? "claude-haiku-5-5" : "claude-sonnet-5-5";
 
 const MODEL_ROWS = [
   {

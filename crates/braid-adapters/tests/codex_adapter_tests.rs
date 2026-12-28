@@ -1842,6 +1842,69 @@ async fn ac005_model_list_falls_back_to_configured_model_and_effort() {
 }
 
 #[tokio::test]
+async fn configured_default_model_is_listed_first_with_its_configured_effort() {
+    let dir = temp_dir("configured-default-first");
+    let log = dir.join("frames.log");
+    let page = serde_json::json!({
+        "data": [
+            {
+                "id": "gpt-6.3-astra",
+                "displayName": "GPT-6.3-Astra",
+                "hidden": false,
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "low" }]
+            },
+            {
+                "id": "gpt-6-luna",
+                "displayName": "GPT-6-Luna",
+                "hidden": false,
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low" },
+                    { "reasoningEffort": "medium" },
+                    { "reasoningEffort": "high" }
+                ]
+            }
+        ],
+        "nextCursor": null
+    });
+    let config = serde_json::json!({
+        "config": {
+            "model": "gpt-6-luna",
+            "model_reasoning_effort": "high"
+        }
+    });
+    let adapter = adapter(&log)
+        .with_env("FAKE_CODEX_MODEL_PAGE1", page.to_string())
+        .with_env("FAKE_CODEX_CONFIG_READ_RESULT", config.to_string());
+
+    let models = adapter
+        .list_models()
+        .await
+        .expect("list_models should succeed");
+
+    let ids: Vec<&str> = models.iter().map(|model| model.model_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["gpt-6-luna", "gpt-6.3-astra"],
+        "the configured default model must be listed first: {models:?}"
+    );
+    assert_eq!(models[0].display_name, "GPT-6-Luna");
+    assert_eq!(
+        models[0].default_reasoning_effort.as_deref(),
+        Some("high"),
+        "the configured default effort must apply to the configured model: {:?}",
+        models[0]
+    );
+    assert_eq!(
+        models[1].default_reasoning_effort.as_deref(),
+        Some("low"),
+        "other catalog rows keep their own default effort: {:?}",
+        models[1]
+    );
+}
+
+#[tokio::test]
 async fn ac005_neutral_sentinel_omits_model_and_effort_from_turn_requests() {
     let dir = temp_dir("ac005-neutral-sentinel");
     let discovery_log = dir.join("discovery.log");

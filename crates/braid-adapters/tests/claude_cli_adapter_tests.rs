@@ -1441,6 +1441,21 @@ async fn list_models_returns_complete_descriptors() {
 
 // AC-003: labels carry the version from the resolved model id while the dispatch id stays resolved.
 #[tokio::test]
+async fn claude_configured_default_model_is_ordered_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = adapter(&dir.path().join("default-model.log"))
+        .with_env("FAKE_CLAUDE_DEFAULT_MODEL", "haiku")
+        .list_models()
+        .await
+        .expect("list models");
+    assert_eq!(
+        models.first().map(|model| model.model_id.as_str()),
+        Some("claude-haiku-5-5"),
+        "the CLI's configured default model must be listed first: {models:?}"
+    );
+}
+
+#[tokio::test]
 async fn claude_labels_include_resolved_version_ac003() {
     let dir = tempfile::tempdir().expect("tempdir");
     let models = adapter(&dir.path().join("versioned-labels.log"))

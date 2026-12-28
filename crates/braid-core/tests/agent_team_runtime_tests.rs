@@ -1717,6 +1717,109 @@ async fn read_only_guardrail_enforces_fail_closed_command_whitelist() {
 }
 
 #[tokio::test]
+async fn read_only_guardrail_allows_opencode_read_permission_requests() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![braid_core::ports::NormalizedAgentEvent::ApprovalRequested {
+            request_id: "req-read".to_owned(),
+            kind: ApprovalKind::ToolApproval,
+            request: ApprovalRequest {
+                tool_name: Some("read".to_owned()),
+                command: Some("src/math.js".to_owned()),
+                payload: json!({
+                    "id": "req-read",
+                    "sessionID": "session-1",
+                    "action": "read",
+                    "resources": ["src/math.js"],
+                }),
+            },
+        }],
+        await_approval: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    let response = rig
+        .submit(
+            "spawn-read-only",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "inspect math",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                !storage
+                    .list_pending_approvals(&thread_id)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+            }
+        })
+        .await,
+        "a read-only permission request must wait for normal approval"
+    );
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    let approval = pending.last().expect("pending approval");
+    let responded = rig
+        .submit(
+            "approve-read",
+            Command::ApprovalRespond {
+                thread_id: rig.thread_id.clone(),
+                approval_id: approval.approval_id.clone(),
+                decision: approval_decision(ApprovalOutcome::Approved),
+                client_id: Some("test-client".to_owned()),
+            },
+        )
+        .await;
+    assert_eq!(responded.status, CommandStatus::Accepted);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("read-only run finishes");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+    let (items, _) = rig
+        .storage
+        .list_agent_team_worker_items(&run.worker_id, 0, 100)
+        .await
+        .expect("history");
+    assert!(
+        items
+            .iter()
+            .all(|item| item.kind != AgentTeamWorkerItemKind::GuardrailBlocked),
+        "a read permission request must not trigger the read-only guardrail"
+    );
+    assert_eq!(
+        alpha
+            .approval_decisions()
+            .last()
+            .map(|decision| &decision.outcome),
+        Some(&ApprovalOutcome::Approved)
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn queued_auto_write_runs_do_not_share_write_after_slot_release() {
     let alpha = provider();
     alpha.queue_turn(MockTurnScript {
@@ -2305,7 +2408,13 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
         wake_turn
             .user_message
             .text
-            .contains("Review this Agent Team result and continue processing the parent thread")
+            .contains("Summarize this Agent Worker's output and conclusions")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("do not modify code files directly in the main session")
     );
 
     let run_updated = recv_matching_event(&mut events, |event| {

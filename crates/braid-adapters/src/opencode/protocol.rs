@@ -356,19 +356,7 @@ pub fn translate(frame: &Value, session_id: &str) -> Option<NormalizedAgentEvent
         "permission.asked" => NormalizedAgentEvent::ApprovalRequested {
             request_id: text_field(data, "id"),
             kind: ApprovalKind::ToolApproval,
-            request: ApprovalRequest {
-                tool_name: data
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                command: data
-                    .get("resources")
-                    .and_then(Value::as_array)
-                    .and_then(|resources| resources.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                payload: data.clone(),
-            },
+            request: permission_request(data),
         },
         "form.created" => {
             let form = data.get("form").cloned().unwrap_or(Value::Null);
@@ -648,6 +636,51 @@ pub fn child_item_with_tool_name(
     }
 }
 
+/// Builds the provider-neutral approval request of one `permission.asked` payload.
+///
+/// Only command-like actions name a shell command in `resources[0]`; read-only actions such as
+/// `read`, `glob`, `grep` and `list` name file paths, so their resources stay in `payload` and
+/// never reach the host's command classifier as a command.
+fn permission_request(data: &Value) -> ApprovalRequest {
+    let tool_name = data
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let command_like = tool_name.as_deref().is_some_and(|action| {
+        let normalized: String = action
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
+        matches!(
+            normalized.as_str(),
+            "bash"
+                | "shell"
+                | "localshell"
+                | "command"
+                | "commandexecution"
+                | "execcommand"
+                | "runcommand"
+                | "exec"
+                | "terminal"
+        )
+    });
+    let command = command_like
+        .then(|| {
+            data.get("resources")
+                .and_then(Value::as_array)
+                .and_then(|resources| resources.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    ApprovalRequest {
+        tool_name,
+        command,
+        payload: data.clone(),
+    }
+}
+
 /// Reads a child-session permission request into the provider-neutral approval shape.
 pub fn child_permission(frame: &Value, child_session: &str) -> Option<(String, ApprovalRequest)> {
     if frame.get("type").and_then(Value::as_str) != Some("permission.asked") {
@@ -657,22 +690,7 @@ pub fn child_permission(frame: &Value, child_session: &str) -> Option<(String, A
     if data.get("sessionID").and_then(Value::as_str) != Some(child_session) {
         return None;
     }
-    Some((
-        text_field(data, "id"),
-        ApprovalRequest {
-            tool_name: data
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            command: data
-                .get("resources")
-                .and_then(Value::as_array)
-                .and_then(|resources| resources.first())
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            payload: data.clone(),
-        },
-    ))
+    Some((text_field(data, "id"), permission_request(data)))
 }
 
 /// Reads one `form.created` frame into its form id and approval request.
@@ -1525,5 +1543,75 @@ mod tests {
             panic!("expected TurnFailed");
         };
         assert!(message.len() <= MAX_PROVIDER_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn read_permission_keeps_the_file_path_out_of_the_command_field() {
+        for action in ["read", "glob", "grep", "list", "file_read"] {
+            let frame = json!({
+                "type": "permission.asked",
+                "data": {
+                    "id": "perm-read",
+                    "sessionID": "session-1",
+                    "action": action,
+                    "resources": ["src/math.js"],
+                },
+            });
+            let Some(NormalizedAgentEvent::ApprovalRequested {
+                request_id,
+                kind,
+                request,
+            }) = translate(&frame, "session-1")
+            else {
+                panic!("expected an approval request for `{action}`");
+            };
+            assert_eq!(request_id, "perm-read");
+            assert_eq!(kind, ApprovalKind::ToolApproval);
+            assert_eq!(request.tool_name.as_deref(), Some(action));
+            assert_eq!(
+                request.command, None,
+                "read-only `{action}` must not turn a file path into a command"
+            );
+            assert_eq!(
+                request.payload["resources"][0],
+                json!("src/math.js"),
+                "the file path remains available in the payload"
+            );
+        }
+
+        let shell = json!({
+            "type": "permission.asked",
+            "data": {
+                "id": "perm-shell",
+                "sessionID": "session-1",
+                "action": "bash",
+                "resources": ["ls -la"],
+            },
+        });
+        let Some(NormalizedAgentEvent::ApprovalRequested { request, .. }) =
+            translate(&shell, "session-1")
+        else {
+            panic!("expected a shell approval request");
+        };
+        assert_eq!(request.command.as_deref(), Some("ls -la"));
+    }
+
+    #[test]
+    fn child_read_permission_keeps_the_file_path_out_of_the_command_field() {
+        let frame = json!({
+            "type": "permission.asked",
+            "data": {
+                "id": "perm-child-read",
+                "sessionID": "session-child",
+                "action": "read",
+                "resources": ["src/math.js"],
+            },
+        });
+        let (request_id, request) =
+            child_permission(&frame, "session-child").expect("child read permission");
+        assert_eq!(request_id, "perm-child-read");
+        assert_eq!(request.tool_name.as_deref(), Some("read"));
+        assert_eq!(request.command, None);
+        assert_eq!(request.payload["resources"][0], json!("src/math.js"));
     }
 }
