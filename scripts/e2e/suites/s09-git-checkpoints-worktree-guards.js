@@ -480,23 +480,6 @@ export default defineSuite({
               { timeout: LONG_TIMEOUT },
             );
             await page.waitForFunction(
-              () => {
-                const text = document.body?.textContent ?? "";
-                return (
-                  document.querySelector('select[aria-label="Checkpoint"]') !==
-                    null ||
-                  text.includes("No checkpoints are available") ||
-                  text.includes("No changes in this workspace.")
-                );
-              },
-              undefined,
-              { timeout: DEFAULT_TIMEOUT },
-            );
-            const select = page.getByLabel("Checkpoint");
-            if (await select.isVisible().catch(() => false)) {
-              await select.selectOption({ index: 0 });
-            }
-            await page.waitForFunction(
               () =>
                 document.querySelector('section[aria-label^="Diff for "]') !==
                   null ||
@@ -508,6 +491,21 @@ export default defineSuite({
                 ),
               undefined,
               { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .locator('select[aria-label="Checkpoint"]')
+                .count()) === 0,
+              "The cleaned checkpoint history must not render the removed Checkpoint selector.",
+            );
+            const cleanedCommit = page.getByRole("button", {
+              name: "Commit",
+              exact: true,
+            });
+            check(
+              (await cleanedCommit.count()) === 1 &&
+                (await cleanedCommit.isDisabled()),
+              "A cleaned workspace must disable the Commit button.",
             );
             check(
               invalidState.length === 0,

@@ -1442,17 +1442,24 @@ describe("thread workspace header and rename", () => {
         </AppProviders>,
       );
 
+    const generatedMessage = "feat: add PR stack badges\n\nExplain the change.";
+    const openCommitDialog = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+      return await screen.findByRole("dialog", { name: "Commit changes" });
+    };
+
+    // No top commit bar and no generation on mount: the commit dialog owns both.
+    let resolveGeneration: (value: CommitMessageResponse) => void = () => {};
+    const pendingGeneration = new Promise<CommitMessageResponse>((resolve) => {
+      resolveGeneration = resolve;
+    });
+    const slowGenerate = vi.fn(() => pendingGeneration);
     const onCommand = vi.fn(async (_command: Record<string, unknown>) => ({
       ok: true,
     }));
-    const generatedMessage = "feat: add PR stack badges\n\nExplain the change.";
-    const generate = vi.fn(async () => ({
-      message: generatedMessage,
-      source: "provider_fast" as const,
-    }));
 
     const mounted = renderDrawer({
-      onGenerateCommitMessage: generate,
+      onGenerateCommitMessage: slowGenerate,
       onCommand,
     });
     expect(
@@ -1461,20 +1468,37 @@ describe("thread workspace header and rename", () => {
     expect(
       screen.queryByRole("button", { name: /generate commit message/i }),
     ).toBeNull();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("textbox", { name: "Commit message" }),
-      ).toHaveValue(generatedMessage),
-    );
-    expect(generate).toHaveBeenCalledTimes(1);
-    expect(generate).toHaveBeenCalledWith("ws-1", "thread-1");
+    expect(
+      screen.queryByRole("textbox", { name: "Commit message" }),
+    ).toBeNull();
+    expect(slowGenerate).not.toHaveBeenCalled();
+
+    const dialog = await openCommitDialog();
+    expect(
+      screen.queryByRole("button", { name: /generate commit message/i }),
+    ).toBeNull();
+    const input = within(dialog).getByRole("textbox", {
+      name: "Commit message",
+    });
+    expect(slowGenerate).toHaveBeenCalledTimes(1);
+    expect(slowGenerate).toHaveBeenCalledWith("ws-1", "thread-1");
+    expect(input).toBeDisabled();
+    expect(input).toHaveAttribute("placeholder", "Generating commit message…");
+    resolveGeneration({
+      message: generatedMessage,
+      source: "provider_fast",
+    });
+    await waitFor(() => expect(input).toHaveValue(generatedMessage));
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).toHaveAttribute("placeholder", "Commit message");
     expect(onCommand).not.toHaveBeenCalled();
 
-    // The generated message stays editable and commits the edited text.
-    fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), {
+    // The generated message stays editable; the dialog commits the edited text
+    // and closes on success without requesting another message.
+    fireEvent.change(input, {
       target: { value: "fix: edited commit message" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Commit" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith({
         method: "workspace_commit",
@@ -1483,53 +1507,125 @@ describe("thread workspace header and rename", () => {
         message: "fix: edited commit message",
       }),
     );
-    expect(generate).toHaveBeenCalledTimes(1);
-    mounted.unmount();
-
-    // A manual edit made while generation is in flight is never overwritten.
-    const manualCommand = vi.fn(async (_command: Record<string, unknown>) => ({
-      ok: true,
-    }));
-    let resolveGeneration: (value: CommitMessageResponse) => void = () => {};
-    const pendingGeneration = new Promise<CommitMessageResponse>((resolve) => {
-      resolveGeneration = resolve;
-    });
-    const slowGenerate = vi.fn(() => pendingGeneration);
-    const manual = renderDrawer({
-      onGenerateCommitMessage: slowGenerate,
-      onCommand: manualCommand,
-    });
-    const manualInput = screen.getByRole("textbox", {
-      name: "Commit message",
-    });
-    expect(manualInput).toHaveAttribute(
-      "placeholder",
-      "Generating commit message…",
-    );
-    fireEvent.change(manualInput, {
-      target: { value: "fix: manual commit message" },
-    });
-    resolveGeneration({
-      message: generatedMessage,
-      source: "provider_fast",
-    });
     await waitFor(() =>
-      expect(manualInput).toHaveAttribute("placeholder", "Commit message"),
-    );
-    expect(manualInput).toHaveValue("fix: manual commit message");
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
-    await waitFor(() =>
-      expect(manualCommand).toHaveBeenCalledWith({
-        method: "workspace_commit",
-        project_id: "proj-1",
-        workspace_id: "ws-1",
-        message: "fix: manual commit message",
-      }),
+      expect(
+        screen.queryByRole("dialog", { name: "Commit changes" }),
+      ).not.toBeInTheDocument(),
     );
     expect(slowGenerate).toHaveBeenCalledTimes(1);
-    manual.unmount();
+    mounted.unmount();
 
-    // An empty diff reports the copy and dispatches no commit.
+    // Regenerate requests a fresh message, replaces the textarea and keeps the
+    // dialog open.
+    const regenerate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        message: generatedMessage,
+        source: "provider_fast" as const,
+      })
+      .mockResolvedValueOnce({
+        message: "chore: regenerated message",
+        source: "provider_fast" as const,
+      });
+    const regeneratedCommand = vi.fn(
+      async (_command: Record<string, unknown>) => ({
+        ok: true,
+      }),
+    );
+    const regenerating = renderDrawer({
+      onGenerateCommitMessage: regenerate,
+      onCommand: regeneratedCommand,
+    });
+    const regenerateDialog = await openCommitDialog();
+    const regenerateInput = within(regenerateDialog).getByRole("textbox", {
+      name: "Commit message",
+    });
+    await waitFor(() => expect(regenerateInput).toHaveValue(generatedMessage));
+    fireEvent.click(
+      within(regenerateDialog).getByRole("button", { name: "Regenerate" }),
+    );
+    await waitFor(() =>
+      expect(regenerateInput).toHaveValue("chore: regenerated message"),
+    );
+    expect(regenerate).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByRole("dialog", { name: "Commit changes" }),
+    ).toBeInTheDocument();
+    expect(regeneratedCommand).not.toHaveBeenCalled();
+    regenerating.unmount();
+
+    // Clearing an edited message and pressing Commit must still surface an
+    // empty-diff notice or a generation error instead of becoming a no-op.
+    const clearedEmptyCommand = vi.fn(
+      async (_command: Record<string, unknown>) => ({ ok: true }),
+    );
+    const clearedEmptyGenerate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        message: generatedMessage,
+        source: "provider_fast" as const,
+      })
+      .mockResolvedValueOnce(null);
+    const clearedEmpty = renderDrawer({
+      onGenerateCommitMessage: clearedEmptyGenerate,
+      onCommand: clearedEmptyCommand,
+    });
+    const clearedEmptyDialog = await openCommitDialog();
+    const clearedEmptyInput = within(clearedEmptyDialog).getByRole("textbox", {
+      name: "Commit message",
+    });
+    await waitFor(() =>
+      expect(clearedEmptyInput).toHaveValue(generatedMessage),
+    );
+    fireEvent.change(clearedEmptyInput, { target: { value: "" } });
+    fireEvent.click(
+      within(clearedEmptyDialog).getByRole("button", { name: "Commit" }),
+    );
+    expect(
+      await within(clearedEmptyDialog).findByText(
+        "No uncommitted changes to summarize.",
+      ),
+    ).toBeInTheDocument();
+    expect(clearedEmptyGenerate).toHaveBeenCalledTimes(2);
+    expect(
+      within(clearedEmptyDialog).getByRole("button", { name: "Commit" }),
+    ).toBeDisabled();
+    expect(clearedEmptyCommand).not.toHaveBeenCalled();
+    clearedEmpty.unmount();
+
+    const clearedErrorCommand = vi.fn(
+      async (_command: Record<string, unknown>) => ({ ok: true }),
+    );
+    const clearedErrorGenerate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        message: generatedMessage,
+        source: "provider_fast" as const,
+      })
+      .mockRejectedValueOnce(new Error("generator offline"));
+    const clearedError = renderDrawer({
+      onGenerateCommitMessage: clearedErrorGenerate,
+      onCommand: clearedErrorCommand,
+    });
+    const clearedErrorDialog = await openCommitDialog();
+    const clearedErrorInput = within(clearedErrorDialog).getByRole("textbox", {
+      name: "Commit message",
+    });
+    await waitFor(() =>
+      expect(clearedErrorInput).toHaveValue(generatedMessage),
+    );
+    fireEvent.change(clearedErrorInput, { target: { value: "" } });
+    fireEvent.click(
+      within(clearedErrorDialog).getByRole("button", { name: "Commit" }),
+    );
+    expect(
+      await within(clearedErrorDialog).findByRole("alert"),
+    ).toHaveTextContent("generator offline");
+    expect(clearedErrorCommand).not.toHaveBeenCalled();
+    clearedError.unmount();
+
+    // An empty diff reports the copy, disables the dialog Commit and dispatches
+    // no commit.
     const emptyCommand = vi.fn(async (_command: Record<string, unknown>) => ({
       ok: true,
     }));
@@ -1538,16 +1634,31 @@ describe("thread workspace header and rename", () => {
       onGenerateCommitMessage: emptyGenerate,
       onCommand: emptyCommand,
     });
+    expect(emptyGenerate).not.toHaveBeenCalled();
+    const emptyDialog = await openCommitDialog();
     expect(
-      await screen.findByText(/no uncommitted changes/i),
+      await within(emptyDialog).findByText(
+        "No uncommitted changes to summarize.",
+      ),
     ).toBeInTheDocument();
     expect(emptyGenerate).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
-    await waitFor(() => expect(emptyGenerate).toHaveBeenCalledTimes(2));
+    expect(emptyGenerate).toHaveBeenCalledWith("ws-1", "thread-1");
+    expect(
+      within(emptyDialog).getByRole("button", { name: "Commit" }),
+    ).toBeDisabled();
+    expect(emptyCommand).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(emptyDialog).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Commit changes" }),
+      ).not.toBeInTheDocument(),
+    );
     expect(emptyCommand).not.toHaveBeenCalled();
     empty.unmount();
 
-    // A rejected result renders an inline alert.
+    // A rejected Push result renders the panel alert.
     const rejected = renderDrawer({
       onGenerateCommitMessage: vi.fn(async () => ({
         message: generatedMessage,
@@ -1558,7 +1669,10 @@ describe("thread workspace header and rename", () => {
         error: { code: "NothingToPush", message: "nothing to push" },
       })),
     });
-    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "More commit actions" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Push" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "nothing to push",
     );
@@ -1571,19 +1685,32 @@ describe("thread workspace header and rename", () => {
       }),
     );
     const noGenerator = renderDrawer({ onCommand: noGeneratorCommand });
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Enter a commit message.",
+    const noGeneratorDialog = await openCommitDialog();
+    const noGeneratorInput = within(noGeneratorDialog).getByRole("textbox", {
+      name: "Commit message",
+    });
+    expect(noGeneratorInput).toBeEnabled();
+    expect(
+      within(noGeneratorDialog).queryByRole("button", { name: /regenerate/i }),
+    ).toBeNull();
+    fireEvent.click(
+      within(noGeneratorDialog).getByRole("button", { name: "Commit" }),
     );
+    expect(
+      await within(noGeneratorDialog).findByRole("alert"),
+    ).toHaveTextContent("Enter a commit message.");
     expect(noGeneratorCommand).not.toHaveBeenCalled();
     noGenerator.unmount();
 
-    // Push dispatches the workspace_push command.
+    // Push via the caret menu dispatches the workspace_push command.
     const pushCommand = vi.fn(async (_command: Record<string, unknown>) => ({
       ok: true,
     }));
     const pushed = renderDrawer({ onCommand: pushCommand });
-    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "More commit actions" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Push" }));
     await waitFor(() =>
       expect(pushCommand).toHaveBeenCalledWith({
         method: "workspace_push",
@@ -1759,9 +1886,18 @@ describe("real App workbench wiring", () => {
     ).toBeNull();
     await waitFor(() => expect(h.getPushPreview).toHaveBeenCalledWith("ws-1"));
     await waitFor(() => expect(h.getDiff).toHaveBeenCalled());
+    expect(h.generateCommitMessage).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("textbox", { name: "Commit message" }),
+    ).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Commit" }));
+    const commitDialog = await screen.findByRole("dialog", {
+      name: "Commit changes",
+    });
     await waitFor(() =>
       expect(
-        screen.getByRole("textbox", { name: "Commit message" }),
+        within(commitDialog).getByRole("textbox", { name: "Commit message" }),
       ).toHaveValue("feat: add PR stack badges"),
     );
     expect(h.generateCommitMessage).toHaveBeenCalledWith("proj-1", {
@@ -1771,7 +1907,9 @@ describe("real App workbench wiring", () => {
     expect(h.generateCommitMessage).toHaveBeenCalledTimes(1);
     const diffCallsBeforeCommit = h.getDiff.mock.calls.length;
     const pushCallsBeforeCommit = h.getPushPreview.mock.calls.length;
-    fireEvent.click(await screen.findByRole("button", { name: "Commit" }));
+    fireEvent.click(
+      within(commitDialog).getByRole("button", { name: "Commit" }),
+    );
     await waitFor(() =>
       expect(h.client.submit).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1790,10 +1928,18 @@ describe("real App workbench wiring", () => {
         pushCallsBeforeCommit,
       );
     });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Commit changes" }),
+      ).not.toBeInTheDocument(),
+    );
 
     const diffCallsBeforePush = h.getDiff.mock.calls.length;
     const pushCallsBeforePush = h.getPushPreview.mock.calls.length;
-    fireEvent.click(await screen.findByRole("button", { name: "Push" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "More commit actions" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Push" }));
     await waitFor(() =>
       expect(h.client.submit).toHaveBeenCalledWith(
         expect.objectContaining({

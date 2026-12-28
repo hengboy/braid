@@ -172,16 +172,30 @@ export default defineSuite({
             worktree = opened.path;
             threadId = opened.thread.thread_id;
             await openReview(page, "diff");
-            const checkpoint = page.getByLabel("Checkpoint");
-            if ((await checkpoint.count()) > 0) {
-              await checkpoint.selectOption({ label: "Live workspace" });
-            }
             await page
               .getByText("Files changed", { exact: true })
               .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             await page
               .getByText("No changes in this workspace.", { exact: true })
               .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await page
+                .locator('select[aria-label="Checkpoint"]')
+                .count()) === 0,
+              "The removed Checkpoint selector must not return.",
+            );
+            const commit = page.getByRole("button", {
+              name: "Commit",
+              exact: true,
+            });
+            await commit.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              await commit.isVisible(),
+              "The review header must offer the Commit button.",
+            );
             check(
               (await page
                 .getByRole("button", { name: "Unified", exact: true })
@@ -481,22 +495,8 @@ export default defineSuite({
 
         await ctx.step(
           "S08-C02-S05",
-          "The commit bar commits the typed message and keeps it visible",
+          "The commit dialog commits the typed message and closes",
           async ({ check }) => {
-            const input = page.getByRole("textbox", {
-              name: "Commit message",
-              exact: true,
-            });
-            await input.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            check(
-              (await page
-                .getByRole("button", { name: "Commit", exact: true })
-                .isEnabled()) &&
-                (await page
-                  .getByRole("button", { name: "Push", exact: true })
-                  .isEnabled()),
-              "The commit bar must offer enabled Commit and Push actions in an active worktree.",
-            );
             check(
               (await page
                 .getByRole("button", {
@@ -506,9 +506,48 @@ export default defineSuite({
                 .count()) === 0,
               "The removed Generate commit message button must not return.",
             );
+            const mainCommit = page.getByRole("button", {
+              name: "Commit",
+              exact: true,
+            });
+            await mainCommit.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              await mainCommit.isEnabled(),
+              "The review header must offer an enabled Commit button in an active worktree.",
+            );
+            await mainCommit.click();
+            const dialog = page.getByRole("dialog", {
+              name: "Commit changes",
+            });
+            await dialog.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const input = dialog.getByRole("textbox", {
+              name: "Commit message",
+              exact: true,
+            });
+            await input.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page.waitForFunction(
+              () => {
+                const textarea = document.querySelector(
+                  '[role="dialog"] textarea[aria-label="Commit message"]',
+                );
+                return (
+                  textarea instanceof HTMLTextAreaElement &&
+                  !textarea.disabled &&
+                  textarea.value.trim().length > 0
+                );
+              },
+              undefined,
+              { timeout: LONG_TIMEOUT },
+            );
             const message = "test: commit from the review bar";
             await input.fill(message);
-            await page
+            await dialog
               .getByRole("button", { name: "Commit", exact: true })
               .click();
             let subject = "";
@@ -522,10 +561,42 @@ export default defineSuite({
               subject === message,
               `The Commit action must commit the typed message, saw "${subject}".`,
             );
+            await dialog
+              .waitFor({ state: "hidden", timeout: LONG_TIMEOUT })
+              .catch(() => undefined);
             check(
-              (await input.inputValue()) === message,
-              "The committed message must stay visible in the input.",
+              !(await input.isVisible().catch(() => false)),
+              "A successful commit must close the commit dialog.",
             );
+            const moreCommitActions = page.getByRole("button", {
+              name: "More commit actions",
+              exact: true,
+            });
+            await moreCommitActions.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              await moreCommitActions.isEnabled(),
+              "The split Commit control must keep its More commit actions menu enabled in an active worktree.",
+            );
+            await moreCommitActions.click();
+            const pushItem = page.getByRole("menuitem", {
+              name: "Push",
+              exact: true,
+            });
+            await pushItem.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await pushItem.count()) === 1,
+              "The More commit actions menu must hold the Push action.",
+            );
+            await page.keyboard.press("Escape");
+            await pushItem
+              .waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT })
+              .catch(() => undefined);
           },
           { page },
         );

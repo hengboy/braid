@@ -69,6 +69,18 @@ export const zhReview: Record<string, string> = {
   Commit: "提交",
   Push: "推送",
   "Commit message": "提交信息",
+  "Commit changes": "提交更改",
+  "More commit actions": "更多提交操作",
+  "Pushing…": "推送中…",
+  "Committing…": "提交中…",
+  Regenerate: "重新生成",
+  "Generating…": "生成中…",
+  "Generating commit message from the current diff…":
+    "正在根据当前差异生成提交信息…",
+  "Generated from the current diff. You can edit it.":
+    "已根据当前差异自动生成，可继续编辑。",
+  "Write a commit message for the current changes.":
+    "填写提交信息后提交当前改动。",
   "Enter a commit message.": "请输入提交信息。",
   "Workbench panel": "工作台面板",
   Dismiss: "忽略",

@@ -4315,26 +4315,6 @@ describe("review workbench, queue and attachments", () => {
   });
 });
 
-/** Dropdowns may be native selects or buttons opening an option list. */
-async function chooseDropdownValue(
-  user: ReturnType<typeof userEvent.setup>,
-  name: RegExp,
-  value: string,
-): Promise<void> {
-  const control =
-    screen.queryByRole("combobox", { name }) ??
-    screen.queryByRole("button", { name });
-  expect(control).not.toBeNull();
-  if ((control as HTMLElement).tagName === "SELECT") {
-    await user.selectOptions(control as HTMLElement, value);
-    return;
-  }
-  await user.click(control as HTMLElement);
-  await user.click(
-    await screen.findByRole("option", { name: new RegExp(value, "i") }),
-  );
-}
-
 /** Keeps the controlled review tab in sync with drawer navigation callbacks. */
 function DrawerHarness(props: DrawerProps) {
   const [tab, setTab] = useState<string>(props.tab);
@@ -5074,13 +5054,12 @@ describe("review drawer diff behavior", () => {
         checkpoint_id: "cp-latest",
       }),
     );
-
-    await chooseDropdownValue(user, /checkpoint/i, "cp-old");
-    await waitFor(() =>
-      expect(client.http.getDiff.mock.calls.at(-1)?.[1]).toEqual(
-        expect.objectContaining({ checkpoint_id: "cp-old" }),
-      ),
-    );
+    expect(
+      screen.queryByRole("combobox", { name: /checkpoint/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      document.querySelector('select[aria-label="Checkpoint"]'),
+    ).toBeNull();
     expect(
       client.http.getDiff.mock.calls.some(
         ([, params]) => !params?.checkpoint_id,
@@ -5327,8 +5306,12 @@ describe("review drawer diff behavior", () => {
       checkpoints: checkpointList(),
     });
 
+    expect(screen.queryByRole("combobox", { name: /checkpoint/i })).toBeNull();
     expect(
-      await screen.findByRole("combobox", { name: /checkpoint/i }),
+      document.querySelector('select[aria-label="Checkpoint"]'),
+    ).toBeNull();
+    expect(
+      await screen.findByRole("button", { name: "Commit" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^restore$/i })).toBeEnabled();
     expect(
