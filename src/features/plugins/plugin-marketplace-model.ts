@@ -15,7 +15,7 @@ import {
 /** Where a plugin comes from, as shown in badges and source filters. */
 export type PluginOrigin = "official" | "community" | "self-developed";
 
-/** Category buckets the market rail groups real category tokens into. */
+/** Category buckets the market filter popover groups real category tokens into. */
 export type PluginCategoryGroup =
   | "agent-team"
   | "productivity"
@@ -23,7 +23,7 @@ export type PluginCategoryGroup =
   | "development"
   | "other";
 
-/** Source filter values offered by the market rail. */
+/** Source filter values offered by the market filter popover. */
 export type PluginSourceFilter = "all" | PluginOrigin;
 
 /** State filter values offered in the Installed view. */
@@ -75,10 +75,10 @@ export const CATEGORY_GROUP_ORDER: readonly PluginCategoryGroup[] = [
 ];
 
 export const CATEGORY_GROUP_LABEL_KEYS: Record<PluginCategoryGroup, string> = {
-  "agent-team": "Agent Team & orchestration",
-  productivity: "Productivity & prompts",
-  workspace: "Workspace & knowledge",
-  development: "Development & integrations",
+  "agent-team": "Agent Team",
+  productivity: "Productivity",
+  workspace: "Workspace",
+  development: "Development",
   other: "Other",
 };
 
@@ -313,6 +313,27 @@ export function pickRecommendedPlugin(
   }
   const official = plugins.find((plugin) => plugin.official);
   return official ?? plugins[0] ?? null;
+}
+
+/** Maximum plugin icons the rotating recommended banner cycles through. */
+export const RECOMMENDED_PLUGIN_LIMIT = 6;
+
+/**
+ * Deterministic featured list: the recommended plugin first, followed by the
+ * remaining plugins in list order for the banner's automatic rotation.
+ */
+export function recommendedPluginCycle(
+  plugins: readonly PluginSummary[],
+  limit = RECOMMENDED_PLUGIN_LIMIT,
+): PluginSummary[] {
+  const primary = pickRecommendedPlugin(plugins);
+  if (!primary) {
+    return [];
+  }
+  const remaining = plugins.filter(
+    (plugin) => plugin.qualified_key !== primary.qualified_key,
+  );
+  return [primary, ...remaining].slice(0, Math.max(1, limit));
 }
 
 /** Catalog fallback source used when a summary carries no explicit source. */

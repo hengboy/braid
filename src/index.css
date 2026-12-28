@@ -860,3 +860,37 @@
     }
   }
 }
+
+@layer components {
+  /*
+   * Recommended-banner countdown: the active plugin icon draws a rounded-square
+   * progress ring matching its frame over the rotation interval, then the
+   * banner advances to the next plugin. `pathLength=1` normalizes the path
+   * length to a unit offset.
+   */
+  @keyframes braid-recommended-progress {
+    from {
+      stroke-dashoffset: 1;
+    }
+
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  .braid-recommended-progress {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: braid-recommended-progress
+      var(--braid-recommended-duration, 5000ms) linear forwards;
+    will-change: stroke-dashoffset;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .braid-recommended-progress {
+      animation: none;
+      stroke-dashoffset: 0;
+      will-change: auto;
+    }
+  }
+}

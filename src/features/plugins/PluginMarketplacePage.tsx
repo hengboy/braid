@@ -17,7 +17,7 @@ import {
   Search,
   ShieldAlert,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -31,7 +31,7 @@ import {
   UninstallDialog,
 } from "./plugin-marketplace-dialogs";
 import { InstalledView } from "./plugin-marketplace-installed";
-import { MarketView } from "./plugin-marketplace-market";
+import { MarketFilterControl, MarketView } from "./plugin-marketplace-market";
 import {
   type PluginCategoryGroup,
   type PluginContentSection,
@@ -164,12 +164,14 @@ function ListHeader({
   onViewChange,
   onQueryChange,
   onBack,
+  filterControl,
 }: {
   view: MarketplaceView;
   query: string;
   onViewChange: (view: MarketplaceView) => void;
   onQueryChange: (query: string) => void;
   onBack?: () => void;
+  filterControl?: ReactNode;
 }) {
   const t = useT();
   const searchLabel = t("Search plugins, capabilities, Skills, categories");
@@ -198,14 +200,14 @@ function ListHeader({
               <ArrowLeft aria-hidden="true" className="size-4" />
             </Button>
           ) : null}
-          <h1 className="text-[20px] leading-tight font-semibold tracking-[-0.015em] text-foreground">
+          <h1 className="text-[18px] leading-tight font-semibold tracking-[-0.015em] text-foreground">
             {t("Plugins")}
           </h1>
         </div>
         <div
           role="tablist"
           aria-label={t("Plugin views")}
-          className="inline-flex items-center gap-0.5 rounded-[10px] border border-border bg-surface-muted p-[3px]"
+          className="inline-flex items-center gap-0.5 rounded-[10px] border border-border/80 bg-surface/70 p-[2px]"
         >
           {segments.map((segment) => {
             const active = view === segment.id;
@@ -217,7 +219,7 @@ function ListHeader({
                 aria-selected={active}
                 onClick={() => onViewChange(segment.id)}
                 className={cn(
-                  "inline-flex h-[27px] cursor-pointer items-center rounded-[7px] px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                  "inline-flex h-7 cursor-pointer items-center rounded-[8px] px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                   active
                     ? "bg-surface-raised text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.16)]"
                     : "text-muted-foreground hover:text-foreground",
@@ -229,20 +231,23 @@ function ListHeader({
           })}
         </div>
       </div>
-      <div className="relative">
-        <Search
-          aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 left-[11px] size-4 -translate-y-1/2 text-muted-foreground/75"
-        />
-        <Input
-          aria-label={searchLabel}
-          placeholder={searchLabel}
-          value={query}
-          onChange={(event) => onQueryChange(event.currentTarget.value)}
-          className="h-9 rounded-[10px] border-border bg-surface pr-3 pl-[33px] text-[12.5px] focus-visible:border-accent/60 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-accent/15"
-        />
+      <div className="flex items-center gap-1.5">
+        <div className="relative min-w-0 flex-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-[11px] size-4 -translate-y-1/2 text-muted-foreground/75"
+          />
+          <Input
+            aria-label={searchLabel}
+            placeholder={searchLabel}
+            value={query}
+            onChange={(event) => onQueryChange(event.currentTarget.value)}
+            className="h-9 rounded-[10px] border-border/80 bg-surface pr-3 pl-[33px] text-[12.5px] focus-visible:border-accent/60 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-accent/15"
+          />
+        </div>
+        {filterControl}
       </div>
-      <p className="mt-2.5 mb-3 flex items-center gap-1.5 text-[11.5px] leading-snug text-muted-foreground/75">
+      <p className="mt-2.5 mb-4 flex items-center gap-1.5 text-[11.5px] leading-snug text-muted-foreground/70">
         <Info aria-hidden="true" className="size-3.5 shrink-0" />
         <span>{infoText}</span>
       </p>
@@ -822,7 +827,7 @@ export function PluginMarketplacePage({
         {detailPlugin ? (
           <>
             {banners ? (
-              <div className="mx-auto w-full max-w-[840px] px-5 pt-3 min-[1040px]:px-7">
+              <div className="mx-auto w-full max-w-[840px] px-6 pt-3 min-[1040px]:px-8">
                 {banners}
               </div>
             ) : null}
@@ -846,48 +851,51 @@ export function PluginMarketplacePage({
             />
           </>
         ) : (
-          <div className="mx-auto w-full max-w-[840px] px-5 pt-2 pb-16 min-[1040px]:px-7">
+          <div className="mx-auto w-full max-w-[840px] px-6 pt-3 pb-16 min-[1040px]:px-8">
             <ListHeader
               view={view}
               query={query}
               onViewChange={switchView}
               onQueryChange={setQuery}
               onBack={onBack}
+              filterControl={
+                view === "market" ? (
+                  <MarketFilterControl
+                    items={items}
+                    query={query}
+                    category={marketCategory}
+                    source={marketSource}
+                    onCategoryChange={setMarketCategory}
+                    onSourceChange={setMarketSource}
+                    onClearFilters={clearMarketFilters}
+                  />
+                ) : null
+              }
             />
             {banners}
             {isLoading ? (
               <div
                 role="status"
                 aria-label={t("Loading plugins")}
-                className="grid grid-cols-1 gap-4 min-[860px]:grid-cols-[162px_minmax(0,1fr)] min-[860px]:gap-[22px]"
+                className="flex flex-col gap-4"
               >
-                <div className="flex flex-col gap-2">
-                  {[0, 1, 2, 3, 4, 5].map((index) => (
-                    <Skeleton
+                <Skeleton className="h-[148px] w-full rounded-2xl" />
+                <Skeleton className="h-3.5 w-28" />
+                <Skeleton className="h-2.5 w-64" />
+                <div className="grid grid-cols-1 gap-x-7 gap-y-1 min-[720px]:grid-cols-2">
+                  {[0, 1, 2, 3].map((index) => (
+                    <div
                       key={index}
-                      className="h-[26px] rounded-lg"
-                      style={{ width: index === 0 ? "92%" : "78%" }}
-                    />
-                  ))}
-                </div>
-                <div className="flex flex-col gap-4">
-                  <Skeleton className="h-[120px] w-full rounded-2xl" />
-                  <Skeleton className="h-3.5 w-28" />
-                  <div className="grid grid-cols-1 gap-2.5 min-[860px]:grid-cols-2">
-                    {[0, 1, 2, 3].map((index) => (
-                      <div
-                        key={index}
-                        className="flex h-16 items-center gap-3 rounded-xl border border-border bg-surface px-3"
-                      >
-                        <Skeleton className="size-9 shrink-0 rounded-[10px]" />
-                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                          <Skeleton className="h-3 w-1/2" />
-                          <Skeleton className="h-2.5 w-3/4" />
-                        </div>
-                        <Skeleton className="h-7 w-14 shrink-0 rounded-[7px]" />
+                      className="flex h-[54px] items-center gap-3 px-2.5"
+                    >
+                      <Skeleton className="size-9 shrink-0 rounded-[10px]" />
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <Skeleton className="h-3 w-1/2" />
+                        <Skeleton className="h-2.5 w-3/4" />
                       </div>
-                    ))}
-                  </div>
+                      <Skeleton className="size-7 shrink-0 rounded-lg" />
+                    </div>
+                  ))}
                 </div>
               </div>
             ) : loadError ? (
@@ -922,8 +930,6 @@ export function PluginMarketplacePage({
                 source={marketSource}
                 busy={busy}
                 readOnly={readOnly}
-                onCategoryChange={setMarketCategory}
-                onSourceChange={setMarketSource}
                 onClearFilters={clearMarketFilters}
                 onOpenPlugin={(key) => openDetail(key)}
                 onOpenLocalInstall={() => setLocalInstallOpen(true)}

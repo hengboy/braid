@@ -1,10 +1,9 @@
 import type { PluginSummary } from "@braid/protocol-ts";
 import {
   AtSign,
-  Check,
-  ChevronDown,
+  ChevronRight,
   Ellipsis,
-  FolderPlus,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
@@ -58,7 +57,7 @@ const FILTER_CHIPS: readonly {
 ];
 
 const SEGMENT_CLASS =
-  "inline-flex h-[25px] cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
+  "inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 const SEGMENT_ACTIVE =
   "bg-surface-raised text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.16)]";
 const SEGMENT_IDLE =
@@ -93,17 +92,17 @@ function InstalledPluginRow({
   return (
     <article
       aria-label={plugin.name}
-      className="flex min-w-0 items-center gap-2.5 border-t border-border px-3 py-2.5 transition-colors first:rounded-t-[11px] first:border-t-0 last:rounded-b-[11px] hover:bg-surface-muted"
+      className="-mx-2.5 flex min-w-0 items-center gap-3 rounded-xl px-2.5 py-2.5 transition-colors hover:bg-surface-muted"
     >
       <button
         type="button"
         aria-label={t("View details for {name}", { name: plugin.name })}
         title={t("View details for {name}", { name: plugin.name })}
         onClick={() => onOpenPlugin(key)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
         <PluginTileArt plugin={plugin} size="sm" />
-        <span className="flex min-w-0 flex-1 flex-col gap-px">
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] leading-snug font-semibold">
             <span className="truncate text-foreground">{plugin.name}</span>
             <OriginBadge origin={pluginOrigin(plugin)} />
@@ -123,7 +122,7 @@ function InstalledPluginRow({
             disabled={actionsDisabled}
             title={t("Update to v{version}", { version: latestVersion })}
             className={cn(
-              "h-7 shrink-0 rounded-[7px] px-2 text-[11.5px] font-medium",
+              "h-7 shrink-0 rounded-full px-2.5 text-[11px] font-medium",
               PLUGIN_UPDATE_BUTTON_CLASS,
             )}
             onClick={() => handlers.onUpdate(plugin)}
@@ -145,7 +144,7 @@ function InstalledPluginRow({
           trigger={<Ellipsis aria-hidden="true" className="size-4" />}
           triggerLabel={t("More actions for {name}", { name: plugin.name })}
           align="end"
-          className="size-7 rounded-[7px] text-muted-foreground hover:bg-surface-raised hover:text-foreground"
+          className="size-7 rounded-lg text-muted-foreground hover:bg-surface-raised hover:text-foreground"
         >
           <MenuItem onClick={() => onOpenPlugin(key)}>
             {t("View details")}
@@ -278,8 +277,8 @@ function ByContentView({
             data-testid={`content-group-${group.id}`}
             aria-label={t(group.labelKey)}
             className={cn(
-              "border-t border-border pt-3.5",
-              groupIndex === 0 ? "mt-0 border-t-0 pt-0" : "mt-[22px]",
+              "pt-1.5",
+              groupIndex === 0 ? "mt-0 pt-0" : "mt-3 border-t border-border/70",
             )}
           >
             <button
@@ -291,29 +290,26 @@ function ByContentView({
                   [group.id]: !current[group.id],
                 }))
               }
-              className="flex w-full cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className="-mx-2.5 flex h-12 w-[calc(100%+20px)] cursor-pointer items-center gap-2 rounded-xl px-3 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
             >
-              <ChevronDown
-                aria-hidden="true"
-                className={cn(
-                  "size-3.5 text-muted-foreground/75 transition-transform",
-                  isCollapsed && "-rotate-90",
-                )}
-              />
-              <span className="text-[13px] font-semibold text-foreground">
+              <span className="text-sm font-semibold text-foreground">
                 {t(group.labelKey)}
               </span>
-              <span className="text-[11.5px] font-medium text-muted-foreground/75 tabular-nums">
+              <span className="text-xs font-medium text-muted-foreground/70 tabular-nums">
                 {group.items.length}
               </span>
-              <span className="ml-auto text-[10.5px] font-normal text-muted-foreground/75">
-                {t("Follows its plugin")}
-              </span>
+              <ChevronRight
+                aria-hidden="true"
+                className={cn(
+                  "ml-auto size-4 shrink-0 text-muted-foreground/70 transition-transform",
+                  !isCollapsed && "rotate-90",
+                )}
+              />
             </button>
             {!isCollapsed ? (
-              <div className="mt-1 flex flex-col">
+              <div className="mt-0.5 flex flex-col">
                 {group.items.length === 0 ? (
-                  <p className="py-1 pr-0 pl-6 text-[11.5px] text-muted-foreground/75">
+                  <p className="px-2.5 py-1.5 text-[11.5px] text-muted-foreground/75">
                     {t("No active content in this group.")}
                   </p>
                 ) : (
@@ -333,18 +329,14 @@ function ByContentView({
                                   item.anchor,
                                 )
                               }
-                              className="-mx-2 flex w-[calc(100%+16px)] min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                              className="-mx-2.5 flex w-[calc(100%+20px)] min-w-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                             >
                               <span
                                 aria-hidden="true"
-                                className="inline-flex size-[15px] shrink-0 items-center justify-center rounded-[5px] border border-[#2f6fed] bg-[#2f6fed] text-white"
+                                className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-surface text-muted-foreground"
                               >
-                                <Check className="size-2.5" strokeWidth={2.4} />
+                                <Icon className="size-3.5" />
                               </span>
-                              <Icon
-                                aria-hidden="true"
-                                className="size-3.5 shrink-0 text-muted-foreground/75"
-                              />
                               <span
                                 className={cn(
                                   "max-w-[42%] shrink-0 truncate text-xs font-medium text-foreground",
@@ -375,7 +367,7 @@ function ByContentView({
                             [group.id]: true,
                           }))
                         }
-                        className="mt-1 ml-6 cursor-pointer self-start rounded-md px-0.5 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                        className="mt-1 ml-9 cursor-pointer self-start rounded-md px-0.5 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                       >
                         {t("Show {count} more", { count: hiddenCount })}
                       </button>
@@ -457,12 +449,12 @@ export function InstalledView({
   const filterActive = filter !== "all" || query.trim().length > 0;
   return (
     <div className="flex flex-col gap-0">
-      <div className="mt-0.5 mb-2.5 flex flex-wrap items-center gap-2">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
             aria-label={t("Installed view")}
-            className="inline-flex rounded-[9px] border border-border bg-surface-muted p-[2px]"
+            className="inline-flex rounded-[9px] border border-border/80 bg-surface/70 p-[2px]"
           >
             <button
               type="button"
@@ -503,10 +495,10 @@ export function InstalledView({
                     aria-pressed={active}
                     onClick={() => onFilterChange(chip.id)}
                     className={cn(
-                      "inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
                       active
-                        ? "border-accent/45 bg-accent/15 text-accent"
-                        : "border-border bg-transparent text-muted-foreground hover:border-border-strong hover:text-foreground",
+                        ? "border-border bg-surface-raised font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.16)]"
+                        : "border-transparent text-muted-foreground hover:bg-surface-muted hover:text-foreground",
                     )}
                   >
                     {t(chip.labelKey)}
@@ -526,12 +518,12 @@ export function InstalledView({
         <span className="min-w-1 flex-1" />
         <Button
           size="sm"
-          variant="secondary"
+          variant="ghost"
           disabled={readOnly}
-          className="h-7 rounded-lg px-2.5 text-[11.5px] font-medium"
+          className="h-7 rounded-lg px-2 text-[11.5px] font-medium text-muted-foreground hover:bg-surface-muted hover:text-foreground"
           onClick={onOpenLocalInstall}
         >
-          <FolderPlus aria-hidden="true" className="size-3.5" />
+          <Plus aria-hidden="true" className="size-3.5" />
           {t("Local install")}
         </Button>
       </div>
@@ -569,7 +561,7 @@ export function InstalledView({
           <section
             data-testid="installed-panel"
             aria-label={t("Installed plugins")}
-            className="flex flex-col rounded-xl border border-border bg-surface"
+            className="flex flex-col gap-0.5"
           >
             {visible.map((plugin) => (
               <InstalledPluginRow

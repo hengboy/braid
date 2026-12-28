@@ -1,20 +1,24 @@
 import type { PluginSummary } from "@braid/protocol-ts";
 import {
-  BookOpen,
   Check,
-  Code,
-  FileText,
   FolderInput,
-  Globe,
+  ListFilter,
   Plus,
   Puzzle,
   RefreshCw,
   Search,
   Sparkles,
-  Terminal,
 } from "lucide-react";
-import { type ReactNode, useMemo } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -26,10 +30,10 @@ import {
   type PluginActionHandlers,
   type PluginCategoryGroup,
   type PluginSourceFilter,
-  pickRecommendedPlugin,
   pluginCategoryGroup,
   pluginMatchesQuery,
   pluginOrigin,
+  recommendedPluginCycle,
   SOURCE_FILTER_LABEL_KEYS,
 } from "./plugin-marketplace-model";
 import {
@@ -46,20 +50,21 @@ type MarketViewProps = PluginActionHandlers & {
   query: string;
   category: "all" | PluginCategoryGroup;
   source: PluginSourceFilter;
-  onCategoryChange: (category: "all" | PluginCategoryGroup) => void;
-  onSourceChange: (source: PluginSourceFilter) => void;
   onClearFilters: () => void;
   onOpenPlugin: (key: string) => void;
   onOpenLocalInstall?: () => void;
 };
 
-const RAIL_BUTTON_CLASS =
-  "flex h-[30px] w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
-const RAIL_BUTTON_ACTIVE = "bg-surface-raised font-semibold text-foreground";
-const RAIL_BUTTON_IDLE =
-  "text-muted-foreground hover:bg-surface-muted hover:text-foreground";
-const RAIL_TITLE_CLASS =
-  "px-2 mb-1 mt-2.5 first:mt-0 text-3xs font-semibold tracking-[0.05em] text-muted-foreground/75 uppercase";
+export type MarketFilterControlProps = {
+  items: readonly PluginSummary[];
+  query: string;
+  category: "all" | PluginCategoryGroup;
+  source: PluginSourceFilter;
+  onCategoryChange: (category: "all" | PluginCategoryGroup) => void;
+  onSourceChange: (source: PluginSourceFilter) => void;
+  onClearFilters: () => void;
+};
+
 const SOURCE_FILTERS: readonly PluginSourceFilter[] = [
   "all",
   "official",
@@ -67,52 +72,321 @@ const SOURCE_FILTERS: readonly PluginSourceFilter[] = [
   "self-developed",
 ];
 
-const FEATURED_ART_ICONS = [
-  { icon: FileText, color: "#93c5fd" },
-  { icon: Code, color: "#6ee7b7" },
-  { icon: Globe, color: "#fcd34d" },
-  { icon: BookOpen, color: "#c4b5fd" },
-  { icon: Sparkles, color: "#f0abfc" },
-  { icon: Terminal, color: "#67e8f9" },
-] as const;
+const RECOMMENDED_CYCLE_MS = 5000;
+
+const FILTER_TITLE_CLASS =
+  "px-2.5 pt-1.5 pb-1 text-3xs font-semibold tracking-[0.05em] text-muted-foreground/75 uppercase";
 
 function buttonBusyKey(action: "install" | "update", key: string): string {
   return `${action}:${key}`;
 }
 
-function FeaturedArt() {
+function FilterRow({
+  active,
+  label,
+  count,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  count?: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn(
+        "flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 text-left text-[12.5px] whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+        active
+          ? "bg-accent/15 font-semibold text-accent"
+          : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+      )}
+    >
+      <span className="min-w-0 truncate">{label}</span>
+      {count !== undefined ? (
+        <span className="shrink-0 text-[10.5px] font-normal tabular-nums opacity-70">
+          {count}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
+/**
+ * Search-row filter trigger: category and source filters live in a compact
+ * popover so the market keeps the reference's single, focused content column.
+ */
+export function MarketFilterControl({
+  items,
+  query,
+  category,
+  source,
+  onCategoryChange,
+  onSourceChange,
+  onClearFilters,
+}: MarketFilterControlProps) {
+  const t = useT();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const sourceFiltered = useMemo(
+    () =>
+      items.filter(
+        (plugin) => source === "all" || pluginOrigin(plugin) === source,
+      ),
+    [items, source],
+  );
+  const queryFiltered = useMemo(
+    () => sourceFiltered.filter((plugin) => pluginMatchesQuery(plugin, query)),
+    [sourceFiltered, query],
+  );
+  const counts = useMemo(
+    () => marketCategoryCounts(queryFiltered),
+    [queryFiltered],
+  );
+  const visibleCategoryGroups = CATEGORY_GROUP_ORDER.filter(
+    (group) => group !== "other" || counts[group] > 0 || category === group,
+  );
+  const activeFilterCount =
+    (category === "all" ? 0 : 1) + (source === "all" ? 0 : 1);
+  const hasActiveFilters = activeFilterCount > 0;
+
+  useEscapeDismiss(open, () => setOpen(false));
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      const root = rootRef.current;
+      if (root && !root.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [open]);
+
+  const triggerLabel = t("Filter plugins");
+  return (
+    <div ref={rootRef} className="relative shrink-0">
+      <button
+        type="button"
+        aria-label={triggerLabel}
+        title={triggerLabel}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className={cn(
+          "relative inline-flex size-9 cursor-pointer items-center justify-center rounded-[10px] border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+          hasActiveFilters
+            ? "border-accent/40 bg-accent/12 text-accent"
+            : "border-border bg-surface text-muted-foreground hover:border-border-strong hover:text-foreground",
+        )}
+      >
+        <ListFilter aria-hidden="true" className="size-4" />
+        {activeFilterCount > 0 ? (
+          <span className="absolute -top-1 -right-1 flex size-4 items-center justify-center rounded-full bg-[#2f6fed] text-[9px] leading-none font-semibold text-white">
+            {activeFilterCount}
+          </span>
+        ) : null}
+      </button>
+      {open ? (
+        <div
+          role="dialog"
+          aria-label={t("Plugin filters")}
+          className="absolute top-full right-0 z-40 mt-1.5 w-[288px] max-w-[calc(100vw-2rem)] rounded-xl border border-border-strong bg-surface-raised p-2.5 text-xs text-foreground shadow-2xl"
+        >
+          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5 pb-1">
+            <span className="text-xs font-semibold text-foreground">
+              {t("Filters")}
+            </span>
+            {hasActiveFilters ? (
+              <button
+                type="button"
+                onClick={onClearFilters}
+                className="cursor-pointer rounded-md px-1 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                {t("Clear filters")}
+              </button>
+            ) : null}
+          </div>
+          <div>
+            <h3 className={FILTER_TITLE_CLASS}>{t("Categories")}</h3>
+            <div className="flex flex-col">
+              <FilterRow
+                active={category === "all"}
+                label={t("All plugins")}
+                count={queryFiltered.length}
+                onClick={() => onCategoryChange("all")}
+              />
+              {visibleCategoryGroups.map((group) => (
+                <FilterRow
+                  key={group}
+                  active={category === group}
+                  label={t(CATEGORY_GROUP_LABEL_KEYS[group])}
+                  count={counts[group]}
+                  onClick={() => onCategoryChange(group)}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="mt-1.5 border-t border-border pt-1.5">
+            <h3 className={FILTER_TITLE_CLASS}>{t("Sources")}</h3>
+            <div className="flex flex-col">
+              {SOURCE_FILTERS.map((option) => (
+                <FilterRow
+                  key={option}
+                  active={source === option}
+                  label={t(SOURCE_FILTER_LABEL_KEYS[option])}
+                  onClick={() => onSourceChange(option)}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FeaturedArt({
+  plugins,
+  activeIndex,
+  progressKey,
+  durationMs,
+  onSelect,
+}: {
+  plugins: readonly PluginSummary[];
+  activeIndex: number;
+  progressKey: number;
+  durationMs: number;
+  onSelect: (index: number) => void;
+}) {
+  const t = useT();
   return (
     <span
-      aria-hidden="true"
-      className="relative grid h-[108px] w-[136px] shrink-0 grid-cols-2 content-center justify-center gap-[7px] overflow-hidden rounded-[14px]"
+      className="relative flex h-[148px] w-full shrink-0 items-center justify-center overflow-hidden sm:h-auto sm:w-[232px] sm:self-stretch"
       style={{
         background:
-          "radial-gradient(120% 140% at 20% 15%, #314b86 0%, #182b55 45%, #0d1324 100%)",
+          "radial-gradient(120% 140% at 18% 12%, #35518f 0%, #1b2f5b 42%, #0b1120 100%)",
       }}
     >
-      {FEATURED_ART_ICONS.map(({ icon: Icon, color }, index) => (
-        <span
-          key={index}
-          style={{ color }}
-          className="flex size-[30px] items-center justify-center rounded-[9px] border border-white/15 bg-[rgba(15,22,42,0.6)] shadow-[0_6px_14px_rgba(0,0,0,0.25),inset_0_1px_0_rgba(255,255,255,0.08)]"
-        >
-          <Icon className="size-[15px]" strokeWidth={1.8} />
-        </span>
-      ))}
+      <span
+        aria-hidden="true"
+        className="absolute inset-0 opacity-75"
+        style={{
+          background:
+            "radial-gradient(58% 58% at 72% 18%, rgba(124,58,237,0.42), transparent 72%), radial-gradient(52% 52% at 12% 86%, rgba(14,165,233,0.34), transparent 72%)",
+        }}
+      />
+      <span className="relative flex max-w-[196px] flex-wrap items-center justify-center gap-2.5">
+        {plugins.map((plugin, index) => {
+          const active = index === activeIndex;
+          return (
+            <button
+              key={plugin.qualified_key}
+              type="button"
+              aria-label={t("Show {name}", { name: plugin.name })}
+              aria-pressed={active}
+              title={plugin.name}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSelect(index);
+              }}
+              style={{
+                transform: active
+                  ? "scale(1.05)"
+                  : `translateY(${index % 2 === 0 ? -3 : 3}px)`,
+              }}
+              className={cn(
+                "relative flex size-12 shrink-0 cursor-pointer items-center justify-center rounded-[14px] border transition-all duration-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                active
+                  ? "border-transparent bg-white/12 shadow-[0_10px_24px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.16)]"
+                  : "border-white/15 bg-[rgba(12,18,36,0.5)] opacity-80 shadow-[0_8px_18px_rgba(0,0,0,0.24),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-sm hover:opacity-100",
+              )}
+            >
+              <PluginTileArt plugin={plugin} size="sm" />
+              {active ? (
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 48 48"
+                  className="pointer-events-none absolute inset-0 size-12"
+                >
+                  <rect
+                    x="1.25"
+                    y="1.25"
+                    width="45.5"
+                    height="45.5"
+                    rx="12.75"
+                    ry="12.75"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.24)"
+                    strokeWidth="2.5"
+                  />
+                  <rect
+                    key={progressKey}
+                    x="1.25"
+                    y="1.25"
+                    width="45.5"
+                    height="45.5"
+                    rx="12.75"
+                    ry="12.75"
+                    fill="none"
+                    pathLength={1}
+                    stroke="white"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    style={
+                      {
+                        "--braid-recommended-duration": `${durationMs}ms`,
+                      } as CSSProperties
+                    }
+                    className="braid-recommended-progress"
+                  />
+                </svg>
+              ) : null}
+            </button>
+          );
+        })}
+      </span>
     </span>
   );
 }
 
 function RecommendedPlugin({
-  plugin,
+  plugins,
   handlers,
   onOpenPlugin,
 }: {
-  plugin: PluginSummary;
+  plugins: readonly PluginSummary[];
   handlers: PluginActionHandlers;
   onOpenPlugin: (key: string) => void;
 }) {
   const t = useT();
+  const count = plugins.length;
+  const [cycle, setCycle] = useState({ index: 0, nonce: 0 });
+  const activeIndex = count > 0 ? cycle.index % count : 0;
+  const plugin = plugins[activeIndex];
+
+  useEffect(() => {
+    if (count <= 1) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCycle((current) => ({
+        index: (current.index + 1) % count,
+        nonce: current.nonce + 1,
+      }));
+    }, RECOMMENDED_CYCLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [count, cycle.index, cycle.nonce]);
+
+  if (!plugin) {
+    return null;
+  }
   const updateAvailable = isPluginUpdateAvailable(plugin);
   const key = plugin.qualified_key;
   const latestVersion = plugin.latest_version ?? plugin.version;
@@ -135,18 +409,32 @@ function RecommendedPlugin({
       }}
       style={{
         background:
-          "linear-gradient(110deg, color-mix(in oklab, var(--color-accent) 13%, var(--color-surface)), var(--color-surface) 62%)",
+          "linear-gradient(110deg, color-mix(in oklab, var(--color-accent) 8%, var(--color-surface)), var(--color-surface) 58%)",
       }}
-      className="mb-[22px] flex min-h-[132px] cursor-pointer flex-wrap items-center gap-[18px] rounded-2xl border border-border px-5 py-[18px] transition-colors hover:border-border-strong"
+      className="mb-6 flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-border/80 transition-colors hover:border-border-strong sm:flex-row"
     >
-      <FeaturedArt />
-      <div className="min-w-0 flex-1 basis-[220px]">
-        <div className="mb-0.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-accent">
-          <Sparkles aria-hidden="true" className="size-3" />
+      <FeaturedArt
+        plugins={plugins}
+        activeIndex={activeIndex}
+        progressKey={cycle.nonce}
+        durationMs={RECOMMENDED_CYCLE_MS}
+        onSelect={(index) =>
+          setCycle((current) => ({
+            index,
+            nonce: current.nonce + 1,
+          }))
+        }
+      />
+      <div
+        key={plugin.qualified_key}
+        className="flex min-w-0 flex-1 flex-col justify-center gap-1 px-5 py-4"
+      >
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <Sparkles aria-hidden="true" className="size-3 text-accent" />
           <span>{t("Recommended")}</span>
         </div>
-        <div className="mb-1 flex flex-wrap items-center gap-1.5">
-          <h2 className="text-[19px] leading-tight font-semibold tracking-[-0.01em] text-foreground">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h2 className="text-[18px] leading-tight font-semibold tracking-[-0.01em] text-foreground">
             <button
               type="button"
               onClick={(event) => {
@@ -165,77 +453,77 @@ function RecommendedPlugin({
             </span>
           ) : null}
         </div>
-        <p className="line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">
+        <p className="line-clamp-2 text-[12px] leading-relaxed text-muted-foreground">
           {plugin.description || t("No description.")}
         </p>
-      </div>
-      <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
-        {!plugin.installed ? (
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          {!plugin.installed ? (
+            <Button
+              size="sm"
+              disabled={actionsDisabled}
+              className={cn(
+                "h-7 rounded-full px-3 text-[11.5px] font-medium",
+                PLUGIN_PRIMARY_BUTTON_CLASS,
+              )}
+              onClick={(event) => {
+                event.stopPropagation();
+                handlers.onInstall(plugin);
+              }}
+            >
+              {busyInstall ? (
+                <Spinner className="size-3.5" />
+              ) : (
+                <Plus aria-hidden="true" className="size-3.5" />
+              )}
+              {t("Add")}
+            </Button>
+          ) : updateAvailable ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={actionsDisabled}
+              className={cn(
+                "h-7 rounded-full px-3 text-[11.5px] font-medium",
+                PLUGIN_UPDATE_BUTTON_CLASS,
+              )}
+              onClick={(event) => {
+                event.stopPropagation();
+                handlers.onUpdate(plugin);
+              }}
+            >
+              {busyUpdate ? (
+                <Spinner className="size-3.5" />
+              ) : (
+                <RefreshCw aria-hidden="true" className="size-3.5" />
+              )}
+              {t("Update to v{version}", { version: latestVersion })}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="secondary"
+              className="h-7 rounded-full px-3 text-[11.5px] font-medium"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenPlugin(key);
+              }}
+            >
+              <Check aria-hidden="true" className="size-3.5" />
+              {t("Added")}
+            </Button>
+          )}
           <Button
             size="sm"
-            disabled={actionsDisabled}
-            className={cn(
-              "h-8 rounded-[9px] px-3 text-xs font-medium",
-              PLUGIN_PRIMARY_BUTTON_CLASS,
-            )}
-            onClick={(event) => {
-              event.stopPropagation();
-              handlers.onInstall(plugin);
-            }}
-          >
-            {busyInstall ? (
-              <Spinner className="size-3.5" />
-            ) : (
-              <Plus aria-hidden="true" className="size-3.5" />
-            )}
-            {t("Add")}
-          </Button>
-        ) : updateAvailable ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={actionsDisabled}
-            className={cn(
-              "h-8 rounded-[9px] px-3 text-xs font-medium",
-              PLUGIN_UPDATE_BUTTON_CLASS,
-            )}
-            onClick={(event) => {
-              event.stopPropagation();
-              handlers.onUpdate(plugin);
-            }}
-          >
-            {busyUpdate ? (
-              <Spinner className="size-3.5" />
-            ) : (
-              <RefreshCw aria-hidden="true" className="size-3.5" />
-            )}
-            {t("Update to v{version}", { version: latestVersion })}
-          </Button>
-        ) : (
-          <Button
-            size="sm"
-            variant="secondary"
-            className="h-8 rounded-[9px] px-3 text-xs font-medium"
+            variant="ghost"
+            className="h-7 rounded-full px-2.5 text-[11.5px] font-medium text-muted-foreground hover:bg-surface-muted hover:text-foreground"
             onClick={(event) => {
               event.stopPropagation();
               onOpenPlugin(key);
             }}
           >
-            <Check aria-hidden="true" className="size-3.5" />
-            {t("Added · View details")}
+            {t("Details")}
           </Button>
-        )}
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-8 rounded-[9px] border border-border px-3 text-xs font-medium text-foreground hover:border-border-strong hover:bg-surface-muted"
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpenPlugin(key);
-          }}
-        >
-          {t("Details")}
-        </Button>
+        </div>
       </div>
     </article>
   );
@@ -262,22 +550,21 @@ function PluginMarketCard({
     action = (
       <Button
         size="sm"
+        variant="ghost"
         disabled={actionsDisabled}
-        className={cn(
-          "h-7 rounded-[7px] px-2.5 text-[11.5px] font-medium",
-          PLUGIN_PRIMARY_BUTTON_CLASS,
-        )}
+        aria-label={t("Add")}
+        title={t("Add")}
+        className="size-7 rounded-lg p-0 text-muted-foreground hover:bg-surface-raised hover:text-foreground"
         onClick={(event) => {
           event.stopPropagation();
           handlers.onInstall(plugin);
         }}
       >
         {busyInstall ? (
-          <Spinner className="size-3" />
+          <Spinner className="size-3.5" />
         ) : (
-          <Plus aria-hidden="true" className="size-3" />
+          <Plus aria-hidden="true" className="size-4" />
         )}
-        {t("Add")}
       </Button>
     );
   } else if (updateAvailable) {
@@ -288,7 +575,7 @@ function PluginMarketCard({
         disabled={actionsDisabled}
         title={t("Update to v{version}", { version: latestVersion })}
         className={cn(
-          "h-7 rounded-[7px] px-2 text-[11.5px] font-medium",
+          "h-7 rounded-full px-2.5 text-[11px] font-medium",
           PLUGIN_UPDATE_BUTTON_CLASS,
         )}
         onClick={(event) => {
@@ -331,7 +618,7 @@ function PluginMarketCard({
           onOpenPlugin(key);
         }
       }}
-      className="flex min-h-[64px] min-w-0 cursor-pointer items-center gap-[11px] rounded-xl border border-border bg-surface px-[13px] py-3 transition-colors hover:border-border-strong hover:bg-surface-muted"
+      className="-mx-2.5 flex min-h-[54px] min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-surface-muted"
     >
       <PluginTileArt plugin={plugin} size="sm" />
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -371,8 +658,6 @@ export function MarketView({
   source,
   busy,
   readOnly,
-  onCategoryChange,
-  onSourceChange,
   onClearFilters,
   onOpenPlugin,
   onOpenLocalInstall,
@@ -403,10 +688,6 @@ export function MarketView({
     () => sourceFiltered.filter((plugin) => pluginMatchesQuery(plugin, query)),
     [sourceFiltered, query],
   );
-  const counts = useMemo(
-    () => marketCategoryCounts(queryFiltered),
-    [queryFiltered],
-  );
   const filtered = useMemo(
     () =>
       queryFiltered.filter(
@@ -417,10 +698,11 @@ export function MarketView({
   );
   const showRecommended =
     query.trim().length === 0 && category === "all" && source === "all";
-  const recommended = useMemo(
-    () => (showRecommended ? pickRecommendedPlugin(items) : null),
+  const recommendedPlugins = useMemo(
+    () => (showRecommended ? recommendedPluginCycle(items) : []),
     [items, showRecommended],
   );
+  const recommended = recommendedPlugins[0] ?? null;
   const featuredKey = recommended?.qualified_key ?? null;
   const gridPlugins = useMemo(
     () =>
@@ -445,166 +727,101 @@ export function MarketView({
       plugins: byGroup.get(group) ?? [],
     })).filter((section) => section.plugins.length > 0);
   }, [gridPlugins]);
-  const visibleCategoryGroups = CATEGORY_GROUP_ORDER.filter(
-    (group) => group !== "other" || counts[group] > 0 || category === group,
-  );
   const hasActiveFilters =
     query.trim().length > 0 || category !== "all" || source !== "all";
   const filteredEmpty = filtered.length === 0;
   const itemsEmpty = items.length === 0;
   return (
-    <div className="grid grid-cols-1 items-start gap-4 min-[860px]:grid-cols-[162px_minmax(0,1fr)] min-[860px]:gap-[22px]">
-      <aside aria-label={t("Plugin filters")} className="min-w-0">
-        <div className="flex flex-col gap-0.5 min-[860px]:sticky min-[860px]:top-2">
-          <div className="flex flex-col gap-0.5">
-            <h2 className={RAIL_TITLE_CLASS}>{t("Categories")}</h2>
-            <button
-              type="button"
-              aria-pressed={category === "all"}
-              onClick={() => onCategoryChange("all")}
-              className={cn(
-                RAIL_BUTTON_CLASS,
-                category === "all" ? RAIL_BUTTON_ACTIVE : RAIL_BUTTON_IDLE,
-              )}
-            >
-              <span className="truncate">{t("All plugins")}</span>
-              <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-muted-foreground/75">
-                {queryFiltered.length}
+    <div className="flex min-w-0 flex-col">
+      {recommended ? (
+        <RecommendedPlugin
+          plugins={recommendedPlugins}
+          handlers={handlers}
+          onOpenPlugin={onOpenPlugin}
+        />
+      ) : null}
+
+      {filteredEmpty && !recommended ? (
+        <EmptyPanel
+          icon={
+            itemsEmpty ? (
+              <Puzzle aria-hidden="true" className="size-5" />
+            ) : (
+              <Search aria-hidden="true" className="size-5" />
+            )
+          }
+          title={
+            itemsEmpty
+              ? t("No plugins available.")
+              : t("No plugins match your filters.")
+          }
+          description={
+            itemsEmpty
+              ? t(
+                  "Install a local package from Installed or configure a marketplace source.",
+                )
+              : t("Try a different search, category or source.")
+          }
+          action={
+            hasActiveFilters && !itemsEmpty ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-8 rounded-[9px] px-3 text-xs"
+                onClick={onClearFilters}
+              >
+                {t("Clear filters")}
+              </Button>
+            ) : !readOnly && onOpenLocalInstall ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-8 rounded-[9px] px-3 text-xs"
+                onClick={onOpenLocalInstall}
+              >
+                <FolderInput aria-hidden="true" className="size-3.5" />
+                {t("Local install")}
+              </Button>
+            ) : null
+          }
+        />
+      ) : null}
+
+      {sections.map(({ group, plugins }) => {
+        const headingId = `market-category-${group}`;
+        return (
+          <section
+            key={group}
+            aria-labelledby={headingId}
+            className="mb-7 last:mb-0"
+          >
+            <div className="mb-0.5 flex items-baseline gap-2">
+              <h2
+                id={headingId}
+                className="text-sm leading-snug font-semibold text-foreground"
+              >
+                {t(CATEGORY_GROUP_LABEL_KEYS[group])}
+              </h2>
+              <span className="text-[11px] text-muted-foreground/70 tabular-nums">
+                {plugins.length}
               </span>
-            </button>
-            {visibleCategoryGroups.map((group) => (
-              <button
-                key={group}
-                type="button"
-                aria-pressed={category === group}
-                onClick={() => onCategoryChange(group)}
-                className={cn(
-                  RAIL_BUTTON_CLASS,
-                  category === group ? RAIL_BUTTON_ACTIVE : RAIL_BUTTON_IDLE,
-                )}
-              >
-                <span className="min-w-0 truncate">
-                  {t(CATEGORY_GROUP_LABEL_KEYS[group])}
-                </span>
-                <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-muted-foreground/75">
-                  {counts[group]}
-                </span>
-              </button>
-            ))}
-          </div>
-          <div className="mt-2 flex flex-col gap-0.5">
-            <h2 className={RAIL_TITLE_CLASS}>{t("Sources")}</h2>
-            {SOURCE_FILTERS.map((option) => (
-              <button
-                key={option}
-                type="button"
-                aria-pressed={source === option}
-                onClick={() => onSourceChange(option)}
-                className={cn(
-                  RAIL_BUTTON_CLASS,
-                  source === option ? RAIL_BUTTON_ACTIVE : RAIL_BUTTON_IDLE,
-                )}
-              >
-                <span className="min-w-0 truncate">
-                  {t(SOURCE_FILTER_LABEL_KEYS[option])}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      </aside>
-
-      <div className="flex min-w-0 flex-col">
-        {recommended ? (
-          <RecommendedPlugin
-            plugin={recommended}
-            handlers={handlers}
-            onOpenPlugin={onOpenPlugin}
-          />
-        ) : null}
-
-        {filteredEmpty && !recommended ? (
-          <EmptyPanel
-            icon={
-              itemsEmpty ? (
-                <Puzzle aria-hidden="true" className="size-5" />
-              ) : (
-                <Search aria-hidden="true" className="size-5" />
-              )
-            }
-            title={
-              itemsEmpty
-                ? t("No plugins available.")
-                : t("No plugins match your filters.")
-            }
-            description={
-              itemsEmpty
-                ? t(
-                    "Install a local package from Installed or configure a marketplace source.",
-                  )
-                : t("Try a different search, category or source.")
-            }
-            action={
-              hasActiveFilters && !itemsEmpty ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  className="h-8 rounded-[9px] px-3 text-xs"
-                  onClick={onClearFilters}
-                >
-                  {t("Clear filters")}
-                </Button>
-              ) : !readOnly && onOpenLocalInstall ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  className="h-8 rounded-[9px] px-3 text-xs"
-                  onClick={onOpenLocalInstall}
-                >
-                  <FolderInput aria-hidden="true" className="size-3.5" />
-                  {t("Local install")}
-                </Button>
-              ) : null
-            }
-          />
-        ) : null}
-
-        {sections.map(({ group, plugins }) => {
-          const headingId = `market-category-${group}`;
-          return (
-            <section
-              key={group}
-              aria-labelledby={headingId}
-              className="mb-[22px] last:mb-0"
-            >
-              <div className="mb-0.5 flex items-baseline gap-2">
-                <h2
-                  id={headingId}
-                  className="text-[13px] leading-snug font-semibold text-foreground"
-                >
-                  {t(CATEGORY_GROUP_LABEL_KEYS[group])}
-                </h2>
-                <span className="text-2xs text-muted-foreground/75 tabular-nums">
-                  {plugins.length}
-                </span>
-              </div>
-              <p className="mb-2.5 text-[11.5px] leading-normal text-muted-foreground">
-                {t(CATEGORY_GROUP_DESCRIPTION_KEYS[group])}
-              </p>
-              <div className="grid grid-cols-1 gap-2.5 min-[860px]:grid-cols-2">
-                {plugins.map((plugin) => (
-                  <PluginMarketCard
-                    key={plugin.qualified_key}
-                    plugin={plugin}
-                    handlers={handlers}
-                    onOpenPlugin={onOpenPlugin}
-                  />
-                ))}
-              </div>
-            </section>
-          );
-        })}
-      </div>
+            </div>
+            <p className="mb-2.5 text-[11.5px] leading-normal text-muted-foreground/85">
+              {t(CATEGORY_GROUP_DESCRIPTION_KEYS[group])}
+            </p>
+            <div className="grid grid-cols-1 gap-x-7 gap-y-1 min-[720px]:grid-cols-2">
+              {plugins.map((plugin) => (
+                <PluginMarketCard
+                  key={plugin.qualified_key}
+                  plugin={plugin}
+                  handlers={handlers}
+                  onOpenPlugin={onOpenPlugin}
+                />
+              ))}
+            </div>
+          </section>
+        );
+      })}
     </div>
   );
 }

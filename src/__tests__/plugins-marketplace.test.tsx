@@ -16,7 +16,14 @@ import type {
   PluginValidateRequest,
   PluginValidationReport,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Blocks, Users } from "lucide-react";
 import { describe, expect, it, vi } from "vitest";
@@ -56,6 +63,7 @@ import {
   pluginOrigin,
   pluginReleaseNotes,
   pluginUpdateEligibility,
+  recommendedPluginCycle,
 } from "../features/plugins/plugin-marketplace-model";
 import { I18nProvider } from "../lib/i18n";
 
@@ -682,6 +690,25 @@ describe("plugin marketplace model helpers", () => {
     ).toBe("braid.a");
     expect(pickRecommendedPlugin([community])?.qualified_key).toBe("acme.tool");
     expect(pickRecommendedPlugin([])).toBeNull();
+    expect(recommendedPluginCycle([])).toEqual([]);
+    expect(
+      recommendedPluginCycle([
+        installedOfficial,
+        uninstalledOfficial,
+        community,
+      ]).map((item) => item.qualified_key),
+    ).toEqual(["braid.b", "braid.a", "acme.tool"]);
+    expect(
+      recommendedPluginCycle(
+        Array.from({ length: 8 }, (_, index) =>
+          plugin({
+            qualified_key: `braid.plugin-${index}`,
+            id: `plugin-${index}`,
+          }),
+        ),
+        3,
+      ),
+    ).toHaveLength(3);
 
     expect(pluginReleaseNotes(plugin({ changelog: "Fixed things" }))).toEqual([
       { version: "1.0.0", changelog: "Fixed things" },
@@ -797,7 +824,7 @@ describe("plugin marketplace model helpers", () => {
 });
 
 describe("PluginMarketplacePage", () => {
-  it("renders the market rail, recommended plugin, origin tags, card actions and detail navigation", async () => {
+  it("renders the market filter popover, recommended plugin, origin tags, card actions and detail navigation", async () => {
     const user = userEvent.setup();
     const agent_team = plugin({
       qualified_key: "braid.agent-team",
@@ -910,12 +937,24 @@ describe("PluginMarketplacePage", () => {
         "Self-developed",
       ),
     ).toBeInTheDocument();
+    const filterButton = screen.getByRole("button", {
+      name: "Filter plugins",
+    });
+    expect(filterButton).toHaveAttribute("aria-expanded", "false");
+    await user.click(filterButton);
+    expect(filterButton).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByRole("dialog", { name: "Plugin filters" }),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /All plugins/ }),
     ).toHaveTextContent("4");
 
     await user.click(
-      screen.getByRole("button", { name: /Workspace & knowledge/ }),
+      within(screen.getByRole("dialog", { name: "Plugin filters" })).getByRole(
+        "button",
+        { name: /^Workspace/ },
+      ),
     );
     expect(
       screen.queryByRole("article", { name: "Community Tool" }),
@@ -931,6 +970,8 @@ describe("PluginMarketplacePage", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("article", { name: "Local Craft" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "All sources" }));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Plugin filters" })).toBeNull();
 
     await user.type(search, "workspace");
     expect(
@@ -967,6 +1008,87 @@ describe("PluginMarketplacePage", () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Back to workspace" }));
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("rotates the recommended banner every five seconds and links icon selection to the detail panel", () => {
+    vi.useFakeTimers();
+    try {
+      const first = plugin({
+        qualified_key: "braid.first",
+        id: "first",
+        name: "First Plugin",
+        description: "First description.",
+        installed: false,
+        enabled: false,
+        status: "available",
+        source: { kind: "catalog", location: "braid.first" },
+      });
+      const second = plugin({
+        qualified_key: "braid.second",
+        id: "second",
+        name: "Second Plugin",
+        description: "Second description.",
+        source: { kind: "catalog", location: "braid.second" },
+      });
+      const third = plugin({
+        qualified_key: "acme.third",
+        id: "third",
+        publisher: "acme",
+        name: "Third Plugin",
+        description: "Third description.",
+        official: false,
+        source: { kind: "catalog", location: "acme.third" },
+      });
+      const { client } = makeClient();
+      render(
+        <PluginMarketplacePage
+          client={client}
+          plugins={[first, second, third]}
+          loading={false}
+          error={null}
+        />,
+      );
+      const featured = document.querySelector(
+        "[data-featured-plugin]",
+      ) as HTMLElement | null;
+      expect(featured).not.toBeNull();
+      const banner = featured as HTMLElement;
+      const expectActive = (name: string, description: string) => {
+        expect(
+          within(banner).getByRole("heading", { name }),
+        ).toBeInTheDocument();
+        expect(within(banner).getByText(description)).toBeInTheDocument();
+        expect(
+          within(banner).getByRole("button", { name: `Show ${name}` }),
+        ).toHaveAttribute("aria-pressed", "true");
+        expect(
+          banner.querySelector(".braid-recommended-progress"),
+        ).not.toBeNull();
+      };
+      expectActive("First Plugin", "First description.");
+
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expectActive("Second Plugin", "Second description.");
+
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expectActive("Third Plugin", "Third description.");
+
+      fireEvent.click(
+        within(banner).getByRole("button", { name: "Show First Plugin" }),
+      );
+      expectActive("First Plugin", "First description.");
+
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expectActive("Second Plugin", "Second description.");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders a documentation-style detail page with anchors, contents, callbacks and actions", async () => {

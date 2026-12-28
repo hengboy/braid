@@ -734,7 +734,7 @@ export function DetailView({
 
   return (
     <div className="min-h-full">
-      <div className="mx-auto w-full max-w-[840px] px-5 pt-2 pb-16 min-[1040px]:px-7">
+      <div className="mx-auto w-full max-w-[840px] px-6 pt-3 pb-16 min-[1040px]:px-8">
         <div className="flex min-h-11 items-center gap-1.5 py-2 text-xs text-muted-foreground">
           <button
             type="button"
