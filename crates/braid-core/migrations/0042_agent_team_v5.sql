@@ -19,7 +19,9 @@ ALTER TABLE proj_agent_team_workers ADD COLUMN verification_results_json TEXT NO
 ALTER TABLE proj_agent_team_workers ADD COLUMN playbook_run_id TEXT;
 ALTER TABLE proj_agent_team_workers ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE proj_agent_team_workers ADD COLUMN consumed_by_wait INTEGER NOT NULL DEFAULT 0;
-UPDATE proj_agent_team_workers SET short_id = substr(worker_id, 1, 8) WHERE short_id = '';
+UPDATE proj_agent_team_workers
+SET short_id = lower(substr(replace(worker_id, '-', ''), -8))
+WHERE short_id = '';
 UPDATE proj_agent_team_workers
 SET total_usage_json = usage_json
 WHERE total_usage_json IS NULL AND usage_json IS NOT NULL AND trim(usage_json) <> '';

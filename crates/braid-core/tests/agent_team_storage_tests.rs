@@ -408,6 +408,71 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
 }
 
 #[tokio::test]
+async fn short_id_uses_random_suffix_for_same_prefix_uuidv7() {
+    let first_uuid = "0195f8c2-1234-7000-8000-00000000a1b2";
+    let second_uuid = "0195f8c2-1234-7000-8000-00000000c3d4";
+    assert_eq!(
+        braid_core::storage::agent_team::short_id_from_worker_id(first_uuid),
+        "0000a1b2"
+    );
+    assert_eq!(
+        braid_core::storage::agent_team::short_id_from_worker_id(second_uuid),
+        "0000c3d4"
+    );
+    assert_eq!(
+        braid_core::storage::agent_team::short_id_from_worker_id(
+            "0195F8C2-1234-7000-8000-00000000ABCD"
+        ),
+        "0000abcd"
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-agent-team-short-id", &["t-1"]).await;
+    let mut first = sample_worker(
+        first_uuid,
+        "t-1",
+        &workspace_id,
+        AgentTeamWorkerStatus::Queued,
+        10,
+    );
+    first.short_id.clear();
+    let mut second = sample_worker(
+        second_uuid,
+        "t-1",
+        &workspace_id,
+        AgentTeamWorkerStatus::Queued,
+        11,
+    );
+    second.short_id.clear();
+    storage
+        .insert_agent_team_worker(&first)
+        .await
+        .expect("first worker insert");
+    storage
+        .insert_agent_team_worker(&second)
+        .await
+        .expect("second worker insert");
+
+    let stored_first = storage
+        .get_agent_team_worker(first_uuid)
+        .await
+        .expect("first worker load")
+        .expect("first worker exists");
+    let stored_second = storage
+        .get_agent_team_worker(second_uuid)
+        .await
+        .expect("second worker load")
+        .expect("second worker exists");
+    assert_eq!(stored_first.short_id, "0000a1b2");
+    assert_eq!(stored_second.short_id, "0000c3d4");
+    assert_ne!(stored_first.short_id, stored_second.short_id);
+    assert_eq!(stored_first.short_id.len(), 8);
+    assert_eq!(stored_second.short_id.len(), 8);
+}
+
+#[tokio::test]
 async fn agent_team_agent_profiles_global_sparse_crud_and_reset() {
     let temp = tempfile::tempdir().expect("tempdir should exist");
     let storage = open_storage(temp.path()).await;

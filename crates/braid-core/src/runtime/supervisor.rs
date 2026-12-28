@@ -873,6 +873,7 @@ impl ActiveRunSupervisor {
                     event,
                     NormalizedAgentEvent::TurnCompleted { .. }
                         | NormalizedAgentEvent::TurnFailed { .. }
+                        | NormalizedAgentEvent::AuthRequired { .. }
                 );
                 sink.agent_team_agent_event(forward_run.clone(), event)
                     .await;
@@ -1685,6 +1686,7 @@ impl ActiveRunSupervisor {
                     event,
                     NormalizedAgentEvent::TurnCompleted { .. }
                         | NormalizedAgentEvent::TurnFailed { .. }
+                        | NormalizedAgentEvent::AuthRequired { .. }
                 );
                 sink_forward.agent_event(forward_turn.clone(), event).await;
                 if terminal {

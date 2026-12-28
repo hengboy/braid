@@ -22,6 +22,7 @@ import {
   buildAgentTeamDispatch,
   parseAgentTeamMentions,
   stripLeadingAgentTeamMention,
+  workerShortId,
 } from "../features/thread/agent-team-runs";
 import type { ComposerDraft } from "../features/thread/Composer";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
@@ -666,7 +667,8 @@ export function useProjectActions(input: {
           (dispatch.workerId !== null &&
             candidate.worker_id === dispatch.workerId) ||
           candidate.short_id === dispatch.shortId ||
-          candidate.worker_id === dispatch.shortId,
+          candidate.worker_id === dispatch.shortId ||
+          workerShortId(candidate) === dispatch.shortId,
       );
       const workerId =
         worker?.worker_id ?? dispatch.workerId ?? dispatch.shortId;

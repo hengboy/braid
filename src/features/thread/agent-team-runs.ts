@@ -151,13 +151,25 @@ export function unmergedWorktreeWorkers(
   return (workers ?? []).filter(agentTeamWorkerHasActiveWorktree);
 }
 
+/** Derives the 8-char short id from the random suffix of a worker id. */
+export function shortIdFromWorkerId(workerId: string): string {
+  return workerId.replace(/-/g, "").slice(-8).toLowerCase();
+}
+
+/** Resolves a worker's persisted short id, falling back to its worker id suffix. */
+export function workerShortId(
+  worker: Pick<AgentTeamWorkerSummary, "short_id" | "worker_id">,
+): string {
+  const short = worker.short_id?.trim() ?? "";
+  return short || shortIdFromWorkerId(worker.worker_id);
+}
+
 /** Human display name of one worker: `@implementer #impl-2`. */
 export function agentTeamWorkerDisplayName(
-  worker: Pick<AgentTeamWorkerSummary, "agent_id" | "short_id">,
+  worker: Pick<AgentTeamWorkerSummary, "agent_id" | "short_id" | "worker_id">,
 ): string {
   const agent = worker.agent_id?.trim() || "worker";
-  const short = worker.short_id.trim();
-  return `@${agent} #${short}`;
+  return `@${agent} #${workerShortId(worker)}`;
 }
 
 /** Resolves a `@worker:<short_id>` token to the worker's full worker id. */
@@ -167,7 +179,10 @@ export function workerIdForShortId(
 ): string {
   const trimmed = shortId.trim();
   const found = (workers ?? []).find(
-    (worker) => worker.short_id === trimmed || worker.worker_id === trimmed,
+    (worker) =>
+      worker.short_id === trimmed ||
+      worker.worker_id === trimmed ||
+      workerShortId(worker) === trimmed,
   );
   return found?.worker_id ?? trimmed;
 }
@@ -185,7 +200,10 @@ export function normalizeWorkerReference(
   if (byId) {
     return byId.worker_id;
   }
-  const byShort = (workers ?? []).find((worker) => worker.short_id === trimmed);
+  const byShort = (workers ?? []).find(
+    (worker) =>
+      worker.short_id === trimmed || workerShortId(worker) === trimmed,
+  );
   return byShort ? byShort.worker_id : trimmed;
 }
 
@@ -609,7 +627,9 @@ export function buildAgentTeamDispatch(
     }
     const worker = (input.workers ?? []).find(
       (candidate) =>
-        candidate.short_id === shortId || candidate.worker_id === shortId,
+        candidate.short_id === shortId ||
+        candidate.worker_id === shortId ||
+        workerShortId(candidate) === shortId,
     );
     return {
       kind: "worker",

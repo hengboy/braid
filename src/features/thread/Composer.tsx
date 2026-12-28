@@ -76,6 +76,7 @@ import {
   parseAgentTeamMentions,
   stripLeadingAgentTeamMention,
   workerIdForShortId,
+  workerShortId,
 } from "./agent-team-runs";
 import {
   type ComposerMention,
@@ -1182,7 +1183,7 @@ export function Composer({
   const seenWorkerShortIds = new Set<string>();
   const workerPills: ComposerPill[] = [];
   for (const worker of effectiveAgentTeamWorkers) {
-    const shortId = worker.short_id.trim();
+    const shortId = workerShortId(worker);
     if (shortId.length === 0 || seenWorkerShortIds.has(shortId)) {
       continue;
     }
@@ -1364,7 +1365,8 @@ export function Composer({
               worker: effectiveAgentTeamWorkers.find(
                 (worker) =>
                   worker.short_id === leadingMention.id ||
-                  worker.worker_id === leadingMention.id,
+                  worker.worker_id === leadingMention.id ||
+                  workerShortId(worker) === leadingMention.id,
               ),
             };
   const inlineWorkerIds =

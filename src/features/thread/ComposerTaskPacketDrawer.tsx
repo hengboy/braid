@@ -18,6 +18,7 @@ import {
   agentTeamPermissionPolicyForMode,
   unmergedWorktreeWorkers,
   workerIdForShortId,
+  workerShortId,
 } from "./agent-team-runs";
 
 /** The line-start Agent Team mention that activates the Task Packet drawer. */
@@ -189,7 +190,7 @@ export function ComposerTaskPacketDrawer({
         )
       : undefined) ?? reviewerMountHint[0];
   const mountShortId = mountWorker
-    ? mountWorker.short_id || mountWorker.worker_id
+    ? workerShortId(mountWorker)
     : (value.workspaceFromWorkerId ?? "");
 
   const contextCount =
@@ -333,7 +334,7 @@ export function ComposerTaskPacketDrawer({
                     />
                     <span className="truncate">
                       {t("Upstream @worker:{id}", {
-                        id: worker.short_id || worker.worker_id,
+                        id: workerShortId(worker),
                       })}
                     </span>
                   </label>
@@ -396,7 +397,7 @@ export function ComposerTaskPacketDrawer({
                   {reviewerMountHint.map((worker) => (
                     <option key={worker.worker_id} value={worker.worker_id}>
                       {t("Read-only mount @worker:{id}", {
-                        id: worker.short_id || worker.worker_id,
+                        id: workerShortId(worker),
                       })}
                     </option>
                   ))}

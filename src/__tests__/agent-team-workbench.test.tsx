@@ -16,6 +16,11 @@ import type { ReviewClient } from "../features/review/DiffViewer";
 import { agentTeamWorkerTabId, upsertTab } from "../features/review/tabs";
 import { WorkbenchPanel } from "../features/review/WorkbenchPanel";
 import { AgentTeamWorkerRow } from "../features/thread/AgentTeamWorkerRow";
+import {
+  shortIdFromWorkerId,
+  workerIdForShortId,
+  workerShortId,
+} from "../features/thread/agent-team-runs";
 import { SessionContextPanel } from "../features/thread/SessionContextPanel";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 
@@ -273,6 +278,67 @@ describe("AgentTeamWorkerRow card and relay actions", () => {
     );
     expect(card).toHaveTextContent("1.8k tok");
     expect(card).toHaveTextContent("$0.31");
+  });
+
+  it("derives distinct short ids from same-prefix UUIDv7 worker ids", () => {
+    const firstId = "0195f8c2-1234-7000-8000-00000000a1b2";
+    const secondId = "0195f8c2-1234-7000-8000-00000000c3d4";
+    expect(shortIdFromWorkerId(firstId)).toBe("0000a1b2");
+    expect(shortIdFromWorkerId(secondId)).toBe("0000c3d4");
+    expect(shortIdFromWorkerId(firstId)).not.toBe(
+      shortIdFromWorkerId(secondId),
+    );
+    expect(shortIdFromWorkerId(firstId)).toHaveLength(8);
+    expect(shortIdFromWorkerId("0195F8C2-1234-7000-8000-00000000ABCD")).toBe(
+      "0000abcd",
+    );
+
+    const first = worker({ worker_id: firstId, short_id: "" });
+    const second = worker({ worker_id: secondId, short_id: "" });
+    expect(workerShortId(first)).toBe("0000a1b2");
+    expect(workerShortId(second)).toBe("0000c3d4");
+    expect(workerShortId(first)).not.toBe(workerShortId(second));
+    expect(workerIdForShortId("0000c3d4", [first, second])).toBe(secondId);
+  });
+
+  it("renders worker result_summary Markdown as semantic HTML", () => {
+    const markdown = [
+      "## Delivery summary",
+      "",
+      "Use **verified output** in the report.",
+      "",
+      "| Item | Value |",
+      "| --- | --- |",
+      "| checks | 2 |",
+      "",
+      "```ts",
+      "const answer = 42;",
+      "```",
+    ].join("\n");
+    const { container } = render(
+      <AgentTeamWorkerRow worker={worker({ result_summary: markdown })} />,
+    );
+    const result = container.querySelector(
+      "[data-agent-team-worker-result]",
+    ) as HTMLElement | null;
+    expect(result).not.toBeNull();
+    expect(
+      within(result as HTMLElement).getByRole("heading", {
+        name: "Delivery summary",
+        level: 2,
+      }),
+    ).toBeVisible();
+    expect(
+      within(result as HTMLElement).getByText("verified output").tagName,
+    ).toBe("STRONG");
+    expect(
+      within(result as HTMLElement).getByRole("table"),
+    ).toBeInTheDocument();
+    expect(result?.querySelector("pre code")?.textContent).toContain(
+      "const answer = 42;",
+    );
+    expect(result?.textContent).not.toContain("## Delivery summary");
+    expect(result?.textContent).not.toContain("**verified output**");
   });
 
   it("offers implementer relay actions: dispatch reviewer, view diff and merge", async () => {

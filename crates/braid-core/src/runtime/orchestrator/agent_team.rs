@@ -37,6 +37,7 @@ use crate::storage::AgentTeamAgentProfileRecord;
 use crate::storage::agent_team::{
     AGENT_TEAM_AGENT_PROFILE_COLUMNS, AGENT_TEAM_POLICY_COLUMNS, AGENT_TEAM_WORKER_COLUMNS,
     agent_team_agent_profile_from_row, agent_team_policy_from_row, agent_team_worker_from_row,
+    resolved_worker_short_id, short_id_from_worker_id,
 };
 
 /// Explicit rejection message returned when the Agent Team plugin is inactive.
@@ -580,11 +581,7 @@ async fn save_agent_team_worker_in_tx(
     let task_packet_json = serde_json::to_string(&worker.task_packet)?;
     let changed_files_json = serde_json::to_string(&worker.changed_files)?;
     let verification_results_json = serde_json::to_string(&worker.verification_results)?;
-    let short_id = if worker.short_id.trim().is_empty() {
-        worker.worker_id.chars().take(8).collect::<String>()
-    } else {
-        worker.short_id.clone()
-    };
+    let short_id = resolved_worker_short_id(worker);
     sqlx::query(
         "UPDATE proj_agent_team_workers SET \
          short_id = ?, agent_id = ?, title = ?, provider = ?, provider_session_id = ?, \
@@ -774,7 +771,7 @@ async fn load_upstream_worker_summaries_in_tx(
         summaries.push(UpstreamWorkerSummary {
             worker_id: worker.worker_id.clone(),
             short_id: if worker.short_id.trim().is_empty() {
-                worker.worker_id.chars().take(8).collect()
+                short_id_from_worker_id(&worker.worker_id)
             } else {
                 worker.short_id.clone()
             },
@@ -1093,7 +1090,7 @@ async fn insert_delegation_record_turn_in_tx(
             format!(
                 "- @worker:{} {} ({})",
                 if worker.short_id.trim().is_empty() {
-                    worker.worker_id.chars().take(8).collect()
+                    short_id_from_worker_id(&worker.worker_id)
                 } else {
                     worker.short_id.clone()
                 },
@@ -2562,7 +2559,7 @@ impl Actor {
                 0
             };
             let worker_id = uuid::Uuid::now_v7().to_string();
-            let short_id = worker_id.chars().take(8).collect::<String>();
+            let short_id = short_id_from_worker_id(&worker_id);
             let title = target.title.unwrap_or_else(|| {
                 default_title_for_target(
                     target.agent_display_name.as_deref(),

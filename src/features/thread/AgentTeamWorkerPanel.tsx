@@ -49,6 +49,7 @@ import {
   workerTotalUsage,
   workerWorktreeMergeLabel,
 } from "./AgentTeamWorkerRow";
+import { workerShortId } from "./agent-team-runs";
 import { TimelineScrollButtons } from "./TimelineScrollButtons";
 import { useApprovalResponder } from "./use-approval-responder";
 
@@ -734,7 +735,7 @@ export function AgentTeamWorkerPanel({
                 tone="neutral"
                 className="px-1.5 py-0 text-[10px] font-mono"
               >
-                {`#W${worker.short_id}`}
+                {`#W${workerShortId(worker)}`}
               </Badge>
             ) : null}
             {status ? (

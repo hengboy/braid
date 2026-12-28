@@ -16,6 +16,7 @@ import s12 from "./suites/s12-tools-usage-forge.js";
 import s13 from "./suites/s13-mobile-and-multi-host.js";
 import s14 from "./suites/s14-browser-workbench.js";
 import s15 from "./suites/s15-agent-setup-onboarding.js";
+import s16 from "./suites/s16-agent-team-v5.js";
 
 export const suites = [
   s01,
@@ -33,6 +34,7 @@ export const suites = [
   s13,
   s14,
   s15,
+  s16,
 ];
 
 /** Returns the suites named by `ids`, preserving registry order. */

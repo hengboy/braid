@@ -32,6 +32,29 @@ pub(crate) const AGENT_TEAM_POLICY_COLUMNS: &str =
 
 const BUILTIN_AGENT_IDS: [&str; 4] = ["scout", "implementer", "reviewer", "orchestrator"];
 
+/// Derives the 8-character short id from the random suffix of a worker id.
+///
+/// UUIDv7 begins with a millisecond timestamp prefix, so two workers created at
+/// the same instant share their leading characters. Stripping hyphens and
+/// keeping the final eight lowercase hex characters keeps short ids distinct.
+pub fn short_id_from_worker_id(worker_id: &str) -> String {
+    let compact: Vec<char> = worker_id.chars().filter(|ch| *ch != '-').collect();
+    let start = compact.len().saturating_sub(8);
+    compact[start..]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn resolved_worker_short_id(worker: &AgentTeamWorkerSummary) -> String {
+    let short_id = worker.short_id.trim();
+    if short_id.is_empty() {
+        short_id_from_worker_id(&worker.worker_id)
+    } else {
+        short_id.to_owned()
+    }
+}
+
 /// Selected columns of `proj_agent_team_workers`, matching [`agent_team_worker_from_row`].
 pub(crate) const AGENT_TEAM_WORKER_COLUMNS: &str = "worker_id, short_id, parent_thread_id, \
      parent_turn_id, trigger_source, agent_id, title, provider, provider_session_id, model, \
@@ -1138,11 +1161,7 @@ pub(crate) async fn insert_agent_team_worker_on(
     };
     let changed_files_json = serde_json::to_string(&worker.changed_files)?;
     let verification_results_json = serde_json::to_string(&worker.verification_results)?;
-    let short_id = if worker.short_id.trim().is_empty() {
-        worker.worker_id.chars().take(8).collect::<String>()
-    } else {
-        worker.short_id.clone()
-    };
+    let short_id = resolved_worker_short_id(worker);
 
     sqlx::query(
         "INSERT INTO proj_agent_team_workers \

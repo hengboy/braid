@@ -421,6 +421,17 @@ async fn concurrent_heterogeneous_providers_use_independent_sessions_and_leaf_en
     assert_eq!(response.status, CommandStatus::Accepted);
     let runs = spawn_result(&response).workers;
     assert_eq!(runs.len(), 2);
+    assert_ne!(
+        runs[0].short_id, runs[1].short_id,
+        "workers spawned in one command must not share their short id"
+    );
+    for run in &runs {
+        assert_eq!(
+            run.short_id,
+            braid_core::storage::agent_team::short_id_from_worker_id(&run.worker_id)
+        );
+        assert_eq!(run.short_id.len(), 8);
+    }
     assert_eq!(runs[0].provider, "beta");
     assert_eq!(runs[1].provider, "alpha");
     assert_eq!(runs[0].status, AgentTeamWorkerStatus::Preparing);
@@ -1241,7 +1252,7 @@ fn seeded_run(
 ) -> AgentTeamWorkerSummary {
     AgentTeamWorkerSummary {
         worker_id: worker_id.to_owned(),
-        short_id: worker_id.chars().take(8).collect(),
+        short_id: braid_core::storage::agent_team::short_id_from_worker_id(worker_id),
         parent_thread_id: thread_id.to_owned(),
         parent_turn_id: None,
         trigger_source: AgentTeamTriggerSource::LeadMcp,

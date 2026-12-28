@@ -74,6 +74,7 @@ import {
   workerDurationLabel,
   workerTotalUsage,
 } from "./AgentTeamWorkerRow";
+import { workerShortId } from "./agent-team-runs";
 import {
   formatContextTokens,
   formatContextWindowTokens,
@@ -1559,7 +1560,7 @@ export function SessionContextPanel({
                           </Badge>
                         </span>
                         <span className="min-w-0 truncate font-mono text-[0.65rem] text-muted-foreground tabular-nums">
-                          {`#W${worker.short_id} · ${workerDurationLabel(
+                          {`#W${workerShortId(worker)} · ${workerDurationLabel(
                             worker,
                             t,
                           )} · ${

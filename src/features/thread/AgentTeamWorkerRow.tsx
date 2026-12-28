@@ -12,6 +12,7 @@ import { ArrowUpRight, ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { ApprovalCard } from "@/components/agentic/approval-card";
+import { MarkdownText } from "@/components/agentic/markdown-text";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
 import {
   StatusIcon,
@@ -25,6 +26,7 @@ import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   shortAgentTeamModel as shortWorkerModel,
+  workerShortId,
   agentTeamWorktreeMergeLabel as workerWorktreeMergeLabel,
 } from "./agent-team-runs";
 import type { SessionArtifact } from "./session-artifacts";
@@ -89,7 +91,7 @@ export function agentWorkerTerminal(worker: AgentTeamWorkerSummary): boolean {
 /** Human label naming the agent behind one worker. */
 export function agentWorkerAgentLabel(worker: AgentTeamWorkerSummary): string {
   const agentId = worker.agent_id?.trim();
-  return agentId ? `@${agentId}` : `#${worker.short_id}`;
+  return agentId ? `@${agentId}` : `#${workerShortId(worker)}`;
 }
 
 /** Title shown on cards, lists and tabs. */
@@ -97,7 +99,7 @@ export function agentWorkerTitle(worker: AgentTeamWorkerSummary): string {
   return (
     worker.title.trim() ||
     worker.agent_id?.trim() ||
-    worker.short_id ||
+    workerShortId(worker) ||
     worker.worker_id
   );
 }
@@ -287,7 +289,7 @@ export function summarizeSessionCost(
     }
     items.push({
       key: worker.worker_id,
-      label: `${agentWorkerAgentLabel(worker)} (#W${worker.short_id})`,
+      label: `${agentWorkerAgentLabel(worker)} (#W${workerShortId(worker)})`,
       provider: worker.provider,
       tokens,
       costUsd: cost,
@@ -338,7 +340,10 @@ export function resolveRelayTargetWorker(
   );
   for (const id of linkedIds) {
     const linked = candidates.find(
-      (worker) => worker.worker_id === id || worker.short_id === id,
+      (worker) =>
+        worker.worker_id === id ||
+        worker.short_id === id ||
+        workerShortId(worker) === id,
     );
     if (linked) {
       return linked;
@@ -478,6 +483,7 @@ export function AgentTeamWorkerRow({
   const title = agentWorkerTitle(worker);
   const agentId = worker.agent_id?.trim() ?? "";
   const agentLabel = agentWorkerAgentLabel(worker);
+  const shortId = workerShortId(worker);
   const modelLabel = [
     shortWorkerModel(worker.model),
     worker.reasoning_effort?.trim(),
@@ -570,7 +576,7 @@ export function AgentTeamWorkerRow({
       onClick: () =>
         onPrefillComposer?.({
           agentId: "implementer",
-          text: `@implementer Based on @worker:${worker.short_id}, implement the next step.`,
+          text: `@implementer Based on @worker:${shortId}, implement the next step.`,
         }),
     });
   } else if (agentId === "implementer") {
@@ -582,8 +588,8 @@ export function AgentTeamWorkerRow({
       onClick: () =>
         onPrefillComposer?.({
           agentId: "reviewer",
-          workerShortId: worker.short_id,
-          text: `@reviewer Review @worker:${worker.short_id} and report findings.`,
+          workerShortId: shortId,
+          text: `@reviewer Review @worker:${shortId} and report findings.`,
         }),
     });
     if (onOpenDiff) {
@@ -610,7 +616,7 @@ export function AgentTeamWorkerRow({
         key: "send-back",
         label: targetWorker
           ? t("Send back to @implementer (#W{shortId})", {
-              shortId: targetWorker.short_id,
+              shortId: workerShortId(targetWorker),
             })
           : t("Send back to @implementer"),
         variant: "secondary",
@@ -619,9 +625,10 @@ export function AgentTeamWorkerRow({
           if (!targetWorker) {
             return;
           }
+          const targetShortId = workerShortId(targetWorker);
           onPrefillComposer?.({
-            workerShortId: targetWorker.short_id,
-            text: `@worker:${targetWorker.short_id} Address the review findings from @worker:${worker.short_id} and rerun verification.`,
+            workerShortId: targetShortId,
+            text: `@worker:${targetShortId} Address the review findings from @worker:${shortId} and rerun verification.`,
           });
         },
       });
@@ -687,17 +694,17 @@ export function AgentTeamWorkerRow({
             className="size-4 shrink-0 text-foreground/75"
           />
           <span
-            data-agent-team-worker-agent={agentId || worker.short_id}
+            data-agent-team-worker-agent={agentId || shortId}
             className="text-xs font-semibold text-foreground"
           >
             {agentLabel}
           </span>
           <Badge
             tone="neutral"
-            data-agent-team-worker-short-id={worker.short_id}
+            data-agent-team-worker-short-id={shortId}
             className="px-1.5 py-0 text-[10px] font-mono"
           >
-            {`#W${worker.short_id}`}
+            {`#W${shortId}`}
           </Badge>
           <Badge tone={status.tone} className="px-1.5 py-0 text-[10px]">
             {t(status.label)}
@@ -769,12 +776,15 @@ export function AgentTeamWorkerRow({
       {expanded ? (
         <div className="flex select-text flex-col gap-2 px-3 py-2.5 text-xs">
           {resultSummary ? (
-            <p
+            <div
               data-agent-team-worker-result
-              className="leading-relaxed break-words whitespace-pre-wrap text-foreground/90"
+              className="min-w-0 max-w-full overflow-hidden text-foreground/90"
             >
-              {resultSummary}
-            </p>
+              <MarkdownText
+                text={resultSummary}
+                className="text-xs leading-relaxed"
+              />
+            </div>
           ) : null}
           {worker.error_message?.trim() ? (
             <p role="alert" className="text-xs text-danger">
