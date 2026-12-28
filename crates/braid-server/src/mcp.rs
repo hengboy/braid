@@ -30,6 +30,7 @@ use braid_browser::{
 use braid_core::error::CoreError;
 use braid_core::runtime::RuntimeHandle;
 use braid_core::storage::{ObservationEventRecord, Storage};
+use braid_protocol::AGENT_TEAM_WORKER_ROUTINE;
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamParentContextMode, AgentTeamPermissionPolicy,
     AgentTeamTaskPacket, AgentTeamTriggerSource,
@@ -683,6 +684,11 @@ async fn dispatch_rpc(
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2025-03-26");
+            let instructions = if gateway.agent_team_plugin_active() {
+                format!("{MCP_INSTRUCTIONS}\n\n{AGENT_TEAM_WORKER_ROUTINE}")
+            } else {
+                MCP_INSTRUCTIONS.to_owned()
+            };
             Ok(json!({
                 "protocolVersion": protocol_version,
                 "capabilities": { "tools": { "listChanged": false } },
@@ -690,7 +696,7 @@ async fn dispatch_rpc(
                     "name": "braid-browser",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": MCP_INSTRUCTIONS,
+                "instructions": instructions,
             }))
         }
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),

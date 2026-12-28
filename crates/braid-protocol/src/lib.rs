@@ -121,3 +121,30 @@ automatically; never print or persist the token.
   human. Ask the operator when a host approval is required.
 - Prefer `thread create --isolate` for independent work so parallel agents never share a checkout.
 "#;
+
+/// Orchestration routine that maps the local `ai-workflow` `/worker` entry skill onto Braid Agent
+/// Team stages. It belongs to the main session and coordinating Orchestrator only; leaf agent
+/// prompts stay role-scoped and receive workflow details through their task packet.
+pub const AGENT_TEAM_WORKER_ROUTINE: &str = r#"# Worker Orchestration Routine (ai-workflow)
+
+When the workspace contains `.ai-workflow/AGENTS.md`, treat `/worker` as the workflow entry point and read `.ai-workflow/AGENTS.md` plus `MEMORY.md` as project authority. They add no gate, role, review axis, artifact or status value.
+
+- Stay in authorized scope; decide reversible choices directly; stop only before deployment, destructive data deletion, force-push or external messaging.
+- Classify the change as `Direct`, `Planned` or `Mechanical`.
+- Load at most one stage routine (`plan`, `split`, `feature`, `review`, `finish`, `workspace`) at a time; never copy the full worker routine into leaf agent prompts.
+- Single-module bounded `Direct` or `Mechanical` work may stay in the main session; otherwise use the `feature-flow` playbook or equivalent Agent Team stages:
+  - `scout` — Trace files, symbols, call chains, tests and requirement evidence read-only.
+  - `plan` / `split` — produce a falsifiable done predicate, non-goals and disjoint `write_scope` units; keep plan confirmation at the human gate.
+  - `implementer` — dispatch a fresh worker per unit with `write_scope`, relevant requirement/acceptance excerpts, `anchor_refs` and checks; shape interfaces first, fix root causes and prove changed surfaces empirically.
+  - `reviewer` — run declared checks, spec conformance and adversarial review; bounded re-review checks only prior blockers, regression tests and the latest repair diff; blocking defects only.
+  - `finish` — put declared checks in `verify_commands` so the Braid host verification gate executes them, draft the Conventional Commit via `git-message` when committing is authorized, and keep merge human-gated.
+- Never inline full file contents or bypass Agent Team dispatch for `Planned` work.
+- Return the four-field report (`Status`, `Summary`, `Evidence`, `Open items`) and end with the structured `VERDICT:` line; `INCONCLUSIVE` or unrun checks never count as done.
+
+## Other ai-workflow skills
+
+- `deep-research`: dispatch one read-only `scout` worker per research track and synthesize centrally.
+- `architecture-refactor`: drive survey (`scout`), bounded implementation units (`implementer`, isolated worktrees) and review (`reviewer`) with human merge gates.
+- `agent-text-audit`: run isolated `implementer` replicates and independent `reviewer` judging across separate worktrees.
+- `git-message`: use in the finish stage when preparing an authorized commit.
+- `setup-ai-workflow`, `sync-ai-workflow` and `switch-profile`: host maintenance skills; never dispatch Agent Team workers for them."#;

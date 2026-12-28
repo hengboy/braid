@@ -1136,6 +1136,8 @@ fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
         compose_effective_prompt_at_depth(&profile, &packet, AgentTeamIsolationMode::SharedRead, 1);
     assert!(child_prompt.contains("Anti-nesting"));
     assert!(!child_prompt.contains("Delegation"));
+    assert!(!child_prompt.contains("Worker Orchestration Routine"));
+    assert!(root_prompt.contains("Worker Orchestration Routine"));
 
     let legacy_prompt =
         compose_effective_prompt(&profile, &packet, AgentTeamIsolationMode::SharedRead);
@@ -1147,5 +1149,15 @@ fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
         preview
             .effective_agent_prompt
             .contains("agent_team_list_agents")
+    );
+    assert!(
+        preview
+            .effective_agent_prompt
+            .contains("Worker Orchestration Routine")
+    );
+    assert!(preview.composed_prompt.contains("verify_commands"));
+    assert!(
+        braid_core::ports::TURN_INSTRUCTIONS.contains("`/worker`")
+            && braid_core::ports::TURN_INSTRUCTIONS.contains("verify_commands")
     );
 }

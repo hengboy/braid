@@ -74,9 +74,17 @@ fn playbook_stage_goal(
     goal: Option<&str>,
 ) -> String {
     let prefix = format!("[Playbook @{} · {}]", definition.playbook_id, stage.title);
-    match goal.map(str::trim).filter(|goal| !goal.is_empty()) {
-        Some(goal) => format!("{prefix} {goal}"),
-        None => format!("{prefix} Execute this playbook stage."),
+    let routine = stage
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty());
+    let goal = goal.map(str::trim).filter(|goal| !goal.is_empty());
+    match (routine, goal) {
+        (Some(routine), Some(goal)) => format!("{prefix} {routine} Goal: {goal}"),
+        (Some(routine), None) => format!("{prefix} {routine}"),
+        (None, Some(goal)) => format!("{prefix} {goal}"),
+        (None, None) => format!("{prefix} Execute this playbook stage."),
     }
 }
 

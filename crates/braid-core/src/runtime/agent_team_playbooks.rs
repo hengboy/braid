@@ -28,6 +28,7 @@ pub fn is_builtin_playbook(playbook_id: &str) -> bool {
 fn stage(
     stage_id: &str,
     title: &str,
+    description: &str,
     gate: AgentTeamPlaybookGateKind,
     agent_id: Option<&str>,
     expected_verdict: Option<&str>,
@@ -35,7 +36,7 @@ fn stage(
     AgentTeamPlaybookStageDefinition {
         stage_id: stage_id.to_owned(),
         title: title.to_owned(),
-        description: None,
+        description: Some(description.to_owned()),
         gate,
         agent_id: agent_id.map(str::to_owned),
         expected_verdict: expected_verdict.map(str::to_owned),
@@ -54,6 +55,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "scout",
                     "Scout",
+                    "Worker Trace stage: read the plan, entry points, call chains, tests and any spec within the task read scope; return verified facts and gaps without editing.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("scout"),
                     None,
@@ -61,6 +63,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "plan",
                     "Confirm Plan",
+                    "Plan confirmation gate: require a falsifiable done predicate, non-goals, write scope and verification plan before implementation.",
                     AgentTeamPlaybookGateKind::HumanConfirm,
                     None,
                     None,
@@ -68,6 +71,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "implement",
                     "Implement",
+                    "Worker Feature/Delegate stage: shape interfaces first, edit only authorized write_scope paths, fix root causes, prove changed surfaces empirically and return the four-field report.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("implementer"),
                     None,
@@ -75,6 +79,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "review",
                     "Review",
+                    "Worker Review stage: run declared checks, verify spec conformance and adversarial edge cases, and report blocking defects separately from non-blocking open items.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("reviewer"),
                     Some("approved"),
@@ -82,6 +87,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "merge",
                     "Merge",
+                    "Worker Finish gate: confirm verification evidence is passing, prepare the scoped commit or merge and wait for explicit human confirmation.",
                     AgentTeamPlaybookGateKind::HumanMerge,
                     None,
                     None,
@@ -97,6 +103,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "review",
                     "Review",
+                    "Worker Review stage: run declared checks, spec conformance and adversarial review over the supplied changes; enforce bounded blocking-only re-review.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("reviewer"),
                     Some("approved"),
@@ -104,6 +111,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "merge",
                     "Merge",
+                    "Worker Finish gate: confirm blocking findings are resolved and wait for explicit human confirmation before merge.",
                     AgentTeamPlaybookGateKind::HumanMerge,
                     None,
                     None,
@@ -120,6 +128,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "scout",
                     "Scout",
+                    "Worker Trace stage: read the plan, entry points, call chains, tests and any spec within the task read scope; return verified facts and gaps without editing.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("scout"),
                     Some("done"),
@@ -127,6 +136,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "implement",
                     "Implement",
+                    "Worker Feature/Delegate stage: implement one disjoint write_scope unit per fresh implementer with interface shape, scope freeze and empirical verification.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("implementer"),
                     Some("done"),
@@ -134,6 +144,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "review",
                     "Review",
+                    "Worker Review stage: run declared checks, verify spec conformance and adversarial edge cases, and report blocking defects separately from non-blocking open items.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("reviewer"),
                     Some("approved"),
@@ -141,6 +152,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "merge",
                     "Merge",
+                    "Worker Finish gate: confirm verification evidence is passing, prepare the scoped commit or merge and wait for explicit human confirmation.",
                     AgentTeamPlaybookGateKind::HumanMerge,
                     None,
                     None,

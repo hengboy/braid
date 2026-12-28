@@ -266,6 +266,18 @@ async fn playbook_list_exposes_builtin_definitions() {
         feature_flow.stages[4].gate,
         AgentTeamPlaybookGateKind::HumanMerge
     );
+    assert!(
+        feature_flow.stages[0]
+            .description
+            .as_deref()
+            .is_some_and(|description| description.contains("Worker Trace stage"))
+    );
+    assert!(
+        feature_flow.stages[2]
+            .description
+            .as_deref()
+            .is_some_and(|description| description.contains("Worker Feature/Delegate stage"))
+    );
     let missing = rig
         .submit(
             "playbook-run-list-missing",
@@ -325,6 +337,11 @@ async fn feature_flow_advances_through_automatic_and_human_gates_with_budget() {
         .list_agent_team_workers(&rig.thread_id)
         .await
         .expect("workers");
+    assert!(
+        workers[0].task_packet.goal.contains("Worker Trace stage"),
+        "playbook stage routine must reach the task packet: {}",
+        workers[0].task_packet.goal
+    );
     rig.wait_worker_terminal(&workers[0].worker_id).await;
     let run = rig
         .wait_run(&run_id, |run| {
