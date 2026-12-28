@@ -76,6 +76,8 @@ pub(crate) fn managed_config_content(
 
     let experimental = object_at(document.as_object_mut().expect("object"), "experimental");
     experimental.insert("todo".to_owned(), json!(true));
+    let permission = object_at(document.as_object_mut().expect("object"), "permission");
+    permission.insert("browser".to_owned(), json!("deny"));
     document.to_string()
 }
 
@@ -280,6 +282,24 @@ mod tests {
             document["agents"]["title"]["model"],
             serde_json::json!("gateway/glm-5.3-flash"),
             "keys outside `mcp` must be preserved: {content}"
+        );
+        assert_eq!(
+            document["permission"]["browser"],
+            serde_json::json!("deny"),
+            "provider-native browser tools must stay denied: {content}"
+        );
+    }
+
+    #[test]
+    fn native_browser_permission_is_denied_while_other_permissions_survive() {
+        let existing = r#"{ "permission": { "custom": "allow", "browser": "allow" } }"#;
+        let content = managed_config_content(OpenCodeMcpPolicy::Inherit, None, Some(existing));
+        let document = document_in(&content);
+        assert_eq!(document["permission"]["custom"], serde_json::json!("allow"));
+        assert_eq!(
+            document["permission"]["browser"],
+            serde_json::json!("deny"),
+            "provider-native browser access must be denied: {content}"
         );
     }
 

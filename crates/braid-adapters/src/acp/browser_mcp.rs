@@ -456,6 +456,7 @@ pub fn merge_opencode_config(existing: Option<&str>, access: &BrowserMcpAccess) 
         if let Some(permission) = permission.as_object_mut() {
             permission.insert("webfetch".to_owned(), json!("deny"));
             permission.insert("websearch".to_owned(), json!("deny"));
+            permission.insert("browser".to_owned(), json!("deny"));
         }
     }
     document.to_string()
@@ -480,6 +481,7 @@ pub fn merge_opencode_subagent_config(existing: Option<&str>, access: &BrowserMc
         "grep": "deny",
         "webfetch": "deny",
         "websearch": "deny",
+        "browser": "deny",
         "task": "deny",
         "braid-browser_*": "allow",
     });
@@ -492,6 +494,7 @@ pub fn merge_opencode_subagent_config(existing: Option<&str>, access: &BrowserMc
         "grep": false,
         "webfetch": false,
         "websearch": false,
+        "browser": false,
         "task": false,
         "braid-browser_*": true,
     });
@@ -849,6 +852,7 @@ mod tests {
         assert_eq!(document["permission"]["custom"], json!("allow"));
         assert_eq!(document["permission"]["webfetch"], json!("deny"));
         assert_eq!(document["permission"]["websearch"], json!("deny"));
+        assert_eq!(document["permission"]["browser"], json!("deny"));
         assert_eq!(
             document["mcp"]["servers"][MCP_SERVER_NAME]["type"],
             json!("remote")
@@ -858,6 +862,7 @@ mod tests {
             serde_json::from_str(&merge_opencode_config(None, &access())).expect("json");
         assert_eq!(fresh["permission"]["webfetch"], json!("deny"));
         assert_eq!(fresh["permission"]["websearch"], json!("deny"));
+        assert_eq!(fresh["permission"]["browser"], json!("deny"));
     }
 
     #[test]
@@ -983,6 +988,7 @@ mod tests {
             "grep",
             "webfetch",
             "websearch",
+            "browser",
             "task",
         ] {
             assert_eq!(permission.get(tool), Some(&json!("deny")), "{tool}");
